@@ -1,0 +1,20 @@
+[package]
+name = "kiln-cycles"
+description = "Kiln IR -> standalone Cycles (XML scene, GPU render driver, AgX view transform, bloom)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kiln-ir = { path = "../kiln-ir" }
+kiln-io = { path = "../kiln-io" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "extensions"] }
+exr = "1.74"
+png = "0.18"
+mikktspace = "0.3"
+
+[dev-dependencies]
+kiln-lang = { path = "../kiln-lang" }

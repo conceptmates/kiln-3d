@@ -1,0 +1,27 @@
+[package]
+name = "kiln-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "kiln-view: a small native viewer for .kiln scenes on a resident kiln-render session (orbit, scrub, play, live reload, headless PNG dumps)"
+
+[[bin]]
+name = "kiln-view"
+path = "src/main.rs"
+
+[dependencies]
+kiln-ir = { path = "../kiln-ir" }
+kiln-lang = { path = "../kiln-lang" }
+kiln-io = { path = "../kiln-io" }
+kiln-render = { path = "../kiln-render" }
+# Read-only: the renderer's camera type for FrameDeltas::camera (kiln-render does not re-export it).
+jolteon-ir = { path = "../../vendor/jolteon/crates/jolteon-ir" }
+# Window + present (MIT/Apache-2.0). No Wayland client-side decorations (sctk-adwaita) to stay small.
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+# File watching (CC0-1.0): inotify on Linux, FSEvents on macOS.
+notify = "8"
+# 8x8 bitmap font for the HUD (MIT).
+font8x8 = "0.3"
+serde_json = "1"

@@ -1,0 +1,781 @@
+//! Material node graphs: an IR [`Material`] becomes the node graph Blender 5.3.1's glTF importer
+//! builds for the same glTF material (`io_import_scene_gltf2/blender/imp/pbrMetallicRoughness.py`,
+//! `KHR_materials_unlit.py`, `texture.py`), plus Kiln's NPR graphs (toon ramp, outline ink) as the
+//! Phase 0 scene builders made them. One graph feeds both the bpy compiler (kiln-bridge native
+//! materials) and the Cycles XML writer, so both backends shade alike.
+use kiln_ir::*;
+
+/// A socket default value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Val {
+    F(f32),
+    Rgba([f32; 4]),
+    V3([f32; 3]),
+}
+
+/// Blender socket address: by name, or by index where names repeat (Math, Mix, Mix Shader).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bl {
+    N(&'static str),
+    I(usize),
+}
+
+/// A socket: Blender address and Cycles socket name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sock {
+    pub bl: Bl,
+    pub cy: &'static str,
+}
+
+const fn s(name: &'static str, cy: &'static str) -> Sock {
+    Sock {
+        bl: Bl::N(name),
+        cy,
+    }
+}
+const fn si(i: usize, cy: &'static str) -> Sock {
+    Sock { bl: Bl::I(i), cy }
+}
+
+/// Socket table.
+pub mod sk {
+    use super::{s, si, Sock};
+    pub const SURFACE: Sock = s("Surface", "surface");
+    pub const BASE: Sock = s("Base Color", "base_color");
+    pub const METAL: Sock = s("Metallic", "metallic");
+    pub const ROUGH: Sock = s("Roughness", "roughness");
+    pub const IOR: Sock = s("IOR", "ior");
+    pub const ALPHA: Sock = s("Alpha", "alpha");
+    pub const NORMAL: Sock = s("Normal", "normal");
+    pub const SPEC: Sock = s("Specular IOR Level", "specular_ior_level");
+    pub const SPEC_TINT: Sock = s("Specular Tint", "specular_tint");
+    pub const ANISO: Sock = s("Anisotropic", "anisotropic");
+    pub const ANISO_ROT: Sock = s("Anisotropic Rotation", "anisotropic_rotation");
+    pub const TRANS: Sock = s("Transmission Weight", "transmission_weight");
+    pub const COAT: Sock = s("Coat Weight", "coat_weight");
+    pub const COAT_ROUGH: Sock = s("Coat Roughness", "coat_roughness");
+    pub const COAT_NORMAL: Sock = s("Coat Normal", "coat_normal");
+    pub const EMIT: Sock = s("Emission Color", "emission_color");
+    pub const EMIT_STR: Sock = s("Emission Strength", "emission_strength");
+    pub const BSDF: Sock = s("BSDF", "BSDF");
+    pub const VECTOR: Sock = s("Vector", "vector");
+    pub const COLOR: Sock = s("Color", "color");
+    pub const IMG_ALPHA: Sock = s("Alpha", "alpha");
+    pub const UV: Sock = s("UV", "UV");
+    pub const LOCATION: Sock = s("Location", "location");
+    pub const ROTATION: Sock = s("Rotation", "rotation");
+    pub const SCALE: Sock = s("Scale", "scale");
+    pub const RED: Sock = si(0, "r");
+    pub const GREEN: Sock = si(1, "g");
+    pub const BLUE: Sock = si(2, "b");
+    pub const V1: Sock = si(0, "value1");
+    pub const V2: Sock = si(1, "value2");
+    pub const VALUE: Sock = si(0, "value");
+    pub const FAC: Sock = si(0, "fac");
+    pub const MIX_A: Sock = si(6, "a");
+    pub const MIX_B: Sock = si(7, "b");
+    pub const MIX_OUT: Sock = si(2, "result");
+    pub const STRENGTH: Sock = s("Strength", "strength");
+    pub const NORMAL_OUT: Sock = s("Normal", "normal");
+    pub const EMISSION: Sock = s("Emission", "emission");
+    pub const SH1: Sock = si(1, "closure1");
+    pub const SH2: Sock = si(2, "closure2");
+    pub const SHADER: Sock = s("Shader", "closure");
+    pub const CAMERA_RAY: Sock = s("Is Camera Ray", "is_camera_ray");
+    pub const SHADOW_RAY: Sock = s("Is Shadow Ray", "is_shadow_ray");
+    pub const RAMP_FAC: Sock = s("Fac", "fac");
+    pub const S2R_IN: Sock = s("Shader", "closure");
+    pub const BLEND: Sock = s("Blend", "blend");
+    pub const FACING: Sock = s("Facing", "facing");
+}
+
+/// An image texture's source: an asset image (`file.glb#img:Name`), whether it holds data
+/// (non-colour), and its sampler (wrap, filter).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImgRef {
+    pub src: AssetRef,
+    pub data: bool,
+    pub wrap: Wrap,
+    pub filter: Filter,
+}
+
+impl ImgRef {
+    /// Blender Image Texture `extension` / Cycles `extension` names for the wrap mode.
+    ///
+    /// ```
+    /// use kiln_cycles::graph::ImgRef;
+    /// use kiln_ir::{AssetRef, Filter, Wrap};
+    /// let r = ImgRef { src: AssetRef::parse("a.glb"), data: false, wrap: Wrap::Clamp, filter: Filter::Nearest };
+    /// assert_eq!(r.extension(), ("EXTEND", "extend"));
+    /// assert_eq!(r.interpolation(), ("Closest", "closest"));
+    /// ```
+    pub fn extension(&self) -> (&'static str, &'static str) {
+        match self.wrap {
+            Wrap::Repeat => ("REPEAT", "periodic"),
+            Wrap::Clamp => ("EXTEND", "extend"),
+            Wrap::Mirror => ("MIRROR", "mirror"),
+        }
+    }
+
+    /// Blender / Cycles `interpolation` names for the filter.
+    pub fn interpolation(&self) -> (&'static str, &'static str) {
+        match self.filter {
+            Filter::Linear => ("Linear", "linear"),
+            Filter::Nearest => ("Closest", "closest"),
+        }
+    }
+}
+
+/// Node kinds (Blender `bl_idname` / Cycles node type in [`Kind::bl`] / [`Kind::cy`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Output,
+    Principled,
+    Image(ImgRef),
+    UvMap(u32),
+    Mapping,
+    SepColor,
+    /// Blender `operation` enum (`MULTIPLY`, `SUBTRACT`, `LESS_THAN`, ...).
+    Math(&'static str),
+    /// `ShaderNodeMix`, RGBA, MULTIPLY.
+    MixMul,
+    /// `ShaderNodeMix`, RGBA, ADD.
+    MixAdd,
+    /// `ShaderNodeLayerWeight` (Fresnel / Facing).
+    LayerWeight,
+    NormalMap(u32),
+    Emission,
+    Transparent,
+    MixShader,
+    LightPath,
+    Diffuse,
+    ShaderToRgb,
+    Ramp(RampInterp, Vec<Stop>),
+}
+
+impl Kind {
+    /// Blender node `bl_idname`.
+    ///
+    /// ```
+    /// assert_eq!(kiln_cycles::graph::Kind::MixMul.bl(), "ShaderNodeMix");
+    /// ```
+    pub fn bl(&self) -> &'static str {
+        match self {
+            Kind::Output => "ShaderNodeOutputMaterial",
+            Kind::Principled => "ShaderNodeBsdfPrincipled",
+            Kind::Image(_) => "ShaderNodeTexImage",
+            Kind::UvMap(_) => "ShaderNodeUVMap",
+            Kind::Mapping => "ShaderNodeMapping",
+            Kind::SepColor => "ShaderNodeSeparateColor",
+            Kind::Math(_) => "ShaderNodeMath",
+            Kind::MixMul | Kind::MixAdd => "ShaderNodeMix",
+            Kind::LayerWeight => "ShaderNodeLayerWeight",
+            Kind::NormalMap(_) => "ShaderNodeNormalMap",
+            Kind::Emission => "ShaderNodeEmission",
+            Kind::Transparent => "ShaderNodeBsdfTransparent",
+            Kind::MixShader => "ShaderNodeMixShader",
+            Kind::LightPath => "ShaderNodeLightPath",
+            Kind::Diffuse => "ShaderNodeBsdfDiffuse",
+            Kind::ShaderToRgb => "ShaderNodeShaderToRGB",
+            Kind::Ramp(..) => "ShaderNodeValToRGB",
+        }
+    }
+
+    /// Cycles node type name (`None`: no Cycles equivalent).
+    ///
+    /// ```
+    /// assert_eq!(kiln_cycles::graph::Kind::ShaderToRgb.cy(), None);
+    /// ```
+    pub fn cy(&self) -> Option<&'static str> {
+        Some(match self {
+            Kind::Output => "output",
+            Kind::Principled => "principled_bsdf",
+            Kind::Image(_) => "image_texture",
+            Kind::UvMap(_) => "uvmap",
+            Kind::Mapping => "mapping",
+            Kind::SepColor => "separate_color",
+            Kind::Math(_) => "math",
+            Kind::MixMul | Kind::MixAdd => "mix_color",
+            Kind::LayerWeight => "layer_weight",
+            Kind::NormalMap(_) => "normal_map",
+            Kind::Emission => "emission",
+            Kind::Transparent => "transparent_bsdf",
+            Kind::MixShader => "mix_closure",
+            Kind::LightPath => "light_path",
+            Kind::Diffuse => "diffuse_bsdf",
+            Kind::Ramp(..) => "rgb_ramp",
+            Kind::ShaderToRgb => return None,
+        })
+    }
+}
+
+/// A node with its explicit input values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    pub key: String,
+    pub kind: Kind,
+    pub inputs: Vec<(Sock, Val)>,
+}
+
+/// A link `from.out -> to.inp`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub from: String,
+    pub out: Sock,
+    pub to: String,
+    pub inp: Sock,
+}
+
+/// A material graph plus the Blender material settings the importer sets.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub links: Vec<Link>,
+    /// Backface culling (`use_backface_culling`).
+    pub cull: bool,
+    /// EEVEE `surface_render_method = BLENDED`.
+    pub blend: bool,
+    /// EEVEE `use_raytrace_refraction`.
+    pub refract: bool,
+    /// Viewport `diffuse_color`.
+    pub viewport: Option<[f32; 4]>,
+    /// UV sets the graph reads (0 = default).
+    pub uv_sets: Vec<u32>,
+    /// Features a Cycles-only backend cannot reproduce (EEVEE-only nodes).
+    pub eevee_only: Vec<String>,
+    /// The surface is transparent to shadow rays (outline ink, unlit): EEVEE needs
+    /// `use_transparent_shadow` to evaluate that in its shadow maps.
+    pub shadowless: bool,
+}
+
+type Pin = (String, Sock);
+
+struct B<'a> {
+    g: Graph,
+    m: &'a Material,
+}
+
+impl B<'_> {
+    fn add(&mut self, kind: Kind, inputs: Vec<(Sock, Val)>) -> String {
+        let key = format!("n{}", self.g.nodes.len());
+        if let Kind::ShaderToRgb = kind {
+            self.g.eevee_only.push("Shader to RGB (toon)".into());
+        }
+        self.g.nodes.push(Node {
+            key: key.clone(),
+            kind,
+            inputs,
+        });
+        key
+    }
+    fn link(&mut self, from: &str, out: Sock, to: &Pin) {
+        self.g.links.push(Link {
+            from: from.into(),
+            out,
+            to: to.0.clone(),
+            inp: to.1,
+        });
+    }
+    fn set(&mut self, pin: &Pin, v: Val) {
+        let n = self.g.nodes.iter_mut().find(|n| n.key == pin.0).unwrap();
+        n.inputs.retain(|(s, _)| *s != pin.1);
+        n.inputs.push((pin.1, v));
+    }
+    fn uv(&mut self, uv: u32) {
+        if !self.g.uv_sets.contains(&uv) {
+            self.g.uv_sets.push(uv);
+        }
+    }
+
+    /// `texture()`: Image Texture (+ Mapping for KHR_texture_transform, + UV Map when needed).
+    fn texture(&mut self, t: &Tex, data: bool, color: Option<Pin>, alpha: Option<Pin>) {
+        let img = self.add(
+            Kind::Image(ImgRef {
+                src: t.src.clone(),
+                data,
+                wrap: t.wrap,
+                filter: t.filter,
+            }),
+            vec![],
+        );
+        if let Some(p) = color {
+            self.link(&img, sk::COLOR, &p);
+        }
+        if let Some(p) = alpha {
+            self.link(&img, sk::IMG_ALPHA, &p);
+        }
+        let mut target: Pin = (img, sk::VECTOR);
+        let mut needs_uv = false;
+        if let Some(x) = &t.xf {
+            let (o, r, sc) = (x.offset, x.rotation, x.scale);
+            let map = self.add(
+                Kind::Mapping,
+                vec![
+                    (
+                        sk::LOCATION,
+                        Val::V3([o[0] + sc[1] * r.sin(), 1.0 - o[1] - sc[1] * r.cos(), 0.0]),
+                    ),
+                    (sk::ROTATION, Val::V3([0.0, 0.0, r])),
+                    (sk::SCALE, Val::V3([sc[0], sc[1], 1.0])),
+                ],
+            );
+            self.link(&map, sk::VECTOR, &target);
+            target = (map, sk::VECTOR);
+            needs_uv = true;
+        }
+        self.uv(t.uv);
+        if t.uv != 0 || needs_uv {
+            let uv = self.add(Kind::UvMap(t.uv), vec![]);
+            self.link(&uv, sk::UV, &target);
+        }
+    }
+
+    /// `scalar_factor_and_texture()`; channel 0..2 = R/G/B of a data texture, 4 = alpha.
+    fn scalar(&mut self, mut target: Pin, factor: f32, slot: TexSlot, channel: usize) {
+        let Some(t) = self.m.tex(slot).cloned() else {
+            self.set(&target, Val::F(factor));
+            return;
+        };
+        if factor != 1.0 {
+            let n = self.add(Kind::Math("MULTIPLY"), vec![(sk::V2, Val::F(factor))]);
+            self.link(&n, sk::VALUE, &target);
+            target = (n, sk::V1);
+        }
+        if channel != 4 {
+            let sep = self.add(Kind::SepColor, vec![]);
+            let out = [sk::RED, sk::GREEN, sk::BLUE][channel];
+            self.link(&sep, out, &target);
+            self.texture(&t, true, Some((sep, sk::COLOR)), None);
+        } else {
+            self.texture(&t, false, None, Some(target));
+        }
+    }
+
+    /// `color_factor_and_texture()`.
+    fn color(&mut self, mut target: Pin, factor: [f32; 3], slot: TexSlot) {
+        let Some(t) = self.m.tex(slot).cloned() else {
+            self.set(&target, Val::Rgba([factor[0], factor[1], factor[2], 1.0]));
+            return;
+        };
+        if factor != [1.0; 3] {
+            let n = self.add(
+                Kind::MixMul,
+                vec![
+                    (sk::FAC, Val::F(1.0)),
+                    (sk::MIX_B, Val::Rgba([factor[0], factor[1], factor[2], 1.0])),
+                ],
+            );
+            self.link(&n, sk::MIX_OUT, &target);
+            target = (n, sk::MIX_A);
+        }
+        self.texture(&t, false, Some(target), None);
+    }
+
+    /// `normal_map()`.
+    fn normal_map(&mut self, target: Pin, slot: TexSlot, scale: f32) {
+        let Some(t) = self.m.tex(slot).cloned() else {
+            return;
+        };
+        let nm = self.add(Kind::NormalMap(t.uv), vec![(sk::STRENGTH, Val::F(scale))]);
+        self.link(&nm, sk::NORMAL_OUT, &target);
+        self.uv(t.uv);
+        self.texture(&t, true, Some((nm, sk::COLOR)), None);
+    }
+
+    /// `base_color()` (no vertex colour: no scene in Phase 0/1 has COLOR_0).
+    fn base_color(&mut self, color: Pin, alpha: Option<Pin>) {
+        let m = self.m;
+        let cf = [m.base[0], m.base[1], m.base[2]];
+        let af = m.base[3];
+        let Some(t) = m.tex(TexSlot::Base).cloned() else {
+            self.set(&color, Val::Rgba([cf[0], cf[1], cf[2], 1.0]));
+            if let Some(a) = alpha {
+                let v = match m.alpha {
+                    AlphaMode::Opaque => 1.0,
+                    AlphaMode::Mask => {
+                        if af >= m.cutoff {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    AlphaMode::Blend => af,
+                };
+                self.set(&a, Val::F(v));
+            }
+            return;
+        };
+        let mut alpha = alpha;
+        if m.alpha == AlphaMode::Opaque {
+            if let Some(a) = &alpha {
+                self.set(a, Val::F(1.0));
+            }
+            alpha = None;
+        }
+        if m.alpha == AlphaMode::Mask {
+            if let Some(a) = alpha.clone() {
+                if m.cutoff == 0.0 {
+                    self.set(&a, Val::F(1.0));
+                    alpha = None;
+                } else if m.cutoff > 1.0 {
+                    self.set(&a, Val::F(0.0));
+                    alpha = None;
+                } else {
+                    let sub = self.add(Kind::Math("SUBTRACT"), vec![(sk::V1, Val::F(1.0))]);
+                    self.link(&sub, sk::VALUE, &a);
+                    let lt = self.add(Kind::Math("LESS_THAN"), vec![(sk::V2, Val::F(m.cutoff))]);
+                    self.link(&lt, sk::VALUE, &(sub, sk::V2));
+                    alpha = Some((lt, sk::V1));
+                }
+            }
+        }
+        let mut color = color;
+        if cf != [1.0; 3] {
+            let n = self.add(
+                Kind::MixMul,
+                vec![
+                    (sk::FAC, Val::F(1.0)),
+                    (sk::MIX_B, Val::Rgba([cf[0], cf[1], cf[2], 1.0])),
+                ],
+            );
+            self.link(&n, sk::MIX_OUT, &color);
+            color = (n, sk::MIX_A);
+        }
+        if af != 1.0 {
+            if let Some(a) = alpha.clone() {
+                let n = self.add(Kind::Math("MULTIPLY"), vec![(sk::V2, Val::F(af))]);
+                self.link(&n, sk::VALUE, &a);
+                alpha = Some((n, sk::V1));
+            }
+        }
+        self.texture(&t, false, Some(color), alpha);
+    }
+}
+
+/// Is `m` used as an outline ink anywhere in the scene?
+///
+/// ```
+/// let s = kiln_ir::Scene::new("s");
+/// assert!(!kiln_cycles::graph::is_ink(&s, kiln_ir::Id(1)));
+/// ```
+pub fn is_ink(s: &Scene, m: Id) -> bool {
+    s.objects.iter().any(|o| match &o.kind {
+        ObjKind::Mesh(mi) => mi.outline.as_ref().is_some_and(|ol| ol.ink == Some(m)),
+        _ => false,
+    })
+}
+
+/// Build the node graph of material `m` (see the module docs for which graph).
+///
+/// ```
+/// let s = kiln_ir::Scene::new("s");
+/// let m = kiln_ir::Material::new(kiln_ir::Id(1), "red");
+/// let g = kiln_cycles::graph::material(&s, &m);
+/// assert_eq!(g.nodes.len(), 2); // Principled + Output
+/// assert!(!g.cull && !g.blend);
+/// ```
+pub fn material(s: &Scene, m: &Material) -> Graph {
+    let mut b = B {
+        g: Graph::default(),
+        m,
+    };
+    b.g.cull = m.cull;
+    b.g.blend = m.alpha == AlphaMode::Blend;
+    let rgb = [m.base[0], m.base[1], m.base[2]];
+    if m.tex(TexSlot::Base).is_none() {
+        b.g.viewport = Some(m.base);
+    }
+    let ramp = m
+        .toon
+        .and_then(|r| s.ramps.iter().find(|x| x.id == r))
+        .cloned();
+    if let Some(r) = ramp {
+        // Phase 0 toon: Diffuse -> Shader to RGB -> ramp -> x base colour -> Emission
+        let out = b.add(Kind::Output, vec![]);
+        // stops are light levels; a ramp spans 0..1, so stops past 1 scale the diffuse down
+        let top = r.stops.iter().fold(1.0f32, |a, s| a.max(s.pos));
+        let dif = if top > 1.0 {
+            let g = 0.8 / top;
+            b.add(Kind::Diffuse, vec![(sk::COLOR, Val::Rgba([g, g, g, 1.0]))])
+        } else {
+            b.add(Kind::Diffuse, vec![])
+        };
+        let s2r = b.add(Kind::ShaderToRgb, vec![]);
+        let mut stops = r.stops.clone();
+        for s in &mut stops {
+            s.pos /= top;
+        }
+        let rmp = b.add(Kind::Ramp(r.interp, stops), vec![]);
+        let mul = b.add(
+            Kind::MixMul,
+            vec![
+                (sk::FAC, Val::F(1.0)),
+                (sk::MIX_B, Val::Rgba([rgb[0], rgb[1], rgb[2], 1.0])),
+            ],
+        );
+        let em = b.add(Kind::Emission, vec![(sk::STRENGTH, Val::F(1.0))]);
+        b.link(&dif, sk::BSDF, &(s2r.clone(), sk::S2R_IN));
+        b.link(&s2r, sk::COLOR, &(rmp.clone(), sk::RAMP_FAC));
+        b.link(&rmp, sk::COLOR, &(mul.clone(), sk::MIX_A));
+        if m.rim > 0.0 {
+            // rim: silhouette band (facing ratio above 1 - rim) brightened
+            let lw = b.add(Kind::LayerWeight, vec![(sk::BLEND, Val::F(0.5))]);
+            let gt = b.add(
+                Kind::Math("GREATER_THAN"),
+                vec![(sk::V2, Val::F(1.0 - m.rim.min(1.0)))],
+            );
+            let add = b.add(
+                Kind::MixAdd,
+                vec![(sk::MIX_B, Val::Rgba([0.5, 0.5, 0.5, 1.0]))],
+            );
+            b.link(&lw, sk::FACING, &(gt.clone(), sk::V1));
+            b.link(&gt, sk::VALUE, &(add.clone(), sk::FAC));
+            b.link(&mul, sk::MIX_OUT, &(add.clone(), sk::MIX_A));
+            b.link(&add, sk::MIX_OUT, &(em.clone(), sk::COLOR));
+        } else {
+            b.link(&mul, sk::MIX_OUT, &(em.clone(), sk::COLOR));
+        }
+        b.link(&em, sk::EMISSION, &(out, sk::SURFACE));
+        b.g.viewport = Some([rgb[0], rgb[1], rgb[2], 1.0]);
+        return b.g;
+    }
+    if is_ink(s, m.id) {
+        // ink: emission of the ink colour, opaque to the camera (it occludes like the builder's
+        // hull) but transparent to shadow rays, so the hull never shadows its own object
+        let out = b.add(Kind::Output, vec![]);
+        let em = b.add(
+            Kind::Emission,
+            vec![(sk::COLOR, Val::Rgba([rgb[0], rgb[1], rgb[2], 1.0]))],
+        );
+        let lp = b.add(Kind::LightPath, vec![]);
+        let tr = b.add(Kind::Transparent, vec![]);
+        let mix = b.add(Kind::MixShader, vec![]);
+        b.link(&lp, sk::SHADOW_RAY, &(mix.clone(), sk::FAC));
+        b.link(&em, sk::EMISSION, &(mix.clone(), sk::SH1));
+        b.link(&tr, sk::BSDF, &(mix.clone(), sk::SH2));
+        b.link(&mix, sk::SHADER, &(out, sk::SURFACE));
+        b.g.viewport = Some([rgb[0], rgb[1], rgb[2], 1.0]);
+        b.g.shadowless = true;
+        return b.g;
+    }
+    if m.unlit {
+        // KHR_materials_unlit: emission for camera rays, transparent for everything else
+        b.g.shadowless = true;
+        let em = b.add(Kind::Emission, vec![]);
+        let lp = b.add(Kind::LightPath, vec![]);
+        let tr = b.add(Kind::Transparent, vec![]);
+        let mix = b.add(Kind::MixShader, vec![]);
+        b.link(&lp, sk::CAMERA_RAY, &(mix.clone(), sk::FAC));
+        b.link(&tr, sk::BSDF, &(mix.clone(), sk::SH1));
+        b.link(&em, sk::EMISSION, &(mix.clone(), sk::SH2));
+        let out = b.add(Kind::Output, vec![]);
+        let alpha = if m.alpha == AlphaMode::Opaque {
+            b.link(&mix, sk::SHADER, &(out, sk::SURFACE));
+            None
+        } else {
+            let mix2 = b.add(Kind::MixShader, vec![]);
+            b.link(&tr, sk::BSDF, &(mix2.clone(), sk::SH1));
+            b.link(&mix, sk::SHADER, &(mix2.clone(), sk::SH2));
+            b.link(&mix2, sk::SHADER, &(out, sk::SURFACE));
+            Some((mix2, sk::FAC))
+        };
+        b.base_color((em, sk::COLOR), alpha);
+        return b.g;
+    }
+    // pbrMetallicRoughness
+    let p = b.add(Kind::Principled, vec![]);
+    let out = b.add(Kind::Output, vec![]);
+    b.link(&p, sk::BSDF, &(out, sk::SURFACE));
+    let pin = |k: Sock| (p.clone(), k);
+    // emission (grey factor folded into strength)
+    let (mut ef, mut es) = (m.emit, m.emit_strength);
+    if ef[0] == ef[1] && ef[1] == ef[2] {
+        es *= ef[0];
+        ef = [1.0; 3];
+    }
+    b.color(pin(sk::EMIT), ef, TexSlot::Emit);
+    b.set(&pin(sk::EMIT_STR), Val::F(es));
+    b.base_color(pin(sk::BASE), Some(pin(sk::ALPHA)));
+    // metallic / roughness
+    if let Some(t) = m.tex(TexSlot::Mr).cloned() {
+        let mut mt = pin(sk::METAL);
+        let mut rt = pin(sk::ROUGH);
+        if m.metal != 1.0 {
+            let n = b.add(Kind::Math("MULTIPLY"), vec![(sk::V2, Val::F(m.metal))]);
+            b.link(&n, sk::VALUE, &mt);
+            mt = (n, sk::V1);
+        }
+        if m.rough != 1.0 {
+            let n = b.add(Kind::Math("MULTIPLY"), vec![(sk::V2, Val::F(m.rough))]);
+            b.link(&n, sk::VALUE, &rt);
+            rt = (n, sk::V1);
+        }
+        let sep = b.add(Kind::SepColor, vec![]);
+        b.link(&sep, sk::BLUE, &mt);
+        b.link(&sep, sk::GREEN, &rt);
+        b.texture(&t, true, Some((sep, sk::COLOR)), None);
+    } else {
+        b.set(&pin(sk::METAL), Val::F(m.metal));
+        b.set(&pin(sk::ROUGH), Val::F(m.rough));
+    }
+    b.normal_map(pin(sk::NORMAL), TexSlot::Normal, m.normal_scale);
+    // clearcoat
+    b.scalar(pin(sk::COAT), m.clearcoat, TexSlot::Clearcoat, 0);
+    b.scalar(
+        pin(sk::COAT_ROUGH),
+        m.clearcoat_rough,
+        TexSlot::ClearcoatRough,
+        1,
+    );
+    b.normal_map(
+        pin(sk::COAT_NORMAL),
+        TexSlot::ClearcoatNormal,
+        m.clearcoat_normal_scale,
+    );
+    // transmission
+    b.scalar(pin(sk::TRANS), m.transmission, TexSlot::Transmission, 0);
+    b.g.refract = m.transmission > 0.0;
+    // specular: Blender IOR level = 0.5 x glTF specular
+    b.scalar(pin(sk::SPEC), 0.5 * m.specular, TexSlot::Specular, 4);
+    b.color(pin(sk::SPEC_TINT), m.specular_color, TexSlot::SpecularColor);
+    // anisotropy (strength + rotation; an anisotropy texture is not mapped, see NOTES)
+    b.set(&pin(sk::ANISO), Val::F(m.aniso));
+    b.set(
+        &pin(sk::ANISO_ROT),
+        Val::F(m.aniso_rot / (2.0 * std::f32::consts::PI)),
+    );
+    b.set(&pin(sk::IOR), Val::F(m.ior));
+    b.g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tex(slot: TexSlot, uv: u32, xf: Option<TexXf>) -> Tex {
+        Tex {
+            slot,
+            src: AssetRef::parse("a.glb#img:x"),
+            uv,
+            xf,
+            wrap: Default::default(),
+            filter: Default::default(),
+        }
+    }
+
+    #[test]
+    fn pbr_textures_like_the_importer() {
+        let s = Scene::new("s");
+        let mut m = Material::new(Id(1), "m");
+        m.base = [0.5, 0.5, 0.5, 1.0];
+        m.metal = 1.0;
+        m.rough = 0.7;
+        m.tex = vec![
+            tex(TexSlot::Base, 0, None),
+            tex(TexSlot::Mr, 0, None),
+            tex(TexSlot::Normal, 1, None),
+        ];
+        let g = material(&s, &m);
+        let kinds: Vec<&str> = g.nodes.iter().map(|n| n.kind.bl()).collect();
+        // Principled, Output, Mix(base factor), Image, Math(rough), SepColor, Image, NormalMap, Image, UVMap
+        assert_eq!(
+            kinds.iter().filter(|k| **k == "ShaderNodeTexImage").count(),
+            3
+        );
+        assert_eq!(kinds.iter().filter(|k| **k == "ShaderNodeMath").count(), 1);
+        assert!(kinds.contains(&"ShaderNodeUVMap"));
+        assert_eq!(g.uv_sets, vec![0, 1]);
+        let sep = g.nodes.iter().find(|n| n.kind == Kind::SepColor).unwrap();
+        assert!(g
+            .links
+            .iter()
+            .any(|l| l.from == sep.key && l.out == sk::BLUE && l.to == "n0"));
+    }
+
+    #[test]
+    fn texture_transform_and_alpha_mask() {
+        let s = Scene::new("s");
+        let mut m = Material::new(Id(1), "m");
+        m.base = [1.0, 1.0, 1.0, 1.0];
+        m.alpha = AlphaMode::Mask;
+        m.tex = vec![tex(
+            TexSlot::Base,
+            0,
+            Some(TexXf {
+                offset: [0.0, -2.0],
+                rotation: 0.0,
+                scale: [3.0, 3.0],
+            }),
+        )];
+        let g = material(&s, &m);
+        let map = g.nodes.iter().find(|n| n.kind == Kind::Mapping).unwrap();
+        assert_eq!(map.inputs[0].1, Val::V3([0.0, 0.0, 0.0]));
+        assert!(g.nodes.iter().any(|n| n.kind == Kind::Math("LESS_THAN")));
+        assert!(g.nodes.iter().any(|n| n.kind == Kind::UvMap(0)));
+    }
+
+    #[test]
+    fn unlit_toon_and_ink() {
+        let mut s = Scene::new("s");
+        let mut m = Material::new(Id(1), "u");
+        m.unlit = true;
+        let g = material(&s, &m);
+        assert!(g.nodes.iter().any(|n| n.kind == Kind::LightPath));
+        s.ramps.push(Ramp {
+            id: Id(5),
+            name: "t".into(),
+            interp: RampInterp::Constant,
+            stops: vec![],
+        });
+        m.unlit = false;
+        m.toon = Some(Id(5));
+        let g = material(&s, &m);
+        assert_eq!(g.eevee_only.len(), 1);
+        m.rim = 0.3;
+        s.ramps[0].stops = vec![
+            Stop {
+                pos: 0.0,
+                color: [0.3; 4],
+            },
+            Stop {
+                pos: 2.0,
+                color: [1.0; 4],
+            },
+        ];
+        let g = material(&s, &m);
+        let ramp = g
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind, Kind::Ramp(..)))
+            .unwrap();
+        assert!(matches!(&ramp.kind, Kind::Ramp(_, st) if st[1].pos == 1.0));
+        let dif = g.nodes.iter().find(|n| n.kind == Kind::Diffuse).unwrap();
+        assert_eq!(dif.inputs[0].1, Val::Rgba([0.4, 0.4, 0.4, 1.0]));
+        assert!(g.nodes.iter().any(|n| n.kind == Kind::LayerWeight));
+        assert!(g.nodes.iter().any(|n| n.kind == Kind::MixAdd));
+        assert!(g.nodes.iter().any(|n| n.kind == Kind::Math("GREATER_THAN")));
+        m.rim = 0.0;
+        let mut o = Object::new(Id(2), "o");
+        o.kind = ObjKind::Mesh(MeshInst {
+            mesh: Id(3),
+            skin: None,
+            morph: vec![],
+            outline: Some(Outline {
+                ink: Some(Id(1)),
+                ..Default::default()
+            }),
+        });
+        s.objects.push(o);
+        m.toon = None;
+        assert!(is_ink(&s, Id(1)));
+        // ink: emission for every ray but shadow rays (transparent), so the hull casts no shadow
+        let g = material(&s, &m);
+        assert_eq!(g.nodes.len(), 5);
+        assert!(g.shadowless);
+        let lp = g.nodes.iter().find(|n| n.kind == Kind::LightPath).unwrap();
+        assert!(g
+            .links
+            .iter()
+            .any(|l| l.from == lp.key && l.out == sk::SHADOW_RAY));
+    }
+}

@@ -1,0 +1,17 @@
+kiln 1
+scene fixture
+timeline fps=24 frames=0..47
+render mode=blender res=1280x720
+mat floor base=0.8,0.8,0.8 rough=0.9
+mat red base=0.8,0.05,0.05 rough=0.4
+mat glass base=1,1,1 rough=0.02 transmission=1
+mesh slab cube size=1 mat=floor
+mesh box cube size=1 mat=red
+mesh ball sphere r=0.25 mat=glass
+obj Floor mesh=slab pos=0,0,-0.05 scale=4,4,0.1
+obj Box mesh=box pos=0,0,0.25 scale=0.5,0.5,0.5
+obj Ball mesh=ball pos=0.6,0,0.25
+cam Cam lens=35 pos=0,-4,1.2 rot=80,0,0
+light Key area power=300 pos=-1,-1,2
+clip spin
+track spin Box.rot linear 0:0,0,0 47:0,0,90

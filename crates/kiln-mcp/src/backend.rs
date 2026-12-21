@@ -1,0 +1,445 @@
+//! Render and Blender-bridge backends behind small traits, so the server is testable without a
+//! GPU or Blender. Real implementations sit behind cargo features (`render`: `kiln-render`;
+//! `bridge`: `kiln-bridge`). Every backend lives on its own worker thread (`kiln-render`'s
+//! `Session` is `!Send`), created there by a `Send` factory.
+use kiln_ir::{Engine, Scene};
+use kiln_oracle::Image;
+use std::path::{Path, PathBuf};
+
+/// A backend failure with a stable code (`E_NO_GPU`, `E_RENDER`, `E_NO_BLENDER`, ...).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendError {
+    pub code: &'static str,
+    pub msg: String,
+    pub hint: String,
+}
+
+impl BackendError {
+    /// New error.
+    ///
+    /// ```
+    /// let e = kiln_mcp::backend::BackendError::new("E_NO_GPU", "no GPU", "use mode=blender");
+    /// assert_eq!(e.code, "E_NO_GPU");
+    /// ```
+    pub fn new(code: &'static str, msg: impl Into<String>, hint: impl Into<String>) -> Self {
+        BackendError {
+            code,
+            msg: msg.into(),
+            hint: hint.into(),
+        }
+    }
+}
+
+impl From<BackendError> for crate::out::ToolError {
+    fn from(e: BackendError) -> Self {
+        crate::out::ToolError::new(e.code, e.msg, e.hint)
+    }
+}
+
+/// Native render mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeMode {
+    Fast,
+    Pt,
+}
+
+impl NativeMode {
+    /// `fast` / `pt`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NativeMode::Fast => "fast",
+            NativeMode::Pt => "pt",
+        }
+    }
+}
+
+/// One native frame request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameReq {
+    pub mode: NativeMode,
+    pub w: u32,
+    pub h: u32,
+    pub spp: u32,
+}
+
+/// Native renderer (`kiln-render` resident session, or a stub).
+pub trait RenderBackend {
+    /// Backend name for result labels (`kiln-render`, `stub`).
+    fn backend(&self) -> String;
+    /// Engine label for a mode (`jolteon-vulkan`, `jolteon-metal`).
+    fn engine(&self, mode: NativeMode) -> String;
+    /// Bring the resident scene up to `scene` (first call loads; later calls apply the diff).
+    fn sync(&mut self, scene: &Scene, dir: &Path) -> Result<(), BackendError>;
+    /// Render one frame of the synced scene.
+    fn frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError>;
+    /// Encode frames to an MP4, calling `each(frame, image)` once per rendered frame (progress,
+    /// stills, inline preview) before it is encoded.
+    fn video(
+        &mut self,
+        frames: &[i32],
+        fps: f32,
+        req: &FrameReq,
+        out: &Path,
+        each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError>;
+    /// PNG bytes of a frame.
+    fn png(&self, img: &Image) -> Vec<u8> {
+        png_stored(img)
+    }
+}
+
+/// A Blender-identical render request (`mode=blender`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlenderReq {
+    pub engine: Engine,
+    pub frames: Vec<i32>,
+    pub res: [u32; 2],
+    pub spp: u32,
+    /// MP4 when `video`, else a PNG path (`#` replaced by the frame number for sequences).
+    pub out: PathBuf,
+    pub video: bool,
+    /// Also return a small JPEG of the first frame ([`crate::preview`]).
+    pub inline: bool,
+    /// With `video`: also keep these frames as PNGs (frame, path) from the same pass.
+    pub stills: Vec<(i32, PathBuf)>,
+}
+
+/// What a Blender render reports besides its files.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BridgeDone {
+    /// One short line: backend, why it was picked, apply / per-frame times (empty for the stub).
+    pub note: String,
+    /// Inline JPEG of the first frame when asked.
+    pub jpeg: Option<Vec<u8>>,
+}
+
+/// The `bpy` bridge: warm headless Blender.
+pub trait BlenderBridge {
+    /// Backend name (`kiln-bridge`, `stub`, `none`).
+    fn backend(&self) -> String;
+    /// Render in Blender.
+    fn render(
+        &mut self,
+        scene: &Scene,
+        dir: &Path,
+        req: &BlenderReq,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<BridgeDone, BackendError>;
+    /// Run a `bpy` snippet on the scene; returns its output.
+    fn run(&mut self, scene: &Scene, dir: &Path, code: &str) -> Result<String, BackendError>;
+}
+
+/// Factories, called on the worker threads.
+pub type RenderFactory = Box<dyn FnOnce() -> Result<Box<dyn RenderBackend>, BackendError> + Send>;
+/// See [`RenderFactory`].
+pub type BridgeFactory = Box<dyn FnOnce() -> Result<Box<dyn BlenderBridge>, BackendError> + Send>;
+
+/// Deterministic stand-in renderer for tests: a vertical grey ramp, `ms` sleep per frame.
+#[derive(Debug, Default)]
+pub struct StubRender {
+    pub ms: u64,
+    pub synced: u64,
+}
+
+impl RenderBackend for StubRender {
+    fn backend(&self) -> String {
+        "stub".into()
+    }
+    fn engine(&self, _: NativeMode) -> String {
+        "stub".into()
+    }
+    fn sync(&mut self, scene: &Scene, _: &Path) -> Result<(), BackendError> {
+        self.synced = scene.rev;
+        Ok(())
+    }
+    fn frame(&mut self, _frame: i32, req: &FrameReq) -> Result<Image, BackendError> {
+        std::thread::sleep(std::time::Duration::from_millis(self.ms));
+        Ok(ramp(req.w, req.h))
+    }
+    fn video(
+        &mut self,
+        frames: &[i32],
+        _fps: f32,
+        req: &FrameReq,
+        out: &Path,
+        each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        for f in frames {
+            let img = self.frame(*f, req)?;
+            each(*f, &img)?;
+        }
+        std::fs::write(out, b"stub video\n").map_err(|e| io_err(out, e))
+    }
+}
+
+/// A vertical ramp, black at the top to white at the bottom.
+///
+/// ```
+/// let i = kiln_mcp::backend::ramp(4, 2);
+/// assert_eq!((i.rgba[0], i.rgba[4 * 4]), (0, 255));
+/// ```
+pub fn ramp(w: u32, h: u32) -> Image {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let v = if h > 1 {
+            (y * 255 / (h - 1)) as u8
+        } else {
+            128
+        };
+        for _ in 0..w {
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    Image { w, h, rgba }
+}
+
+/// Renderer placeholder when none is built or available: every call fails with the reason.
+#[derive(Debug)]
+pub struct NoRender(pub BackendError);
+
+impl RenderBackend for NoRender {
+    fn backend(&self) -> String {
+        "none".into()
+    }
+    fn engine(&self, _: NativeMode) -> String {
+        "none".into()
+    }
+    fn sync(&mut self, _: &Scene, _: &Path) -> Result<(), BackendError> {
+        Err(self.0.clone())
+    }
+    fn frame(&mut self, _: i32, _: &FrameReq) -> Result<Image, BackendError> {
+        Err(self.0.clone())
+    }
+    fn video(
+        &mut self,
+        _: &[i32],
+        _: f32,
+        _: &FrameReq,
+        _: &Path,
+        _: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        Err(self.0.clone())
+    }
+}
+
+/// Bridge stand-in for tests: writes placeholder outputs, echoes code.
+#[derive(Debug, Default)]
+pub struct StubBridge {
+    pub ms: u64,
+}
+
+impl BlenderBridge for StubBridge {
+    fn backend(&self) -> String {
+        "stub".into()
+    }
+    fn render(
+        &mut self,
+        _scene: &Scene,
+        _dir: &Path,
+        req: &BlenderReq,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<BridgeDone, BackendError> {
+        for i in 0..req.frames.len() {
+            std::thread::sleep(std::time::Duration::from_millis(self.ms));
+            progress(i + 1);
+        }
+        if req.video {
+            std::fs::write(&req.out, b"stub video\n").map_err(|e| io_err(&req.out, e))?;
+            for (_, p) in &req.stills {
+                write_file(p, &png_stored(&ramp(8, 8)))?;
+            }
+        } else {
+            for f in &req.frames {
+                let p = frame_path(&req.out, *f, req.frames.len() > 1);
+                std::fs::write(&p, png_stored(&ramp(8, 8))).map_err(|e| io_err(&p, e))?;
+            }
+        }
+        let jpeg = if req.inline {
+            crate::preview::jpeg(&ramp(req.res[0], req.res[1])).ok()
+        } else {
+            None
+        };
+        Ok(BridgeDone {
+            note: String::new(),
+            jpeg,
+        })
+    }
+    fn run(&mut self, scene: &Scene, _dir: &Path, code: &str) -> Result<String, BackendError> {
+        Ok(format!(
+            "stub bpy: scene {} rev {}, {} lines of code",
+            scene.name,
+            scene.rev,
+            code.lines().count()
+        ))
+    }
+}
+
+/// Bridge placeholder for builds without the `bridge` feature.
+#[derive(Debug)]
+pub struct NoBridge;
+
+fn no_bridge() -> BackendError {
+    BackendError::new(
+        "E_NO_BLENDER",
+        "Blender bridge not available in this build",
+        "use mode=fast or mode=pt, or rebuild kiln-mcp with --features bridge",
+    )
+}
+
+impl BlenderBridge for NoBridge {
+    fn backend(&self) -> String {
+        "none".into()
+    }
+    fn render(
+        &mut self,
+        _: &Scene,
+        _: &Path,
+        _: &BlenderReq,
+        _: &mut dyn FnMut(usize),
+    ) -> Result<BridgeDone, BackendError> {
+        Err(no_bridge())
+    }
+    fn run(&mut self, _: &Scene, _: &Path, _: &str) -> Result<String, BackendError> {
+        Err(no_bridge())
+    }
+}
+
+/// `out` with `#` (or `####`) replaced by the frame number, or `_<frame>` before the extension
+/// for multi-frame sequences without a `#`.
+///
+/// ```
+/// use std::path::Path;
+/// assert_eq!(kiln_mcp::backend::frame_path(Path::new("r/f_####.png"), 7, true), Path::new("r/f_0007.png"));
+/// assert_eq!(kiln_mcp::backend::frame_path(Path::new("r/a.png"), 7, true), Path::new("r/a_0007.png"));
+/// assert_eq!(kiln_mcp::backend::frame_path(Path::new("r/a.png"), 7, false), Path::new("r/a.png"));
+/// ```
+pub fn frame_path(out: &Path, frame: i32, many: bool) -> PathBuf {
+    let s = out.to_string_lossy();
+    if let Some(i) = s.find('#') {
+        let n = s[i..].chars().take_while(|c| *c == '#').count();
+        return PathBuf::from(format!("{}{:0n$}{}", &s[..i], frame, &s[i + n..]));
+    }
+    if !many {
+        return out.to_path_buf();
+    }
+    let stem = out
+        .file_stem()
+        .map(|x| x.to_string_lossy())
+        .unwrap_or_default();
+    let ext = out
+        .extension()
+        .map(|x| x.to_string_lossy())
+        .unwrap_or_default();
+    out.with_file_name(format!("{stem}_{frame:04}.{ext}"))
+}
+
+/// Write `data` to `p`, creating its directory.
+pub(crate) fn write_file(p: &Path, data: &[u8]) -> Result<(), BackendError> {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| io_err(d, e))?;
+    }
+    std::fs::write(p, data).map_err(|e| io_err(p, e))
+}
+
+/// Deflate-compressed PNG of an RGBA8 image (`png` crate, fast compression); falls back to
+/// [`png_stored`].
+///
+/// ```
+/// let i = kiln_mcp::backend::ramp(64, 64);
+/// let p = kiln_mcp::backend::png_bytes(&i);
+/// assert!(p.len() < kiln_mcp::backend::png_stored(&i).len());
+/// assert_eq!(kiln_mcp::preview::decode_png(&p).unwrap().rgba, i.rgba);
+/// ```
+pub fn png_bytes(img: &Image) -> Vec<u8> {
+    let mut out = vec![];
+    let ok = (|| {
+        let mut e = png::Encoder::new(&mut out, img.w, img.h);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.set_compression(png::Compression::Fast);
+        let mut w = e.write_header().ok()?;
+        w.write_image_data(&img.rgba).ok()?;
+        w.finish().ok()
+    })();
+    match ok {
+        Some(()) => out,
+        None => png_stored(img),
+    }
+}
+
+pub(crate) fn io_err(p: &Path, e: std::io::Error) -> BackendError {
+    BackendError::new(
+        "E_IO",
+        format!("{}: {e}", p.display()),
+        "check the out path",
+    )
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (n, t) in table.iter_mut().enumerate() {
+        let mut c = n as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB88320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+        *t = c;
+    }
+    let mut c = 0xFFFF_FFFFu32;
+    for b in data {
+        c = table[((c ^ *b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c ^ 0xFFFF_FFFF
+}
+
+/// Uncompressed (stored-deflate) PNG of an RGBA8 image: no dependency, any viewer reads it.
+///
+/// ```
+/// let p = kiln_mcp::backend::png_stored(&kiln_mcp::backend::ramp(3, 2));
+/// assert_eq!(&p[1..4], b"PNG");
+/// ```
+pub fn png_stored(img: &Image) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((img.w * 4 + 1) as usize * img.h as usize);
+    for y in 0..img.h as usize {
+        raw.push(0);
+        let row = img.w as usize * 4;
+        raw.extend_from_slice(&img.rgba[y * row..(y + 1) * row]);
+    }
+    let mut z = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65535).peekable();
+    if chunks.peek().is_none() {
+        z.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    }
+    while let Some(c) = chunks.next() {
+        z.push(if chunks.peek().is_none() { 1 } else { 0 });
+        let n = c.len() as u16;
+        z.extend_from_slice(&n.to_le_bytes());
+        z.extend_from_slice(&(!n).to_le_bytes());
+        z.extend_from_slice(c);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for x in &raw {
+        a = (a + *x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |ty: &[u8], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut c = ty.to_vec();
+        c.extend_from_slice(data);
+        out.extend_from_slice(&c);
+        out.extend_from_slice(&crc32(&c).to_be_bytes());
+    };
+    let mut ihdr = vec![];
+    ihdr.extend_from_slice(&img.w.to_be_bytes());
+    ihdr.extend_from_slice(&img.h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    out
+}

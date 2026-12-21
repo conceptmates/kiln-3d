@@ -1,0 +1,1865 @@
+//! Parser: two passes (names first, so references may point forward), errors with line:col and a
+//! fix hint, lenient input (aliases, brackets, spaces, hex colours, `deg`/`rad` suffixes).
+use crate::lex::{atoms, split, tokenize, unquote, Atom, Tok};
+use crate::num::{deg_to_rad, hex_to_linear, look_name, sun_to_lux, view_name};
+use crate::schema::*;
+use crate::Error;
+use kiln_ir::*;
+use std::collections::{HashMap, HashSet};
+
+const KEYWORDS: &[&str] = &[
+    "kiln", "scene", "timeline", "render", "bloom", "world", "extra", "ramp", "mat", "mesh", "obj",
+    "light", "cam", "skin", "clip", "track", "shot", "lineart", "tex", "geo", "comp", "bone",
+    "pose", "ik", "con",
+];
+
+fn entity_kind(kw: &str) -> Option<Kind> {
+    Some(match kw {
+        "ramp" => Kind::Ramp,
+        "mat" => Kind::Material,
+        "mesh" => Kind::Mesh,
+        "obj" | "light" | "cam" => Kind::Object,
+        "skin" => Kind::Skin,
+        "clip" => Kind::Clip,
+        "shot" => Kind::Shot,
+        "lineart" => Kind::LineArt,
+        "tex" => Kind::Texture,
+        _ => return None,
+    })
+}
+
+fn lev(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for j in 0..b.len() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != b[j]))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// Hint for an unknown key on a `kw` line: a close match or the statements that do take it,
+/// then every valid key (texture-slot keys folded) and the `x=` passthrough, so one error is
+/// enough to find the right key.
+///
+/// ```
+/// let e = kiln_lang::parse("mat ink base=0,0,0 shadow=false").unwrap_err();
+/// assert!(e[0].hint.starts_with("'shadow' is a obj/light key"), "{}", e[0].hint);
+/// assert!(e[0].hint.contains("emit_strength") && e[0].hint.contains("x={"));
+/// ```
+pub(crate) fn key_hint(kw: &str, key: &str, keys: &[&str]) -> String {
+    let near = suggest(key, keys.iter().copied());
+    let mut h = if near.starts_with("did you mean") {
+        format!("{near} ")
+    } else {
+        String::new()
+    };
+    if h.is_empty() {
+        let other: Vec<&str> = SCHEMAS
+            .iter()
+            .filter(|s| s.kw != kw && s.ty(s.canon(key)).is_some() && key != "x")
+            .map(|s| s.kw)
+            .collect();
+        if !other.is_empty() {
+            h = format!("'{key}' is a {} key, not {kw}; ", other.join("/"));
+        }
+    }
+    let mut out: Vec<String> = vec![];
+    let mut slots: Vec<&str> = vec![];
+    for k in keys {
+        if let Some(slot) = k.strip_suffix("_tex") {
+            slots.push(slot);
+        } else if !["_tex_uv", "_tex_xf", "_tex_wrap", "_tex_filter"]
+            .iter()
+            .any(|s| k.ends_with(s))
+            && *k != "x"
+        {
+            out.push(k.to_string());
+        }
+    }
+    if !slots.is_empty() {
+        out.push(format!(
+            "<slot>_tex[_uv|_xf|_wrap|_filter] (slot: {})",
+            slots.join(",")
+        ));
+    }
+    format!(
+        "{h}valid: {}; x={{json}} keeps data, x={{\"bpy\":{{\"\":{{\"attr\":v}}}}}} sets Blender attributes",
+        out.join(" ")
+    )
+}
+
+/// "did you mean 'x'?" or a capped list of the options.
+pub(crate) fn suggest<'a>(got: &str, opts: impl Iterator<Item = &'a str> + Clone) -> String {
+    let g = got.to_lowercase();
+    let best = opts.clone().map(|o| (lev(&g, &o.to_lowercase()), o)).min();
+    match best {
+        Some((d, o))
+            if d <= 2
+                || (!g.is_empty() && (o.starts_with(&g) || (g.starts_with(o) && o.len() >= 3))) =>
+        {
+            format!("did you mean '{o}'?")
+        }
+        _ => {
+            let all: Vec<&str> = opts.collect();
+            let more = if all.len() > 14 {
+                format!(", ... ({} total)", all.len())
+            } else {
+                String::new()
+            };
+            format!(
+                "valid: {}{more}",
+                all.iter().take(14).copied().collect::<Vec<_>>().join(" ")
+            )
+        }
+    }
+}
+
+struct St {
+    no: usize,
+    kw: String,
+    kw_col: usize,
+    pos: Vec<Tok>,
+    kv: Vec<(Tok, Tok)>,
+}
+
+type Names = HashMap<(Kind, String), Id>;
+
+fn p_num(t: &Tok, no: usize) -> Result<f32, Error> {
+    match t.text.parse::<f32>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(Error::new(
+            no,
+            t.col,
+            format!("expected a number, got '{}'", t.text),
+            "e.g. 0.5 or -2",
+        )),
+    }
+}
+
+fn p_f64(t: &Tok, no: usize) -> Result<f64, Error> {
+    match t.text.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(Error::new(
+            no,
+            t.col,
+            format!("expected a number, got '{}'", t.text),
+            "e.g. 0.5 or -2",
+        )),
+    }
+}
+
+fn p_int(t: &Tok, no: usize) -> Result<i64, Error> {
+    t.text.parse::<i64>().map_err(|_| {
+        Error::new(
+            no,
+            t.col,
+            format!("expected a whole number, got '{}'", t.text),
+            "e.g. 64",
+        )
+    })
+}
+
+fn p_ang(t: &Tok, no: usize) -> Result<f32, Error> {
+    let s = t.text.as_str();
+    if let Some(r) = s.strip_suffix("rad") {
+        return p_num(
+            &Tok {
+                text: r.into(),
+                col: t.col,
+            },
+            no,
+        );
+    }
+    let d = s
+        .strip_suffix("deg")
+        .or_else(|| s.strip_suffix('°'))
+        .unwrap_or(s);
+    Ok(deg_to_rad(p_f64(
+        &Tok {
+            text: d.into(),
+            col: t.col,
+        },
+        no,
+    )?))
+}
+
+fn p_vec(t: &Tok, no: usize, n: &[usize], key: &str) -> Result<Vec<f32>, Error> {
+    if t.text.starts_with('#') && n.iter().any(|&k| k >= 3) {
+        let c = hex_to_linear(&t.text).ok_or_else(|| {
+            Error::new(
+                no,
+                t.col,
+                format!("bad hex colour '{}'", t.text),
+                "use #rrggbb",
+            )
+        })?;
+        let k = *n.iter().max().unwrap();
+        return Ok(c[..k.min(4)].to_vec());
+    }
+    let parts = split(t, ',');
+    if !n.contains(&parts.len()) {
+        let want = n
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let ex = ["x", "y", "z", "w"][..n[0].min(4)].join(",");
+        return Err(Error::new(
+            no,
+            t.col,
+            format!("{key} needs {want} numbers, got {}", parts.len()),
+            format!("{key}={ex}"),
+        ));
+    }
+    parts.iter().map(|p| p_num(p, no)).collect()
+}
+
+fn p_bool(t: &Tok, no: usize) -> Result<bool, Error> {
+    match t.text.to_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Ok(true),
+        "false" | "no" | "off" | "0" => Ok(false),
+        _ => Err(Error::new(
+            no,
+            t.col,
+            format!("expected true or false, got '{}'", t.text),
+            "true | false",
+        )),
+    }
+}
+
+fn p_range(t: &Tok, no: usize) -> Result<(Tok, Tok), Error> {
+    // `a..b`, or `a,b` as agents also write it (`clip=0.1,1000`)
+    let sep = if t.text.contains("..") { ".." } else { "," };
+    match t.text.split_once(sep) {
+        Some((a, b)) => Ok((
+            Tok {
+                text: a.into(),
+                col: t.col,
+            },
+            Tok {
+                text: b.into(),
+                col: t.col + a.len() + sep.len(),
+            },
+        )),
+        None => Err(Error::new(
+            no,
+            t.col,
+            format!("expected a range, got '{}'", t.text),
+            "write start..end, e.g. 0..59",
+        )),
+    }
+}
+
+struct C<'a> {
+    no: usize,
+    kw: &'a str,
+    kv: HashMap<String, Tok>,
+    names: &'a Names,
+    errs: &'a mut Vec<Error>,
+}
+
+impl<'a> C<'a> {
+    fn new(st: &'a St, names: &'a Names, errs: &'a mut Vec<Error>) -> C<'a> {
+        let sc = schema(&st.kw).expect("schema");
+        let mut kv: HashMap<String, Tok> = HashMap::new();
+        for (k, v) in &st.kv {
+            let key = sc.canon(k.text.as_str()).to_string();
+            let ok = sc.ty(&key).is_some() || (st.kw == "light" && key == "lux");
+            if !ok {
+                let alias = sc
+                    .aliases
+                    .iter()
+                    .map(|(a, k)| (lev(&key, a), *k))
+                    .min()
+                    .filter(|(d, _)| *d <= 2);
+                let hint = match alias {
+                    Some((_, k)) => format!("did you mean '{k}'?"),
+                    None => {
+                        let keys: Vec<&str> = sc.keys.iter().map(|(k, _)| k.as_str()).collect();
+                        key_hint(&st.kw, &key, &keys)
+                    }
+                };
+                errs.push(Error::new(
+                    st.no,
+                    k.col,
+                    format!("unknown key '{}' for {}", k.text, st.kw),
+                    hint,
+                ));
+            } else {
+                match kv.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => errs.push(Error::new(
+                        st.no,
+                        k.col,
+                        format!("'{}' given twice", e.key()),
+                        "keep one",
+                    )),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(v.clone());
+                    }
+                }
+            }
+        }
+        C {
+            no: st.no,
+            kw: &st.kw,
+            kv,
+            names,
+            errs,
+        }
+    }
+
+    fn get<T>(&mut self, k: &str, f: impl FnOnce(&Tok, usize) -> Result<T, Error>) -> Option<T> {
+        let t = self.kv.remove(k)?;
+        match f(&t, self.no) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.errs.push(e);
+                None
+            }
+        }
+    }
+    fn has(&self, k: &str) -> bool {
+        self.kv.contains_key(k)
+    }
+    fn num(&mut self, k: &str) -> Option<f32> {
+        self.get(k, p_num)
+    }
+    fn int(&mut self, k: &str) -> Option<i64> {
+        self.get(k, p_int)
+    }
+    fn boolean(&mut self, k: &str) -> Option<bool> {
+        self.get(k, p_bool)
+    }
+    fn ang(&mut self, k: &str) -> Option<f32> {
+        self.get(k, p_ang)
+    }
+    fn v2(&mut self, k: &str) -> Option<[f32; 2]> {
+        // one number means both (`size=3` on an area light)
+        self.get(k, |t, no| {
+            p_vec(t, no, &[2, 1], k).map(|v| [v[0], *v.get(1).unwrap_or(&v[0])])
+        })
+    }
+    fn v3(&mut self, k: &str) -> Option<[f32; 3]> {
+        self.get(k, |t, no| p_vec(t, no, &[3], k).map(|v| [v[0], v[1], v[2]]))
+    }
+    fn col(&mut self, k: &str) -> Option<[f32; 4]> {
+        self.get(k, |t, no| {
+            p_vec(t, no, &[3, 4], k).map(|v| [v[0], v[1], v[2], *v.get(3).unwrap_or(&1.0)])
+        })
+    }
+    fn ang3(&mut self, k: &str) -> Option<[f32; 3]> {
+        self.get(k, |t, no| {
+            let parts = split(t, ',');
+            if parts.len() != 3 {
+                return Err(Error::new(
+                    no,
+                    t.col,
+                    format!("{k} needs 3 angles, got {}", parts.len()),
+                    format!("{k}=x,y,z in degrees"),
+                ));
+            }
+            Ok([
+                p_ang(&parts[0], no)?,
+                p_ang(&parts[1], no)?,
+                p_ang(&parts[2], no)?,
+            ])
+        })
+    }
+    fn nums(&mut self, k: &str) -> Option<Vec<f32>> {
+        self.get(k, |t, no| {
+            split(t, ',').iter().map(|p| p_num(p, no)).collect()
+        })
+    }
+    fn text(&mut self, k: &str) -> Option<String> {
+        self.get(k, unquote)
+    }
+    fn words(&mut self, k: &str) -> Option<Vec<String>> {
+        self.get(k, |t, no| {
+            split(t, ',').iter().map(|p| unquote(p, no)).collect()
+        })
+    }
+    fn en(&mut self, k: &str, opts: &[&str]) -> Option<usize> {
+        self.get(k, |t, no| {
+            let v = t.text.to_lowercase();
+            opts.iter().position(|o| *o == v).ok_or_else(|| {
+                Error::new(
+                    no,
+                    t.col,
+                    format!("bad {k} '{}'", t.text),
+                    suggest(&v, opts.iter().copied()),
+                )
+            })
+        })
+    }
+    fn resolve(names: &Names, t: &Tok, no: usize, kind: Kind, kw: &str) -> Result<Id, Error> {
+        let n = unquote(t, no)?;
+        names.get(&(kind, n.clone())).copied().ok_or_else(|| {
+            let opts: Vec<&str> = names
+                .keys()
+                .filter(|(k, _)| *k == kind)
+                .map(|(_, n)| n.as_str())
+                .collect();
+            let hint = if opts.is_empty() {
+                format!("declare it first, e.g. `{kw} {n} ...`")
+            } else {
+                suggest(&n, opts.iter().copied())
+            };
+            Error::new(no, t.col, format!("unknown {} '{n}'", kind.keyword()), hint)
+        })
+    }
+    fn rf(&mut self, k: &str, kind: Kind) -> Option<Id> {
+        let names = self.names;
+        let kw = kind.keyword();
+        self.get(k, |t, no| Self::resolve(names, t, no, kind, kw))
+    }
+    fn rfs(&mut self, k: &str, kind: Kind) -> Option<Vec<Id>> {
+        let names = self.names;
+        let kw = kind.keyword();
+        self.get(k, |t, no| {
+            split(t, ',')
+                .iter()
+                .map(|p| Self::resolve(names, p, no, kind, kw))
+                .collect()
+        })
+    }
+    fn irange(&mut self, k: &str) -> Option<(i32, i32)> {
+        self.get(k, |t, no| {
+            let (a, b) = p_range(t, no)?;
+            Ok((p_int(&a, no)? as i32, p_int(&b, no)? as i32))
+        })
+    }
+    fn nrange(&mut self, k: &str) -> Option<[f32; 2]> {
+        self.get(k, |t, no| {
+            let (a, b) = p_range(t, no)?;
+            Ok([p_num(&a, no)?, p_num(&b, no)?])
+        })
+    }
+    fn res(&mut self, k: &str) -> Option<[u32; 2]> {
+        self.get(k, |t, no| {
+            let bad = || {
+                Error::new(
+                    no,
+                    t.col,
+                    format!("bad resolution '{}'", t.text),
+                    "write WxH, e.g. 1920x1080",
+                )
+            };
+            let (w, h) = t.text.split_once(['x', 'X']).ok_or_else(bad)?;
+            Ok([w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?])
+        })
+    }
+    fn json(&mut self, k: &str) -> Option<Extras> {
+        self.get(k, |t, no| {
+            serde_json::from_str::<Extras>(&t.text).map_err(|e| {
+                Error::new(
+                    no,
+                    t.col,
+                    format!("bad JSON object: {e}"),
+                    "x={\"key\": value} on one line",
+                )
+            })
+        })
+    }
+    fn xf(&mut self) -> (Option<Id>, Transform, bool, Vec<String>) {
+        let parent = self.rf("parent", Kind::Object);
+        let d = Transform::default();
+        let xf = Transform {
+            pos: self.v3("pos").unwrap_or(d.pos),
+            rot: self.ang3("rot").unwrap_or(d.rot),
+            // one number scales uniformly
+            scale: self
+                .get("scale", |t, no| {
+                    p_vec(t, no, &[3, 1], "scale")
+                        .map(|v| [v[0], *v.get(1).unwrap_or(&v[0]), *v.get(2).unwrap_or(&v[0])])
+                })
+                .unwrap_or(d.scale),
+        };
+        let hide = self.boolean("hide").unwrap_or(false);
+        (parent, xf, !hide, self.words("tags").unwrap_or_default())
+    }
+    /// Report keys that are valid for the statement but do not apply in this form.
+    fn done(self, why: &str) {
+        let mut left: Vec<(String, Tok)> = self.kv.into_iter().collect();
+        left.sort_by_key(|(_, t)| t.col);
+        for (k, t) in left {
+            self.errs.push(Error::new(
+                self.no,
+                t.col.saturating_sub(k.len() + 1).max(1),
+                format!("'{k}' does not apply to this {}", self.kw),
+                why.to_string(),
+            ));
+        }
+    }
+}
+
+fn need_name(st: &St, errs: &mut Vec<Error>) -> Option<String> {
+    match st.pos.first() {
+        Some(t) => match unquote(t, st.no) {
+            Ok(n) if !n.is_empty() => Some(n),
+            Ok(_) => {
+                errs.push(Error::new(
+                    st.no,
+                    t.col,
+                    "empty name",
+                    "names are words or \"quoted strings\"",
+                ));
+                None
+            }
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        },
+        None => {
+            errs.push(Error::new(
+                st.no,
+                st.kw_col,
+                format!("{} needs a name", st.kw),
+                format!("{} <name> key=value ...", st.kw),
+            ));
+            None
+        }
+    }
+}
+
+fn extra_pos(st: &St, from: usize, errs: &mut Vec<Error>, hint: &str) {
+    for t in st.pos.iter().skip(from) {
+        errs.push(Error::new(
+            st.no,
+            t.col,
+            format!("unexpected '{}'", t.text),
+            hint.to_string(),
+        ));
+    }
+}
+
+/// Parse `.kiln` text into a scene with canonical ids. All errors are returned (capped at 50).
+///
+/// ```
+/// let s = kiln_lang::parse("kiln 1\nscene demo\nmat red base=0.8,0.1,0.1\nmesh ball sphere r=0.5 mat=red\nobj Ball mesh=ball pos=0,0,1\n").unwrap();
+/// assert_eq!(s.objects[0].name, "Ball");
+/// let e = kiln_lang::parse("scene demo\nobj Ball mesh=bal\n").unwrap_err();
+/// assert_eq!(e[0].to_string(), "2:15: unknown mesh 'bal' (declare it first, e.g. `mesh bal ...`)");
+/// ```
+pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
+    let mut errs: Vec<Error> = vec![];
+    let mut sts: Vec<St> = vec![];
+    for (i, line) in src.lines().enumerate() {
+        let no = i + 1;
+        let toks = match tokenize(line, no) {
+            Ok(t) => t,
+            Err(e) => {
+                errs.push(e);
+                continue;
+            }
+        };
+        if toks.is_empty() {
+            continue;
+        }
+        let mut at = atoms(toks).into_iter();
+        let kwt = match at.next() {
+            Some(Atom::Pos(t)) => t,
+            Some(Atom::Kv(k, _)) => {
+                errs.push(Error::new(
+                    no,
+                    k.col,
+                    format!("line starts with '{}='", k.text),
+                    "start each line with a keyword, e.g. `obj Name pos=0,0,1`",
+                ));
+                continue;
+            }
+            None => continue,
+        };
+        let low = kwt.text.to_lowercase();
+        let kw = KW_ALIASES
+            .iter()
+            .find(|(a, _)| *a == low)
+            .map(|(_, k)| k.to_string())
+            .unwrap_or(low);
+        if !KEYWORDS.contains(&kw.as_str()) {
+            errs.push(Error::new(
+                no,
+                kwt.col,
+                format!("unknown statement '{}'", kwt.text),
+                {
+                    // every statement, not the first 14 (agents probed with fake lines)
+                    let s = suggest(&kw, KEYWORDS.iter().copied());
+                    let all = format!("statements: {}", KEYWORDS.join(" "));
+                    if s.starts_with("did you mean") {
+                        format!("{s} {all}")
+                    } else {
+                        all
+                    }
+                },
+            ));
+            continue;
+        }
+        let (mut pos, mut kv) = (vec![], vec![]);
+        for a in at {
+            match a {
+                Atom::Pos(t) => pos.push(t),
+                Atom::Kv(k, v) => kv.push((k, v)),
+            }
+        }
+        // `light Key type=area` (agents' form): the type is positional
+        if kw == "light" {
+            if let Some(i) = kv.iter().position(|(k, v): &(Tok, Tok)| {
+                ["type", "kind"].contains(&k.text.to_lowercase().as_str())
+                    && LIGHTS.contains(&v.text.to_lowercase().as_str())
+            }) {
+                let (_, v) = kv.remove(i);
+                if pos.len() >= 2 {
+                    pos[1] = v;
+                } else {
+                    pos.push(v);
+                }
+            }
+        }
+        sts.push(St {
+            no,
+            kw,
+            kw_col: kwt.col,
+            pos,
+            kv,
+        });
+    }
+
+    // pass 1: names -> ids
+    let mut names: Names = HashMap::new();
+    let mut next = 1u64;
+    for st in &sts {
+        let Some(kind) = entity_kind(&st.kw) else {
+            continue;
+        };
+        let Some(n) = need_name(st, &mut errs) else {
+            continue;
+        };
+        if names.contains_key(&(kind, n.clone())) {
+            errs.push(Error::new(
+                st.no,
+                st.pos[0].col,
+                format!("duplicate {} name '{n}'", kind.keyword()),
+                format!("names are unique per kind; e.g. '{n}.001'"),
+            ));
+        } else {
+            names.insert((kind, n), Id(next));
+            next += 1;
+        }
+    }
+
+    // `geo X ...` on a name no statement declares makes an empty X
+    let mut geo_new: HashSet<String> = HashSet::new();
+    for st in sts.iter().filter(|st| st.kw == "geo") {
+        if let Some(n) = st.pos.first().and_then(|t| unquote(t, st.no).ok()) {
+            if !n.is_empty() && !names.contains_key(&(Kind::Object, n.clone())) {
+                names.insert((Kind::Object, n.clone()), Id(next));
+                next += 1;
+                geo_new.insert(n);
+            }
+        }
+    }
+    let mut geos: Vec<(Id, crate::geo::Acc)> = vec![];
+    let mut comps = crate::comp::Acc::default();
+    let mut rigs = crate::rig::Acc::default();
+    let mut rig_objs: Vec<(Id, usize)> = vec![];
+
+    // pass 2: build
+    let mut s = Scene::new("untitled");
+    s.next_id = next;
+    let mut singles: HashSet<String> = HashSet::new();
+    let mut tracks: HashMap<Id, Vec<Track>> = HashMap::new();
+    for st in &sts {
+        if matches!(
+            st.kw.as_str(),
+            "kiln" | "scene" | "timeline" | "render" | "bloom" | "world"
+        ) && !singles.insert(st.kw.clone())
+        {
+            errs.push(Error::new(
+                st.no,
+                st.kw_col,
+                format!("second '{}' line", st.kw),
+                "merge it into the first one",
+            ));
+            continue;
+        }
+        let id = |kind: Kind| {
+            st.pos
+                .first()
+                .and_then(|t| unquote(t, st.no).ok())
+                .and_then(|n| names.get(&(kind, n)).copied())
+        };
+        match st.kw.as_str() {
+            "kiln" => {
+                if st.pos.first().map(|t| t.text.as_str()) != Some("1")
+                    || st.pos.len() > 1
+                    || !st.kv.is_empty()
+                {
+                    errs.push(Error::new(
+                        st.no,
+                        st.kw_col,
+                        "unsupported header",
+                        "the first line is `kiln 1`",
+                    ));
+                }
+            }
+            "scene" => {
+                if let Some(n) = need_name(st, &mut errs) {
+                    s.name = n;
+                }
+                extra_pos(st, 1, &mut errs, "scene <name> [rev=N]");
+                let mut c = C::new(st, &names, &mut errs);
+                s.rev = c.int("rev").unwrap_or(0).max(0) as u64;
+                if let Some(x) = c.json("x") {
+                    s.extras.extend(x);
+                }
+                c.done("");
+            }
+            "timeline" => {
+                extra_pos(st, 0, &mut errs, "timeline fps=30 frames=0..59");
+                let mut c = C::new(st, &names, &mut errs);
+                let d = Timeline::default();
+                s.timeline.fps = c.num("fps").unwrap_or(d.fps);
+                let (a, b) = c.irange("frames").unwrap_or((d.start, d.end));
+                (s.timeline.start, s.timeline.end) = (a, b);
+                c.done("");
+            }
+            "render" => {
+                extra_pos(
+                    st,
+                    0,
+                    &mut errs,
+                    "render mode=fast|pt|blender res=1920x1080 ...",
+                );
+                let mut c = C::new(st, &names, &mut errs);
+                let r = &mut s.render;
+                if let Some(i) = c.en("mode", MODES) {
+                    r.mode = [Mode::Fast, Mode::Pt, Mode::Blender][i];
+                }
+                if let Some(i) = c.en("engine", ENGINES) {
+                    r.engine = [Engine::Eevee, Engine::Cycles, Engine::Workbench][i];
+                }
+                r.res = c.res("res").unwrap_or(r.res);
+                r.pct = c.int("pct").map(|v| v.max(1) as u32).unwrap_or(r.pct);
+                if let Some(v) = c.int("spp") {
+                    r.spp = v.max(1) as u32;
+                    // only meaningful at the default value; kept false otherwise so print/parse
+                    // round-trips exactly
+                    r.spp_set = r.spp == Render::default().spp;
+                }
+                // bounces=N (max, glossy, transmission, transparent = N; diffuse = min(N, 4)) or
+                // max,diffuse,glossy,transmission,transparent
+                let bn = c.get("bounces", |t, no| {
+                    let parts = split(t, ',');
+                    if parts.len() != 1 && parts.len() != 5 {
+                        return Err(Error::new(
+                            no,
+                            t.col,
+                            format!("bounces needs 1 or 5 numbers, got {}", parts.len()),
+                            "bounces=16 or bounces=max,diffuse,glossy,transmission,transparent",
+                        ));
+                    }
+                    parts
+                        .iter()
+                        .map(|p| p_num(p, no))
+                        .collect::<Result<Vec<f32>, _>>()
+                });
+                if let Some(b) = bn {
+                    let u = |x: f32| x.max(0.0).round() as u32;
+                    r.bounces = Some(match b.as_slice() {
+                        [n] => [u(*n), u(*n).min(4), u(*n), u(*n), u(*n)],
+                        _ => [u(b[0]), u(b[1]), u(b[2]), u(b[3]), u(b[4])],
+                    });
+                }
+                r.transparent = c.boolean("transparent").unwrap_or(r.transparent);
+                r.view = c
+                    .text("view")
+                    .map(|v| view_name(&v))
+                    .unwrap_or(r.view.clone());
+                r.look = c
+                    .text("look")
+                    .map(|v| look_name(&r.view, &v))
+                    .unwrap_or(r.look.clone());
+                r.exposure = c.num("exposure").unwrap_or(r.exposure);
+                r.gamma = c.num("gamma").unwrap_or(r.gamma);
+                r.extras = c.json("x").unwrap_or_default();
+                c.done("");
+            }
+            "bloom" => {
+                extra_pos(st, 0, &mut errs, "bloom threshold=1 strength=0.8 size=0.6");
+                let mut c = C::new(st, &names, &mut errs);
+                let d = Bloom::default();
+                s.render.bloom = Some(Bloom {
+                    threshold: c.num("threshold").unwrap_or(d.threshold),
+                    smooth: c.num("smooth").unwrap_or(d.smooth),
+                    strength: c.num("strength").unwrap_or(d.strength),
+                    size: c.num("size").unwrap_or(d.size),
+                    max: c.num("max").unwrap_or(d.max),
+                    sat: c.num("sat").unwrap_or(d.sat),
+                    tint: c.v3("tint").unwrap_or(d.tint),
+                });
+                c.done("");
+            }
+            "world" => {
+                extra_pos(
+                    st,
+                    0,
+                    &mut errs,
+                    "world color=r,g,b strength=1 [hdri=\"file.exr\" rot=0,0,90]",
+                );
+                let mut c = C::new(st, &names, &mut errs);
+                let w = &mut s.world;
+                w.color = c.v3("color").unwrap_or(w.color);
+                w.strength = c.num("strength").unwrap_or(w.strength);
+                // `hdri=none` / `off` / `""` clear it (agent test v3 product tried all three)
+                w.hdri = c.text("hdri").filter(|h| {
+                    !matches!(
+                        h.trim().to_ascii_lowercase().as_str(),
+                        "" | "none" | "off" | "false"
+                    )
+                });
+                w.rot = c.ang3("rot").unwrap_or([0.0; 3]);
+                w.reflect = c.num("reflect");
+                w.extras = c.json("x").unwrap_or_default();
+                c.done("");
+            }
+            "extra" => {
+                if st.pos.len() != 2 || !st.kv.is_empty() {
+                    errs.push(Error::new(
+                        st.no,
+                        st.kw_col,
+                        "extra needs a key and one JSON value",
+                        "extra <key> {\"json\": 1}",
+                    ));
+                    continue;
+                }
+                let key = match unquote(&st.pos[0], st.no) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        errs.push(e);
+                        continue;
+                    }
+                };
+                match serde_json::from_str::<serde_json::Value>(&st.pos[1].text) {
+                    Ok(v) => {
+                        if s.extras.insert(key.clone(), v).is_some() {
+                            errs.push(Error::new(
+                                st.no,
+                                st.pos[0].col,
+                                format!("extra '{key}' given twice"),
+                                "keep one",
+                            ));
+                        }
+                    }
+                    Err(e) => errs.push(Error::new(
+                        st.no,
+                        st.pos[1].col,
+                        format!("bad JSON: {e}"),
+                        "one JSON value on the same line",
+                    )),
+                }
+            }
+            "ramp" => {
+                let Some(rid) = id(Kind::Ramp) else { continue };
+                let name = unquote(&st.pos[0], st.no).unwrap_or_default();
+                let interp = match st.pos.get(1).map(|t| t.text.to_lowercase()) {
+                    Some(t) if RAMPS.contains(&t.as_str()) => {
+                        RAMPS.iter().position(|r| *r == t).unwrap()
+                    }
+                    _ => {
+                        let col = st.pos.get(1).map(|t| t.col).unwrap_or(st.kw_col);
+                        errs.push(Error::new(
+                            st.no,
+                            col,
+                            "ramp needs an interpolation",
+                            format!(
+                                "ramp {name} constant 0:0,0,0 0.5:1,1,1 ({})",
+                                RAMPS.join("|")
+                            ),
+                        ));
+                        continue;
+                    }
+                };
+                let mut stops = vec![];
+                for t in st.pos.iter().skip(2) {
+                    let r = (|| {
+                        let (p, c) = t.text.split_once(':').ok_or_else(|| {
+                            Error::new(
+                                st.no,
+                                t.col,
+                                format!("bad stop '{}'", t.text),
+                                "pos:r,g,b e.g. 0.5:1,1,1",
+                            )
+                        })?;
+                        let pos = p_num(
+                            &Tok {
+                                text: p.into(),
+                                col: t.col,
+                            },
+                            st.no,
+                        )?;
+                        let v = p_vec(
+                            &Tok {
+                                text: c.into(),
+                                col: t.col + p.len() + 1,
+                            },
+                            st.no,
+                            &[3, 4],
+                            "colour",
+                        )?;
+                        Ok::<Stop, Error>(Stop {
+                            pos,
+                            color: [v[0], v[1], v[2], *v.get(3).unwrap_or(&1.0)],
+                        })
+                    })();
+                    match r {
+                        Ok(stp) => stops.push(stp),
+                        Err(e) => errs.push(e),
+                    }
+                }
+                for (k, _) in &st.kv {
+                    errs.push(Error::new(
+                        st.no,
+                        k.col,
+                        "ramp takes no key=value",
+                        "ramp <name> <interp> pos:r,g,b ...",
+                    ));
+                }
+                let ri = [
+                    RampInterp::Constant,
+                    RampInterp::Linear,
+                    RampInterp::Ease,
+                    RampInterp::Cardinal,
+                    RampInterp::Bspline,
+                ][interp];
+                s.ramps.push(Ramp {
+                    id: rid,
+                    name,
+                    interp: ri,
+                    stops,
+                });
+            }
+            "mat" => {
+                let Some(mid) = id(Kind::Material) else {
+                    continue;
+                };
+                extra_pos(
+                    st,
+                    1,
+                    &mut errs,
+                    "mat <name> key=value ... (e.g. base=0.8,0.1,0.1 rough=0.4)",
+                );
+                let mut c = C::new(st, &names, &mut errs);
+                let mut m = Material::new(mid, &unquote(&st.pos[0], st.no).unwrap_or_default());
+                m.base = c.col("base").unwrap_or(m.base);
+                m.metal = c.num("metal").unwrap_or(m.metal);
+                m.rough = c.num("rough").unwrap_or(m.rough);
+                m.ior = c.num("ior").unwrap_or(m.ior);
+                m.transmission = c.num("transmission").unwrap_or(m.transmission);
+                m.clearcoat = c.num("clearcoat").unwrap_or(m.clearcoat);
+                m.clearcoat_rough = c.num("clearcoat_rough").unwrap_or(m.clearcoat_rough);
+                m.specular = c.num("specular").unwrap_or(m.specular);
+                m.specular_color = c.v3("specular_color").unwrap_or(m.specular_color);
+                m.aniso = c.num("aniso").unwrap_or(m.aniso);
+                m.aniso_rot = c.ang("aniso_rot").unwrap_or(m.aniso_rot);
+                m.emit = c.v3("emit").unwrap_or(m.emit);
+                m.emit_strength = c.num("emit_strength").unwrap_or(m.emit_strength);
+                if let Some(i) = c.en("alpha", ALPHAS) {
+                    m.alpha = [AlphaMode::Opaque, AlphaMode::Mask, AlphaMode::Blend][i];
+                }
+                m.cutoff = c.num("cutoff").unwrap_or(m.cutoff);
+                m.cull = c.boolean("cull").unwrap_or(m.cull);
+                m.unlit = c.boolean("unlit").unwrap_or(m.unlit);
+                m.normal_scale = c.num("normal_scale").unwrap_or(m.normal_scale);
+                m.ao = c.num("ao").unwrap_or(m.ao);
+                m.vertex_color = c.boolean("vcol").unwrap_or(m.vertex_color);
+                m.clearcoat_normal_scale = c
+                    .num("clearcoat_normal_scale")
+                    .unwrap_or(m.clearcoat_normal_scale);
+                m.toon = c.rf("toon", Kind::Ramp);
+                m.rim = c.num("rim").unwrap_or(m.rim);
+                for slot in TexSlot::ALL {
+                    let k = slot.key();
+                    let src = c.text(&format!("{k}_tex"));
+                    let uv = c.int(&format!("{k}_tex_uv"));
+                    let xf = c.get(&format!("{k}_tex_xf"), |t, no| {
+                        let p = split(t, ',');
+                        if p.len() != 5 {
+                            return Err(Error::new(
+                                no,
+                                t.col,
+                                "tex_xf needs 5 numbers",
+                                "offset_x,offset_y,rot_deg,scale_x,scale_y",
+                            ));
+                        }
+                        Ok(TexXf {
+                            offset: [p_num(&p[0], no)?, p_num(&p[1], no)?],
+                            rotation: p_ang(&p[2], no)?,
+                            scale: [p_num(&p[3], no)?, p_num(&p[4], no)?],
+                        })
+                    });
+                    let wrap = c.en(&format!("{k}_tex_wrap"), &Wrap::NAMES);
+                    let filter = c.en(&format!("{k}_tex_filter"), &Filter::NAMES);
+                    // a `tex` line's name stands for its generated file
+                    let src = src.map(|n| match names.contains_key(&(Kind::Texture, n.clone())) {
+                        true => format!("tex/{n}.png"),
+                        false => n,
+                    });
+                    match src {
+                        Some(src) => m.tex.push(Tex {
+                            slot,
+                            src: AssetRef::parse(&src),
+                            uv: uv.unwrap_or(0).max(0) as u32,
+                            xf,
+                            wrap: [Wrap::Repeat, Wrap::Clamp, Wrap::Mirror][wrap.unwrap_or(0)],
+                            filter: [Filter::Linear, Filter::Nearest][filter.unwrap_or(0)],
+                        }),
+                        None if uv.is_some()
+                            || xf.is_some()
+                            || wrap.is_some()
+                            || filter.is_some() =>
+                        {
+                            c.errs.push(Error::new(
+                                c.no,
+                                1,
+                                format!("{k}_tex_uv/xf/wrap/filter without {k}_tex"),
+                                format!("add {k}_tex=\"file.glb#img:Name\""),
+                            ))
+                        }
+                        None => {}
+                    }
+                }
+                m.extras = c.json("x").unwrap_or_default();
+                c.done("");
+                s.materials.push(m);
+            }
+            "mesh" => {
+                let Some(mid) = id(Kind::Mesh) else { continue };
+                let name = unquote(&st.pos[0], st.no).unwrap_or_default();
+                let mut c = C::new(st, &names, &mut errs);
+                let how = st.pos.get(1).map(|t| t.text.to_lowercase());
+                let src = match how.as_deref() {
+                    Some("from") => match st.pos.get(2) {
+                        Some(t) => {
+                            MeshSrc::Ref(AssetRef::parse(&unquote(t, st.no).unwrap_or_default()))
+                        }
+                        None => {
+                            c.errs.push(Error::new(
+                                st.no,
+                                st.pos[1].col,
+                                "from needs a file",
+                                "mesh X from \"scene.glb#Node\"",
+                            ));
+                            continue;
+                        }
+                    },
+                    Some(p) if Prim::default_of(p).is_some() => {
+                        let keys = PRIM_KEYS.iter().find(|(n, _)| *n == p).unwrap().1;
+                        let dflt = crate::print::prim_vals(&Prim::default_of(p).unwrap());
+                        let v: Vec<f32> = keys
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (k, _))| {
+                                // `seg` is what agents call a cylinder/cone's `verts`
+                                let v = c.num(k);
+                                let v = if *k == "verts" {
+                                    v.or_else(|| c.num("seg"))
+                                } else {
+                                    v
+                                };
+                                v.unwrap_or(dflt[i])
+                            })
+                            .collect();
+                        let u = |x: f32| x.max(0.0).round() as u32;
+                        MeshSrc::Prim(match p {
+                            "cube" => Prim::Cube { size: v[0] },
+                            "plane" => Prim::Plane { size: v[0] },
+                            "sphere" => Prim::Sphere {
+                                r: v[0],
+                                seg: u(v[1]),
+                                rings: u(v[2]),
+                            },
+                            "ico" => Prim::Ico {
+                                r: v[0],
+                                subdiv: u(v[1]),
+                            },
+                            "cylinder" => Prim::Cylinder {
+                                r: v[0],
+                                depth: v[1],
+                                verts: u(v[2]),
+                            },
+                            "cone" => Prim::Cone {
+                                r1: v[0],
+                                r2: v[1],
+                                depth: v[2],
+                                verts: u(v[3]),
+                            },
+                            "star" => Prim::Star {
+                                r: v[0],
+                                inner: v[1],
+                                points: u(v[2]).max(2),
+                            },
+                            "poly" => Prim::Poly {
+                                r: v[0],
+                                sides: u(v[1]).max(3),
+                            },
+                            "rrect" => Prim::Rrect {
+                                w: v[0],
+                                h: v[1],
+                                round: v[2],
+                            },
+                            _ => Prim::Torus {
+                                r: v[0],
+                                minor: v[1],
+                                seg: u(v[2]),
+                                rings: u(v[3]),
+                            },
+                        })
+                    }
+                    other => {
+                        let col = st.pos.get(1).map(|t| t.col).unwrap_or(st.kw_col);
+                        let got = other.unwrap_or("nothing");
+                        c.errs.push(Error::new(
+                            st.no,
+                            col,
+                            format!(
+                                "mesh {name}: expected `from \"file\"` or a primitive, got '{got}'"
+                            ),
+                            "from \"scene.glb#Node\" | cube plane sphere ico cylinder cone torus star poly rrect",
+                        ));
+                        continue;
+                    }
+                };
+                let used = if how.as_deref() == Some("from") { 3 } else { 2 };
+                extra_pos(
+                    st,
+                    used,
+                    &mut *c.errs,
+                    "mesh <name> from \"file.glb#Node\" | <prim> key=value ... mat=a,b",
+                );
+                let mats = c.rfs("mat", Kind::Material).unwrap_or_default();
+                let targets = c.words("targets").unwrap_or_default();
+                let extras = c.json("x").unwrap_or_default();
+                let why = match &src {
+                    MeshSrc::Prim(p) => format!(
+                        "{} takes {}",
+                        p.name(),
+                        PRIM_KEYS
+                            .iter()
+                            .find(|(n, _)| *n == p.name())
+                            .unwrap()
+                            .1
+                            .iter()
+                            .map(|k| k.0)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                    _ => "primitive sizes apply to `mesh X <prim>` only".into(),
+                };
+                c.done(&why);
+                s.meshes.push(Mesh {
+                    id: mid,
+                    name,
+                    src,
+                    mats,
+                    targets,
+                    extras,
+                });
+            }
+            "obj" | "light" | "cam" => {
+                let Some(oid) = id(Kind::Object) else {
+                    continue;
+                };
+                let name = unquote(&st.pos[0], st.no).unwrap_or_default();
+                let mut o = Object::new(oid, &name);
+                let lkind = if st.kw == "light" {
+                    match st.pos.get(1).map(|t| t.text.to_lowercase()) {
+                        Some(t) if LIGHTS.contains(&t.as_str()) => Some(
+                            [
+                                LightKind::Point,
+                                LightKind::Sun,
+                                LightKind::Spot,
+                                LightKind::Area,
+                            ][LIGHTS.iter().position(|l| *l == t).unwrap()],
+                        ),
+                        _ => {
+                            let col = st.pos.get(1).map(|t| t.col).unwrap_or(st.kw_col);
+                            errs.push(Error::new(
+                                st.no,
+                                col,
+                                "light needs a type",
+                                format!("light {name} point|sun|spot|area power=1000"),
+                            ));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let hint = match st.kw.as_str() {
+                    "obj" => "obj takes key=value; for a primitive declare `mesh box cube` and use mesh=box",
+                    "light" => "light <name> <type> key=value ...",
+                    _ => "cam <name> key=value ...",
+                };
+                extra_pos(st, if lkind.is_some() { 2 } else { 1 }, &mut errs, hint);
+                let mut c = C::new(st, &names, &mut errs);
+                match (st.kw.as_str(), lkind) {
+                    ("light", Some(k)) => {
+                        let mut l = Light::new(k);
+                        if k == LightKind::Sun {
+                            if c.has("power") {
+                                let col = c.kv["power"].col.saturating_sub(6);
+                                c.errs.push(Error::new(
+                                    c.no,
+                                    col,
+                                    "sun uses strength= (Blender W/m²) or lux=",
+                                    "e.g. strength=4",
+                                ));
+                                c.kv.remove("power");
+                            }
+                            if let Some(v) = c.get("strength", p_f64) {
+                                l.power = sun_to_lux(v);
+                            }
+                            l.power = c.num("lux").unwrap_or(l.power);
+                        } else {
+                            l.power = c.num("power").unwrap_or(l.power);
+                        }
+                        l.color = c.v3("color").unwrap_or(l.color);
+                        l.radius = c.num("radius").unwrap_or(l.radius);
+                        l.angle = c.ang("angle").unwrap_or(l.angle);
+                        l.cone = c.ang("cone").unwrap_or(l.cone);
+                        l.blend = c.num("blend").unwrap_or(l.blend);
+                        if let Some(i) = c.en("shape", SHAPES) {
+                            l.shape = [
+                                AreaShape::Square,
+                                AreaShape::Rectangle,
+                                AreaShape::Disk,
+                                AreaShape::Ellipse,
+                            ][i];
+                        }
+                        l.size = c.v2("size").unwrap_or(l.size);
+                        l.spread = c.ang("spread").unwrap_or(l.spread);
+                        l.shadow = c.boolean("shadow").unwrap_or(l.shadow);
+                        l.range = c.num("range");
+                        l.soft_falloff = c.boolean("soft_falloff").unwrap_or(l.soft_falloff);
+                        // colour temperature, kelvin (tints color)
+                        l.temp = c.num("temp");
+                        o.kind = ObjKind::Light(l);
+                    }
+                    ("cam", _) => {
+                        let mut cam = Camera::default();
+                        if let Some(v) = c.num("ortho") {
+                            cam.proj = Proj::Ortho;
+                            cam.ortho_scale = v;
+                        }
+                        cam.lens = c.num("lens").unwrap_or(cam.lens);
+                        cam.sensor = c.num("sensor").unwrap_or(cam.sensor);
+                        cam.sensor_height = c.num("sensor_height").unwrap_or(cam.sensor_height);
+                        if let Some(i) = c.en("fit", FITS) {
+                            cam.fit =
+                                [SensorFit::Auto, SensorFit::Horizontal, SensorFit::Vertical][i];
+                        }
+                        cam.clip = c.nrange("clip").unwrap_or(cam.clip);
+                        // focus=<object>: focus on it (Blender's focus object)
+                        if c.kv.get("focus").is_some_and(|t| p_num(t, st.no).is_err()) {
+                            if let Some(t) = c.kv.remove("focus") {
+                                c.kv.insert("focus_obj".into(), t);
+                            }
+                        }
+                        if [
+                            "fstop",
+                            "focus",
+                            "focus_obj",
+                            "blades",
+                            "aperture_rot",
+                            "aperture_ratio",
+                        ]
+                        .iter()
+                        .any(|k| c.has(k))
+                        {
+                            let d = Dof::default();
+                            cam.dof = Some(Dof {
+                                fstop: c.num("fstop").unwrap_or(d.fstop),
+                                focus: c.num("focus").unwrap_or(d.focus),
+                                focus_obj: c.rf("focus_obj", Kind::Object),
+                                blades: c
+                                    .int("blades")
+                                    .map(|v| v.max(0) as u32)
+                                    .unwrap_or(d.blades),
+                                rotation: c.ang("aperture_rot").unwrap_or(d.rotation),
+                                ratio: c.num("aperture_ratio").unwrap_or(d.ratio),
+                            });
+                        }
+                        o.kind = ObjKind::Camera(cam);
+                    }
+                    _ => {
+                        if let Some(mesh) = c.rf("mesh", Kind::Mesh) {
+                            let outline = if c.has("outline") {
+                                let d = Outline::default();
+                                Some(Outline {
+                                    thickness: c.num("outline").unwrap_or(d.thickness),
+                                    ink: c.rf("ink", Kind::Material),
+                                    offset: c.num("outline_offset").unwrap_or(d.offset),
+                                    flip: c.boolean("outline_flip").unwrap_or(d.flip),
+                                    rim: c.boolean("outline_rim").unwrap_or(d.rim),
+                                    mat_offset: c
+                                        .int("outline_mat_offset")
+                                        .map(|v| v as i32)
+                                        .unwrap_or(d.mat_offset),
+                                    baked: c.boolean("outline_baked").unwrap_or(d.baked),
+                                })
+                            } else {
+                                None
+                            };
+                            o.kind = ObjKind::Mesh(MeshInst {
+                                mesh,
+                                skin: c.rf("skin", Kind::Skin),
+                                morph: c.nums("morph").unwrap_or_default(),
+                                outline,
+                            });
+                        }
+                    }
+                }
+                let (parent, xf, vis, tags) = c.xf();
+                (o.parent, o.xf, o.visible, o.tags) = (parent, xf, vis, tags);
+                o.src = c.text("src").map(|s| AssetRef::parse(&s));
+                if st.kw == "obj" && matches!(o.kind, ObjKind::Mesh(_)) {
+                    o.mats = c.rfs("mat", Kind::Material).unwrap_or_default();
+                }
+                if st.kw == "obj" {
+                    o.shadow = c.boolean("shadow").unwrap_or(true);
+                    o.camera = c.boolean("camera").unwrap_or(true);
+                }
+                if st.kw == "obj"
+                    && ["pose_pos", "pose_rot", "pose_scale"]
+                        .iter()
+                        .any(|k| c.has(k))
+                {
+                    let d = Transform::default();
+                    o.pose = Some(Transform {
+                        pos: c.v3("pose_pos").unwrap_or(d.pos),
+                        rot: c.ang3("pose_rot").unwrap_or(d.rot),
+                        scale: c.v3("pose_scale").unwrap_or(d.scale),
+                    });
+                }
+                o.extras = c.json("x").unwrap_or_default();
+                if st.kw == "obj" {
+                    o.armature = c.rf("armature", Kind::Object);
+                    o.parent_bone = c.text("bone");
+                    if o.armature.is_some() || o.parent_bone.is_some() {
+                        rig_objs.push((o.id, st.no));
+                    }
+                }
+                let why = match st.kw.as_str() {
+                    "obj" => "skin/morph/outline/ink/mat need mesh=",
+                    "light" => "sun uses strength=/lux=, other lights power=",
+                    _ => "",
+                };
+                c.done(why);
+                s.objects.push(o);
+            }
+            "skin" => {
+                let Some(sid) = id(Kind::Skin) else { continue };
+                let name = unquote(&st.pos[0], st.no).unwrap_or_default();
+                let mut ibm = Ibm::Rest;
+                let mut used = 1;
+                if st.pos.get(1).map(|t| t.text.as_str()) == Some("from") {
+                    match st.pos.get(2) {
+                        Some(t) => {
+                            ibm = Ibm::Ref(AssetRef::parse(&unquote(t, st.no).unwrap_or_default()))
+                        }
+                        None => errs.push(Error::new(
+                            st.no,
+                            st.pos[1].col,
+                            "from needs a file",
+                            "skin X from \"scene.glb#skin:Name\"",
+                        )),
+                    }
+                    used = 3;
+                }
+                extra_pos(
+                    st,
+                    used,
+                    &mut errs,
+                    "skin <name> [from \"file.glb#skin:Name\"] root=Hips joints=a,b,c",
+                );
+                let mut c = C::new(st, &names, &mut errs);
+                if let Some(i) = c.en("ibm", IBMS) {
+                    ibm = if i == 0 { Ibm::Identity } else { Ibm::Rest };
+                }
+                let root = c.rf("root", Kind::Object);
+                let joints = c.rfs("joints", Kind::Object).unwrap_or_default();
+                c.done("");
+                s.skins.push(Skin {
+                    id: sid,
+                    name,
+                    joints,
+                    root,
+                    ibm,
+                });
+            }
+            "clip" => {
+                let Some(cid) = id(Kind::Clip) else { continue };
+                let name = unquote(&st.pos[0], st.no).unwrap_or_default();
+                let mut src = None;
+                let mut used = 1;
+                if st.pos.get(1).map(|t| t.text.as_str()) == Some("from") {
+                    match st.pos.get(2) {
+                        Some(t) => {
+                            src = Some(AssetRef::parse(&unquote(t, st.no).unwrap_or_default()))
+                        }
+                        None => errs.push(Error::new(
+                            st.no,
+                            st.pos[1].col,
+                            "from needs a file",
+                            "clip X from \"scene.glb#anim:Name\"",
+                        )),
+                    }
+                    used = 3;
+                }
+                extra_pos(
+                    st,
+                    used,
+                    &mut errs,
+                    "clip <name> [from \"file.glb#anim:Name\"]; keys go on `track` lines",
+                );
+                let mut c = C::new(st, &names, &mut errs);
+                let names_ref = c.names;
+                let bind = c
+                    .get("bind", |t, no| {
+                        split(t, ',')
+                            .iter()
+                            .map(|p| {
+                                let ab = split(p, ':');
+                                let [a, b] = &ab[..] else {
+                                    return Err(Error::new(
+                                        no,
+                                        p.col,
+                                        "bind needs src:obj pairs",
+                                        "bind=Armature:Rig (quote names that contain ':')",
+                                    ));
+                                };
+                                let src = unquote(a, no)?;
+                                let obj = C::resolve(names_ref, b, no, Kind::Object, "obj")?;
+                                Ok((src, obj))
+                            })
+                            .collect::<Result<Vec<_>, Error>>()
+                    })
+                    .unwrap_or_default();
+                let extras = c.json("x").unwrap_or_default();
+                c.done("");
+                s.clips.push(Clip {
+                    id: cid,
+                    name,
+                    src,
+                    bind,
+                    tracks: vec![],
+                    extras,
+                });
+            }
+            "track" => {
+                let hint = "track <clip> <obj>.<prop> linear 0:0,0,0 30:0,0,1";
+                for (k, _) in &st.kv {
+                    errs.push(Error::new(st.no, k.col, "track takes no key=value", hint));
+                }
+                let (Some(ct), Some(tt)) = (st.pos.first(), st.pos.get(1)) else {
+                    errs.push(Error::new(
+                        st.no,
+                        st.kw_col,
+                        "track needs a clip and a target",
+                        hint,
+                    ));
+                    continue;
+                };
+                let clip = match C::resolve(&names, ct, st.no, Kind::Clip, "clip") {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errs.push(e);
+                        continue;
+                    }
+                };
+                let (on, pn, pcol) = if tt.text.starts_with('"') {
+                    match tt.text[1..].find('"') {
+                        Some(i) => (
+                            tt.text[..i + 2].to_string(),
+                            tt.text[i + 2..].trim_start_matches('.').to_string(),
+                            tt.col + i + 3,
+                        ),
+                        None => (tt.text.clone(), String::new(), tt.col),
+                    }
+                } else {
+                    match tt.text.rsplit_once('.') {
+                        Some((a, b)) => (a.to_string(), b.to_string(), tt.col + a.len() + 1),
+                        None => (tt.text.clone(), String::new(), tt.col),
+                    }
+                };
+                let target = match C::resolve(
+                    &names,
+                    &Tok {
+                        text: on,
+                        col: tt.col,
+                    },
+                    st.no,
+                    Kind::Object,
+                    "obj",
+                ) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        errs.push(e);
+                        continue;
+                    }
+                };
+                let Some(prop) = Prop::ALL.iter().copied().find(|p| p.key() == pn) else {
+                    errs.push(Error::new(
+                        st.no,
+                        pcol,
+                        format!("unknown property '{pn}'"),
+                        format!("{} (write obj.prop)", suggest(&pn, PROPS.iter().copied())),
+                    ));
+                    continue;
+                };
+                let mut k0 = 2;
+                let mut interp = Interp::Linear;
+                if let Some(t) = st.pos.get(2) {
+                    if let Some(i) = INTERPS.iter().position(|x| *x == t.text.to_lowercase()) {
+                        interp = [Interp::Step, Interp::Linear, Interp::Cubic][i];
+                        k0 = 3;
+                    }
+                }
+                let per = if interp == Interp::Cubic { 3 } else { 1 };
+                let (mut times, mut values, mut width) = (vec![], vec![], None::<usize>);
+                for t in st.pos.iter().skip(k0) {
+                    let r = (|| {
+                        let (a, b) = t.text.split_once(':').ok_or_else(|| {
+                            Error::new(
+                                st.no,
+                                t.col,
+                                format!("bad key '{}'", t.text),
+                                "frame:value[,value...] e.g. 30:0,0,1",
+                            )
+                        })?;
+                        let time = p_num(
+                            &Tok {
+                                text: a.into(),
+                                col: t.col,
+                            },
+                            st.no,
+                        )?;
+                        let groups: Vec<&str> = b.split('/').collect();
+                        if groups.len() != per {
+                            return Err(Error::new(
+                                st.no,
+                                t.col,
+                                format!(
+                                    "{} key needs {per} value group(s)",
+                                    if per == 3 { "cubic" } else { "this" }
+                                ),
+                                "cubic keys are frame:in/value/out",
+                            ));
+                        }
+                        let mut vals = vec![];
+                        for g in groups {
+                            let gt = Tok {
+                                text: g.into(),
+                                col: t.col + a.len() + 1,
+                            };
+                            for p in split(&gt, ',') {
+                                vals.push(if prop == Prop::Rot {
+                                    p_ang(&p, st.no)?
+                                } else {
+                                    p_num(&p, st.no)?
+                                });
+                            }
+                        }
+                        Ok::<(f32, Vec<f32>), Error>((time, vals))
+                    })();
+                    match r {
+                        Ok((time, vals)) => {
+                            let w = vals.len() / per;
+                            let want = prop.width().or(width).unwrap_or(w);
+                            if w != want {
+                                errs.push(Error::new(
+                                    st.no,
+                                    t.col,
+                                    format!(
+                                        "{} needs {want} value(s) per key, got {w}",
+                                        prop.key()
+                                    ),
+                                    hint,
+                                ));
+                                continue;
+                            }
+                            width = Some(w);
+                            times.push(time);
+                            values.extend(vals);
+                        }
+                        Err(e) => errs.push(e),
+                    }
+                }
+                if times.is_empty() {
+                    if errs.last().is_none_or(|e| e.line != st.no) {
+                        errs.push(Error::new(st.no, tt.col, "track has no keys", hint));
+                    }
+                    continue;
+                }
+                if times.windows(2).any(|w| w[0] > w[1]) {
+                    errs.push(Error::new(
+                        st.no,
+                        tt.col,
+                        "keys out of order",
+                        "write keys in increasing frame order",
+                    ));
+                }
+                tracks.entry(clip).or_default().push(Track {
+                    target,
+                    prop,
+                    interp,
+                    times,
+                    values,
+                });
+            }
+            "shot" => {
+                let Some(sid) = id(Kind::Shot) else { continue };
+                let name = unquote(&st.pos[0], st.no).unwrap_or_default();
+                extra_pos(st, 1, &mut errs, "shot <name> frames=0..59 cam=Camera");
+                let mut c = C::new(st, &names, &mut errs);
+                let Some((a, b)) = c.irange("frames") else {
+                    c.errs.push(Error::new(
+                        st.no,
+                        st.kw_col,
+                        format!("shot {name} needs frames="),
+                        "frames=0..59",
+                    ));
+                    continue;
+                };
+                let (camera, ext) = match c.text("scene") {
+                    Some(scene) => {
+                        let camera = c.text("cam").unwrap_or_default();
+                        let src = c.int("src").unwrap_or(0) as i32;
+                        (None, Some(ExtShot { scene, camera, src }))
+                    }
+                    None => (c.rf("cam", Kind::Object), None),
+                };
+                let extras = c.json("x").unwrap_or_default();
+                c.done("src= needs scene=");
+                s.timeline.shots.push(Shot {
+                    id: sid,
+                    name,
+                    start: a,
+                    end: b,
+                    camera,
+                    ext,
+                    extras,
+                });
+            }
+            "tex" => {
+                let Some(tid) = id(Kind::Texture) else {
+                    continue;
+                };
+                let name = unquote(&st.pos[0], st.no).unwrap_or_default();
+                extra_pos(
+                    st,
+                    2,
+                    &mut errs,
+                    "tex <name> star points=5 fill=#ff4fa0 fill2=#9e2f5f",
+                );
+                let shape = st.pos.get(1).map(|t| t.text.clone());
+                let mut c = C::new(st, &names, &mut errs);
+                let mut tx = Texture::new(tid, &name);
+                let keys = SHAPE_KEYS
+                    .iter()
+                    .find(|(n, _)| Some(*n) == shape.as_deref())
+                    .map(|k| k.1);
+                match (shape.as_deref().and_then(Shape2::default_of), keys) {
+                    (Some(d), Some(keys)) => {
+                        let mut g = |k: &str, v: f32| {
+                            if keys.contains(&k) {
+                                c.num(k).unwrap_or(v)
+                            } else {
+                                v
+                            }
+                        };
+                        tx.shape = match d {
+                            Shape2::Rect { w, h, round } => Shape2::Rect {
+                                w: g("w", w),
+                                h: g("h", h),
+                                round: g("round", round),
+                            },
+                            Shape2::Disc { r } => Shape2::Disc { r: g("r", r) },
+                            Shape2::Ring { r, inner } => Shape2::Ring {
+                                r: g("r", r),
+                                inner: g("inner", inner),
+                            },
+                            Shape2::Star { r, inner, points } => Shape2::Star {
+                                r: g("r", r),
+                                inner: g("inner", inner),
+                                points: g("points", points as f32).round().max(2.0) as u32,
+                            },
+                            Shape2::Poly { r, sides } => Shape2::Poly {
+                                r: g("r", r),
+                                sides: g("sides", sides as f32).round().max(3.0) as u32,
+                            },
+                        };
+                    }
+                    _ => {
+                        let col = st.pos.get(1).map(|t| t.col).unwrap_or(st.kw_col);
+                        c.errs.push(Error::new(
+                            st.no,
+                            col,
+                            format!(
+                                "tex {name}: expected a shape, got '{}'",
+                                shape.as_deref().unwrap_or("nothing")
+                            ),
+                            "rect disc ring star poly",
+                        ));
+                        continue;
+                    }
+                }
+                tx.size = c
+                    .int("size")
+                    .map(|v| v.clamp(8, 4096) as u32)
+                    .unwrap_or(tx.size);
+                tx.fill = c.col("fill").unwrap_or(tx.fill);
+                tx.fill2 = c.col("fill2");
+                tx.bg = c.col("bg").unwrap_or(tx.bg);
+                tx.extras = c.json("x").unwrap_or_default();
+                c.done("");
+                s.textures.push(tx);
+            }
+            "comp" => crate::comp::line(st.no, st.kw_col, &st.pos, &st.kv, &mut comps),
+            "bone" | "pose" | "ik" | "con" => {
+                crate::rig::line(st.no, st.kw_col, &st.kw, &st.pos, &st.kv, &mut rigs)
+            }
+            "geo" => {
+                let Some(on) = need_name(st, &mut errs) else {
+                    continue;
+                };
+                let Some(&oid) = names.get(&(Kind::Object, on.clone())) else {
+                    continue;
+                };
+                if geo_new.remove(&on) {
+                    s.objects.push(Object::new(oid, &on));
+                }
+                let i = match geos.iter().position(|(g, _)| *g == oid) {
+                    Some(i) => i,
+                    None => {
+                        geos.push((oid, crate::geo::Acc::default()));
+                        geos.len() - 1
+                    }
+                };
+                crate::geo::line(st.no, &st.pos, &st.kv, &mut geos[i].1, &mut errs);
+            }
+            "lineart" => {
+                let Some(lid) = id(Kind::LineArt) else {
+                    continue;
+                };
+                let name = unquote(&st.pos[0], st.no).unwrap_or_default();
+                extra_pos(
+                    st,
+                    1,
+                    &mut errs,
+                    "lineart <name> source=scene edges=contour,crease",
+                );
+                let mut c = C::new(st, &names, &mut errs);
+                let mut la = LineArt::new(lid, &name);
+                la.source = c.text("source").unwrap_or(la.source);
+                la.color = c.col("color").unwrap_or(la.color);
+                la.radius = c.num("radius").unwrap_or(la.radius);
+                la.opacity = c.num("opacity").unwrap_or(la.opacity);
+                la.crease = c.ang("crease").unwrap_or(la.crease);
+                if let Some(t) = c.kv.get("edges").cloned() {
+                    let e = c.words("edges").unwrap_or_default();
+                    for w in &e {
+                        if !EDGE_TYPES.contains(&w.as_str()) {
+                            c.errs.push(Error::new(
+                                st.no,
+                                t.col,
+                                format!("unknown edge type '{w}'"),
+                                suggest(w, EDGE_TYPES.iter().copied()),
+                            ));
+                        }
+                    }
+                    la.edges = e;
+                }
+                la.layer = c.text("layer").unwrap_or(la.layer);
+                la.material = c.text("material").unwrap_or(la.material);
+                la.extras = c.json("x").unwrap_or_default();
+                c.done("");
+                s.lineart.push(la);
+            }
+            _ => unreachable!(),
+        }
+    }
+    for c in &mut s.clips {
+        if let Some(t) = tracks.remove(&c.id) {
+            c.tracks = t;
+        }
+    }
+    s.render.comp = crate::comp::finish(&comps, s.render.bloom.as_ref(), &mut errs);
+    crate::rig::finish(&rigs, &mut s, &rig_objs, &mut errs);
+    for (oid, acc) in geos {
+        crate::geo::finish(&acc, &mut errs);
+        for (no, col, o) in &acc.objs {
+            if !names.contains_key(&(Kind::Object, o.clone())) {
+                let objs = names
+                    .keys()
+                    .filter(|(k, _)| *k == Kind::Object)
+                    .map(|(_, n)| n.as_str());
+                errs.push(Error::new(
+                    *no,
+                    *col,
+                    format!("no object '{o}'"),
+                    suggest(o, objs),
+                ));
+            }
+        }
+        if let Some(o) = s.objects.iter_mut().find(|o| o.id == oid) {
+            if matches!(o.kind, ObjKind::Light(_) | ObjKind::Camera(_)) {
+                errs.push(Error::new(
+                    acc.first,
+                    1,
+                    format!(
+                        "geo on {} '{}'",
+                        if matches!(o.kind, ObjKind::Light(_)) {
+                            "light"
+                        } else {
+                            "camera"
+                        },
+                        o.name
+                    ),
+                    "geo goes on an obj (mesh or empty)",
+                ));
+            } else if !acc.graph.nodes.is_empty() {
+                o.geo = Some(Box::new(acc.graph));
+            }
+        }
+    }
+    if errs.is_empty() {
+        for i in s.validate() {
+            errs.push(Error::new(0, 0, i.msg, i.hint));
+        }
+    }
+    if !errs.is_empty() {
+        errs.sort_by_key(|e| (e.line, e.col));
+        if errs.len() > 50 {
+            let n = errs.len() - 50;
+            errs.truncate(50);
+            errs.push(Error::new(
+                0,
+                0,
+                format!("... {n} more errors"),
+                "fix the first ones and re-check",
+            ));
+        }
+        return Err(errs);
+    }
+    s.canonical_ids();
+    Ok(s)
+}

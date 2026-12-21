@@ -1,0 +1,641 @@
+//! Scene geometry at a frame: per-mesh BVHs (cached across revisions, keyed by mesh source) placed
+//! by animated world matrices, plus the scene's animation tracks.
+use crate::bvh::{ray_tri, ray_tri_side, Aabb, Bvh, V3};
+use kiln_io::glb::Assets;
+use kiln_ir::math::{self, Mat4};
+use kiln_ir::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Apply a row-major affine matrix to a point.
+///
+/// ```
+/// let mut m = kiln_ir::math::IDENTITY;
+/// m[2][3] = 2.0;
+/// assert_eq!(kiln_oracle::geo::xform(&m, [1.0, 0.0, 0.0]), [1.0, 0.0, 2.0]);
+/// ```
+pub fn xform(m: &Mat4, p: V3) -> V3 {
+    let (x, y, z) = (p[0] as f64, p[1] as f64, p[2] as f64);
+    [
+        (m[0][0] * x + m[0][1] * y + m[0][2] * z + m[0][3]) as f32,
+        (m[1][0] * x + m[1][1] * y + m[1][2] * z + m[1][3]) as f32,
+        (m[2][0] * x + m[2][1] * y + m[2][2] * z + m[2][3]) as f32,
+    ]
+}
+
+/// Apply the linear part of a matrix to a direction.
+///
+/// ```
+/// let m = kiln_ir::math::IDENTITY;
+/// assert_eq!(kiln_oracle::geo::xdir(&m, [0.0, 0.0, -1.0]), [0.0, 0.0, -1.0]);
+/// ```
+pub fn xdir(m: &Mat4, d: V3) -> V3 {
+    let (x, y, z) = (d[0] as f64, d[1] as f64, d[2] as f64);
+    [
+        (m[0][0] * x + m[0][1] * y + m[0][2] * z) as f32,
+        (m[1][0] * x + m[1][1] * y + m[1][2] * z) as f32,
+        (m[2][0] * x + m[2][1] * y + m[2][2] * z) as f32,
+    ]
+}
+
+/// Inverse of an affine matrix (general 3x3 inverse + translation); identity when singular.
+///
+/// ```
+/// let m = kiln_ir::math::trs_to_mat4([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], [2.0, 2.0, 2.0]);
+/// let i = kiln_oracle::geo::inverse(&m);
+/// let p = kiln_oracle::geo::xform(&i, kiln_oracle::geo::xform(&m, [0.5, 0.5, 0.5]));
+/// assert!((p[0] - 0.5).abs() < 1e-6);
+/// ```
+pub fn inverse(m: &Mat4) -> Mat4 {
+    let a = |r: usize, c: usize| m[r][c];
+    let det = a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1))
+        - a(0, 1) * (a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0))
+        + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0));
+    if det.abs() < 1e-300 {
+        return math::IDENTITY;
+    }
+    let id = 1.0 / det;
+    let mut r = math::IDENTITY;
+    r[0][0] = (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1)) * id;
+    r[0][1] = (a(0, 2) * a(2, 1) - a(0, 1) * a(2, 2)) * id;
+    r[0][2] = (a(0, 1) * a(1, 2) - a(0, 2) * a(1, 1)) * id;
+    r[1][0] = (a(1, 2) * a(2, 0) - a(1, 0) * a(2, 2)) * id;
+    r[1][1] = (a(0, 0) * a(2, 2) - a(0, 2) * a(2, 0)) * id;
+    r[1][2] = (a(0, 2) * a(1, 0) - a(0, 0) * a(1, 2)) * id;
+    r[2][0] = (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0)) * id;
+    r[2][1] = (a(0, 1) * a(2, 0) - a(0, 0) * a(2, 1)) * id;
+    r[2][2] = (a(0, 0) * a(1, 1) - a(0, 1) * a(1, 0)) * id;
+    for row in r.iter_mut().take(3) {
+        row[3] = -(row[0] * m[0][3] + row[1] * m[1][3] + row[2] * m[2][3]);
+    }
+    r
+}
+
+/// Triangles of one mesh (mesh-local space) with a BVH and the primitive (material slot) of each
+/// triangle.
+#[derive(Debug, Default)]
+pub struct MeshGeo {
+    pub tris: Vec<[V3; 3]>,
+    /// Vertex indices (into `verts`) of each triangle.
+    pub idx: Vec<[u32; 3]>,
+    pub prim: Vec<u16>,
+    pub verts: Vec<V3>,
+    pub bvh: Bvh,
+    pub bb: Aabb,
+    /// Joints and weights per vertex of `verts` (skinned meshes only).
+    pub skin: Option<SkinWeights>,
+}
+
+/// Joint indices and weights per vertex.
+pub type SkinWeights = (Vec<[u16; 4]>, Vec<[f32; 4]>);
+
+impl MeshGeo {
+    /// Build from mesh arrays (triangle-mode primitives; other modes count as points only).
+    ///
+    /// ```
+    /// let d = kiln_io::prim::build(&kiln_ir::Prim::Cube { size: 2.0 });
+    /// let g = kiln_oracle::MeshGeo::from_data(&d);
+    /// assert_eq!(g.tris.len(), 12);
+    /// assert_eq!(g.bb.size(), [2.0; 3]);
+    /// ```
+    pub fn from_data(d: &MeshData) -> MeshGeo {
+        let mut g = MeshGeo::default();
+        let mut joints = vec![];
+        let mut weights = vec![];
+        let skinned = d.prims.iter().any(|p| !p.joints.is_empty());
+        for (pi, p) in d.prims.iter().enumerate() {
+            let base = g.verts.len();
+            g.verts.extend_from_slice(&p.positions);
+            if skinned {
+                for i in 0..p.positions.len() {
+                    joints.push(p.joints.get(i).copied().unwrap_or([0; 4]));
+                    weights.push(p.weights.get(i).copied().unwrap_or([0.0; 4]));
+                }
+            }
+            if p.mode != 4 {
+                continue;
+            }
+            let idx: Vec<u32> = if p.indices.is_empty() {
+                (0..p.positions.len() as u32).collect()
+            } else {
+                p.indices.clone()
+            };
+            let n = p.positions.len() as u32;
+            for t in idx.as_chunks::<3>().0 {
+                if t.iter().all(|&k| k < n) {
+                    let k = [base as u32 + t[0], base as u32 + t[1], base as u32 + t[2]];
+                    g.tris.push(k.map(|i| g.verts[i as usize]));
+                    g.idx.push(k);
+                    g.prim.push(pi.min(u16::MAX as usize) as u16);
+                }
+            }
+        }
+        g.bb = Aabb::of(&g.verts);
+        let bounds: Vec<Aabb> = g.tris.iter().map(|t| Aabb::of(t)).collect();
+        g.bvh = Bvh::build(&bounds);
+        if skinned {
+            g.skin = Some((joints, weights));
+        }
+        g
+    }
+
+    /// Closest triangle hit in mesh space.
+    ///
+    /// ```
+    /// let g = kiln_oracle::MeshGeo::from_data(&kiln_io::prim::build(&kiln_ir::Prim::Cube { size: 2.0 }));
+    /// let (_, t) = g.ray([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], 100.0).unwrap();
+    /// assert!((t - 4.0).abs() < 1e-5);
+    /// ```
+    pub fn ray(&self, o: V3, d: V3, tmax: f32) -> Option<(usize, f32)> {
+        let tris = &self.tris;
+        self.bvh
+            .ray(o, d, tmax, &mut |i, tm| ray_tri(o, d, &tris[i], tm))
+    }
+}
+
+/// Mesh data cache keyed by mesh source (asset ref / primitive), shared across revisions.
+pub struct MeshCache {
+    pub assets: Assets,
+    map: HashMap<String, Arc<MeshGeo>>,
+}
+
+impl MeshCache {
+    /// Cache resolving asset paths against `dir` (the `.kiln` file's directory).
+    ///
+    /// ```
+    /// let c = kiln_oracle::MeshCache::new(".");
+    /// assert_eq!(c.len(), 0);
+    /// ```
+    pub fn new(dir: impl Into<PathBuf>) -> MeshCache {
+        MeshCache {
+            assets: Assets::new(dir),
+            map: HashMap::new(),
+        }
+    }
+
+    /// Number of cached meshes.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Is the cache empty?
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Geometry of a mesh entity (loaded once per source).
+    ///
+    /// ```
+    /// let mut c = kiln_oracle::MeshCache::new(".");
+    /// let m = kiln_ir::Mesh { id: kiln_ir::Id(1), name: "b".into(), src: kiln_ir::MeshSrc::Prim(kiln_ir::Prim::Cube { size: 1.0 }), mats: vec![], targets: vec![], extras: Default::default() };
+    /// assert_eq!(c.get(&m).unwrap().tris.len(), 12);
+    /// ```
+    pub fn get(&mut self, m: &Mesh) -> Result<Arc<MeshGeo>, String> {
+        let key = match &m.src {
+            MeshSrc::Ref(r) => r.to_string(),
+            MeshSrc::Prim(p) => format!("{p:?}"),
+            // lowered meshes (geo graphs, posed rigs) reuse ids with new data: key by content too
+            MeshSrc::Inline(d) => format!("inline#{}#{:016x}", m.id.0, fingerprint(d)),
+        };
+        if let Some(g) = self.map.get(&key) {
+            return Ok(g.clone());
+        }
+        let data = match &m.src {
+            MeshSrc::Ref(r) => kiln_io::load::mesh_data(&mut self.assets, r)
+                .map_err(|e| format!("mesh {}: {e}", m.name))?,
+            MeshSrc::Prim(p) => kiln_io::prim::build(p),
+            MeshSrc::Inline(d) => (**d).clone(),
+        };
+        let g = Arc::new(MeshGeo::from_data(&data));
+        if matches!(m.src, MeshSrc::Inline(_)) {
+            let id = format!("inline#{}#", m.id.0);
+            self.map.retain(|k, _| !k.starts_with(&id));
+        }
+        self.map.insert(key, g.clone());
+        Ok(g)
+    }
+}
+
+/// FNV-1a over an inline mesh's positions and indices.
+fn fingerprint(d: &kiln_ir::MeshData) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |x: u32| {
+        for b in x.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for p in &d.prims {
+        eat(p.positions.len() as u32);
+        p.positions.iter().flatten().for_each(|v| eat(v.to_bits()));
+        p.indices.iter().for_each(|i| eat(*i));
+    }
+    h
+}
+
+/// All animation tracks of a scene (glb clips loaded + inline tracks), grouped by target.
+#[derive(Clone, Debug, Default)]
+pub struct Anim {
+    pub tracks: HashMap<Id, Vec<Track>>,
+    /// Problems while loading clips.
+    pub warnings: Vec<String>,
+}
+
+impl Anim {
+    /// Load every clip's tracks.
+    ///
+    /// ```
+    /// let s = kiln_ir::Scene::new("s");
+    /// let a = kiln_oracle::Anim::load(&s, &mut kiln_io::glb::Assets::new("."));
+    /// assert!(a.tracks.is_empty());
+    /// ```
+    pub fn load(s: &Scene, assets: &mut Assets) -> Anim {
+        let mut a = Anim::default();
+        for c in &s.clips {
+            match kiln_io::load::clip_tracks(s, c, assets) {
+                Ok((ts, skipped)) => {
+                    if skipped > 0 {
+                        a.warnings
+                            .push(format!("clip {}: {skipped} channels skipped", c.name));
+                    }
+                    for t in ts {
+                        a.tracks.entry(t.target).or_default().push(t);
+                    }
+                }
+                Err(e) => a.warnings.push(format!("clip {}: {e}", c.name)),
+            }
+        }
+        a
+    }
+
+    /// Value of an animated scalar property at `frame`, if animated.
+    ///
+    /// ```
+    /// use kiln_ir::*;
+    /// let mut a = kiln_oracle::Anim::default();
+    /// a.tracks.insert(Id(1), vec![Track { target: Id(1), prop: Prop::Lens, interp: Interp::Linear, times: vec![0.0, 10.0], values: vec![50.0, 60.0] }]);
+    /// assert_eq!(a.value(Id(1), Prop::Lens, 5.0), Some(55.0));
+    /// ```
+    pub fn value(&self, id: Id, prop: Prop, frame: f32) -> Option<f32> {
+        self.tracks
+            .get(&id)?
+            .iter()
+            .find(|t| t.prop == prop)
+            .map(|t| kiln_io::extras::sample(t, frame)[0])
+    }
+
+    /// Key frame range and animated properties of one object.
+    ///
+    /// ```
+    /// let a = kiln_oracle::Anim::default();
+    /// assert!(a.keys(kiln_ir::Id(1)).is_none());
+    /// ```
+    pub fn keys(&self, id: Id) -> Option<(f32, f32, usize, Vec<Prop>)> {
+        let ts = self.tracks.get(&id)?;
+        let (mut lo, mut hi, mut n) = (f32::INFINITY, f32::NEG_INFINITY, 0usize);
+        let mut props: Vec<Prop> = vec![];
+        for t in ts {
+            if let (Some(a), Some(b)) = (t.times.first(), t.times.last()) {
+                lo = lo.min(*a);
+                hi = hi.max(*b);
+            }
+            n = n.max(t.times.len());
+            if !props.contains(&t.prop) {
+                props.push(t.prop);
+            }
+        }
+        (lo <= hi).then_some((lo, hi, n, props))
+    }
+
+    /// World matrices of all objects at `frame` (object animation applied, Blender XYZ Euler,
+    /// `T * R * S`).
+    ///
+    /// ```
+    /// use kiln_ir::*;
+    /// let mut s = Scene::new("s");
+    /// let id = s.add_object(Object::new(Id(0), "A"));
+    /// let mut a = kiln_oracle::Anim::default();
+    /// a.tracks.insert(id, vec![Track { target: id, prop: Prop::Pos, interp: Interp::Linear, times: vec![0.0, 10.0], values: vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0] }]);
+    /// assert_eq!(a.pose(&s, 5.0)[&id][0][3], 5.0);
+    /// ```
+    pub fn pose(&self, s: &Scene, frame: f32) -> HashMap<Id, Mat4> {
+        let mut local: HashMap<Id, Mat4> = HashMap::with_capacity(s.objects.len());
+        for o in &s.objects {
+            let m = match self.tracks.get(&o.id) {
+                None => o.xf.matrix(),
+                Some(ts) => {
+                    let f = |v: [f32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
+                    let mut t = f(o.xf.pos);
+                    let mut q = math::euler_to_quat(f(o.xf.rot));
+                    let mut sc = f(o.xf.scale);
+                    for tr in ts {
+                        let v = kiln_io::extras::sample(tr, frame);
+                        match tr.prop {
+                            Prop::Pos if v.len() >= 3 => {
+                                t = [v[0] as f64, v[1] as f64, v[2] as f64]
+                            }
+                            Prop::Rot if v.len() >= 3 => {
+                                q = math::euler_to_quat([v[0] as f64, v[1] as f64, v[2] as f64])
+                            }
+                            Prop::Quat if v.len() >= 4 => {
+                                q = math::quat_normalize([
+                                    v[0] as f64,
+                                    v[1] as f64,
+                                    v[2] as f64,
+                                    v[3] as f64,
+                                ])
+                            }
+                            Prop::Scale if v.len() >= 3 => {
+                                sc = [v[0] as f64, v[1] as f64, v[2] as f64]
+                            }
+                            _ => {}
+                        }
+                    }
+                    math::trs_to_mat4(t, q, sc)
+                }
+            };
+            local.insert(o.id, m);
+        }
+        let mut world: HashMap<Id, Mat4> = HashMap::with_capacity(s.objects.len());
+        // objects are in hierarchy (DFS) order after canonicalisation, but do not rely on it
+        fn go(
+            s: &Scene,
+            id: Id,
+            local: &HashMap<Id, Mat4>,
+            world: &mut HashMap<Id, Mat4>,
+            depth: usize,
+        ) -> Mat4 {
+            if let Some(m) = world.get(&id) {
+                return *m;
+            }
+            let l = local.get(&id).copied().unwrap_or(math::IDENTITY);
+            let m = match s.object(id).and_then(|o| o.parent) {
+                Some(p) if depth < 1000 => math::mat4_mul(&go(s, p, local, world, depth + 1), &l),
+                _ => l,
+            };
+            world.insert(id, m);
+            m
+        }
+        for o in &s.objects {
+            go(s, o.id, &local, &mut world, 0);
+        }
+        world
+    }
+}
+
+/// One placed mesh object.
+#[derive(Debug)]
+pub struct Inst {
+    pub id: Id,
+    pub name: String,
+    pub mesh: Arc<MeshGeo>,
+    /// Mesh -> world (identity for skinned meshes, whose geometry is already in world space).
+    pub m: Mat4,
+    pub inv: Mat4,
+    /// Exact world bounds (all vertices transformed).
+    pub bb: Aabb,
+    /// Per primitive: see-through material (transmission >= 0.5 or alpha blend with alpha < 0.5).
+    pub clear: Vec<bool>,
+    /// Mirroring matrix (negative determinant): winding flips.
+    pub flip: bool,
+}
+
+/// Ray filters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RayOpts {
+    /// Instance to ignore.
+    pub skip: Option<usize>,
+    /// Ignore see-through materials.
+    pub opaque_only: bool,
+    /// Only front faces (surfaces facing the ray origin).
+    pub front_only: bool,
+}
+
+impl Inst {
+    /// World-space vertices (every `step`-th).
+    ///
+    /// ```
+    /// # use kiln_oracle::*;
+    /// let g = std::sync::Arc::new(MeshGeo::from_data(&kiln_io::prim::build(&kiln_ir::Prim::Cube { size: 2.0 })));
+    /// let i = Inst { id: kiln_ir::Id(1), name: "c".into(), bb: g.bb, mesh: g, m: kiln_ir::math::IDENTITY, inv: kiln_ir::math::IDENTITY, clear: vec![], flip: false };
+    /// assert_eq!(i.world_verts(1).len(), i.mesh.verts.len());
+    /// ```
+    pub fn world_verts(&self, step: usize) -> Vec<V3> {
+        self.mesh
+            .verts
+            .iter()
+            .step_by(step.max(1))
+            .map(|v| xform(&self.m, *v))
+            .collect()
+    }
+
+    /// Closest hit in world space (`t` along the world ray; `d` need not be unit).
+    /// `opts.skip` is ignored here.
+    ///
+    /// ```
+    /// # use kiln_oracle::*;
+    /// let g = std::sync::Arc::new(MeshGeo::from_data(&kiln_io::prim::build(&kiln_ir::Prim::Cube { size: 2.0 })));
+    /// let i = Inst { id: kiln_ir::Id(1), name: "c".into(), bb: g.bb, mesh: g, m: kiln_ir::math::IDENTITY, inv: kiln_ir::math::IDENTITY, clear: vec![], flip: false };
+    /// let front = geo::RayOpts { front_only: true, ..Default::default() };
+    /// assert_eq!(i.ray([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], 100.0, front), Some(4.0));
+    /// assert_eq!(i.ray([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 100.0, front), None);
+    /// ```
+    pub fn ray(&self, o: V3, d: V3, tmax: f32, opts: RayOpts) -> Option<f32> {
+        self.bb.ray(o, [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]], tmax)?;
+        let lo = xform(&self.inv, o);
+        let ld = xdir(&self.inv, d);
+        let tris = &self.mesh.tris;
+        let prim = &self.mesh.prim;
+        let clear = &self.clear;
+        let flip = self.flip;
+        self.mesh
+            .bvh
+            .ray(lo, ld, tmax, &mut |i, tm| {
+                if opts.opaque_only && clear.get(prim[i] as usize).copied().unwrap_or(false) {
+                    return None;
+                }
+                if opts.front_only {
+                    let (t, front) = ray_tri_side(lo, ld, &tris[i], tm)?;
+                    return (front != flip).then_some(t);
+                }
+                ray_tri(lo, ld, &tris[i], tm)
+            })
+            .map(|(_, t)| t)
+    }
+}
+
+/// Scene geometry at one frame.
+#[derive(Debug)]
+pub struct Geo {
+    pub frame: i32,
+    pub insts: Vec<Inst>,
+    /// World matrices of every object (cameras, lights, empties too).
+    pub world: HashMap<Id, Mat4>,
+    top: Bvh,
+    pub warnings: Vec<String>,
+}
+
+fn see_through(m: &Material) -> bool {
+    m.transmission >= 0.5 || (m.alpha == AlphaMode::Blend && m.base[3] < 0.5)
+}
+
+impl Geo {
+    /// Place every visible mesh object at `frame`.
+    ///
+    /// ```
+    /// let s = kiln_lang::parse("kiln 1\nscene s\nmesh box cube size=1\nobj A mesh=box pos=0,0,0.5\n").unwrap();
+    /// let mut c = kiln_oracle::MeshCache::new(".");
+    /// let a = kiln_oracle::Anim::default();
+    /// let g = kiln_oracle::Geo::build(&s, &a, &mut c, 0);
+    /// assert_eq!(g.insts[0].bb.min[2], 0.0);
+    /// ```
+    pub fn build(s: &Scene, anim: &Anim, cache: &mut MeshCache, frame: i32) -> Geo {
+        let world = anim.pose(s, frame as f32);
+        let mut insts = vec![];
+        let mut warnings = vec![];
+        let mats: HashMap<Id, &Material> = s.materials.iter().map(|m| (m.id, m)).collect();
+        for o in &s.objects {
+            let ObjKind::Mesh(mi) = &o.kind else { continue };
+            // hidden, or hidden at this frame by a `vis` track
+            if !o.visible
+                || anim
+                    .value(o.id, Prop::Vis, frame as f32)
+                    .is_some_and(|v| v < 0.5)
+            {
+                continue;
+            }
+            let Some(mesh) = s.mesh(mi.mesh) else {
+                continue;
+            };
+            let g = match cache.get(mesh) {
+                Ok(g) => g,
+                Err(e) => {
+                    warnings.push(e);
+                    continue;
+                }
+            };
+            let clear: Vec<bool> = s
+                .obj_mats(o)
+                .iter()
+                .map(|id| mats.get(id).is_some_and(|m| see_through(m)))
+                .collect();
+            let m = world.get(&o.id).copied().unwrap_or(math::IDENTITY);
+            let (geo, m) = match (
+                &g.skin,
+                mi.skin.and_then(|k| s.skins.iter().find(|x| x.id == k)),
+            ) {
+                (Some((j, w)), Some(skin)) => match skinned(s, skin, &world, cache, &g, j, w) {
+                    Ok(d) => (Arc::new(d), math::IDENTITY),
+                    Err(e) => {
+                        warnings.push(format!("{}: skinning skipped ({e})", o.name));
+                        (g.clone(), m)
+                    }
+                },
+                _ => (g.clone(), m),
+            };
+            let mut bb = Aabb::EMPTY;
+            for v in &geo.verts {
+                bb.grow(xform(&m, *v));
+            }
+            let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+            insts.push(Inst {
+                id: o.id,
+                name: o.name.clone(),
+                mesh: geo,
+                m,
+                inv: inverse(&m),
+                bb,
+                clear,
+                flip: det < 0.0,
+            });
+        }
+        let top = Bvh::build(&insts.iter().map(|i| i.bb).collect::<Vec<_>>());
+        Geo {
+            frame,
+            insts,
+            world,
+            top,
+            warnings,
+        }
+    }
+
+    /// Index of an object's instance.
+    pub fn inst(&self, id: Id) -> Option<usize> {
+        self.insts.iter().position(|i| i.id == id)
+    }
+
+    /// Closest hit over all instances: `(instance, t)`.
+    pub fn ray(&self, o: V3, d: V3, tmax: f32, opts: RayOpts) -> Option<(usize, f32)> {
+        let insts = &self.insts;
+        self.top.ray(o, d, tmax, &mut |i, tm| {
+            if Some(i) == opts.skip {
+                return None;
+            }
+            insts[i].ray(o, d, tm, opts)
+        })
+    }
+
+    /// Instances whose bounds overlap `bb` (touching counts).
+    pub fn near(&self, bb: &Aabb) -> Vec<usize> {
+        let mut v = vec![];
+        self.top.query(bb, &mut |i| v.push(i));
+        v.sort_unstable();
+        v
+    }
+}
+
+/// Linear blend skinning of a mesh into world space at the pose in `world`.
+fn skinned(
+    s: &Scene,
+    skin: &Skin,
+    world: &HashMap<Id, Mat4>,
+    cache: &mut MeshCache,
+    g: &MeshGeo,
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+) -> Result<MeshGeo, String> {
+    let ibm = kiln_io::load::skin_ibm(s, skin, &mut cache.assets).map_err(|e| e.to_string())?;
+    let jm: Vec<Mat4> = skin
+        .joints
+        .iter()
+        .zip(ibm.iter())
+        .map(|(j, b)| math::mat4_mul(&world.get(j).copied().unwrap_or(math::IDENTITY), b))
+        .collect();
+    let mut verts = Vec::with_capacity(g.verts.len());
+    for (i, v) in g.verts.iter().enumerate() {
+        let (j, w) = (joints[i], weights[i]);
+        let mut acc = [0f32; 3];
+        let mut tw = 0f32;
+        for k in 0..4 {
+            if w[k] <= 0.0 {
+                continue;
+            }
+            let Some(m) = jm.get(j[k] as usize) else {
+                continue;
+            };
+            let p = xform(m, *v);
+            for a in 0..3 {
+                acc[a] += p[a] * w[k];
+            }
+            tw += w[k];
+        }
+        verts.push(if tw > 0.0 {
+            [acc[0] / tw, acc[1] / tw, acc[2] / tw]
+        } else {
+            *v
+        });
+    }
+    let tris: Vec<[V3; 3]> = g.idx.iter().map(|k| k.map(|i| verts[i as usize])).collect();
+    let bounds: Vec<Aabb> = tris.iter().map(|t| Aabb::of(t)).collect();
+    Ok(MeshGeo {
+        bvh: Bvh::build(&bounds),
+        bb: Aabb::of(&verts),
+        prim: g.prim.clone(),
+        idx: g.idx.clone(),
+        tris,
+        verts,
+        skin: None,
+    })
+}

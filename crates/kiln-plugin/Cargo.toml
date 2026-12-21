@@ -1,0 +1,29 @@
+[package]
+name = "kiln-plugin"
+description = "Kiln plugin host: drop-in WASM (wasmtime) and Python plugins whose operators propose edits applied as one kiln-ir transaction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kiln-plugin"
+path = "src/main.rs"
+
+[dependencies]
+kiln-ir = { path = "../kiln-ir" }
+kiln-lang = { path = "../kiln-lang" }
+kiln-oracle = { path = "../kiln-oracle" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+wasmtime = { version = "51", default-features = false, features = [
+    "anyhow",
+    "cranelift",
+    "runtime",
+    "std",
+    "cache",
+    "parallel-compilation",
+    "wat",
+] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

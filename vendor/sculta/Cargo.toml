@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+# kiln patch k01: only sculta-core is vendored (see KILN_PATCHES.md); upstream lists 8 members.
+members = [
+    "crates/sculta-core",
+]
+default-members = [
+    "crates/sculta-core",
+]
+
+[workspace.package]
+version = "0.4.8-dev"
+edition = "2021"
+rust-version = "1.82"
+license = "GPL-3.0-or-later"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+# Base group at lower priority so individual settings below win.
+all = { level = "warn", priority = -1 }
+
+# Safety & panics: prefer Result / combinators, and justify every intentional panic or unsafe op.
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+
+# Suppressions must explain themselves and expire when stale (requires rust-version >= 1.81).
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+# Hygiene & allocation discipline.
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.static-release]
+inherits = "release"
+lto = true
+codegen-units = 1
+strip = "symbols"

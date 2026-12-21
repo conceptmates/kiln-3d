@@ -1,0 +1,25 @@
+[package]
+name = "kiln-bridge"
+description = "Kiln IR -> bpy compiler and warm headless Blender session (Blender-identical render mode)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kiln-ir = { path = "../kiln-ir" }
+kiln-io = { path = "../kiln-io" }
+kiln-lang = { path = "../kiln-lang" }
+# rig lines (`bone` / `pose` / `ik` / `con`) built as Blender armatures
+kiln-rig = { path = "../kiln-rig" }
+# comp graph IR only (no GPU)
+kiln-comp = { path = "../kiln-comp", default-features = false }
+kiln-geo = { path = "../kiln-geo" }
+kiln-cycles = { path = "../kiln-cycles" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "extensions"] }
+
+[[bin]]
+name = "kiln-blender"
+path = "src/bin/kiln-blender.rs"

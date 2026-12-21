@@ -1,0 +1,15 @@
+name = "array"
+version = "0.1.0"
+kind = "wasm"
+entry = "array.wasm"
+description = "Array modifier, applied: linked duplicates of the selection along an offset"
+capabilities = ["scene.read", "scene.edit"]
+
+[[op]]
+name = "array"
+desc = "duplicate the selection N times along an offset (relative=offset in bbox sizes)"
+selection = true
+args = '''{"type":"object","properties":{
+  "count":{"type":"integer","minimum":1,"maximum":1000,"default":2},
+  "offset":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"default":[1,0,0]},
+  "relative":{"type":"boolean","default":false}}}'''

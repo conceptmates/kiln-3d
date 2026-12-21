@@ -1,0 +1,29 @@
+[package]
+name = "kiln-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kiln resident GPU render session on the Kiln-owned Jolteon fork: upload once, incremental animated updates, fast/pt modes, NVENC MP4."
+
+[dependencies]
+jolteon-ir = { path = "../../vendor/jolteon/crates/jolteon-ir" }
+jolteon-cpu = { path = "../../vendor/jolteon/crates/jolteon-cpu" }
+jolteon-gpu = { path = "../../vendor/jolteon/crates/jolteon-gpu" }
+kiln-ir = { path = "../kiln-ir" }
+kiln-io = { path = "../kiln-io" }
+# Blender's Glare node on the GPU for the path tracer's `bloom` (replaces jolteon's CPU port).
+kiln-comp = { path = "../kiln-comp" }
+# kiln-render-bench: `.kiln` scene inputs (the scenes kiln-mcp renders), parsed as kiln-mcp does.
+kiln-lang = { path = "../kiln-lang" }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "KHR_lights_punctual"] }
+serde_json = "1"
+png = "0.17"
+
+[dev-dependencies]
+# tests/gltf_loading.rs: a WebP texture to load (the encoder of the crate kiln-io decodes with; MIT OR Apache-2.0)
+image-webp = "0.2"
+
+[[bin]]
+name = "kiln-render-bench"
+path = "src/bin/kiln-render-bench.rs"

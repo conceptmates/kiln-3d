@@ -1,0 +1,13 @@
+[package]
+name = "kiln-rig"
+description = "Kiln rigging: Blender-compatible armature pose, constraints, standard IK, shape keys and skinning on the CPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+# Parity harness JSON (MIT OR Apache-2.0).
+serde_json = "1"

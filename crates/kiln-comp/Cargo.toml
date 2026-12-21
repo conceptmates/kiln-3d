@@ -1,0 +1,29 @@
+[package]
+name = "kiln-comp"
+description = "Kiln native GPU compositor: Blender-compatible compositor nodes (glare, colour, blur, filter, mix, lens, masks) on wgpu, in scene-linear HDR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["gpu"]
+# The wgpu compositor (`Comp`). Without it only the graph IR and the `comp` line parser/printer build
+# (kiln-lang uses that, so the language does not pull in wgpu).
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+# GPU compute (MIT OR Apache-2.0).
+wgpu = { version = "30", optional = true }
+# Block on wgpu futures (MIT OR Apache-2.0 OR Zlib).
+pollster = { version = "1", optional = true }
+# Uniform structs as bytes (Zlib OR Apache-2.0 OR MIT).
+bytemuck = { version = "1", features = ["derive"], optional = true }
+
+[[example]]
+name = "comp"
+required-features = ["gpu"]
+
+[[test]]
+name = "gpu"
+required-features = ["gpu"]

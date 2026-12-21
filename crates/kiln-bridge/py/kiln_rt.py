@@ -1,0 +1,1371 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""kiln_rt: Kiln bridge runtime inside Blender 5.3.1 (factory startup, background).
+
+The Rust compiler (kiln-bridge) emits short calls into this module; it never builds Blender data itself.
+State lives in S. Every call appends to S.log / S.warn; the server returns those to Rust.
+Units: metres, radians, linear colour, Z-up. Transforms arrive as [pos, rot (Euler XYZ rad), scale].
+"""
+import bpy, math, os, sys, time, types
+from mathutils import Euler, Matrix, Vector
+
+RX90 = Matrix.Rotation(math.pi / 2, 4, 'X')
+
+
+class _S:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.sc = None
+        self.assets = {}      # file -> {'nodes': {idx: info}, 'mats': {gltf idx: name}, 'imgs': {idx: name}, 'anims': {idx: [action names]}, 'objs': set()}
+        self.objs = {}        # IR object name -> bpy object (the one that carries the data)
+        self.drv = {}         # IR object name -> (driver bpy object, X left correction, K right correction)
+        self.bones = {}       # IR joint name -> (armature object name, bone name)
+        self.mats = {}        # IR material name -> bpy material name
+        self.meshes = {}      # IR mesh name -> bpy mesh name
+        self.claimed = set()  # bpy object names kept from asset imports
+        self.clips = set()    # action names wanted
+        self.rest = {}        # IR object name -> importer rest basis of its driver
+        self.groups = {}      # IR mesh name -> (joint names, [(first vertex, joints)], [weights]) for vertex groups
+        self.log, self.warn = [], []
+
+
+S = _S()
+
+
+def A(msg):
+    S.log.append(msg)
+
+
+def W(msg):
+    S.warn.append(msg)
+
+
+def M(v):
+    """[pos, rot (Euler XYZ, rad), scale] (or 16 row-major floats) -> Matrix."""
+    if len(v) == 3:
+        return Matrix.LocRotScale(Vector(v[0]), Euler(v[1], 'XYZ'), Vector(v[2]))
+    return Matrix([v[0:4], v[4:8], v[8:12], v[12:16]])
+
+
+def _snap_identity(m, eps=1e-5):
+    for i in range(4):
+        for j in range(4):
+            if abs(m[i][j] - (1.0 if i == j else 0.0)) > eps:
+                return m
+    return Matrix.Identity(4)
+
+
+# ---------------------------------------------------------------- glTF import hook (node index -> bpy data)
+
+class _Hook:
+    """glTF importer user extension: records what each glTF node / material / image / animation became."""
+    cur = None
+
+    def gather_import_node_after_hook(self, vnode, gltf_node, obj, gltf):
+        if obj is not None and _Hook.cur is not None:
+            _Hook.cur['rest'][obj.as_pointer()] = Matrix.LocRotScale(obj.location, obj.rotation_quaternion, obj.scale)
+
+    def gather_import_material_after_hook(self, pymat, vertex_color, mat, gltf):
+        if _Hook.cur is not None:
+            idx = gltf.data.materials.index(pymat)
+            _Hook.cur['mats'].setdefault(idx, mat.name)
+
+    def gather_import_image_after_hook(self, img, blender_image, gltf):
+        if _Hook.cur is not None and blender_image is not None:
+            _Hook.cur['imgs'][gltf.data.images.index(img)] = blender_image.name
+
+    def gather_import_animation_before_hook(self, anim_idx, gltf):
+        if _Hook.cur is not None:
+            _Hook.cur['_acts'] = set(bpy.data.actions.keys())
+
+    def gather_import_animation_after_hook(self, anim_idx, track_name, gltf):
+        if _Hook.cur is not None:
+            new = set(bpy.data.actions.keys()) - _Hook.cur.get('_acts', set())
+            _Hook.cur['anims'][anim_idx] = sorted(new)
+
+    def gather_import_scene_after_animation_hook(self, gltf_scene, blender_scene, gltf):
+        if _Hook.cur is None:
+            return
+        nodes = _Hook.cur['nodes']
+        for vid, vn in gltf.vnodes.items():
+            if not isinstance(vid, int):
+                continue
+            bo = getattr(vn, 'blender_object', None)
+            arma = None
+            if getattr(vn, 'bone_arma', None) is not None:
+                ao = getattr(gltf.vnodes[vn.bone_arma], 'blender_object', None)
+                arma = ao.name if ao else None
+            nodes[vid] = {'name': gltf.data.nodes[vid].name, 'obj': bo.name if bo else None, 'ref': bo,
+                          'bone': getattr(vn, 'blender_bone_name', None), 'arma': arma,
+                          'is_arma': bool(getattr(vn, 'is_arma', False))}
+
+
+def _register_hook():
+    mod = sys.modules.get('kiln_gltf_hook')
+    if mod is None:
+        mod = types.ModuleType('kiln_gltf_hook')
+        mod.glTF2ImportUserExtension = _Hook
+        sys.modules['kiln_gltf_hook'] = mod
+    if 'kiln_gltf_hook' not in bpy.context.preferences.addons.keys():
+        a = bpy.context.preferences.addons.new()
+        a.module = 'kiln_gltf_hook'
+
+
+# ---------------------------------------------------------------- scene lifecycle
+
+def begin(name, fps, start, end):
+    """Fresh factory-empty file (identical to a cold launch), timeline set before any import."""
+    t = time.perf_counter()
+    S.reset()
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    _register_hook()
+    sc = bpy.context.scene
+    sc.name = name
+    S.sc = sc
+    sc.render.fps = int(round(fps))
+    sc.render.fps_base = sc.render.fps / fps if fps else 1.0
+    sc.frame_start, sc.frame_end = start, end
+    A('begin %s %.0f ms' % (name, (time.perf_counter() - t) * 1000))
+
+
+def _weld(objs):
+    """Weld coincident vertices of imported meshes, keeping every corner normal.
+    glTF splits vertices on UV/normal seams; Line Art draws the open borders that leaves.
+    A mesh whose faces or corners would change is left alone. Returns the vertices removed."""
+    import bmesh
+    seen, n = set(), 0
+    for o in objs:
+        m = o.data
+        if o.type != 'MESH' or m.as_pointer() in seen:
+            continue
+        seen.add(m.as_pointer())
+        nrm = [tuple(c.vector) for c in m.corner_normals]
+        bm = bmesh.new()
+        bm.from_mesh(m)
+        nv, nf, nl = len(bm.verts), len(bm.faces), len(nrm)
+        bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-6)
+        if len(bm.verts) == nv or len(bm.faces) != nf or sum(len(f.loops) for f in bm.faces) != nl:
+            bm.free()
+            continue
+        bm.to_mesh(m)
+        bm.free()
+        # faceted faces (every corner normal = face normal) become flat faces, as in a native mesh
+        flat = []
+        for p in m.polygons:
+            fn = p.normal
+            flat.append(all(fn.dot(nrm[i]) > 0.9999 for i in p.loop_indices))
+        m.polygons.foreach_set('use_smooth', [not f for f in flat])
+        m.normals_split_custom_set(nrm)
+        # sharp marks between two flat faces change no normal, but Line Art draws them as creases
+        se = m.attributes.get('sharp_edge')
+        if se is not None:
+            adj = [[] for _ in m.edges]
+            for p in m.polygons:
+                for li in p.loop_indices:
+                    adj[m.loops[li].edge_index].append(p.index)
+            vals = [bool(d.value) and not (len(a) == 2 and flat[a[0]] and flat[a[1]]) for d, a in zip(se.data, adj)]
+            se.data.foreach_set('value', vals)
+        n += nv - len(m.vertices)
+    return n
+
+
+def asset(file, anims, merge=False):
+    """Import a glTF asset with Blender's own importer; keep only the animations the IR lists (anims = glTF indices).
+    merge: weld split vertices (corner normals kept) so Line Art does not draw glTF vertex seams."""
+    t = time.perf_counter()
+    rec = {'nodes': {}, 'mats': {}, 'imgs': {}, 'anims': {}, 'rest': {}, 'objs': set()}
+    before = {o.as_pointer() for o in bpy.data.objects}
+    _Hook.cur = rec
+    try:
+        bpy.ops.import_scene.gltf(filepath=file, merge_vertices=bool(merge))
+    finally:
+        _Hook.cur = None
+    rec['objs'] = {o.as_pointer() for o in bpy.data.objects} - before
+    if merge:
+        nw = _weld([o for o in bpy.data.objects if o.as_pointer() in rec['objs']])
+        A('weld: %d vertices merged' % nw)
+    S.assets[file] = rec
+    want = set()
+    for i in anims:
+        want.update(rec['anims'].get(i, []))
+    S.clips.update(want)
+    n_act = 0
+    for o in [o for o in bpy.data.objects if o.as_pointer() in rec['objs']]:
+        ads = [o.animation_data]
+        if o.type == 'MESH' and o.data.shape_keys:
+            ads.append(o.data.shape_keys.animation_data)
+        if o.data is not None and hasattr(o.data, 'animation_data'):
+            ads.append(o.data.animation_data)
+        for ad in ads:
+            if ad is None:
+                continue
+            if ad.action is not None and ad.action.name not in want:
+                ad.action = None
+            for tr in list(ad.nla_tracks):
+                keep = [st for st in tr.strips if st.action is not None and st.action.name in want]
+                if keep and ad.action is None:
+                    st = keep[0]
+                    ad.action = st.action
+                    if getattr(st, 'action_slot', None) is not None:
+                        ad.action_slot = st.action_slot
+                    ad.nla_tracks.remove(tr)
+                    n_act += 1
+                elif keep:
+                    tr.mute = False
+                else:
+                    ad.nla_tracks.remove(tr)
+    for col in bpy.data.collections:
+        if col.name.startswith('glTF_not_exported'):
+            col.hide_render = True
+            lc = _layer_col(S.sc.view_layers[0].layer_collection, col.name)
+            if lc:
+                lc.exclude = True
+            for o in col.objects:
+                S.claimed.add(o.name)
+    A('asset %s: %d objects, %d materials, %d actions kept, %d activated from NLA, %.0f ms'
+      % (os.path.basename(file), len(rec['objs']), len(rec['mats']), len(want), n_act, (time.perf_counter() - t) * 1000))
+
+
+def _layer_col(root, name):
+    if root.collection.name == name:
+        return root
+    for ch in root.children:
+        r = _layer_col(ch, name)
+        if r:
+            return r
+
+
+def _node(file, idx):
+    rec = S.assets.get(file)
+    return rec['nodes'].get(idx) if rec else None
+
+
+def _node_obj(file, idx):
+    info = _node(file, idx)
+    o = info.get('ref') if info else None
+    try:
+        return o if o is not None and o.name in bpy.data.objects else None
+    except ReferenceError:
+        return None
+
+
+def end(cam):
+    """Drop imported objects the IR does not have, set the active camera, go to the first frame."""
+    sc = S.sc
+    removed = 0
+    keep_arma = set()
+    for o in sc.objects:
+        for md in getattr(o, 'modifiers', []):
+            if md.type == 'ARMATURE' and md.object is not None:
+                keep_arma.add(md.object.name)
+        if o.parent is not None and o.parent.type == 'ARMATURE' and o.name in S.claimed:
+            keep_arma.add(o.parent.name)
+    for an, bn in S.bones.values():
+        keep_arma.add(an)
+    bpy.context.view_layer.update()
+    imported = set()
+    for rec in S.assets.values():
+        imported |= rec['objs']
+    for o in sorted([o for o in bpy.data.objects if o.as_pointer() in imported], key=lambda o: o.name):
+        if o.name in S.claimed or o.name in keep_arma:
+            continue
+        for ch in o.children:
+            if ch.name in S.claimed:   # keep the child's world placement
+                mw = ch.matrix_world.copy()
+                ch.parent = None
+                ch.matrix_world = mw
+        bpy.data.objects.remove(o, do_unlink=True)
+        removed += 1
+    if cam:
+        o = S.objs.get(cam)
+        if o is not None:
+            sc.camera = o
+        else:
+            W('camera %s missing' % cam)
+    sc.frame_set(sc.frame_start)
+    A('end: %d unused imported objects removed, %d objects' % (removed, len(sc.objects)))
+
+
+def timeline(fps, start, end):
+    sc = S.sc
+    sc.render.fps = int(round(fps))
+    sc.render.fps_base = sc.render.fps / fps if fps else 1.0
+    sc.frame_start, sc.frame_end = start, end
+
+
+# ---------------------------------------------------------------- objects
+
+def _link(o):
+    S.sc.collection.objects.link(o)
+    return o
+
+
+def _parent(o, parent, L):
+    """Parent to an IR object (or joint -> bone) and set the local transform."""
+    p = S.objs.get(parent) if parent else None
+    if parent and p is None and parent in S.bones:
+        an, bn = S.bones[parent]
+        arma = bpy.data.objects[an]
+        o.parent = arma
+        o.parent_type = 'BONE'
+        o.parent_bone = bn
+        pb = arma.pose.bones[bn]
+        # bone parenting is relative to the bone tail; the IR is relative to the joint
+        o.matrix_parent_inverse = Matrix.Translation((0, -pb.bone.length, 0))
+    elif parent and p is None:
+        W('%s: parent %s missing' % (o.name, parent))
+        o.parent = None
+    else:
+        o.parent = S.drv[parent][0] if (p is not None and parent in S.drv) else p
+        o.matrix_parent_inverse = Matrix.Identity(4)
+    o.matrix_basis = M(L)
+
+
+def _vis(o, vis):
+    o.hide_render = not vis
+    o.hide_viewport = not vis
+
+
+def adopt(name, file, node, parent, L, vis):
+    """Keep an imported object as IR object `name` (its glTF node). X = rest @ L^-1 keeps later edits exact."""
+    o = _node_obj(file, node)
+    if o is None:
+        W('%s: glTF node %s not imported' % (name, node))
+        return None
+    rest = S.assets[file]['rest'].get(o.as_pointer())
+    o.name = name
+    if o.name != name:
+        W('object name %s taken: %s' % (name, o.name))
+    S.claimed.add(o.name)
+    X = _snap_identity(rest @ M(L).inverted_safe()) if rest is not None else Matrix.Identity(4)
+    S.objs[name] = o
+    S.drv[name] = (o, X, None)
+    S.rest[name] = rest
+    _vis(o, vis)
+    return o
+
+
+def joint(name, file, node):
+    info = _node(file, node)
+    if not info or not info['bone'] or not info['arma']:
+        W('joint %s: no bone for glTF node %s' % (name, node))
+        return
+    S.bones[name] = (info['arma'], info['bone'])
+
+
+def empty(name, parent, L, vis):
+    o = _link(bpy.data.objects.new(name, None))
+    _parent(o, parent, L)
+    _vis(o, vis)
+    S.objs[name] = o
+    S.drv[name] = (o, Matrix.Identity(4), None)
+    return o
+
+
+def xf(name, L):
+    """Transform edit: driver.basis = X @ L @ K^-1."""
+    d = S.drv.get(name)
+    if d is None:
+        W('xf: %s unknown' % name)
+        return
+    o, X, K = d
+    m = X @ M(L)
+    if K is not None:
+        m = m @ K.inverted()
+    o.matrix_basis = m
+
+
+def vis(name, v):
+    o = S.objs.get(name)
+    if o is not None:
+        _vis(o, v)
+
+
+def reparent(name, parent, L):
+    d = S.drv.get(name)
+    if d is None:
+        return
+    o = d[0]
+    _parent(o, parent, L)
+    S.drv[name] = (o, Matrix.Identity(4), d[2])
+
+
+def remove(name):
+    o = S.objs.pop(name, None)
+    d = S.drv.pop(name, None)
+    for ob in {o, d[0] if d else None}:
+        if ob is not None and ob.name in bpy.data.objects:
+            bpy.data.objects.remove(ob, do_unlink=True)
+
+
+# ---------------------------------------------------------------- meshes
+
+def mesh_asset(mname, file, node):
+    o = _node_obj(file, node)
+    if o is None or o.type != 'MESH':
+        W('mesh %s: glTF node %s has no mesh object' % (mname, node))
+        return
+    me = o.data
+    # One glTF node can back several IR meshes (`obj X mat=` lowered to `m~X`, or two
+    # `mesh .. from f.glb#node`). Material slots live on the mesh (slot link DATA, Blender
+    # material.cc BKE_object_material_get_p), so a shared datablock lets mesh_mats on one rewrite
+    # the slots of all: agent test v5 product r2 :257, an emissive backdrop lit the walls. Give
+    # each IR mesh its own datablock, as Blender's ID.copy() does (rna_ID.cc rna_ID_copy); the
+    # arrays stay shared copy-on-write (mesh.cc mesh_copy_data), so the copy is cheap.
+    if any(v == me.name for k, v in S.meshes.items() if k != mname):
+        me = me.copy()
+        me.name = mname
+    S.meshes[mname] = me.name
+
+
+def mesh_bin(mname, path, nprims):
+    """Build a mesh from Kiln's binary mesh file (written by the Rust side)."""
+    import numpy as np
+    raw = open(path, 'rb').read()
+    hl = int.from_bytes(raw[:4], 'little')
+    import json
+    h = json.loads(raw[4:4 + hl])
+    off = 4 + hl
+
+    def arr(n, dt, w):
+        nonlocal off
+        a = np.frombuffer(raw, dtype=dt, count=n * w, offset=off)
+        off += a.nbytes
+        return a
+    P, N, UV, F, MI, J, WT = [], [], [], [], [], [], []
+    base = 0
+    for i, p in enumerate(h['prims']):
+        pos = arr(p['v'], '<f4', 3).reshape(-1, 3)
+        nor = arr(p['v'], '<f4', 3).reshape(-1, 3) if p['n'] else None
+        uv = arr(p['v'], '<f4', 2).reshape(-1, 2) if p['uv'] else None
+        if p.get('w'):
+            J.append((base, arr(p['v'], '<u2', 4).reshape(-1, 4)))
+            WT.append(arr(p['v'], '<f4', 4).reshape(-1, 4))
+        idx = arr(p['i'], '<u4', 1).reshape(-1, 3)
+        P.append(pos)
+        N.append(nor if nor is not None else np.zeros_like(pos))
+        UV.append(uv if uv is not None else np.zeros((len(pos), 2), '<f4'))
+        F.append(idx + base)
+        MI.append(np.full(len(idx), i, np.int32))
+        base += len(pos)
+    P = np.concatenate(P) if P else np.zeros((0, 3), '<f4')
+    F = np.concatenate(F) if F else np.zeros((0, 3), '<u4')
+    me = bpy.data.meshes.new(mname)
+    me.vertices.add(len(P))
+    me.vertices.foreach_set('co', P.ravel())
+    me.loops.add(len(F) * 3)
+    me.loops.foreach_set('vertex_index', F.ravel().astype(np.int32))
+    me.polygons.add(len(F))
+    me.polygons.foreach_set('loop_start', np.arange(0, len(F) * 3, 3, dtype=np.int32))
+    me.polygons.foreach_set('material_index', np.concatenate(MI) if MI else np.zeros(0, np.int32))
+    uvl = me.uv_layers.new(name='UVMap')
+    UVc = np.concatenate(UV)[F.ravel()]
+    UVc[:, 1] = 1.0 - UVc[:, 1]     # glTF v-down -> Blender v-up
+    uvl.data.foreach_set('uv', UVc.ravel())
+    me.update()
+    me.validate()
+    Nc = np.concatenate(N)[F.ravel()]
+    if np.any(Nc):
+        me.polygons.foreach_set('use_smooth', np.ones(len(F), bool))
+        me.normals_split_custom_set(Nc.tolist())
+    S.meshes[mname] = me.name
+    if J and h.get('groups'):
+        S.groups[mname] = (h['groups'], J, WT)
+    A('mesh %s: %d verts %d tris (native)' % (mname, len(P), len(F)))
+
+
+def mesh_mats(mname, mats, gidx, tris):
+    """Material per primitive. Imported meshes keep their slot layout when it still fits."""
+    me = bpy.data.meshes.get(S.meshes.get(mname, ''))
+    if me is None:
+        return
+    want = [bpy.data.materials.get(S.mats.get(m, '')) if m else None for m in mats]
+    rec_slots = None
+    if gidx is not None and len(me.materials) > 0:
+        # importer slots = unique glTF material indices in primitive order
+        order = []
+        for g in gidx:
+            if g not in order:
+                order.append(g)
+        if len(order) == len(me.materials):
+            per_slot = {}
+            ok = True
+            for g, m in zip(gidx, want):
+                s = order.index(g)
+                if s in per_slot and per_slot[s] is not m:
+                    ok = False
+                per_slot[s] = m
+            if ok:
+                rec_slots = [per_slot[i] for i in range(len(order))]
+    if rec_slots is not None:
+        for i, m in enumerate(rec_slots):
+            me.materials[i] = m
+        return
+    import numpy as np
+    me.materials.clear()
+    uniq = []
+    for m in want:
+        if m not in uniq:
+            uniq.append(m)
+    for m in uniq:
+        me.materials.append(m)
+    mi = np.concatenate([np.full(t, uniq.index(m), np.int32) for t, m in zip(tris, want)]) if tris else np.zeros(0, np.int32)
+    if len(mi) == len(me.polygons):
+        me.polygons.foreach_set('material_index', mi)
+    else:
+        W('mesh %s: %d faces, primitives give %d' % (mname, len(me.polygons), len(mi)))
+
+
+def mesh_obj(name, mname, parent, L, vis):
+    me = bpy.data.meshes.get(S.meshes.get(mname, ''))
+    if me is None:
+        W('%s: mesh %s missing' % (name, mname))
+    o = _link(bpy.data.objects.new(name, me))
+    g = S.groups.get(mname)
+    if g is not None:
+        # skin weights (joints named as bones) -> vertex groups, for an Armature modifier
+        names, J, WT = g
+        vgs = [o.vertex_groups.new(name=n) for n in names]
+        for (base, jj), ww in zip(J, WT):
+            for v in range(len(jj)):
+                for k in range(4):
+                    if ww[v][k] > 0 and jj[v][k] < len(vgs):
+                        vgs[jj[v][k]].add([base + v], float(ww[v][k]), 'ADD')
+    _parent(o, parent, L)
+    _vis(o, vis)
+    S.objs[name] = o
+    S.drv[name] = (o, Matrix.Identity(4), None)
+    return o
+
+
+def morph(name, weights):
+    o = S.objs.get(name)
+    if o is None or o.type != 'MESH' or o.data.shape_keys is None:
+        return
+    kb = o.data.shape_keys.key_blocks
+    for i, w in enumerate(weights):
+        if i + 1 < len(kb):
+            kb[i + 1].value = w
+
+
+def outline(name, thickness, ink, offset, flip, rim, mat_offset):
+    """Inverted hull (not baked): Solidify with flipped normals and the ink material slot."""
+    o = S.objs.get(name)
+    if o is None or o.type != 'MESH':
+        return
+    m = bpy.data.materials.get(S.mats.get(ink, '')) if ink else None
+    if m is not None and m.name not in [s.material.name for s in o.material_slots if s.material]:
+        o.data.materials.append(m)
+    md = o.modifiers.new('kiln_outline', 'SOLIDIFY')
+    md.thickness, md.offset, md.use_flip_normals, md.use_rim = thickness, offset, flip, rim
+    md.material_offset = mat_offset
+
+
+# ---------------------------------------------------------------- materials
+
+def mat_asset(name, file, gidx):
+    rec = S.assets.get(file)
+    mn = rec['mats'].get(gidx) if rec else None
+    if mn is None:
+        W('material %s: glTF material %s not imported' % (name, gidx))
+        return
+    S.mats[name] = mn
+
+
+def _image(ref):
+    """ref = (file, glTF image index, extracted path or None, is_data)."""
+    file, idx, path, data = ref
+    im = None
+    rec = S.assets.get(file)
+    if rec is not None and idx in rec['imgs']:
+        im = bpy.data.images.get(rec['imgs'][idx])
+    if im is None and path:
+        im = bpy.data.images.load(path, check_existing=True)
+    if im is None:
+        W('image %s#%s missing' % (file, idx))
+        return None
+    if data:
+        im.colorspace_settings.is_data = True
+    return im
+
+
+def mat_graph(name, cfg, nodes, links):
+    """Native material from a Kiln node graph: nodes = [(key, bl_idname, props, inputs)], links = [(a, out, b, in)]."""
+    old = bpy.data.materials.get(S.mats.get(name, ''))
+    m = old if old is not None and old.name.startswith('kiln:') else bpy.data.materials.new('kiln:' + name)
+    nt = m.node_tree
+    nt.nodes.clear()
+    for key, idn, props, inputs in nodes:
+        n = nt.nodes.new(idn)
+        n.name = key
+        for p, v in props.items():
+            if p == 'image':
+                n.image = _image(v)
+            elif p == 'ramp':
+                interp, stops = v
+                cr = n.color_ramp
+                cr.interpolation = interp
+                while len(cr.elements) < len(stops):
+                    cr.elements.new(0.5)
+                while len(cr.elements) > len(stops):
+                    cr.elements.remove(cr.elements[-1])
+                for e, (pos, col) in zip(cr.elements, stops):
+                    e.position = pos
+                    e.color = col
+            else:
+                setattr(n, p, v)
+        for s, v in inputs:
+            n.inputs[s].default_value = v
+    for a, ao, b, bi in links:
+        nt.links.new(nt.nodes[a].outputs[ao], nt.nodes[b].inputs[bi])
+    m.use_backface_culling = cfg['cull']
+    m.surface_render_method = 'BLENDED' if cfg['blend'] else 'DITHERED'
+    m.use_raytrace_refraction = cfg['refract']
+    if cfg.get('noshadow'):
+        # shadow rays see the graph's Transparent BSDF (outline ink, unlit): EEVEE needs this to
+        # evaluate it in shadow maps; Cycles does it natively
+        _setp(m, 'use_transparent_shadow', True, 'material %s' % name)
+    if cfg.get('viewport'):
+        m.diffuse_color = cfg['viewport']
+    if old is not None and old is not m:
+        # an asset material edited in IR: swap the native one into every slot that held it
+        for me in bpy.data.meshes:
+            for i, sm in enumerate(me.materials):
+                if sm is old:
+                    me.materials[i] = m
+        for ob in bpy.data.objects:
+            for sl in ob.material_slots:
+                if sl.link == 'OBJECT' and sl.material is old:
+                    sl.material = m
+    S.mats[name] = m.name
+    return m
+
+
+
+
+
+# ---------------------------------------------------------------- lights and cameras
+
+def _light_data(L, d):
+    L.color = d['color']
+    L.energy = d['energy']
+    L.use_shadow = d['shadow']
+    if L.type in ('POINT', 'SPOT') and hasattr(L, 'use_soft_falloff'):
+        L.use_soft_falloff = d.get('soft_falloff', True)
+    if L.type in ('POINT', 'SPOT', 'AREA'):
+        L.shadow_soft_size = d['radius']
+    if L.type == 'SUN':
+        L.angle = d['angle']
+    if L.type == 'SPOT':
+        L.spot_size = d['cone']
+        L.spot_blend = d['blend']
+    if L.type == 'AREA':
+        L.shape = d['shape']
+        L.size = d['size'][0]
+        L.size_y = d['size'][1]
+        L.spread = d['spread']
+    if d.get('range') is not None:
+        L.use_custom_distance = True
+        L.cutoff_distance = d['range']
+
+
+def light(name, kind, d, src, parent, L, vis):
+    """kind POINT/SUN/SPOT/AREA; src = (file, node) of an imported light or area-light empty, or None."""
+    o = None
+    if src is not None:
+        o = adopt(name, src[0], src[1], parent, L, vis)
+        if o is not None and o.type == 'EMPTY':
+            # Phase 0 area lights travel as glTF empties: the light rides on the empty (+Rx90, kiln-io convention)
+            e = o
+            S.claimed.discard(e.name)
+            e.name = name + '.rig'
+            S.claimed.add(e.name)
+            ld = bpy.data.lights.new(name, kind)
+            lo = _link(bpy.data.objects.new(name, ld))
+            lo.parent = e
+            lo.matrix_parent_inverse = Matrix.Identity(4)
+            lo.matrix_basis = RX90.copy()
+            S.claimed.add(lo.name)
+            S.objs[name] = lo
+            rest = S.rest.get(name)
+            X = _snap_identity(rest @ RX90 @ M(L).inverted_safe()) if rest is not None else Matrix.Identity(4)
+            S.drv[name] = (e, X, RX90.copy())
+            o = lo
+            _vis(o, vis)
+        elif o is not None and (o.type != 'LIGHT' or o.data.type != kind):
+            W('%s: imported %s is not a %s light, rebuilt' % (name, o.type, kind))
+            o = None
+    if o is None:
+        ld = bpy.data.lights.new(name, kind)
+        o = _link(bpy.data.objects.new(name, ld))
+        _parent(o, parent, L)
+        _vis(o, vis)
+        S.objs[name] = o
+        S.drv[name] = (o, Matrix.Identity(4), None)
+    _light_data(o.data, d)
+    return o
+
+
+def light_set(name, d):
+    o = S.objs.get(name)
+    if o is not None and o.type == 'LIGHT':
+        _light_data(o.data, d)
+    else:
+        W('light_set: %s is not a light' % name)
+
+
+def _cam_data(c, d):
+    c.type = d['type']
+    c.lens = d['lens']
+    c.sensor_width = d['sensor']
+    c.sensor_height = d.get('sensor_h', 24.0)
+    c.sensor_fit = d['fit']
+    c.ortho_scale = d['ortho']
+    c.clip_start, c.clip_end = d['clip']
+    dof = d.get('dof')
+    c.dof.use_dof = dof is not None
+    if dof:
+        c.dof.aperture_fstop = dof['fstop']
+        c.dof.focus_distance = dof['focus']
+        c.dof.aperture_blades = dof['blades']
+        c.dof.aperture_rotation = dof['rotation']
+        c.dof.aperture_ratio = dof['ratio']
+        fo = dof.get('focus_obj')
+        c.dof.focus_object = S.objs.get(fo) if fo else None
+
+
+def cam(name, d, src, parent, L, vis):
+    o = adopt(name, src[0], src[1], parent, L, vis) if src is not None else None
+    if o is not None and o.type != 'CAMERA':
+        W('%s: imported %s is not a camera, rebuilt' % (name, o.type))
+        o = None
+    if o is None:
+        o = _link(bpy.data.objects.new(name, bpy.data.cameras.new(name)))
+        _parent(o, parent, L)
+        _vis(o, vis)
+        S.objs[name] = o
+        S.drv[name] = (o, Matrix.Identity(4), None)
+    _cam_data(o.data, d)
+    return o
+
+
+def cam_set(name, d):
+    o = S.objs.get(name)
+    if o is not None and o.type == 'CAMERA':
+        _cam_data(o.data, d)
+
+
+def markers(cuts):
+    """Shots with cameras -> timeline markers bound to cameras (Blender's own camera switching)."""
+    sc = S.sc
+    sc.timeline_markers.clear()
+    for f, cname in cuts:
+        o = S.objs.get(cname)
+        if o is None:
+            W('shot camera %s missing' % cname)
+            continue
+        mk = sc.timeline_markers.new('cut_%d' % f, frame=f)
+        mk.camera = o
+
+
+# ---------------------------------------------------------------- animation (inline tracks)
+
+_PATHS = {'pos': ('location', 3), 'rot': ('rotation_euler', 3), 'quat': ('rotation_quaternion', 4),
+          'scale': ('scale', 3), 'focus': ('dof.focus_distance', 1), 'fstop': ('dof.aperture_fstop', 1),
+          'lens': ('lens', 1), 'power': ('energy', 1), 'color': ('color', 3), 'vis': ('hide_render', 1)}
+# an inline track replaces the file clip's channels of its group on that object (IR rule)
+_GROUP = {'pos': ('location',), 'rot': ('rotation_euler', 'rotation_quaternion'),
+          'quat': ('rotation_euler', 'rotation_quaternion'), 'scale': ('scale',), 'vis': ('hide_render',)}
+_INTERP = {'step': 'CONSTANT', 'linear': 'LINEAR', 'cubic': 'BEZIER'}
+
+
+def _set(idn, path, index, v):
+    if '.' in path:
+        head, attr = path.rsplit('.', 1)
+        obj = idn.path_resolve(head)
+    else:
+        obj, attr = idn, path
+    if index >= 0:
+        cur = getattr(obj, attr)
+        cur[index] = v
+    elif attr == 'hide_render':
+        setattr(obj, attr, bool(v >= 0.5))
+    else:
+        setattr(obj, attr, v)
+
+
+def _drop_fcurves(ad, paths):
+    """Remove the action channels for `paths` (this object's slot only)."""
+    act = ad.action if ad else None
+    if act is None:
+        return 0
+    n = 0
+    if hasattr(act, 'layers') and act.layers:
+        for ly in act.layers:
+            for st in ly.strips:
+                cb = st.channelbag(ad.action_slot) if ad.action_slot else None
+                if cb:
+                    for fc in [fc for fc in cb.fcurves if fc.data_path in paths]:
+                        cb.fcurves.remove(fc)
+                        n += 1
+    else:
+        for fc in [fc for fc in getattr(act, 'fcurves', []) if fc.data_path in paths]:
+            act.fcurves.remove(fc)
+            n += 1
+    return n
+
+
+def track(target, prop, interp, times, values):
+    """IR track -> keyframes (values already in Blender units/order). Cubic: (in, value, out) per key, value used."""
+    o = S.objs.get(target)
+    if o is None:
+        W('track %s.%s: target missing' % (target, prop))
+        return
+    per = 3 if interp == 'cubic' else 1
+    n = len(times)
+    if prop in _GROUP and _drop_fcurves(o.animation_data, _GROUP[prop]):
+        A('track %s.%s replaces the clip keys of that channel' % (target, prop))
+    if prop == 'morph':
+        idn = o.data.shape_keys if o.type == 'MESH' else None
+        if idn is None:
+            W('track %s.morph: no shape keys' % target)
+            return
+        w = len(values) // max(1, n * per)
+        paths = [('key_blocks[%d].value' % (i + 1), -1) for i in range(w)]
+    else:
+        path, w = _PATHS[prop]
+        idn = o if prop in ('pos', 'rot', 'quat', 'scale', 'vis') else o.data
+        if prop in ('focus', 'fstop'):
+            path = path  # camera data dof.*
+        if prop == 'quat':
+            o.rotation_mode = 'QUATERNION'
+        elif prop == 'rot':
+            o.rotation_mode = 'XYZ'
+        paths = [(path, i) for i in range(w)] if w > 1 else [(path, -1)]
+        d = S.drv.get(target)
+        if prop in ('pos', 'rot', 'quat', 'scale') and d is not None and (d[2] is not None or d[1] != Matrix.Identity(4)):
+            W('track %s.%s: object has an asset correction; keys set the raw basis' % (target, prop))
+    for c, (path, index) in enumerate(paths):
+        for k, fr in enumerate(times):
+            v = values[(k * per + (1 if per == 3 else 0)) * w + c]
+            _set(idn, path, index, v)
+            if index >= 0:
+                idn.keyframe_insert(path, index=index, frame=fr)
+            else:
+                idn.keyframe_insert(path, frame=fr)
+    ad = idn.animation_data
+    if ad and ad.action:
+        want = {p for p, _ in paths}
+        for fc in _fcurves(ad):
+            if fc.data_path in want:
+                for kp in fc.keyframe_points:
+                    kp.interpolation = _INTERP[interp]
+        S.clips.add(ad.action.name)
+
+
+def _fcurves(ad):
+    act = ad.action
+    if hasattr(act, 'layers') and act.layers:
+        out = []
+        for ly in act.layers:
+            for st in ly.strips:
+                cb = st.channelbag(ad.action_slot) if ad.action_slot else None
+                if cb:
+                    out += list(cb.fcurves)
+        return out
+    return list(getattr(act, 'fcurves', []))
+
+
+
+# ---------------------------------------------------------------- rigs (kiln `bone` / `pose` / `ik` / `con` lines)
+
+_AXES = ['TRACK_X', 'TRACK_Y', 'TRACK_Z', 'TRACK_NEGATIVE_X', 'TRACK_NEGATIVE_Y', 'TRACK_NEGATIVE_Z']
+
+
+def armature(name, parent, L, vis, bones):
+    """An armature object from `bone` lines. bones: [{name, head, tail, roll (rad), parent, connect,
+    inherit_rotation, inherit_scale (Blender enum), local_location, deform}], armature space."""
+    t = time.perf_counter()
+    arm = bpy.data.armatures.new(name)
+    o = _link(bpy.data.objects.new(name, arm))
+    _parent(o, parent, L)
+    vl = bpy.context.view_layer
+    prev = vl.objects.active
+    vl.objects.active = o
+    bpy.ops.object.mode_set(mode='EDIT')
+    eb = arm.edit_bones
+    for b in bones:
+        e = eb.new(b['name'])
+        e.head, e.tail, e.roll = b['head'], b['tail'], b['roll']
+    for b in bones:
+        e = eb[b['name']]
+        if b['parent']:
+            e.parent = eb[b['parent']]
+        e.use_connect = b['connect']
+        e.use_inherit_rotation = b['inherit_rotation']
+        e.inherit_scale = b['inherit_scale']
+        e.use_local_location = b['local_location']
+        e.use_deform = b['deform']
+    bpy.ops.object.mode_set(mode='OBJECT')
+    vl.objects.active = prev
+    _vis(o, vis)
+    S.objs[name] = o
+    S.drv[name] = (o, Matrix.Identity(4), None)
+    A('armature %s: %d bones, %.0f ms' % (name, len(bones), (time.perf_counter() - t) * 1000))
+    return o
+
+
+def _con_target(c, kc):
+    tgt = S.objs.get(c['target'])
+    if tgt is None:
+        W('constraint target %s missing' % c['target'])
+        return
+    kc.target = tgt
+    if c.get('sub'):
+        kc.subtarget = c['sub']
+        if hasattr(kc, 'head_tail'):
+            kc.head_tail = c.get('head_tail', 0.0)
+
+
+def _con(owner, c):
+    kc = owner.constraints.new(c['type'])
+    _con_target(c, kc)
+    if c['type'] == 'IK':
+        kc.chain_count = c['chain']
+        kc.use_tail = c['use_tail']
+        kc.iterations = c['iterations']
+        kc.use_location = c['use_position']
+        kc.weight = c['weight']
+        kc.use_rotation = c['use_rotation']
+        kc.orient_weight = c['orient_weight']
+        if c.get('pole'):
+            kc.pole_target = S.objs.get(c['pole'])
+            if c.get('pole_sub'):
+                kc.pole_subtarget = c['pole_sub']
+            kc.pole_angle = c['pole_angle']
+    elif c['type'] == 'TRACK_TO':
+        kc.track_axis = _AXES[c['track']]
+        kc.up_axis = 'UP_' + 'XYZ'[c['up']]
+        kc.use_target_z = c['target_z']
+    else:
+        kc.track_axis = _AXES[c['track']]
+    kc.influence = c['influence']
+
+
+def rig_pose(name, d):
+    """Rest-time channels, bone constraints and bone keys of armature `name`.
+    d: {'chans': {bone: {mode, loc, rot|quat|aa, scale}}, 'cons': [{bone, type, target, sub, ...}],
+    'keys': {bone: [{f, loc?, rot?, quat?, aa?, scale?, step}]}}."""
+    o = S.objs.get(name)
+    if o is None or o.type != 'ARMATURE':
+        W('rig %s: no armature' % name)
+        return
+    for bn, ch in d['chans'].items():
+        pb = o.pose.bones[bn]
+        pb.rotation_mode = ch['mode']
+        pb.location = ch['loc']
+        pb.scale = ch['scale']
+        if 'rot' in ch:
+            pb.rotation_euler = ch['rot']
+        if 'quat' in ch:
+            pb.rotation_quaternion = ch['quat']
+        if 'aa' in ch:
+            pb.rotation_axis_angle = ch['aa']
+    for c in d['cons']:
+        _con(o.pose.bones[c['bone']], c)
+    paths = (('loc', 'location'), ('rot', 'rotation_euler'), ('quat', 'rotation_quaternion'),
+             ('aa', 'rotation_axis_angle'), ('scale', 'scale'))
+    step = {}
+    n = 0
+    for bn, ks in d['keys'].items():
+        pb = o.pose.bones[bn]
+        for k in ks:
+            for key, path in paths:
+                if key in k:
+                    setattr(pb, path, k[key])
+                    pb.keyframe_insert(path, frame=k['f'])
+                    n += 1
+            step[(bn, k['f'])] = k['step']
+    ad = o.animation_data
+    if ad and ad.action:
+        for fc in _fcurves(ad):
+            if not fc.data_path.startswith('pose.bones["'):
+                continue
+            bn = fc.data_path.split('"')[1]
+            for kp in fc.keyframe_points:
+                kp.interpolation = 'CONSTANT' if step.get((bn, kp.co[0]), False) else 'LINEAR'
+        S.clips.add(ad.action.name)
+    A('rig %s: %d channels, %d constraints, %d bone keys' % (name, len(d['chans']), len(d['cons']), n))
+
+
+def arm_mod(name, arm):
+    """Skin object `name` by armature `arm` (vertex groups named as its bones)."""
+    o, a = S.objs.get(name), S.objs.get(arm)
+    if o is None or a is None:
+        W('armature= %s on %s: missing' % (arm, name))
+        return
+    m = o.modifiers.new('Armature', 'ARMATURE')
+    m.object = a
+    m.use_vertex_groups = True
+    m.use_bone_envelopes = False
+    while o.modifiers[0] != m:
+        o.modifiers.move(len(o.modifiers) - 1, 0)
+
+
+def bone_parent(name, arm, bone, L):
+    """`obj ... parent=<arm> bone=<bone>`: Blender bone parenting, relative to the bone tail."""
+    o, a = S.objs.get(name), S.objs.get(arm)
+    if o is None or a is None or bone not in a.data.bones:
+        W('%s: bone %s.%s missing' % (name, arm, bone))
+        return
+    o.parent = a
+    o.parent_type = 'BONE'
+    o.parent_bone = bone
+    o.matrix_parent_inverse = Matrix.Identity(4)
+    o.matrix_basis = M(L)
+    S.drv[name] = (o, Matrix.Identity(4), None)
+
+
+def obj_cons(name, cons):
+    """Object Track To / Damped Track (`con <obj> ...`)."""
+    o = S.objs.get(name)
+    if o is None:
+        W('con %s: missing' % name)
+        return
+    for c in cons:
+        _con(o, c)
+
+# ---------------------------------------------------------------- world, render, compositor, line art
+
+def world(color, strength, hdri, rot, reflect=0.0):
+    sc = S.sc
+    wo = bpy.data.worlds.new('World')
+    sc.world = wo
+    nt = wo.node_tree
+    bg = nt.nodes.get('Background')
+    if bg is None:
+        nt.nodes.clear()
+        out = nt.nodes.new('ShaderNodeOutputWorld')
+        bg = nt.nodes.new('ShaderNodeBackground')
+        nt.links.new(bg.outputs[0], out.inputs[0])
+    bg.inputs['Strength'].default_value = strength
+    if hdri:
+        env = nt.nodes.new('ShaderNodeTexEnvironment')
+        env.name = 'HDRI'
+        env.image = bpy.data.images.load(hdri, check_existing=True)
+        tc = nt.nodes.new('ShaderNodeTexCoord')
+        mp = nt.nodes.new('ShaderNodeMapping')
+        mp.name = 'HDRI_MAP'
+        mp.inputs['Rotation'].default_value = rot
+        nt.links.new(tc.outputs['Generated'], mp.inputs['Vector'])
+        nt.links.new(mp.outputs['Vector'], env.inputs['Vector'])
+        nt.links.new(env.outputs['Color'], bg.inputs['Color'])
+    else:
+        bg.inputs['Color'].default_value = (*color, 1.0)
+    if reflect > 0 and not hdri:
+        # Kiln `world reflect=`: glossy rays see a soft studio sky (bright overhead, dim below),
+        # the camera and diffuse/shadow rays the plain colour, so polished metal reads as metal
+        out = next(n for n in nt.nodes if n.type == 'OUTPUT_WORLD')
+        lp = nt.nodes.new('ShaderNodeLightPath')
+        tc = nt.nodes.new('ShaderNodeTexCoord')
+        sep = nt.nodes.new('ShaderNodeSeparateXYZ')
+        mr = nt.nodes.new('ShaderNodeMapRange')
+        mr.inputs['From Min'].default_value = -0.2
+        mr.inputs['From Max'].default_value = 0.8
+        mr.inputs['To Min'].default_value = 0.03 * reflect
+        mr.inputs['To Max'].default_value = reflect
+        sky = nt.nodes.new('ShaderNodeBackground')
+        sky.name = 'REFLECT'
+        sky.inputs['Color'].default_value = (0.92, 0.94, 1.0, 1.0)
+        mix = nt.nodes.new('ShaderNodeMixShader')
+        nt.links.new(tc.outputs['Generated'], sep.inputs[0])
+        nt.links.new(sep.outputs['Z'], mr.inputs['Value'])
+        nt.links.new(mr.outputs['Result'], sky.inputs['Strength'])
+        nt.links.new(lp.outputs['Is Glossy Ray'], mix.inputs['Fac'])
+        nt.links.new(bg.outputs[0], mix.inputs[1])
+        nt.links.new(sky.outputs[0], mix.inputs[2])
+        nt.links.new(mix.outputs[0], out.inputs['Surface'])
+    A('world: %s strength %g%s' % (os.path.basename(hdri) if hdri else 'colour', strength,
+                                   ' reflect %g' % reflect if reflect > 0 and not hdri else ''))
+
+
+def _enum_match(obj, k, v):
+    """Blender enum item whose identifier or name matches v ignoring case, spaces, '_' and '-'."""
+    try:
+        items = obj.bl_rna.properties[k].enum_items
+    except (KeyError, AttributeError):
+        return None
+    key = lambda s: ''.join(ch for ch in str(s).lower() if ch.isalnum())
+    want = key(v)
+    for it in items:
+        if key(it.identifier) == want or key(it.name) == want:
+            return it.identifier
+    return None
+
+
+def _setp(obj, k, v, tag):
+    try:
+        setattr(obj, k, v)
+    except Exception as e:
+        alt = _enum_match(obj, k, v) if isinstance(v, str) else None
+        if alt is not None:
+            try:
+                setattr(obj, k, alt)
+                return
+            except Exception:
+                pass
+        W('%s.%s=%r: %s' % (tag, k, v, e))
+
+
+def render(d):
+    sc = S.sc
+    r = sc.render
+    r.resolution_x, r.resolution_y = d['res']
+    r.resolution_percentage = d['pct']
+    r.film_transparent = d['transparent']
+    vs = sc.view_settings
+    _setp(sc.display_settings, 'display_device', 'sRGB', 'display')
+    _setp(vs, 'view_transform', d['view'], 'view')
+    _setp(vs, 'look', d['look'], 'view')
+    vs.exposure = d['exposure']
+    vs.gamma = d['gamma']
+    for k, v in (d.get('eevee') or {}).items():
+        if hasattr(sc.eevee, k):
+            _setp(sc.eevee, k, v, 'eevee')
+    sc.eevee.taa_render_samples = d['spp']
+    for k, v in (d.get('cycles') or {}).items():
+        _setp(sc.cycles, k, v, 'cycles')
+    for k, v in (d.get('view_extra') or {}).items():
+        if k not in ('view_transform', 'look', 'exposure', 'gamma'):
+            _setp(vs, k, v, 'view')
+    for k, v in (d.get('render_extra') or {}).items():
+        if hasattr(r, k):
+            _setp(r, k, v, 'render')
+    im = r.image_settings
+    im.file_format, im.color_mode, im.color_depth, im.compression = 'PNG', 'RGB', '8', 15
+    A('render %dx%d %d%% %s look=%s ev=%g spp=%d' % (d['res'][0], d['res'][1], d['pct'], d['view'], d['look'], d['exposure'], d['spp']))
+
+
+def compositor(comp):
+    """Compositor graph (Phase 0 extras format): nodes [{name,type,inputs}], links [[a,out,b,in]]."""
+    sc = S.sc
+    ng = bpy.data.node_groups.new(comp.get('node_group', 'Compositor'), 'CompositorNodeTree')
+    nodes = {}
+    for nd in comp['nodes']:
+        n = ng.nodes.new(nd['type'])
+        n.name = nd['name']
+        nodes[nd['name']] = n
+        if nd['type'] == 'NodeGroupOutput':
+            ng.interface.new_socket('Image', in_out='OUTPUT', socket_type='NodeSocketColor')
+        for k, v in (nd.get('inputs') or {}).items():
+            s = n.inputs.get(k)
+            if s is None or not hasattr(s, 'default_value'):
+                continue
+            try:
+                s.default_value = v
+            except Exception as e:
+                W('compositor %s.%s=%r: %s' % (nd['name'], k, v, e))
+    for fn, fs, tn, ts in comp.get('links', []):
+        try:
+            ng.links.new(nodes[fn].outputs[fs], nodes[tn].inputs[ts])
+        except Exception as e:
+            W('compositor link %s.%s->%s.%s: %s' % (fn, fs, tn, ts, e))
+    sc.compositing_node_group = ng
+    sc.render.use_compositing = True
+    A('compositor: ' + ', '.join(n['type'] for n in comp['nodes']))
+
+
+def _sock(coll, ident):
+    for s in coll:
+        if s.identifier == ident:
+            return s
+    for s in coll:
+        if s.name == ident:
+            return s
+    raise KeyError(ident)
+
+
+def comp_graph(spec):
+    """kiln `comp` lines (kiln-bridge comp::spec, the kiln-comp parity format) on the Render Layers image."""
+    sc = S.sc
+    ng = bpy.data.node_groups.new('Compositor', 'CompositorNodeTree')
+    ng.interface.new_socket('Image', in_out='OUTPUT', socket_type='NodeSocketColor')
+    rl = ng.nodes.new('CompositorNodeRLayers')
+    out = ng.nodes.new('NodeGroupOutput')
+    nodes = []
+    for t, ins, props, links in spec['nodes']:
+        n = ng.nodes.new(t)
+        for k, v in props.items():
+            if k in ('curves', 'tone', 'extend'):
+                continue
+            try:
+                setattr(n, k, v)
+            except Exception as e:
+                W('comp %s.%s=%r: %s' % (t, k, v, e))
+        if 'curves' in props:
+            m = n.mapping
+            if 'tone' in props:
+                m.tone = props['tone']
+            if 'extend' in props:
+                m.extend = props['extend']
+            for ci, pts in props['curves'].items():
+                cv = m.curves[int(ci)]
+                while len(cv.points) > 2:
+                    cv.points.remove(cv.points[-1])
+                cv.points[0].location = pts[0]
+                cv.points[1].location = pts[-1]
+                for p in pts[1:-1]:
+                    cv.points.new(*p)
+            m.update()
+        for k, v in ins.items():
+            try:
+                _sock(n.inputs, k).default_value = tuple(v) if isinstance(v, list) else v
+            except Exception as e:
+                W('comp %s.%s=%r: %s' % (t, k, v, e))
+        for k, src in links.items():
+            o = rl.outputs['Image'] if src == 'render' else _sock(nodes[src[0]].outputs, src[1])
+            ng.links.new(o, _sock(n.inputs, k))
+        nodes.append(n)
+    last = _sock(nodes[-1].outputs, spec['out']) if nodes else rl.outputs['Image']
+    ng.links.new(last, out.inputs[0])
+    sc.compositing_node_group = ng
+    sc.render.use_compositing = True
+    A('comp: %d nodes' % len(nodes))
+
+
+_LA_POINTERS = {'target_layer', 'target_material', 'source_object', 'source_collection', 'source_camera', 'light_contour_object'}
+
+
+def lineart(la):
+    """Grease Pencil Line Art object (as the Phase 0 bridge built it)."""
+    sc = S.sc
+    name = la.get('object', 'LineArt')
+    gp = bpy.data.grease_pencils.new(name)
+    layer = la.get('target_layer') or 'Lines'
+    gp.layers.new(layer)
+    gpo = _link(bpy.data.objects.new(name, gp))
+    gm = bpy.data.materials.new(la.get('target_material') or 'lineart_material')
+    bpy.data.materials.create_gpencil_data(gm)
+    gm.grease_pencil.color = la['gp_material']['color']
+    gp.materials.append(gm)
+    md = gpo.modifiers.new('lineart', 'LINEART')
+    md.target_layer = layer
+    md.target_material = gm
+    n_ok, bad = 0, []
+    for k, v in la.items():
+        if k in _LA_POINTERS or k in ('object', 'gp_material', 'type', 'name') or not hasattr(md, k):
+            continue
+        try:
+            if getattr(md.bl_rna.properties[k], 'is_readonly', False):
+                continue
+            cur = getattr(md, k)
+            if hasattr(cur, '__len__') and not isinstance(cur, str) and isinstance(v, list):
+                setattr(md, k, v)
+            elif isinstance(v, (bool, int, float, str)):
+                setattr(md, k, v)
+            else:
+                continue
+            n_ok += 1
+        except Exception:
+            bad.append(k)
+    for k in ('source_object', 'source_collection', 'source_camera', 'light_contour_object'):
+        if la.get(k):
+            ref = S.objs.get(la[k]) if 'collection' not in k else bpy.data.collections.get(la[k])
+            if ref is not None:
+                setattr(md, k, ref)
+            else:
+                W('line art %s=%s not found' % (k, la[k]))
+    S.objs[name] = gpo
+    A('line art %s: %d props%s' % (name, n_ok, (' (skipped %s)' % bad) if bad else ''))
+
+
+def extras(target, path, d):
+    """Blender-only passthrough: setattr(target.<path>, k, v) for each item (target = IR object name, or '' = scene)."""
+    base = S.sc if not target else S.objs.get(target)
+    if base is None:
+        W('extras: %s missing' % target)
+        return
+    obj = base.path_resolve(path) if path else base
+    for k, v in d.items():
+        _setp(obj, k, v, 'extras %s.%s' % (target or 'scene', path))
+
+
+def flat_extras(target, d):
+    """Flat `x={"attr": v}` on an object: set the items the Blender object has (`visible_shadow`,
+    `hide_select`, ...); other keys stay IR data. Logs what reached Blender."""
+    o = S.objs.get(target)
+    if o is None:
+        return
+    done = []
+    for k, v in d.items():
+        rp = o.bl_rna.properties.get(k)
+        if k != 'bpy' and rp is not None and not rp.is_readonly:
+            _setp(o, k, v, 'x %s' % target)
+            done.append(k)
+    if done:
+        A('x %s: %s set on the Blender object' % (target, ','.join(done)))
+
+
+def rays(name, shadow, camera):
+    """Ray visibility of an IR object: casts shadows / seen by the camera."""
+    o = S.objs.get(name)
+    if o is None:
+        W('rays: %s missing' % name)
+        return
+    o.visible_shadow = bool(shadow)
+    o.visible_camera = bool(camera)
+
+
+# ---------------------------------------------------------------- rendering
+
+def setup_engine(engine, spp, denoise=True):
+    sc = S.sc
+    info = {}
+    if engine == 'eevee':
+        sc.render.engine = 'BLENDER_EEVEE'
+        sc.eevee.taa_render_samples = spp
+    elif engine == 'workbench':
+        sc.render.engine = 'BLENDER_WORKBENCH'
+    else:
+        sc.render.engine = 'CYCLES'
+        prefs = bpy.context.preferences.addons['cycles'].preferences
+        prefs.compute_device_type = 'OPTIX'
+        prefs.get_devices()
+        for d in prefs.devices:
+            d.use = (d.type == 'OPTIX')
+        info['devices'] = ['%s (%s)' % (d.name, d.type) for d in prefs.devices if d.use]
+        if not info['devices']:
+            raise RuntimeError('no OPTIX device: refusing CPU render')
+        c = sc.cycles
+        c.device = 'GPU'
+        c.samples = spp
+        c.use_denoising = denoise
+        c.denoiser = 'OPENIMAGEDENOISE'
+        c.denoising_use_gpu = True
+    return info
+
+
+def render_frames(engine, spp, frames, out, pattern='frame_%04d.png'):
+    sc = S.sc
+    info = setup_engine(engine, spp)
+    # several frames: keep Cycles' scene data on the GPU between them (~0.45 s a 1080p frame)
+    sc.render.use_persistent_data = engine == 'cycles' and len(frames) > 1
+    os.makedirs(out, exist_ok=True)
+    ms, files = [], []
+    for f in frames:
+        sc.frame_set(f)
+        p = os.path.join(out, pattern % f)
+        sc.render.filepath = p
+        t = time.perf_counter()
+        bpy.ops.render.render(write_still=True, scene=sc.name)
+        ms.append(round((time.perf_counter() - t) * 1000, 1))
+        files.append(p)
+    if engine != 'cycles':
+        try:
+            import gpu
+            info['gpu'] = '%s (%s)' % (gpu.platform.renderer_get(), gpu.platform.backend_type_get())
+        except Exception as e:
+            info['gpu'] = 'unavailable: %s' % e
+    info.update({'frame_ms': ms, 'files': files})
+    return info

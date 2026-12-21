@@ -1,0 +1,40 @@
+[package]
+name = "kiln-cli"
+description = "kiln: one command for Kiln: import, check, render, view, parts, plugins, Blender mode, MCP server, doctor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kiln"
+path = "src/main.rs"
+
+[features]
+default = ["render", "bridge", "viewer", "plugins", "seq"]
+# Native GPU renderer (fast / pt) via kiln-mcp's kiln-render backend; the doctor GPU check.
+render = ["kiln-mcp/render", "dep:kiln-render"]
+# Blender-identical mode (warm Blender, standalone Cycles) via kiln-bridge; `kiln blender`.
+bridge = ["kiln-mcp/bridge", "dep:kiln-bridge"]
+# `kiln view`: the live viewer (kiln-viewer).
+viewer = ["dep:kiln-viewer"]
+# `kiln plugin`, and `run code=plugin:` in `kiln mcp` (kiln-plugin, wasmtime).
+plugins = ["kiln-mcp/plugins", "dep:kiln-plugin"]
+# `kiln seq`: the video sequencer and audio mix (kiln-seq: wgpu compositor, NVENC / VideoToolbox).
+seq = ["dep:kiln-seq"]
+
+[dependencies]
+kiln-ir = { path = "../kiln-ir" }
+kiln-lang = { path = "../kiln-lang" }
+kiln-io = { path = "../kiln-io" }
+kiln-parts = { path = "../kiln-parts" }
+kiln-mcp = { path = "../kiln-mcp", default-features = false }
+kiln-render = { path = "../kiln-render", optional = true }
+kiln-bridge = { path = "../kiln-bridge", optional = true }
+kiln-viewer = { path = "../kiln-viewer", optional = true }
+kiln-plugin = { path = "../kiln-plugin", optional = true }
+kiln-seq = { path = "../kiln-seq", optional = true }
+serde_json = "1"
+
+[dev-dependencies]
+kiln-oracle = { path = "../kiln-oracle" }

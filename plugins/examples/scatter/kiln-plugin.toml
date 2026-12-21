@@ -1,0 +1,16 @@
+name = "scatter"
+version = "0.1.0"
+kind = "python"
+entry = "scatter.py"
+description = "Seeded scatter of linked duplicates on a target's top surface"
+capabilities = ["scene.read", "scene.edit"]
+
+[[op]]
+name = "scatter"
+desc = "place count linked copies of source on target's top (bbox), seeded"
+args = '''{"type":"object","required":["source","target"],"properties":{
+  "source":{"type":"string"},"target":{"type":"string"},
+  "count":{"type":"integer","minimum":1,"maximum":10000,"default":10},
+  "seed":{"type":"integer","default":0},
+  "margin":{"type":"number","minimum":0,"default":0},
+  "rotate":{"type":"boolean","default":true}}}'''

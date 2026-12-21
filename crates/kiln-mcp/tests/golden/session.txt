@@ -1,0 +1,135 @@
+>>> scene {}
+[error] E_NO_PROJECT: no scene is open; hint: call scene open=path/to/scene.kiln first
+>>> scene {"open":"fixture.kiln"}
+@rev 0 fixture.kiln
+! pt drops: glass on 1 mat a bit darker than Cycles; mode=blender keeps it
+look: view=AgX (default) turns bright saturated colour pastel: lower emit_strength / light power until no ! glow/tint line is left, then add bloom; look=punchy only darkens, look=contrast adds contrast; view=Standard is vivid but clips. Colours are linear, #rrggbb is sRGB.
+scene fixture
+timeline fps=24 frames=0..47
+render mode=blender res=1280x720
+world color=0.0508,0.0508,0.0508 strength=1
+mat floor base=0.8,0.8,0.8 rough=0.9
+mat red base=0.8,0.05,0.05 rough=0.4
+mat glass base=1,1,1 rough=0.02 transmission=1
+mesh slab cube size=1 mat=floor
+mesh box cube size=1 mat=red
+mesh ball sphere r=0.25 mat=glass
+obj Floor mesh=slab pos=0,0,-0.05 scale=4,4,0.1
+obj Box mesh=box pos=0,0,0.25 scale=0.5,0.5,0.5
+obj Ball mesh=ball pos=0.6,0,0.25
+cam Cam lens=35 pos=0,-4,1.2 rot=80,0,0
+light Key area power=300 pos=-1,-1,2
+clip spin
+track spin Box.rot linear 0:0,0,0 47:0,0,90
+>>> inspect {}
+@rev 0 f0 cam Cam 35mm 1280x720 right=1,0,0 fwd=0,0.98,-0.17
+subject Box,Ball: c=57,61 off=+7,+11% fill=7% cut=- pitch=-10° horizon=20%
+light Key lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2%
+Floor bb=-2,-2,-0.1..2,2,0 size=4,4,0.1 | nothing below | frame=39.9% c=50,78 vis=94% occ=Box cut=63%LRB dist=4.19
+Box bb=-0.25,-0.25,0..0.25,0.25,0.5 size=0.5,0.5,0.5 | on Floor | frame=3.2% c=50,61 vis=100% dist=4.11
+Ball bb=0.35,-0.25,0..0.85,0.25,0.5 size=0.5,0.5,0.5 | on Floor | frame=2% c=64,60 vis=100% dist=4.15
+>>> inspect {"frame":47,"sel":"Box,Cam,Key","what":"all"}
+@rev 0 f47 cam Cam 35mm 1280x720 right=1,0,0 fwd=0,0.98,-0.17
+subject Box: c=50,61 off=+0,+11% fill=3% cut=- pitch=-10° horizon=20%
+! subject small: fills 3% of the frame; move the camera closer or raise lens
+fast 448x252 stub (stub) luma mean=0.5 p5=0.05 p50=0.49 p95=0.95 clip=0.4% crush=1.2%
+motion f0..47: Box swings 90°
+Box bb=-0.25,-0.25,0..0.25,0.25,0.5 size=0.5,0.5,0.5 | on Floor | frame=3.2% c=50,61 vis=100% dist=4.11 luma=0.61 clip=0% crush=0% | anim rot keys 0..47 (2) turns 90 rot z=0..90
+Cam (cam) pos=0,-4,1.2 | static
+Key (light) pos=-1,-1,2 | out of frame | static | aim=0,0,-1 from above -> Floor 2m | lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2% | power=300 color=1,1,1 at the subject: the key
+>>> edit {"kiln":"obj Box pos+=0.1,0,0\nmat red base=0.1,0.2,0.9"}
+ok rev 1: mat red, xf Box
+>>> scene {"since":0}
+@rev 1 since 0: 2 lines
+mat red base=0.1,0.2,0.9 rough=0.4
+obj Box mesh=box pos=0.1,0,0.25 scale=0.5,0.5,0.5
+>>> scene {"since":1}
+unchanged @rev 1
+>>> edit {"kiln":"obj Box pos+=0,0,0.2"}
+ok rev 2: xf Box
+! Box floats 0.2 above Floor
+>>> edit {"kiln":"obj Box location=0,0,0.2"}
+ok rev 3: xf Box
+! Box sunk 0.05 into Floor
+>>> edit {"kiln":"obj Ball pos=0.1,0,0.25"}
+ok rev 4: xf Ball
+! Ball hits Box(0.4)
+>>> edit {"check":"fast","kiln":"mesh rod cylinder r=0.05 depth=1 mat=red; obj Rod mesh=rod pos=-1,0,0.5"}
+ok rev 5: +mesh rod, +obj Rod
+fast f0 448x252 stub (stub) Nms luma mean=0.5 p5=0.05 p50=0.49 p95=0.95 clip=0.4% crush=1.2% png=.kiln/check_r5.png
+subject Box,Ball,Rod: c=41,52 off=-9,+2% fill=16% cut=- pitch=-10° horizon=20%
+Rod frame=1.1% c=26,49 vis=100% dist=4.18 luma=0.49 clip=0% on Floor
+>>> edit {"kiln":"obj Box colour=1"}
+[error] E_PARSE at 1:9: unknown key 'colour' for obj; hint: 'colour' is a world/mat/light/lineart key, not obj; valid: mesh skin morph armature parent bone pos rot scale hide tags outline ink outline_offset outline_flip outline_rim outline_mat_offset outline_baked shadow camera src pose_pos pose_rot pose_scale mat; x={json} keeps data, x={"bpy":{"":{"attr":v}}} sets Blender attributes
+>>> edit {"kiln":"obj Nope pos+=1,0,0"}
+[error] E_EDIT at 1:10: 'pos+=1,0,0' on a new entity; hint: += changes an existing entity; check the name or use key=
+>>> edit {"kiln":"rm Rodd"}
+[error] E_EDIT at 1:4: nothing named 'Rodd'; hint: did you mean 'Rod'?
+>>> edit {"kiln":"rm Rod rod"}
+ok rev 6: -mesh rod, -obj Rod
+>>> edit {"kiln":"cam Cam lens=200"}
+ok rev 7: cam Cam
+! Floor frame=6.9% c=50,86 vis=25% occ=Box cut=99%LRB dist=4.19
+! Box frame=35.3% c=50,76 vis=100% cut=66%B dist=4.12
+! Ball frame=8.3% c=64,78 vis=31% occ=Box cut=57%B dist=4.11
+>>> edit {"kiln":"undo"}
+ok rev 8: undo to rev 6
+>>> edit {"kiln":"obj Box pos=0,0,0.25"}
+ok rev 9: xf Box
+>>> edit {"kiln":"undo 99"}
+ok rev 10: undo to rev 0
+>>> scene {"sel":"Box"}
+@rev 10 fixture.kiln sel Box: 4 lines
+mat red base=0.8,0.05,0.05 rough=0.4
+mesh box cube size=1 mat=red
+obj Box mesh=box pos=0,0,0.25 scale=0.5,0.5,0.5
+track spin Box.rot linear 0:0,0,0 47:0,0,90
+>>> scene {"since":99}
+[error] E_ARG: since=99 is ahead of @rev 10; hint: use since=10 or less
+>>> render {"mode":"fast"}
+done fast stub (stub) 1f 1280x720 Nms -> renders/r10_fast_f0.png
+>>> render {"frames":"0..3","mode":"pt","res":"50%"}
+job 1 pt stub (stub) 4f 640x360 spp=64 -> renders/r10_pt_f0-3.mp4; wait jobs=1
+! pt drops: glass on 1 mat a bit darker than Cycles; mode=blender keeps it
+>>> render {"engine":"eevee","frames":"0,12","mode":"blender","out":"renders/x.png"}
+job 2 blender eevee (stub) 2f 1280x720 -> renders/x.png; wait jobs=2
+>>> wait {"jobs":"1,2"}
+job 1 done N.Ns pt stub (stub) 4f 640x360 -> renders/r10_pt_f0-3.mp4
+job 2 done N.Ns blender eevee (stub) 2f 1280x720 -> renders/x_0000.png .. renders/x_0012.png (2 files)
+review f12, as rendered (largest first):
+  Floor: light grey, col base=#e7e7e7 rendered=#d4d4d4 sat .00>.00
+  Box: mid grey, col base=#e73f3f rendered=#9f9f9f sat .73>.00 ! washed out
+  Ball: mid grey, col base=#ffffff glass rendered=#9d9d9d sat .00>.00
+frame luma p5/p50/p95 .00/.43/1.00 sat .00
+! frame is nearly grey (mean sat .00; frames judged look 8+ had .30+): colour comes from the big surfaces and the key light, so give walls, floor or ground a coloured base and the key a temp= tint
+! Ball renders mid grey (luma 0.62), darker than Floor behind it (luma 0.83): clear glass passes about 85% of what is behind it, so it reads smoked or chrome; it mirrors and refracts darker surroundings: put a rim or back light on Ball, or brighten what is around it
+open: 3 ! items
+>>> wait {}
+no unfinished jobs
+job 1 done N.Ns pt stub (stub) 4f 640x360 -> renders/r10_pt_f0-3.mp4
+job 2 done N.Ns blender eevee (stub) 2f 1280x720 -> renders/x_0000.png .. renders/x_0012.png (2 files)
+open: 3 ! items (3 unchanged, said before)
+>>> run {"code":"import bpy\nprint(len(bpy.data.objects))"}
+bpy (stub):
+stub bpy: scene fixture rev 10, 2 lines of code
+>>> render {"frames":"3..1"}
+[error] E_ARG: bad frames '3..1'; hint: use 12, 0..59 or 0,30,59
+>>> inspect {"what":"texture"}
+no material images and no tex lines; `tex <name> star points=5 fill=#ff4fa0 fill2=#9e2f5f` makes one (rect disc ring star poly), `mat X base_tex=<name>` uses it
+>>> inspect {"sel":"type=light"}
+@rev 10 f0 cam Cam 35mm 1280x720 right=1,0,0 fwd=0,0.98,-0.17
+Key (light) pos=-1,-1,2 | out of frame | aim=0,0,-1 from above -> Floor 2m | lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2% | power=300 color=1,1,1 at the subject: the key
+>>> wait {"jobs":"9"}
+[error] E_ARG: no job 9; hint: jobs: [1, 2]
+>>> edit {"bogus":1}
+[error] E_ARG: unknown argument 'bogus'; hint: valid: kiln, check, frames
+>>> edit {"kiln":"obj Far mesh=box pos=6,0,0.25"}
+ok rev 11: +obj Far
+! Far nothing below
+! Far out of frame (R)
+>>> inspect {"sel":"Far,Box,Key","what":"exposure"}
+@rev 11 f0 cam Cam 35mm 1280x720 right=1,0,0 fwd=0,0.98,-0.17
+fast 448x252 stub (stub) luma mean=0.5 p5=0.05 p50=0.49 p95=0.95 clip=0.4% crush=1.2%
+Box luma=0.61 clip=0% crush=0%
+Key (light) aim=0,0,-1 from above -> Floor 2m | lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2% | power=300 color=1,1,1 at the subject: the key
+Far not visible

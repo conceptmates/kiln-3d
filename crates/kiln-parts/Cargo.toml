@@ -1,0 +1,30 @@
+[package]
+name = "kiln-parts"
+description = "Kiln standard parts library: primitives and parametric parts built with the vendored Sculta kernel, written as content-addressed GLBs and added to kiln-ir scenes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kiln-parts"
+path = "src/main.rs"
+
+# GPU contact sheets and scene frames (kiln-render, Vulkan). Not built by default.
+[[bin]]
+name = "kiln-parts-sheet"
+path = "src/bin/kiln-parts-sheet.rs"
+required-features = ["render"]
+
+[features]
+default = []
+render = ["dep:kiln-render"]
+
+[dependencies]
+sculta-core = { path = "../../vendor/sculta/crates/sculta-core" }
+kiln-ir = { path = "../kiln-ir" }
+kiln-lang = { path = "../kiln-lang" }
+kiln-io = { path = "../kiln-io" }
+kiln-rig = { path = "../kiln-rig" }
+kiln-render = { path = "../kiln-render", optional = true }
+serde_json = "1"

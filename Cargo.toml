@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+# vendor/jolteon is the Kiln-owned Jolteon fork with its own (nested) workspace; Kiln crates depend on its
+# crates by path. Excluding it keeps its workspace-inherited manifests valid (see vendor/jolteon/KILN_PATCHES.md).
+# vendor/sculta (Sculta kernel for kiln-parts) is excluded the same way (see vendor/sculta/KILN_PATCHES.md).
+exclude = ["vendor/jolteon", "vendor/sculta"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+rust-version = "1.99"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

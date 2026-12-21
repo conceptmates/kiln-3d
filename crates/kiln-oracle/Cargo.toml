@@ -1,0 +1,14 @@
+[package]
+name = "kiln-oracle"
+description = "Kiln text oracles: bbox, contacts, framing, occlusion, exposure and animation extents as numbers (no GPU)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kiln-ir = { path = "../kiln-ir" }
+kiln-io = { path = "../kiln-io" }
+
+[dev-dependencies]
+kiln-lang = { path = "../kiln-lang" }

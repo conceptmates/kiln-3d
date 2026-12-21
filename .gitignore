@@ -1,0 +1,6 @@
+target/
+*.png
+*.exr
+*.mp4
+/out/
+!docs/img/*.png

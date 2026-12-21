@@ -1,0 +1,750 @@
+//! Strip sources: what each strip uploads to its GPU texture per frame.
+//! - scene: rendered by `kiln-render` (Jolteon, GPU) at the output size;
+//! - image / text: uploaded once (text rasterized once with ab_glyph: a small texture);
+//! - image sequence: the image for the source frame, decoded when it changes;
+//! - movie: ffmpeg decodes (hardware decoder when there is one) to NV12 at the sequence rate;
+//!   the GPU converts NV12 to RGB and scales.
+use crate::gpu::{Gpu, Op, Src, Tex, TexKind};
+use crate::timeline::Layer;
+use crate::{Error, Result};
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
+use kiln_ir::seq::{Sequence, Strip, StripKind};
+use kiln_ir::{ObjKind, Scene};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::Instant;
+
+/// Per-frame source timings (ms).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SourceTiming {
+    /// Scene renders (Jolteon, incl. its readback).
+    pub scene_ms: f64,
+    /// ... of which the renderer's own readback of the RGBA8 image to host memory.
+    pub scene_readback_ms: f64,
+    /// Decodes (images, movies).
+    pub decode_ms: f64,
+    /// Texture uploads.
+    pub upload_ms: f64,
+}
+
+enum Source {
+    Solid,
+    Adjust,
+    Static(Tex),
+    Images {
+        files: Vec<PathBuf>,
+        tex: Option<Tex>,
+        cur: Option<usize>,
+    },
+    Movie {
+        dec: Movie,
+        tex: Tex,
+        cur: Option<i64>,
+    },
+    Scene {
+        shot: usize,
+        tex: Tex,
+        cur: Option<f64>,
+    },
+}
+
+/// A movie decoder: ffmpeg streaming NV12 frames at the sequence rate.
+struct Movie {
+    ffmpeg: PathBuf,
+    file: PathBuf,
+    w: u32,
+    h: u32,
+    fps: f32,
+    child: Option<(Child, ChildStdout)>,
+    /// Index of the next frame the pipe yields.
+    next: i64,
+    buf: Vec<u8>,
+}
+
+impl Movie {
+    fn open(ffmpeg: &Path, ffprobe: &Path, file: &Path, fps: f32) -> Result<Movie> {
+        let out = Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(file)
+            .output()
+            .map_err(|e| Error::new("E_MOVIE", format!("spawn ffprobe: {e}"), "install ffmpeg"))?;
+        let s = String::from_utf8_lossy(&out.stdout);
+        let mut it = s.trim().split(',').map(|v| v.trim().parse::<u32>());
+        let (Some(Ok(w)), Some(Ok(h))) = (it.next(), it.next()) else {
+            return Err(Error::new(
+                "E_MOVIE",
+                format!("{}: no video stream", file.display()),
+                "movie= needs a file with video (use sound for audio)",
+            ));
+        };
+        if w % 2 != 0 || h % 2 != 0 {
+            return Err(Error::new(
+                "E_MOVIE",
+                format!("{}: odd size {w}x{h}", file.display()),
+                "re-encode it at an even size",
+            ));
+        }
+        Ok(Movie {
+            ffmpeg: ffmpeg.into(),
+            file: file.into(),
+            w,
+            h,
+            fps,
+            child: None,
+            next: 0,
+            buf: vec![0; (w * h * 3 / 2) as usize],
+        })
+    }
+
+    fn start(&mut self, from: i64) -> Result<()> {
+        self.stop();
+        let hw: &[&str] = if cfg!(target_os = "macos") {
+            &["-hwaccel", "videotoolbox"]
+        } else {
+            &["-hwaccel", "cuda"]
+        };
+        let mut c = Command::new(&self.ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args(hw)
+            .args([
+                "-ss",
+                &format!("{:.6}", from as f64 / self.fps as f64),
+                "-i",
+            ])
+            .arg(&self.file)
+            .args([
+                "-an",
+                "-vf",
+                &format!("fps={}", self.fps),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "nv12",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| Error::new("E_MOVIE", format!("spawn ffmpeg: {e}"), "install ffmpeg"))?;
+        let out = c
+            .stdout
+            .take()
+            .ok_or_else(|| Error::new("E_MOVIE", "ffmpeg stdout", ""))?;
+        self.child = Some((c, out));
+        self.next = from;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Some((mut c, _)) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    /// Frame `k` (sequence-rate frames from the start); holds the last frame past the end.
+    fn frame(&mut self, k: i64) -> Result<&[u8]> {
+        let k = k.max(0);
+        if self.child.is_none() || k < self.next - 1 || k > self.next + 60 {
+            self.start(k)?;
+        }
+        while self.next <= k {
+            let Some((_, out)) = self.child.as_mut() else {
+                break;
+            };
+            match out.read_exact(&mut self.buf) {
+                Ok(()) => self.next += 1,
+                Err(_) => {
+                    // end of the movie: hold the last frame
+                    self.stop();
+                    self.next = i64::MAX / 2;
+                    break;
+                }
+            }
+        }
+        Ok(&self.buf)
+    }
+}
+
+impl Drop for Movie {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A resident scene shot in the render session.
+struct Shot {
+    id: kiln_render::ShotId,
+    /// first frame of the scene's timeline
+    start: i32,
+}
+
+/// All strip sources of a sequence.
+pub struct Sources {
+    srcs: Vec<Source>,
+    session: Option<kiln_render::Session>,
+    shots: Vec<Shot>,
+    last_shot: Option<(usize, f64)>,
+    req: kiln_render::RenderRequest,
+    pub timing: SourceTiming,
+    /// Scene renderer device (when the sequence has scene strips).
+    pub scene_device: Option<String>,
+}
+
+/// Font search: a file path, else a family/file name in the system font dirs.
+pub fn find_font(name: Option<&str>, dir: &Path) -> Result<PathBuf> {
+    if let Some(n) = name {
+        let p = dir.join(n);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let roots = [
+        "/usr/share/fonts".to_string(),
+        "/usr/local/share/fonts".to_string(),
+        format!("{home}/.local/share/fonts"),
+        format!("{home}/.fonts"),
+        "/System/Library/Fonts".to_string(),
+        "/Library/Fonts".to_string(),
+        format!("{home}/Library/Fonts"),
+    ];
+    let mut files = vec![];
+    for r in &roots {
+        walk(Path::new(r), &mut files, 0);
+    }
+    let stem = |p: &PathBuf| {
+        p.file_stem()
+            .map(|s| {
+                s.to_string_lossy()
+                    .to_lowercase()
+                    .replace([' ', '-', '_'], "")
+            })
+            .unwrap_or_default()
+    };
+    let wanted: Vec<String> = match name {
+        Some(n) => vec![n.to_lowercase().replace([' ', '-', '_'], "")],
+        None => [
+            "DejaVuSans-Bold",
+            "LiberationSans-Bold",
+            "Arial Bold",
+            "Helvetica",
+            "DejaVuSans",
+            "FreeSansBold",
+        ]
+        .iter()
+        .map(|n| n.to_lowercase().replace([' ', '-', '_'], ""))
+        .collect(),
+    };
+    for w in &wanted {
+        let w = w.trim_end_matches(".ttf").trim_end_matches(".otf");
+        if let Some(f) = files.iter().find(|f| stem(f) == w) {
+            return Ok(f.clone());
+        }
+    }
+    Err(Error::new(
+        "E_FONT",
+        format!("font '{}' not found", name.unwrap_or("(default sans)")),
+        "font= takes a .ttf/.otf path (relative to the .kiln file) or a font file name like DejaVuSans",
+    ))
+}
+
+fn walk(d: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+    let Ok(rd) = std::fs::read_dir(d) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() && depth < 6 {
+            walk(&p, out, depth + 1);
+        } else if p
+            .extension()
+            .is_some_and(|x| matches!(x.to_str(), Some("ttf" | "otf" | "ttc")))
+        {
+            out.push(p);
+        }
+    }
+}
+
+/// Rasterize `text` (lines centred) as straight-alpha RGBA8: (w, h, pixels).
+pub fn raster_text(
+    font_file: &Path,
+    text: &str,
+    px: f32,
+    color: [f32; 4],
+) -> Result<(u32, u32, Vec<u8>)> {
+    let data = std::fs::read(font_file)
+        .map_err(|e| Error::new("E_FONT", format!("{}: {e}", font_file.display()), ""))?;
+    let font = FontVec::try_from_vec(data).map_err(|_| {
+        Error::new(
+            "E_FONT",
+            format!("{}: not a font", font_file.display()),
+            "use a .ttf or .otf",
+        )
+    })?;
+    let sf = font.as_scaled(PxScale::from(px.max(1.0)));
+    let lines: Vec<&str> = text.split('\n').collect();
+    let lh = sf.height() + sf.line_gap();
+    let widths: Vec<f32> = lines
+        .iter()
+        .map(|l| {
+            let mut x = 0.0;
+            let mut prev = None;
+            for ch in l.chars() {
+                let g = sf.glyph_id(ch);
+                if let Some(p) = prev {
+                    x += sf.kern(p, g);
+                }
+                x += sf.h_advance(g);
+                prev = Some(g);
+            }
+            x
+        })
+        .collect();
+    let pad = 2.0;
+    let w = (widths.iter().cloned().fold(1.0f32, f32::max) + 2.0 * pad).ceil() as u32;
+    let h = (lh * lines.len() as f32 + 2.0 * pad).ceil() as u32;
+    let mut cov = vec![0f32; (w * h) as usize];
+    for (li, l) in lines.iter().enumerate() {
+        let mut x = pad + (widths.iter().cloned().fold(0.0f32, f32::max) - widths[li]) / 2.0;
+        let base = pad + sf.ascent() + lh * li as f32;
+        let mut prev = None;
+        for ch in l.chars() {
+            let gid = sf.glyph_id(ch);
+            if let Some(p) = prev {
+                x += sf.kern(p, gid);
+            }
+            let g = gid.with_scale_and_position(sf.scale(), ab_glyph::point(x, base));
+            x += sf.h_advance(gid);
+            prev = Some(gid);
+            if let Some(o) = font.outline_glyph(g) {
+                let b = o.px_bounds();
+                o.draw(|gx, gy, c| {
+                    let px = b.min.x as i32 + gx as i32;
+                    let py = b.min.y as i32 + gy as i32;
+                    if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                        let i = (py as u32 * w + px as u32) as usize;
+                        cov[i] = (cov[i] + c).min(1.0);
+                    }
+                });
+            }
+        }
+    }
+    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let rgb = [to8(color[0]), to8(color[1]), to8(color[2])];
+    let mut px8 = Vec::with_capacity(cov.len() * 4);
+    for c in cov {
+        px8.extend_from_slice(&[rgb[0], rgb[1], rgb[2], to8(c * color[3])]);
+    }
+    Ok((w, h, px8))
+}
+
+/// Files of an image sequence: `#` runs are the frame number (files sorted by number), or a
+/// directory of images (sorted by name).
+pub fn sequence_files(pattern: &str, dir: &Path) -> Result<Vec<PathBuf>> {
+    let p = dir.join(pattern);
+    let is_img = |p: &Path| {
+        p.extension().is_some_and(|x| {
+            matches!(
+                x.to_string_lossy().to_lowercase().as_str(),
+                "png" | "jpg" | "jpeg"
+            )
+        })
+    };
+    let mut files: Vec<PathBuf>;
+    if p.is_dir() {
+        files = std::fs::read_dir(&p)
+            .map_err(|e| Error::new("E_FILE", format!("{}: {e}", p.display()), ""))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| is_img(p))
+            .collect();
+        files.sort();
+    } else {
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let parent = p.parent().unwrap_or(dir);
+        let Some(i) = name.find('#') else {
+            return Err(Error::new(
+                "E_FILE",
+                format!("images={pattern}: not a directory and no #### in the name"),
+                "images=\"shots/f_####.png\" or images=shots_dir",
+            ));
+        };
+        let j = i + name[i..].chars().take_while(|c| *c == '#').count();
+        let (pre, post) = (&name[..i], &name[j..]);
+        let mut num: Vec<(u64, PathBuf)> = std::fs::read_dir(parent)
+            .map_err(|e| Error::new("E_FILE", format!("{}: {e}", parent.display()), ""))?
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                let mid = n.strip_prefix(pre)?.strip_suffix(post)?;
+                if mid.is_empty() || !mid.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                Some((mid.parse().ok()?, e.path()))
+            })
+            .collect();
+        num.sort();
+        files = num.into_iter().map(|(_, p)| p).collect();
+    }
+    if files.is_empty() {
+        return Err(Error::new(
+            "E_FILE",
+            format!("images={pattern}: no images found"),
+            "paths are relative to the .kiln file",
+        ));
+    }
+    Ok(files)
+}
+
+fn load_image(p: &Path) -> Result<image::RgbaImage> {
+    image::open(p)
+        .map(|i| i.to_rgba8())
+        .map_err(|e| Error::new("E_IMAGE", format!("{}: {e}", p.display()), "png or jpeg"))
+}
+
+fn need_file(dir: &Path, f: &str, strip: &str) -> Result<PathBuf> {
+    let p = dir.join(f);
+    if p.exists() {
+        Ok(p)
+    } else {
+        Err(Error::new(
+            "E_FILE",
+            format!("strip {strip}: no file {}", p.display()),
+            "paths are relative to the .kiln file",
+        ))
+    }
+}
+
+/// A scene with `cam` as its only camera choice (shots cleared, the camera first).
+pub fn with_camera(scene: &Scene, cam: Option<&str>) -> Result<Scene> {
+    let mut s = scene.clone();
+    if let Some(c) = cam {
+        let i = s
+            .objects
+            .iter()
+            .position(|o| o.name == c && matches!(o.kind, ObjKind::Camera(_)))
+            .ok_or_else(|| {
+                Error::new(
+                    "E_REF",
+                    format!("no camera '{c}' in scene {}", s.name),
+                    "cam= names a cam in that scene",
+                )
+            })?;
+        let o = s.objects.remove(i);
+        s.objects.insert(0, o);
+        for sh in &mut s.timeline.shots {
+            sh.camera = None;
+        }
+    }
+    Ok(s)
+}
+
+impl Sources {
+    /// Prepare every strip's source. `scene` is the file's own scene; `dir` resolves paths.
+    pub fn new(
+        gpu: &Gpu,
+        q: &Sequence,
+        scene: Option<&Scene>,
+        dir: &Path,
+        fps: f32,
+        tools: &crate::Tools,
+        spp: u32,
+    ) -> Result<Sources> {
+        let mut me = Sources {
+            srcs: vec![],
+            session: None,
+            shots: vec![],
+            last_shot: None,
+            req: kiln_render::RenderRequest::fast_final(gpu.w, gpu.h, spp.max(1)),
+            timing: SourceTiming::default(),
+            scene_device: None,
+        };
+        let mut shot_keys: HashMap<(String, Option<String>), usize> = HashMap::new();
+        for st in &q.strips {
+            let src = match &st.kind {
+                StripKind::Color { .. } => Source::Solid,
+                StripKind::Adjust { .. } => Source::Adjust,
+                StripKind::Image { file } => {
+                    let img = load_image(&need_file(dir, file, &st.name)?)?;
+                    let t = gpu.texture(TexKind::Rgba, img.width(), img.height());
+                    gpu.upload_rgba(&t, img.as_raw());
+                    Source::Static(t)
+                }
+                StripKind::Text {
+                    text,
+                    font,
+                    size,
+                    color,
+                    ..
+                } => {
+                    let f = find_font(font.as_deref(), dir)?;
+                    let (w, h, px) = raster_text(&f, text, *size, *color)?;
+                    let t = gpu.texture(TexKind::Rgba, w, h);
+                    gpu.upload_rgba(&t, &px);
+                    Source::Static(t)
+                }
+                StripKind::Images { pattern } => Source::Images {
+                    files: sequence_files(pattern, dir)?,
+                    tex: None,
+                    cur: None,
+                },
+                StripKind::Movie { file } => {
+                    let p = need_file(dir, file, &st.name)?;
+                    let dec = Movie::open(&tools.ffmpeg, &tools.ffprobe, &p, fps)?;
+                    let tex = gpu.texture(TexKind::Nv12, dec.w, dec.h);
+                    Source::Movie {
+                        dec,
+                        tex,
+                        cur: None,
+                    }
+                }
+                StripKind::Scene { scene: sname, cam } => {
+                    let key = (sname.clone(), cam.clone());
+                    let shot = match shot_keys.get(&key) {
+                        Some(i) => *i,
+                        None => {
+                            let i = me.load_shot(st, sname, cam.as_deref(), scene, dir)?;
+                            shot_keys.insert(key, i);
+                            i
+                        }
+                    };
+                    Source::Scene {
+                        shot,
+                        tex: gpu.texture(TexKind::Rgba, gpu.w, gpu.h),
+                        cur: None,
+                    }
+                }
+            };
+            me.srcs.push(src);
+        }
+        Ok(me)
+    }
+
+    fn load_shot(
+        &mut self,
+        st: &Strip,
+        sname: &str,
+        cam: Option<&str>,
+        own: Option<&Scene>,
+        dir: &Path,
+    ) -> Result<usize> {
+        let (scene, sdir) = if sname.ends_with(".kiln") {
+            let p = need_file(dir, sname, &st.name)?;
+            let text = std::fs::read_to_string(&p)
+                .map_err(|e| Error::new("E_FILE", format!("{}: {e}", p.display()), ""))?;
+            let d = kiln_lang::seq::parse_doc(&text).map_err(|e| {
+                Error::new(
+                    "E_PARSE",
+                    format!("{}: {}", p.display(), e[0]),
+                    "fix the scene file",
+                )
+            })?;
+            let s = d.scene.ok_or_else(|| {
+                Error::new(
+                    "E_REF",
+                    format!("{} has no scene", p.display()),
+                    "scene= needs a file with a 3D scene",
+                )
+            })?;
+            (s, p.parent().map(Path::to_path_buf).unwrap_or_default())
+        } else {
+            match own {
+                Some(s) if s.name == sname => (s.clone(), dir.to_path_buf()),
+                _ => {
+                    return Err(Error::new(
+                        "E_REF",
+                        format!("strip {}: unknown scene '{sname}'", st.name),
+                        "scene= is the scene name in this file or a .kiln path",
+                    ))
+                }
+            }
+        };
+        let scene = with_camera(&scene, cam)?;
+        if self.session.is_none() {
+            let s = kiln_render::Session::new().map_err(|e| {
+                Error::new(
+                    "E_NO_GPU",
+                    e.to_string(),
+                    "scene strips render on the GPU (Vulkan ray query / Metal)",
+                )
+            })?;
+            self.scene_device = Some(s.device_name().to_string());
+            self.session = Some(s);
+        }
+        let Some(sess) = self.session.as_mut() else {
+            return Err(Error::new("E_NO_GPU", "no render session", ""));
+        };
+        let mut assets = kiln_render::Assets::new(&sdir);
+        let mut o = kiln_render::IrOptions::default();
+        o.gltf.extras.glare = true;
+        let id = sess
+            .load_ir_with(&scene, &mut assets, &o)
+            .map_err(|e| Error::new("E_RENDER", e.to_string(), ""))?;
+        sess.warm(&self.req)
+            .map_err(|e| Error::new("E_RENDER", e.to_string(), ""))?;
+        self.shots.push(Shot {
+            id,
+            start: scene.timeline.start,
+        });
+        Ok(self.shots.len() - 1)
+    }
+
+    /// Update the textures the frame's layers need (render, decode, upload).
+    pub fn prepare(&mut self, gpu: &Gpu, layers: &[Layer]) -> Result<()> {
+        for l in layers {
+            let Sources {
+                srcs,
+                session,
+                shots,
+                last_shot,
+                req,
+                timing,
+                ..
+            } = self;
+            match &mut srcs[l.strip] {
+                Source::Images { files, tex, cur } => {
+                    let k = (l.src.floor().max(0.0) as usize).min(files.len() - 1);
+                    if *cur != Some(k) {
+                        let t0 = Instant::now();
+                        let img = load_image(&files[k])?;
+                        timing.decode_ms += ms(t0);
+                        if tex
+                            .as_ref()
+                            .is_none_or(|t| (t.w, t.h) != (img.width(), img.height()))
+                        {
+                            *tex = Some(gpu.texture(TexKind::Rgba, img.width(), img.height()));
+                        }
+                        let t1 = Instant::now();
+                        if let Some(t) = tex {
+                            gpu.upload_rgba(t, img.as_raw());
+                        }
+                        timing.upload_ms += ms(t1);
+                        *cur = Some(k);
+                    }
+                }
+                Source::Movie { dec, tex, cur } => {
+                    let k = l.src.floor() as i64;
+                    if *cur != Some(k) {
+                        let t0 = Instant::now();
+                        let data = dec.frame(k)?;
+                        timing.decode_ms += ms(t0);
+                        let t1 = Instant::now();
+                        gpu.upload_nv12(tex, data);
+                        timing.upload_ms += ms(t1);
+                        *cur = Some(k);
+                    }
+                }
+                Source::Scene { shot, tex, cur } => {
+                    if *cur == Some(l.src) {
+                        continue;
+                    }
+                    let sess = session
+                        .as_mut()
+                        .ok_or_else(|| Error::new("E_NO_GPU", "no render session", ""))?;
+                    let sh = &shots[*shot];
+                    let t0 = Instant::now();
+                    let re =
+                        |e: kiln_render::RenderError| Error::new("E_RENDER", e.to_string(), "");
+                    sess.activate(sh.id).map_err(re)?;
+                    let fps = sess.timeline().map_err(re)?.fps;
+                    let jump = match *last_shot {
+                        Some((s, f)) => s != *shot || (l.src - f).abs() > 1.5,
+                        None => true,
+                    };
+                    if jump {
+                        sess.reset_history();
+                    }
+                    sess.set_time((sh.start as f64 + l.src) / fps.max(1e-6))
+                        .map_err(re)?;
+                    let fr = sess.render(req).map_err(re)?;
+                    timing.scene_ms += ms(t0);
+                    timing.scene_readback_ms += fr.timing.readback_ms;
+                    let t1 = Instant::now();
+                    gpu.upload_rgba(tex, &fr.rgba);
+                    timing.upload_ms += ms(t1);
+                    *cur = Some(l.src);
+                    *last_shot = Some((*shot, l.src));
+                }
+                Source::Solid | Source::Adjust | Source::Static(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Drawing operations for the frame's layers (after [`Sources::prepare`]).
+    pub fn ops<'a>(&'a self, gpu: &Gpu, q: &Sequence, layers: &[Layer]) -> Vec<Op<'a>> {
+        let (fw, fh) = (gpu.w as f32, gpu.h as f32);
+        layers
+            .iter()
+            .filter_map(|l| {
+                let st = &q.strips[l.strip];
+                let (src, nat, fit, centre, tint) = match (&self.srcs[l.strip], &st.kind) {
+                    (Source::Adjust, StripKind::Adjust { gain, lift, sat }) => {
+                        return Some(Op::Adjust {
+                            gain: *gain,
+                            lift: *lift,
+                            sat: *sat,
+                            alpha: l.alpha,
+                            black: l.black,
+                            wipe: l.wipe,
+                        })
+                    }
+                    (Source::Solid, StripKind::Color { color }) => {
+                        (Src::Solid, (fw, fh), false, None, *color)
+                    }
+                    (Source::Static(t), StripKind::Text { pos, .. }) => (
+                        Src::Tex(t),
+                        (t.w as f32, t.h as f32),
+                        false,
+                        Some((pos[0] * fw, pos[1] * fh)),
+                        [1.0; 4],
+                    ),
+                    (Source::Static(t), _) => {
+                        (Src::Tex(t), (t.w as f32, t.h as f32), true, None, [1.0; 4])
+                    }
+                    (Source::Images { tex: Some(t), .. }, _)
+                    | (Source::Movie { tex: t, .. }, _)
+                    | (Source::Scene { tex: t, .. }, _) => {
+                        (Src::Tex(t), (t.w as f32, t.h as f32), true, None, [1.0; 4])
+                    }
+                    _ => return None,
+                };
+                let f = if fit {
+                    (fw / nat.0).min(fh / nat.1)
+                } else {
+                    1.0
+                } * st.scale;
+                let (cx, cy) = centre.unwrap_or((fw / 2.0, fh / 2.0));
+                let (cx, cy) = (cx + st.offset[0], cy + st.offset[1]);
+                let (dw, dh) = (nat.0 * f / 2.0, nat.1 * f / 2.0);
+                Some(Op::Draw {
+                    src,
+                    rect: [cx - dw, cy - dh, cx + dw, cy + dh],
+                    tint,
+                    alpha: l.alpha,
+                    black: l.black,
+                    wipe: l.wipe,
+                    blend: st.blend,
+                })
+            })
+            .collect()
+    }
+}
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}

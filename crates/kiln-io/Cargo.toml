@@ -1,0 +1,31 @@
+[package]
+name = "kiln-io"
+description = "Kiln scene I/O: glTF/GLB and Phase 0 extras.json to and from the IR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kiln-ir = { path = "../kiln-ir" }
+serde_json = { version = "1", features = ["raw_value"] }
+# `tex` lines: generated images written as PNG (MIT/Apache-2.0)
+png = "0.18"
+# EXT_texture_webp: pure-Rust WebP decoder (MIT OR Apache-2.0)
+image-webp = "0.2"
+gltf = { version = "1.4", default-features = false, features = [
+    "utils",
+    "names",
+    "extras",
+    "extensions",
+    "KHR_lights_punctual",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
+    "KHR_materials_specular",
+    "KHR_materials_transmission",
+    "KHR_materials_unlit",
+    "KHR_texture_transform",
+] }
+
+[dev-dependencies]
+kiln-lang = { path = "../kiln-lang" }

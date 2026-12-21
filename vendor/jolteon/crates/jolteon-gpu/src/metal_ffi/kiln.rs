@@ -1,0 +1,510 @@
+//! kiln patch k02/k04/k06: the Metal side of Kiln's resident scenes.
+//!
+//! Mirrors the Vulkan backend's kiln additions (`vulkan/acceleration.rs`, `vulkan/compute.rs`, `vulkan/buffer.rs`,
+//! `vulkan/mod.rs`) under the same method names, so the backend-generic `imp/kiln.rs` and the realtime step's GPU
+//! FXAA run on Metal unchanged:
+//! - BLASes of deformable meshes are built with refit usage and keep their descriptors;
+//! - the TLAS instance descriptors stay in a shared buffer, are edited in place and the TLAS is rebuilt per update;
+//! - one command buffer per update: deform compute passes, BLAS refits, TLAS rebuild;
+//! - memory accounting per device wrapper like Vulkan's (bytes of live buffers / acceleration structures and the
+//!   peak; `MTLCreateSystemDefaultDevice` is one shared device, so its `currentAllocatedSize` is process-wide);
+//! - the `kernel_kiln_*` kernels, compiled from `kiln.metal` into their own library on first use.
+
+use super::{
+    bind_metal_args, msg0_id, msg0_usize, msg0_void, msg1_id, msg1_void, nserror_to_string, nsstring, objc_getClass,
+    objc_msgSend, sel, AutoreleasePool, Id, MTLAccelerationStructureSizes, MTLSize, MetalAccelerationStructure,
+    MetalArg, MetalBuffer, MetalCommandQueue, MetalComputePipeline, MetalDevice, MetalInstanceDescriptor, MetalLibrary,
+    Sel,
+};
+use crate::upload::{BlasMeshDesc, TlasInstanceDesc};
+use jolteon_ir::Mat4;
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::ptr;
+use std::rc::Rc;
+
+/// MSL source of Kiln's kernels (deform, FXAA, accumulation, bloom, DOF), ports of `vulkan/kiln/*.slang`.
+const KILN_MSL: &str = include_str!("kiln.metal");
+
+/// `MTLAccelerationStructureUsageRefit`.
+const USAGE_REFIT: usize = 1;
+/// `MTLAccelerationStructureUsagePreferFastBuild`.
+const USAGE_PREFER_FAST_BUILD: usize = 1 << 1;
+/// Upper bound of the temporary BLAS build scratch (same budget as the one-shot build).
+const SCRATCH_BUDGET: usize = 64 * 1024 * 1024;
+
+fn align256(n: usize) -> usize {
+    (n.max(256) + 255) & !255
+}
+
+/// kiln patch k04: bytes held by the live buffers / acceleration structures of one [`MetalDevice`], and the peak.
+#[derive(Default)]
+pub(super) struct MemCounter {
+    allocated: Cell<u64>,
+    peak: Cell<u64>,
+}
+
+/// One resource's `allocatedSize`, counted in its device's [`MemCounter`] until dropped.
+pub(super) struct MemTicket {
+    counter: Rc<MemCounter>,
+    bytes: u64,
+}
+
+impl Drop for MemTicket {
+    fn drop(&mut self) {
+        self.counter.allocated.set(self.counter.allocated.get().saturating_sub(self.bytes));
+    }
+}
+
+/// Kiln's kernel library (`newLibraryWithSource:` result, +1 retained).
+pub(super) struct KilnLibrary(Id);
+
+impl Drop for KilnLibrary {
+    fn drop(&mut self) {
+        unsafe { msg0_void(self.0, sel("release")) }
+    }
+}
+
+/// What per-frame BLAS refits and TLAS rebuilds need.
+pub(super) struct Resident {
+    /// Retained primitive descriptor of each BLAS built with refit usage (null for static BLASes).
+    blas_descs: Vec<Id>,
+    /// Byte offset of each refittable BLAS's refit scratch inside `refit_scratch`.
+    refit_offsets: Vec<usize>,
+    refit_scratch: Option<MetalBuffer>,
+    /// Retained instance descriptor of the TLAS (references `inst_buf` and every BLAS).
+    tlas_desc: Id,
+    inst_buf: MetalBuffer,
+    inst_count: usize,
+    /// Ray mask of each instance as uploaded (hidden instances get mask 0).
+    masks: Vec<u32>,
+    tlas_scratch: MetalBuffer,
+    dirty: bool,
+}
+
+impl Drop for Resident {
+    fn drop(&mut self) {
+        unsafe {
+            msg0_void(self.tlas_desc, sel("release"));
+            for &d in &self.blas_descs {
+                if !d.is_null() {
+                    msg0_void(d, sel("release"));
+                }
+            }
+        }
+    }
+}
+
+/// Releases retained descriptors if the resident build fails part way.
+struct Retained(Vec<Id>);
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        for &d in &self.0 {
+            if !d.is_null() {
+                unsafe { msg0_void(d, sel("release")) }
+            }
+        }
+    }
+}
+
+fn instance_columns(m: &Mat4) -> [[f32; 3]; 4] {
+    let c = m.cols;
+    [
+        [c[0][0], c[0][1], c[0][2]],
+        [c[1][0], c[1][1], c[1][2]],
+        [c[2][0], c[2][1], c[2][2]],
+        [c[3][0], c[3][1], c[3][2]],
+    ]
+}
+
+/// Same instance record as the one-shot build (`build_instanced_acceleration_structure_with_overlap`).
+fn metal_instance(inst: &TlasInstanceDesc) -> MetalInstanceDescriptor {
+    // MTLAccelerationStructureInstanceOptionDisableTriangleCulling = 1, Opaque = 4, NonOpaque = 8
+    let opts = 1u32 | if inst.opaque { 4u32 } else { 8u32 };
+    MetalInstanceDescriptor {
+        columns: instance_columns(&inst.transform),
+        options: opts,
+        mask: inst.mask,
+        intersection_function_table_offset: 0,
+        acceleration_structure_index: inst.blas_index,
+    }
+}
+
+/// Encode 2D compute passes into an open compute encoder (same threadgroup shape as `dispatch_2d_chain_sync`).
+unsafe fn encode_passes(enc: Id, passes: &[(&MetalComputePipeline, &[MetalArg<'_>], usize, usize)]) {
+    let dispatch: extern "C" fn(Id, Sel, MTLSize, MTLSize) = std::mem::transmute(objc_msgSend as *const c_void);
+    for &(pso, args, w, h) in passes {
+        msg1_void(enc, sel("setComputePipelineState:"), pso.raw);
+        bind_metal_args(enc, args);
+        let tg_w = 8usize.min(pso.max_threads.max(1));
+        let tg_h = 8usize.min((pso.max_threads / tg_w).max(1));
+        dispatch(
+            enc,
+            sel("dispatchThreads:threadsPerThreadgroup:"),
+            MTLSize { width: w, height: h, depth: 1 },
+            MTLSize { width: tg_w, height: tg_h, depth: 1 },
+        );
+    }
+}
+
+impl MetalBuffer {
+    /// kiln patch k02: usable size in bytes.
+    pub(crate) fn byte_len(&self) -> usize {
+        self.len
+    }
+}
+
+impl MetalDevice {
+    /// kiln patch k02: buffer the acceleration-structure builds read in place (unified memory: a shared buffer).
+    pub(crate) fn new_as_input_buffer_from_slice<T: Copy>(&self, slice: &[T]) -> Result<MetalBuffer, String> {
+        self.new_buffer_from_slice(slice)
+    }
+
+    /// kiln patch k04: count `raw` (a live `MTLResource`) in this device's memory stats until the ticket drops.
+    pub(super) fn ticket(&self, raw: Id) -> MemTicket {
+        // SAFETY: `raw` is a live MTLBuffer / MTLAccelerationStructure (both are MTLResource).
+        let bytes = unsafe { msg0_usize(raw, sel("allocatedSize")) } as u64;
+        let m = &self.mem;
+        m.allocated.set(m.allocated.get() + bytes);
+        m.peak.set(m.peak.get().max(m.allocated.get()));
+        MemTicket { counter: Rc::clone(m), bytes }
+    }
+
+    /// kiln patch k04: tickets for a TLAS and its BLASes.
+    pub(super) fn tickets(&self, tlas: Id, blases: &[Id]) -> Vec<MemTicket> {
+        std::iter::once(tlas).chain(blases.iter().copied()).map(|r| self.ticket(r)).collect()
+    }
+
+    /// kiln patch k04: `(current, peak)` bytes of device memory allocated through this device.
+    pub(crate) fn memory_stats(&self) -> (u64, u64) {
+        (self.mem.allocated.get(), self.mem.peak.get())
+    }
+
+    /// kiln patch k04: restart peak tracking from the current allocation.
+    pub(crate) fn reset_peak(&self) {
+        self.mem.peak.set(self.mem.allocated.get());
+    }
+
+    /// kiln patch k02/k06: Kiln's kernel library, compiled on first use with fast math off so the kernels round
+    /// like their Vulkan (Slang) and CPU references.
+    pub(super) fn kiln_library(&self, lib: &MetalLibrary) -> Result<Id, String> {
+        if let Some(k) = lib.kiln.get() {
+            return Ok(k.0);
+        }
+        let _pool = AutoreleasePool::new();
+        // SAFETY: valid Metal device; `MTLCompileOptions` is created and released here.
+        let raw = unsafe {
+            let opts_cls = objc_getClass(c"MTLCompileOptions".as_ptr());
+            let opts = if opts_cls.is_null() { ptr::null_mut() } else { msg0_id(msg0_id(opts_cls, sel("alloc")), sel("init")) };
+            if !opts.is_null() {
+                let set_bool: extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc_msgSend as *const c_void);
+                set_bool(opts, sel("setFastMathEnabled:"), 0);
+            }
+            let mut err: Id = ptr::null_mut();
+            let f: extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+            let raw = f(self.raw, sel("newLibraryWithSource:options:error:"), nsstring(KILN_MSL), opts, &mut err);
+            if !opts.is_null() {
+                msg0_void(opts, sel("release"));
+            }
+            if raw.is_null() {
+                return Err(format!("Metal: Kiln kernel compile failed: {}", nserror_to_string(err)));
+            }
+            raw
+        };
+        Ok(lib.kiln.get_or_init(|| KilnLibrary(raw)).0)
+    }
+
+    /// kiln patch k02: build the BLASes straight from the resident vertex / index buffers and keep everything
+    /// per-frame refits need. BLASes with `allow_update` can be refit after their vertices change; the TLAS is
+    /// rebuilt in place per update.
+    pub(crate) fn build_resident_acceleration_structure(
+        &self,
+        queue: &MetalCommandQueue,
+        vbuf: &MetalBuffer,
+        ibuf: &MetalBuffer,
+        meshes: &[BlasMeshDesc],
+        instances: &[TlasInstanceDesc],
+    ) -> Result<MetalAccelerationStructure, String> {
+        let _pool = AutoreleasePool::new();
+        if meshes.is_empty() || instances.is_empty() {
+            return Err("Metal HW-BVH: empty mesh or instance list".into());
+        }
+        if let Some(bad) = instances.iter().find(|i| i.blas_index as usize >= meshes.len()) {
+            return Err(format!("Metal HW-BVH: instance references BLAS {} of {}", bad.blas_index, meshes.len()));
+        }
+        // SAFETY: every object below is created from this live device; descriptors are autoreleased into `_pool`
+        // unless retained (and then released by `Retained` / `Resident`).
+        unsafe {
+            let tri_cls = objc_getClass(c"MTLAccelerationStructureTriangleGeometryDescriptor".as_ptr());
+            let prim_cls = objc_getClass(c"MTLPrimitiveAccelerationStructureDescriptor".as_ptr());
+            let inst_cls = objc_getClass(c"MTLInstanceAccelerationStructureDescriptor".as_ptr());
+            let nsarray_cls = objc_getClass(c"NSArray".as_ptr());
+            if tri_cls.is_null() || prim_cls.is_null() || inst_cls.is_null() || nsarray_cls.is_null() {
+                return Err("Metal HW-BVH: acceleration structure classes unavailable".into());
+            }
+            let set_usize: extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc_msgSend as *const c_void);
+            let set_bool: extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc_msgSend as *const c_void);
+            let get_sizes: extern "C" fn(Id, Sel, Id) -> MTLAccelerationStructureSizes =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let new_accel: extern "C" fn(Id, Sel, usize) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+            let build_fn: extern "C" fn(Id, Sel, Id, Id, Id, usize) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+
+            // Owns the TLAS and BLASes from here on, so an early return releases them.
+            let mut accel =
+                MetalAccelerationStructure { raw: ptr::null_mut(), blases: Vec::with_capacity(meshes.len()), resident: None, _mem: Vec::new() };
+            let mut keep = Retained(Vec::with_capacity(meshes.len() + 1));
+            let mut build_descs: Vec<(Id, usize)> = Vec::with_capacity(meshes.len());
+            let mut refit_offsets = Vec::with_capacity(meshes.len());
+            let mut refit_total = 0usize;
+            let mut max_single_scratch = 256usize;
+
+            // 1. One BLAS per unique mesh; refittable ones keep their descriptor.
+            for m in meshes {
+                let geom_desc = msg0_id(tri_cls, sel("descriptor"));
+                msg1_void(geom_desc, sel("setVertexBuffer:"), vbuf.raw);
+                set_usize(geom_desc, sel("setVertexBufferOffset:"), m.vert_offset * 32);
+                set_usize(geom_desc, sel("setVertexFormat:"), 30); // MTLAttributeFormatFloat3 = 30
+                set_usize(geom_desc, sel("setVertexStride:"), 32); // sizeof(GpuVertex)
+                msg1_void(geom_desc, sel("setIndexBuffer:"), ibuf.raw);
+                set_usize(geom_desc, sel("setIndexBufferOffset:"), m.tri_offset * 12);
+                set_usize(geom_desc, sel("setIndexType:"), 1); // MTLIndexTypeUInt32 = 1
+                set_usize(geom_desc, sel("setTriangleCount:"), m.tri_count);
+                set_bool(geom_desc, sel("setOpaque:"), u8::from(m.opaque));
+
+                let geom_arr = msg1_id(nsarray_cls, sel("arrayWithObject:"), geom_desc);
+                let accel_desc = msg0_id(prim_cls, sel("descriptor"));
+                msg1_void(accel_desc, sel("setGeometryDescriptors:"), geom_arr);
+                let mut usage = 0usize;
+                if m.allow_update {
+                    usage |= USAGE_REFIT;
+                }
+                if m.tri_count >= 100_000 {
+                    usage |= USAGE_PREFER_FAST_BUILD;
+                }
+                set_usize(accel_desc, sel("setUsage:"), usage);
+
+                let sizes = get_sizes(self.raw, sel("accelerationStructureSizesWithDescriptor:"), accel_desc);
+                let blas = new_accel(
+                    self.raw,
+                    sel("newAccelerationStructureWithSize:"),
+                    sizes.acceleration_structure_size.max(256),
+                );
+                if blas.is_null() {
+                    return Err("Metal HW-BVH: BLAS allocation failed".into());
+                }
+                accel.blases.push(blas);
+                let scratch = align256(sizes.build_scratch_buffer_size);
+                max_single_scratch = max_single_scratch.max(scratch);
+                build_descs.push((accel_desc, scratch));
+                if m.allow_update {
+                    keep.0.push(msg0_id(accel_desc, sel("retain")));
+                    refit_offsets.push(refit_total);
+                    refit_total += align256(sizes.refit_scratch_buffer_size);
+                } else {
+                    keep.0.push(ptr::null_mut());
+                    refit_offsets.push(0);
+                }
+            }
+
+            // 2. TLAS over a shared instance-descriptor buffer that updates edit in place.
+            let metal_insts: Vec<MetalInstanceDescriptor> = instances.iter().map(metal_instance).collect();
+            let inst_buf = self.new_buffer_from_slice(&metal_insts)?;
+            let array_with_objs: extern "C" fn(Id, Sel, *const Id, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let blas_array =
+                array_with_objs(nsarray_cls, sel("arrayWithObjects:count:"), accel.blases.as_ptr(), accel.blases.len());
+            let tlas_desc = msg0_id(inst_cls, sel("descriptor"));
+            msg1_void(tlas_desc, sel("setInstanceDescriptorBuffer:"), inst_buf.raw);
+            set_usize(tlas_desc, sel("setInstanceDescriptorBufferOffset:"), 0);
+            set_usize(tlas_desc, sel("setInstanceDescriptorStride:"), 64);
+            set_usize(tlas_desc, sel("setInstanceCount:"), metal_insts.len());
+            msg1_void(tlas_desc, sel("setInstancedAccelerationStructures:"), blas_array);
+            let tlas_desc = msg0_id(tlas_desc, sel("retain"));
+            let mut tlas_keep = Retained(vec![tlas_desc]);
+
+            let tlas_sizes = get_sizes(self.raw, sel("accelerationStructureSizesWithDescriptor:"), tlas_desc);
+            accel.raw =
+                new_accel(self.raw, sel("newAccelerationStructureWithSize:"), tlas_sizes.acceleration_structure_size.max(256));
+            if accel.raw.is_null() {
+                return Err("Metal HW-BVH: TLAS allocation failed".into());
+            }
+            let tlas_scratch = self.new_buffer_empty(align256(tlas_sizes.build_scratch_buffer_size))?;
+            let refit_scratch = if refit_total > 0 { Some(self.new_buffer_empty(refit_total)?) } else { None };
+            let total_scratch: usize = build_descs.iter().map(|&(_, s)| s).sum();
+            let scratch_cap = total_scratch.min(SCRATCH_BUDGET.max(max_single_scratch));
+            let scratch = self.new_buffer_empty(scratch_cap)?;
+
+            // 3. All BLAS builds (batched by scratch budget) + the TLAS build in one command buffer.
+            let cmd = msg0_id(queue.raw, sel("commandBuffer"));
+            if cmd.is_null() {
+                return Err("Metal: commandBuffer returned nil".into());
+            }
+            let mut cursor = 0usize;
+            while cursor < accel.blases.len() {
+                let enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
+                let mut offset = 0usize;
+                while cursor < accel.blases.len() {
+                    let (desc, sz) = build_descs[cursor];
+                    if offset > 0 && offset + sz > scratch_cap {
+                        break;
+                    }
+                    build_fn(
+                        enc,
+                        sel("buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),
+                        accel.blases[cursor],
+                        desc,
+                        scratch.raw,
+                        offset,
+                    );
+                    offset += sz;
+                    cursor += 1;
+                }
+                msg0_void(enc, sel("endEncoding"));
+            }
+            let enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
+            build_fn(
+                enc,
+                sel("buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),
+                accel.raw,
+                tlas_desc,
+                tlas_scratch.raw,
+                0,
+            );
+            msg0_void(enc, sel("endEncoding"));
+            msg0_void(cmd, sel("commit"));
+            msg0_void(cmd, sel("waitUntilCompleted"));
+            let err = msg0_id(cmd, sel("error"));
+            if !err.is_null() {
+                return Err(format!("Metal HW-BVH resident BLAS/TLAS build failed: {}", nserror_to_string(err)));
+            }
+            accel._mem = self.tickets(accel.raw, &accel.blases);
+
+            tlas_keep.0.clear(); // owned by `Resident` from here on
+            accel.resident = Some(Resident {
+                blas_descs: std::mem::take(&mut keep.0),
+                refit_offsets,
+                refit_scratch,
+                tlas_desc,
+                inst_buf,
+                inst_count: metal_insts.len(),
+                masks: instances.iter().map(|i| i.mask).collect(),
+                tlas_scratch,
+                dirty: false,
+            });
+            Ok(accel)
+        }
+    }
+}
+
+impl MetalAccelerationStructure {
+    fn resident_mut(&mut self) -> Result<&mut Resident, String> {
+        self.resident.as_mut().ok_or_else(|| "acceleration structure was not built resident".to_string())
+    }
+
+    fn instance_mut(&mut self, idx: usize) -> Result<&mut MetalInstanceDescriptor, String> {
+        let r = self.resident_mut()?;
+        if idx >= r.inst_count {
+            return Err("TLAS instance index out of range".into());
+        }
+        r.dirty = true;
+        let n = r.inst_count;
+        Ok(&mut r.inst_buf.as_mut_slice::<MetalInstanceDescriptor>(n)[idx])
+    }
+
+    /// kiln patch k02: new object-to-world transform of TLAS instance `idx` (applied by the next update).
+    pub(crate) fn set_instance_transform(&mut self, idx: usize, m: &Mat4) -> Result<(), String> {
+        self.instance_mut(idx)?.columns = instance_columns(m);
+        Ok(())
+    }
+
+    /// kiln patch k02: show or hide TLAS instance `idx` (hidden = mask 0; applied by the next update).
+    pub(crate) fn set_instance_visible(&mut self, idx: usize, visible: bool) -> Result<(), String> {
+        let mask = if visible { *self.resident_mut()?.masks.get(idx).ok_or("TLAS instance index out of range")? } else { 0 };
+        self.instance_mut(idx)?.mask = mask;
+        Ok(())
+    }
+
+    /// kiln patch k02: whether the next update has TLAS work even without BLAS refits.
+    pub(crate) fn needs_tlas_rebuild(&self) -> bool {
+        self.resident.as_ref().is_some_and(|r| r.dirty)
+    }
+}
+
+impl MetalCommandQueue {
+    /// kiln patch k02: one command buffer for a resident-scene update: `passes` (GPU skinning / morph targets
+    /// rewriting vertices), then refits of the `refit` BLASes and a rebuild of `accel`'s TLAS.
+    pub(crate) fn update_resident_sync(
+        &self,
+        passes: &[(&MetalComputePipeline, &[MetalArg<'_>], usize, usize)],
+        accel: &mut MetalAccelerationStructure,
+        refit: &[u32],
+    ) -> Result<(), String> {
+        let _pool = AutoreleasePool::new();
+        let MetalAccelerationStructure { raw: tlas, blases, resident, .. } = accel;
+        let r = resident.as_mut().ok_or("acceleration structure was not built resident")?;
+        for &b in refit {
+            match r.blas_descs.get(b as usize) {
+                None => return Err("BLAS index out of range".into()),
+                Some(d) if d.is_null() => return Err(format!("BLAS {b} was not built with refit usage")),
+                Some(_) => {}
+            }
+        }
+        // SAFETY: every handle belongs to this queue's device; all buffers are tracked (hazard tracking default),
+        // so the refits see the compute passes' vertex writes and the TLAS build sees the refits.
+        unsafe {
+            let cmd = msg0_id(self.raw, sel("commandBuffer"));
+            if cmd.is_null() {
+                return Err("Metal: commandBuffer returned nil".into());
+            }
+            if !passes.is_empty() {
+                let enc = msg0_id(cmd, sel("computeCommandEncoder"));
+                if enc.is_null() {
+                    return Err("Metal: computeCommandEncoder returned nil".into());
+                }
+                encode_passes(enc, passes);
+                msg0_void(enc, sel("endEncoding"));
+            }
+            if !refit.is_empty() {
+                let scratch = r.refit_scratch.as_ref().ok_or("no BLAS was built with refit usage")?;
+                let refit_fn: extern "C" fn(Id, Sel, Id, Id, Id, Id, usize) =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                let enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
+                for &b in refit {
+                    let b = b as usize;
+                    refit_fn(
+                        enc,
+                        sel("refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:"),
+                        blases[b],
+                        r.blas_descs[b],
+                        ptr::null_mut(), // nil destination = refit in place
+                        scratch.raw,
+                        r.refit_offsets[b],
+                    );
+                }
+                msg0_void(enc, sel("endEncoding"));
+            }
+            let build_fn: extern "C" fn(Id, Sel, Id, Id, Id, usize) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
+            build_fn(
+                enc,
+                sel("buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),
+                *tlas,
+                r.tlas_desc,
+                r.tlas_scratch.raw,
+                0,
+            );
+            msg0_void(enc, sel("endEncoding"));
+            msg0_void(cmd, sel("commit"));
+            msg0_void(cmd, sel("waitUntilCompleted"));
+            let err = msg0_id(cmd, sel("error"));
+            if !err.is_null() {
+                return Err(format!("Metal resident update failed: {}", nserror_to_string(err)));
+            }
+        }
+        r.dirty = false;
+        Ok(())
+    }
+}

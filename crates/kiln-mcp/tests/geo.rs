@@ -1,0 +1,172 @@
+//! `geo` lines over MCP (stub backends): an edit reports what each graph made, inspect sees the
+//! instances, edits merge into geo lines, `rm geo` drops them, help lists recipes and nodes.
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+struct Srv {
+    child: Child,
+    stdin: ChildStdin,
+    out: BufReader<ChildStdout>,
+    id: u64,
+}
+
+impl Srv {
+    fn start(dir: &Path) -> Srv {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kiln-mcp"))
+            .current_dir(dir)
+            .env("KILN_HOME", dir.join(".kiln-home"))
+            .env("KILN_MCP_BACKEND", "stub")
+            .env_remove("KILN_ENV_DIRS")
+            .env_remove("KILN_MCP_LOCKS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn kiln-mcp");
+        let stdin = child.stdin.take().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let mut s = Srv {
+            child,
+            stdin,
+            out,
+            id: 0,
+        };
+        s.rpc(
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+        );
+        s.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        s
+    }
+
+    fn send(&mut self, line: &str) {
+        self.stdin.write_all(line.as_bytes()).unwrap();
+        self.stdin.write_all(b"\n").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        self.send(
+            &json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params})
+                .to_string(),
+        );
+        let mut s = String::new();
+        self.out.read_line(&mut s).unwrap();
+        serde_json::from_str(&s).unwrap()
+    }
+
+    fn call(&mut self, tool: &str, args: Value) -> (String, bool) {
+        let r = self.rpc("tools/call", json!({"name": tool, "arguments": args}));
+        let res = &r["result"];
+        (
+            res["content"][0]["text"].as_str().unwrap_or("").to_string(),
+            res["isError"].as_bool().unwrap_or(false),
+        )
+    }
+
+    fn ok(&mut self, tool: &str, args: Value) -> String {
+        let (t, err) = self.call(tool, args.clone());
+        assert!(!err, "{tool} {args}: {t}");
+        t
+    }
+}
+
+impl Drop for Srv {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn dir(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+const SCENE: &str = "kiln 1
+scene geo
+timeline fps=30 frames=0..10
+mat grass base=0.2,0.5,0.1
+mat bark base=0.3,0.2,0.1
+mesh ground plane size=20 mat=grass
+mesh pine cone r1=0.5 r2=0 depth=2 verts=8 mat=bark
+cam Cam pos=0,-30,12 rot=70,0,0
+obj Ground mesh=ground
+obj Pine mesh=pine pos=0,0,-50 hide=true
+";
+
+fn count(t: &str, host: &str) -> usize {
+    let key = format!("geo {host}: ");
+    let i = t.find(&key).unwrap_or_else(|| panic!("no '{key}' in {t}"));
+    t[i + key.len()..]
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn geo_lines_scatter_merge_and_drop() {
+    let d = dir("geo");
+    std::fs::write(d.join("scene.kiln"), SCENE).unwrap();
+    let mut s = Srv::start(&d);
+    s.ok("scene", json!({"open": "scene.kiln"}));
+    let line = "geo Trees scatter on=Ground inst=Pine density=0.5 seed=3 scale=0.8..1.2 rot_z=rand";
+    let t = s.ok("edit", json!({ "kiln": line }));
+    assert!(t.contains(" instances ("), "{t}");
+    let n = count(&t, "Trees");
+    // 400 m² at 0.5/m²: ~200 points
+    assert!((150..250).contains(&n), "{t}");
+    let sc = s.ok("scene", json!({}));
+    assert!(sc.contains(line), "{sc}");
+
+    // merge: a new density keeps the other inputs
+    let t = s.ok("edit", json!({"kiln": "geo Trees scatter density=0.1"}));
+    assert!(count(&t, "Trees") < n / 2, "{t}");
+    let sc = s.ok("scene", json!({}));
+    assert!(
+        sc.contains("geo Trees scatter on=Ground inst=Pine density=0.1 seed=3"),
+        "{sc}"
+    );
+
+    // inspect sees the instances as objects under the host
+    let t = s.ok(
+        "inspect",
+        json!({"what": "bbox,contacts", "sel": "Trees.*"}),
+    );
+    assert!(
+        t.contains("Trees.0 bb=") && t.contains("Trees.10 bb="),
+        "{t}"
+    );
+    let t = s.ok("inspect", json!({"what": "bbox"}));
+    assert!(t.contains("Ground") && !t.contains("Trees.0"), "{t}");
+
+    // node lines; a bad link names what exists
+    let (t, err) = s.call(
+        "edit",
+        json!({"kiln": "geo Row g=line count=5 offset=2,0,0\ngeo Row i=instance points=g inst=p"}),
+    );
+    assert!(err && t.contains("'p'"), "{t}");
+    let t = s.ok(
+        "edit",
+        json!({"kiln": "geo Row g=line count=5 offset=2,0,0\ngeo Row t=object obj=Pine\ngeo Row i=instance points=g inst=t rot=0,0,90"}),
+    );
+    assert_eq!(count(&t, "Row"), 5, "{t}");
+    s.ok("edit", json!({"kiln": "rm geo Row"}));
+    let sc = s.ok("scene", json!({}));
+    assert!(!sc.contains("geo Row"), "{sc}");
+    assert!(sc.contains("geo Trees"), "{sc}");
+
+    // help lists the recipes and the node kinds
+    let h = s.ok("inspect", json!({"what": "help"}));
+    assert!(
+        h.contains("scatter on=Ground inst=Pine") && h.contains("curve_to_mesh"),
+        "{h}"
+    );
+}

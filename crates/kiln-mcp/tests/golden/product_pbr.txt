@@ -1,0 +1,83 @@
+>>> scene {"open":"scene.glb"}
+@rev 0 scene.kiln (imported to scene.kiln); dropped 9: extras.camera.dof.animated (derived), extras.gltf_export (Phase 0 bookkeeping), extras.hidden_helpers (Phase 0 bookkeeping), ...
+! pt drops: glass on 1 mat a bit darker than Cycles; mode=blender keeps it
+look: view=AgX (default) turns bright saturated colour pastel: lower emit_strength / light power until no ! glow/tint line is left, then add bloom; look=punchy only darkens, look=contrast adds contrast; view=Standard is vivid but clips. Colours are linear, #rrggbb is sRGB.
+scene product_pbr
+timeline fps=30 frames=0..59
+render mode=blender res=1920x1080 x={"eevee":{"use_raytracing":true}}
+world strength=0.6 hdri=".../interior.exr" rot=0,0,40
+extra blender "5.3.1"
+mat brushed_metal base=0.8,0.8,0.82 metal=1 rough=0.28 aniso=0.7
+mat wood_floor base=1,1,1 rough=0.45 base_tex="scene.glb#img:wood" base_tex_xf=0,-2,0,3,3
+mat glass base=1,1,1 rough=0.02 ior=1.45 transmission=1
+mat red_plastic base=0.75,0.06,0.05 rough=0.35 clearcoat=0.3
+mat table_paint base=0.12,0.1,0.09 rough=0.35
+mat wall_plaster base=0.82,0.8,0.76 rough=0.9
+mesh Bottle from "scene.glb#Bottle" mat=brushed_metal
+mesh Plane from "scene.glb#Floor" mat=wood_floor
+mesh Glass from "scene.glb#Glass" mat=glass
+mesh Cube.004 from "scene.glb#PlasticBlock" mat=red_plastic
+mesh Cylinder from "scene.glb#TableLeg0" mat=table_paint
+mesh Cylinder.001 from "scene.glb#TableLeg1" mat=table_paint
+mesh Cylinder.002 from "scene.glb#TableLeg2" mat=table_paint
+mesh Cylinder.003 from "scene.glb#TableLeg3" mat=table_paint
+mesh Cube.003 from "scene.glb#TableTop" mat=table_paint
+mesh Cube from "scene.glb#WallBack" mat=wall_plaster
+mesh Cube.001 from "scene.glb#WallSide" mat=wall_plaster
+light AreaKey area power=250 color=1,0.93,0.85 radius=0 shape=rectangle size=1.2,0.8 pos=-1.8,-1,2.4 rot=58.083655,0,-48.366458
+obj Bottle mesh=Bottle pos=-0.35,0.55,0.9
+cam Camera lens=50 fstop=2 focus=4.344537 pos=0.9,-3.6,1.45 rot=84.01926,0,12.094761
+obj Floor mesh=Plane
+obj Glass mesh=Glass pos=0.15,0.45,0.9
+obj PlasticBlock mesh=Cube.004 pos=0.55,0.7,0.99 rot=0,0,25
+light Sun sun strength=4 color=1,0.95,0.88 radius=0 angle=1.5 rot=-55,0,-12
+obj TableLeg0 mesh=Cylinder pos=-1.1,0.1,0.41
+obj TableLeg1 mesh=Cylinder.001 pos=1.1,0.1,0.41
+obj TableLeg2 mesh=Cylinder.002 pos=-1.1,1.1,0.41
+obj TableLeg3 mesh=Cylinder.003 pos=1.1,1.1,0.41
+obj TableTop mesh=Cube.003 pos=0,0.6,0.86 scale=1.2,0.6,0.04
+obj WallBack mesh=Cube pos=0,3,1.5 scale=4,0.1,1.5
+obj WallSide mesh=Cube.001 pos=-4,0,1.5 scale=0.1,3,1.5
+clip CameraAction from "scene.glb#anim:CameraAction"
+clip focus
+track focus Camera.focus linear 0:4.34454 59:3.49929
+>>> inspect {}
+@rev 0 f0 cam Camera 50mm focus=4.34 1920x1080 right=0.98,0.21,0 fwd=-0.21,0.97,-0.1
+subject Bottle,Glass,PlasticBlock: c=53,42 off=+3,-8% fill=12% cut=- pitch=-6° horizon=24%
+light AreaKey lands: 84% of view lit; on WallBack 100% c=42,38 at -0.944,2.9,1.068, TableTop 95% c=52,60 at 0.119,0.273,0.884, Floor 42% c=25,85 at -1.346,1.934,0; shaded by TableTop 14%, Bottle 1%, facing away 1%
+light Sun lands: 3% of view lit; on Floor 11% c=70,97 at 0.597,1.251,0, TableTop 4% c=83,54 at 1.023,1.116,0.9; shaded by WallBack 28%, facing away 68%
+Bottle bb=-0.47,0.43,0.9..-0.23,0.67,1.41 size=0.24,0.24,0.51 | on TableTop | frame=1.9% c=39,44 vis=100% dist=4.34
+Floor bb=-4,-4,0..4,4,0 size=8,8,0 | nothing below | frame=20.6% c=48,85 vis=68% occ=WallBack cut=99%LRB partly behind cam dist=3.98
+Glass bb=0.059,0.359,0.894..0.241,0.541,1.1 size=0.182,0.182,0.206 | sunk 0.006 into TableTop | frame=0.7% c=54,51 vis=99% occ=TableTop dist=4.14
+PlasticBlock bb=0.44,0.59,0.9..0.66,0.81,1.08 size=0.219,0.219,0.18 | on TableTop | frame=0.8% c=68,51 vis=100% dist=4.34
+TableLeg0 bb=-1.135,0.065,0..-1.065,0.135,0.82 size=0.07,0.07,0.82 | on Floor | frame=0.9% c=10,81 vis=97% occ=TableTop cut=23%B dist=4.33
+TableLeg1 bb=1.065,0.065,0..1.135,0.135,0.82 size=0.07,0.07,0.82 | on Floor | frame=0.9% c=87,83 vis=97% occ=TableTop cut=40%B dist=3.85
+TableLeg2 bb=-1.135,1.065,0..-1.065,1.135,0.82 size=0.07,0.07,0.82 | on Floor | frame=0.6% c=24,75 vis=75% occ=TableTop dist=5.21
+TableLeg3 bb=1.065,1.065,0..1.135,1.135,0.82 size=0.07,0.07,0.82 | on Floor | frame=0.4% c=85,79 vis=47% occ=TableLeg1 cut=4%B dist=4.82
+TableTop bb=-1.2,0,0.82..1.2,1.2,0.9 size=2.4,1.2,0.08 | on TableLeg0,TableLeg1,+2 hits Glass(0.006) | frame=10.9% c=51,59 vis=95% occ=Bottle dist=4.34
+WallBack bb=-4,2.9,0..4,3.1,3 size=8,0.2,3 | on Floor hits WallSide(0.1) | frame=49.3% c=44,43 vis=77% occ=TableTop cut=63%LRT dist=6.66
+WallSide bb=-4.1,-3,0..-3.9,3,3 size=0.2,6,3 | on Floor hits WallBack(0.1) | out of frame (LTB)
+>>> inspect {"sel":"Camera","what":"anim"}
+@rev 0 f0 cam Camera 50mm focus=4.34 1920x1080 right=0.98,0.21,0 fwd=-0.21,0.97,-0.1
+motion f0..59: Camera travels 0.99 m swings 9°
+Camera (cam) anim pos,quat,focus keys 0..59 (60) moves 0..59 path=0.995 span=0.7,0.7,0.1 turns 9 rot z=3..12
+>>> edit {"kiln":"obj Bottle pos+=-0.1,0,0\nmat red_plastic base=0.05,0.15,0.8"}
+ok rev 1: mat red_plastic, xf Bottle
+>>> inspect {"sel":"Bottle,PlasticBlock"}
+@rev 1 f0 cam Camera 50mm focus=4.34 1920x1080 right=0.98,0.21,0 fwd=-0.21,0.97,-0.1
+subject Bottle,PlasticBlock: c=52,41 off=+2,-9% fill=12% cut=- pitch=-6° horizon=24%
+Bottle bb=-0.57,0.43,0.9..-0.33,0.67,1.41 size=0.24,0.24,0.51 | on TableTop | frame=1.9% c=36,43 vis=100% dist=4.37
+PlasticBlock bb=0.44,0.59,0.9..0.66,0.81,1.08 size=0.219,0.219,0.18 | on TableTop | frame=0.8% c=68,51 vis=100% dist=4.34
+>>> edit {"kiln":"obj Bottle pos+=0,0,-0.02"}
+ok rev 2: xf Bottle
+! Bottle sunk 0.02 into TableTop
+>>> edit {"kiln":"import \"scene.glb\" at=0,0,3"}
+ok rev 3: +mat brushed_metal.001, +mat wood_floor.001, +mat glass.001, +mat red_plastic.001, +mat table_paint.001, +mat wall_plaster.001, +mesh Bottle.001, +mesh Plane.001, +24 more
+! Bottle.001 out of frame (T)
+! Floor.001 floats 3 above Floor
+! Floor.001 out of frame (LRT)
+! Glass.001 sunk 0.006 into TableTop.001
+! Glass.001 out of frame (T)
+! +11 more findings; inspect what=contacts,frame for the rest
+>>> scene {"since":3}
+unchanged @rev 3

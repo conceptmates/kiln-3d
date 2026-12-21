@@ -1,0 +1,196 @@
+//! MP4 output: RGBA8 frames piped straight into ffmpeg's hardware encoder (NVENC, or VideoToolbox on macOS;
+//! no per-frame files). A writer thread feeds the pipe so the next frame renders while the previous one is
+//! being written.
+
+use crate::error::{ErrorKind, RenderError, Result};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+/// Encoder settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoOptions {
+    pub fps: f64,
+    /// ffmpeg encoder (`h264_nvenc`, `hevc_nvenc`; `h264_videotoolbox`, `hevc_videotoolbox` on macOS).
+    pub codec: String,
+    /// Quality level. NVENC: `-cq` (lower is better, default 19). VideoToolbox: `-q:v` (1-100, higher is
+    /// better, default 65).
+    pub cq: u32,
+    pub ffmpeg: PathBuf,
+}
+
+impl Default for VideoOptions {
+    fn default() -> Self {
+        Self {
+            fps: 30.0,
+            codec: if cfg!(target_os = "macos") {
+                "h264_videotoolbox"
+            } else {
+                "h264_nvenc"
+            }
+            .into(),
+            cq: if cfg!(target_os = "macos") { 65 } else { 19 },
+            ffmpeg: PathBuf::from("ffmpeg"),
+        }
+    }
+}
+
+impl VideoOptions {
+    /// ffmpeg arguments for a `width` x `height` RGBA stream on stdin into `out`.
+    ///
+    /// ```
+    /// let o = kiln_render::VideoOptions::default();
+    /// let a = o.ffmpeg_args(1920, 1080, std::path::Path::new("o.mp4"));
+    /// assert!(a.windows(2).any(|w| w[0] == "-c:v" && w[1] == o.codec));
+    /// assert!(a.windows(2).any(|w| w[0] == "-s" && w[1] == "1920x1080"));
+    /// let vt = kiln_render::VideoOptions { codec: "h264_videotoolbox".into(), cq: 65, ..o };
+    /// let a = vt.ffmpeg_args(64, 64, std::path::Path::new("o.mp4"));
+    /// assert!(a.windows(2).any(|w| w[0] == "-q:v" && w[1] == "65"));
+    /// assert!(!a.iter().any(|s| s == "-cq"));
+    /// ```
+    pub fn ffmpeg_args(&self, width: u32, height: u32, out: &Path) -> Vec<String> {
+        let q = self.cq.to_string();
+        let rate: &[&str] = if self.codec.contains("videotoolbox") {
+            &["-q:v", &q]
+        } else {
+            &["-preset", "p4", "-rc", "vbr", "-cq", &q, "-b:v", "0"]
+        };
+        let size = format!("{width}x{height}");
+        let fps = format!("{}", self.fps);
+        let out = out.to_string_lossy();
+        let head = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &size,
+            "-framerate",
+            &fps,
+            "-i",
+            "pipe:0",
+            "-c:v",
+            &self.codec,
+        ];
+        let tail = ["-pix_fmt", "yuv420p", "-movflags", "+faststart", &out];
+        head.iter()
+            .chain(rate)
+            .chain(tail.iter())
+            .map(|s| s.to_string())
+            .collect()
+    }
+}
+
+/// Result of an encode.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VideoReport {
+    pub frames: usize,
+    pub bytes: u64,
+    /// Time the render loop spent blocked handing frames to the writer (encoder back-pressure).
+    pub blocked_ms: f64,
+    /// Time from `finish()` to the MP4 being complete.
+    pub finish_ms: f64,
+}
+
+/// A running ffmpeg encode.
+pub struct Mp4Writer {
+    child: Child,
+    tx: Option<SyncSender<Vec<u8>>>,
+    writer: Option<JoinHandle<std::io::Result<()>>>,
+    frame_bytes: usize,
+    frames: usize,
+    blocked_ms: f64,
+    out: PathBuf,
+}
+
+fn enc_err(msg: impl Into<String>) -> RenderError {
+    RenderError::new(ErrorKind::Encode, msg)
+}
+
+impl Mp4Writer {
+    /// Start ffmpeg writing `out`.
+    pub fn start(out: &Path, width: u32, height: u32, opts: &VideoOptions) -> Result<Self> {
+        let mut child = Command::new(&opts.ffmpeg)
+            .args(opts.ffmpeg_args(width, height, out))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| enc_err(format!("spawn {}: {e}", opts.ffmpeg.display())))?;
+        let mut stdin: ChildStdin = child.stdin.take().ok_or_else(|| enc_err("ffmpeg stdin"))?;
+        let (tx, rx) = sync_channel::<Vec<u8>>(2);
+        let writer = std::thread::spawn(move || -> std::io::Result<()> {
+            for f in rx {
+                stdin.write_all(&f)?;
+            }
+            stdin.flush()
+        });
+        Ok(Self {
+            child,
+            tx: Some(tx),
+            writer: Some(writer),
+            frame_bytes: width as usize * height as usize * 4,
+            frames: 0,
+            blocked_ms: 0.0,
+            out: out.to_path_buf(),
+        })
+    }
+
+    /// Queue one RGBA8 frame (blocks only when the encoder is 2 frames behind).
+    pub fn push(&mut self, rgba: Vec<u8>) -> Result<()> {
+        if rgba.len() != self.frame_bytes {
+            return Err(enc_err(format!(
+                "frame has {} bytes, expected {}",
+                rgba.len(),
+                self.frame_bytes
+            )));
+        }
+        let t = Instant::now();
+        self.tx
+            .as_ref()
+            .ok_or_else(|| enc_err("writer closed"))?
+            .send(rgba)
+            .map_err(|_| enc_err("ffmpeg writer stopped (see ffmpeg errors)"))?;
+        self.blocked_ms += t.elapsed().as_secs_f64() * 1000.0;
+        self.frames += 1;
+        Ok(())
+    }
+
+    /// Close the stream and wait for the MP4.
+    pub fn finish(mut self) -> Result<VideoReport> {
+        let t = Instant::now();
+        drop(self.tx.take());
+        let wres = self.writer.take().map(|h| h.join());
+        let out = self
+            .child
+            .wait_with_output()
+            .map_err(|e| enc_err(format!("ffmpeg wait: {e}")))?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr);
+            return Err(enc_err(format!(
+                "ffmpeg exit {}: {}",
+                out.status,
+                msg.lines().last().unwrap_or("")
+            )));
+        }
+        match wres {
+            Some(Ok(Ok(()))) | None => {}
+            Some(Ok(Err(e))) => return Err(enc_err(format!("pipe: {e}"))),
+            Some(Err(_)) => return Err(enc_err("writer thread panicked")),
+        }
+        let bytes = std::fs::metadata(&self.out).map(|m| m.len()).unwrap_or(0);
+        Ok(VideoReport {
+            frames: self.frames,
+            bytes,
+            blocked_ms: self.blocked_ms,
+            finish_ms: t.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+}

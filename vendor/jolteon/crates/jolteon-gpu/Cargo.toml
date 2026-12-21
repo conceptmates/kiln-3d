@@ -1,0 +1,14 @@
+[package]
+name = "jolteon-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Opt-in native Metal and Vulkan compute backends for Jolteon (Real-Time + Path Tracing)."
+
+[dependencies]
+jolteon-ir = { path = "../jolteon-ir" }
+jolteon-bvh = { path = "../jolteon-bvh" }
+jolteon-cpu = { path = "../jolteon-cpu" }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
