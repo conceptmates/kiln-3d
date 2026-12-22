@@ -1,0 +1,21 @@
+kiln 1
+# Embers rising from a fire bed, cooling from yellow to dark red as they go.
+scene embers
+timeline fps=30 frames=0..149
+render res=1280x720
+bloom strength=0.3
+world color=#07080c strength=1
+mat Ash base=#1c1a19 rough=1
+mat Coal base=#1a0f0a rough=0.9 emit=#ff3c08 emit_strength=1.2
+mesh ground plane size=12
+mesh coal ico r=0.16 subdiv=1
+obj Ground mesh=ground mat=Ash
+obj C1 mesh=coal mat=Coal pos=-0.35,0,0.08
+obj C2 mesh=coal mat=Coal pos=0,0.2,0.1 rot=20,40,0
+obj C3 mesh=coal mat=Coal pos=0.3,-0.05,0.08 rot=70,0,30
+obj C4 mesh=coal mat=Coal pos=0.02,-0.25,0.09 rot=0,50,60
+light Fire point power=90 color=#ff6a1e radius=0.3 pos=0,0,0.5
+particles Embers pos=0,0,0.12 from=disc area=0.45 rate=130 warm=3 life=1.5..4 vel=0,0,1.4 spread=25 gravity=-0.06 drag=0.8 size=0.008..0.022 color=#ffb14a glow=30..60 fade=0,0.3
+force Embers turbulence strength=3 scale=0.7 speed=0.8
+rule Embers color = mix(#ffc861, #d81e05, smoothstep(0, 0.7, age)); glow = glow*(1-age)*(0.6 + 0.8*noise(vec3(time*9, id, 0)))
+cam Cam pos=0,-5,1.6 rot=87,0,0 lens=35

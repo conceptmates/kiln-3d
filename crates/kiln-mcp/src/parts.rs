@@ -143,6 +143,58 @@ pub fn add(scene: &mut Scene, dir: &Path, kv: &[(String, String)]) -> Result<Str
         .map_err(tool_error)
 }
 
+/// One line per part: description, slots, `key=default` params.
+///
+/// ```
+/// let t = kiln_mcp::parts::lookup("table,chair,sofa,shelf");
+/// assert_eq!(t.lines().count(), 5, "{t}");
+/// assert!(t.starts_with("table: ") && t.contains(" | slots: top legs | "), "{t}");
+/// let s = kiln_mcp::parts::lookup("sofa,table,cube,mug");
+/// assert!(s.starts_with("sofa: ") && s.lines().next().unwrap().ends_with("open shells, not for booleans"), "{s}");
+/// assert!(!s.lines().nth(1).unwrap().contains("open shells"), "{s}");
+/// ```
+fn compact(q: &str) -> String {
+    if kiln_parts::rigs::find_rig(q).is_some() {
+        return format!("{q}: rig (sel={q} for landmarks and bones)");
+    }
+    match kiln_parts::find(q) {
+        Err(e) => tool_error(e).to_string(),
+        Ok(d) => {
+            let slots: Vec<&str> = d.slots.iter().map(|s| s.name).collect();
+            let ps: Vec<String> = d
+                .params
+                .iter()
+                .map(|p| {
+                    let l = kiln_parts::params::describe_line(p);
+                    let mut it = l.splitn(2, " = ");
+                    let k = it.next().unwrap_or("").trim().to_string();
+                    let v = it
+                        .next()
+                        .unwrap_or("")
+                        .split("  ")
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    format!("{k}={v}")
+                })
+                .collect();
+            let open = if d.solid {
+                ""
+            } else {
+                " | open shells, not for booleans"
+            };
+            format!(
+                "{}: {} | slots: {} | {}{open}",
+                d.name,
+                d.desc,
+                slots.join(" "),
+                ps.join(" ")
+            )
+        }
+    }
+}
+
 /// `inspect what=parts`: the catalog (`q` empty), or one part's slots and params.
 ///
 /// ```
@@ -151,12 +203,38 @@ pub fn add(scene: &mut Scene, dir: &Path, kv: &[(String, String)]) -> Result<Str
 /// assert!(t.starts_with("table: ") && t.contains("\nslots: top legs"));
 /// assert!(kiln_mcp::parts::lookup("nope").starts_with("E_PART: unknown_part"));
 /// ```
+///
+/// `sel=a,b,c` describes each (P2 room r1/r2 asked one part per call, 5-6 calls each):
+///
+/// ```
+/// let t = kiln_mcp::parts::lookup("table, shelf");
+/// assert!(t.starts_with("table: ") && t.contains("\nshelf: "), "{t}");
+/// ```
 pub fn lookup(q: &str) -> String {
     let q = q.trim();
     if q.is_empty() {
         return kiln_parts::list_text()
-            .replace(" (describe <name>)", " (inspect what=parts sel=<name>)")
-            + "add: edit `add part=<name> k=v at=x,y,z rot=rx,ry,rz name=N mat.<slot>=M`";
+            .replace(" (describe <name>)", " (inspect what=parts sel=<name>,<name>)")
+            + "add: edit `add part=<name> k=v at=x,y,z rot=rx,ry,rz name=N mat.<slot>=M`; \
+               on=Obj drops it onto Obj's surface under at=x,y (z given: the first surface below z, \
+               e.g. a shelf board); many parts in one edit, one per line\n\
+               photoreal: scanned CC0 models, PBR textures and skies instead of these simple shapes: inspect what=assets sel=sofa,armchair,plant,rug\n\
+               room light in one line: `add lights=interior window=<Obj>` (sun through the window, window fill, warm lamp lights; sun= fill= lamp= scale them)";
+    }
+    if q.contains(',') {
+        let names: Vec<&str> = q
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .collect();
+        // rm6 asked 14 parts in one call, the full text was clipped and it asked twice more:
+        // more than 3 names get one compact line each (sel=<one name> has ranges and docs)
+        if names.len() > 3 {
+            let mut v: Vec<String> = names.iter().map(|n| compact(n)).collect();
+            v.push("(k=default; sel=<one part> for ranges and meanings; metres, Z-up, front -Y, origin bottom centre)".into());
+            return v.join("\n");
+        }
+        return names.into_iter().map(lookup).collect::<Vec<_>>().join("\n");
     }
     if let Some(t) = kiln_parts::rigs::find_rig(q) {
         let lm: Vec<&str> = t.landmarks.iter().map(|l| l.0).collect();
@@ -184,6 +262,9 @@ pub fn lookup(q: &str) -> String {
                 slots.join(" "),
                 d.name
             );
+            if !d.solid {
+                t += "\nopen overlapping shells (not watertight): fine to render, not for booleans or volume (mesh extras solid=false)";
+            }
             for p in d.params {
                 t += "\n";
                 t += &kiln_parts::params::describe_line(p);

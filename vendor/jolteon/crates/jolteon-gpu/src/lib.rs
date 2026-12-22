@@ -1,29 +1,50 @@
 //! Optional native GPU renderer. Metal and Vulkan share scene packing, shader
 //! arithmetic, render passes, neural weights and the CPU image-quality audit.
 
+/// kiln patch k92: the flag bits of instances, frames and materials.
+pub mod flags;
 #[cfg(target_os = "macos")]
 mod metal_ffi;
 #[cfg(any(target_os = "macos", test))]
 mod shader_preamble;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "oidn", any(target_os = "linux", target_os = "macos")))]
 mod oidn;
-/// kiln patch k41: no OIDN loader on Windows; path tracing keeps the built-in denoiser.
-#[cfg(target_os = "windows")]
+/// kiln patch k41 (k63): without the `oidn` feature, and on Windows, path tracing keeps the built-in denoiser.
+#[cfg(not(all(feature = "oidn", any(target_os = "linux", target_os = "macos"))))]
+#[allow(dead_code)]
 mod oidn {
     use jolteon_ir::Vec3;
     pub(crate) struct Oidn;
     impl Oidn {
-        pub(crate) fn load() -> Option<Self> {
-            None
+        pub(crate) fn probe() -> Result<Self, String> {
+            Err(if cfg!(feature = "oidn") { "not supported on this platform" } else { "built without the oidn feature" }.into())
         }
         pub(crate) fn kind_name(&self) -> &'static str {
             "none"
         }
+        pub(crate) fn version(&self) -> String {
+            String::new()
+        }
+        pub(crate) fn lib_path(&self) -> &str {
+            ""
+        }
         pub(crate) fn denoise(&self, _: usize, _: usize, _: &mut [Vec3], _: &[Vec3], _: &[Vec3], _: bool) -> Result<(), String> {
-            Err("OIDN is not supported on this platform".into())
+            Err("OIDN is not available".into())
         }
     }
 }
+
+/// kiln patch k63: Open Image Denoise status without a GPU context: `Ok("cuda 2.5.1 /path/libOpenImageDenoise...")`
+/// when path tracing would denoise with it, else why not (library missing, disabled, no device, no `oidn` feature).
+///
+/// ```no_run
+/// match jolteon_gpu::oidn_probe() { Ok(s) => println!("oidn: {s}"), Err(e) => println!("oidn off: {e}") }
+/// ```
+pub fn oidn_probe() -> Result<String, String> {
+    let o = oidn::Oidn::probe()?;
+    Ok(format!("{} {} {}", o.kind_name(), o.version(), o.lib_path()))
+}
+
 pub mod kiln_agx;
 pub mod upload;
 
@@ -47,6 +68,7 @@ mod vulkan;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod imp {
     use super::halton;
+    use crate::flags::frame;
     #[cfg(target_os = "macos")]
     use crate::metal_ffi::{
         MetalAccelerationStructure as AccelerationStructure, MetalArg as Arg, MetalBuffer as Buffer,
@@ -75,7 +97,10 @@ mod imp {
 
     // kiln patch k02: resident scenes with incremental GPU updates (Vulkan and Metal).
     mod kiln; // src/imp/kiln.rs
-    pub use kiln::{DeformInput, DeformMesh, ResidentScene};
+    pub use kiln::{DeformInput, DeformMesh, MeshCopy, ResidentScene};
+    mod kiln_linear; // kiln patch e01: src/imp/kiln_linear.rs
+    pub use kiln_linear::{LinearFrame, LinearHook};
+    pub use kiln_linear::{CardFrame, CardHook};
 
     #[cfg(target_os = "macos")]
     const MSL_SOURCE: &str = include_str!("shaders.metal");
@@ -141,6 +166,9 @@ mod imp {
         queue: CommandQueue,
         lib: Library,
         pso_realtime: OnceCell<ComputePipeline>,
+        #[cfg(target_os = "macos")]
+        lib_rich: OnceCell<Library>,
+        pso_rich: [OnceCell<ComputePipeline>; 2],
         pso_shadow_denoise: OnceCell<ComputePipeline>,
         pso_pathtrace: OnceCell<ComputePipeline>,
         pso_tonemap_cas: OnceCell<ComputePipeline>,
@@ -158,8 +186,10 @@ mod imp {
         /// kiln patch k47: tonemap tables with a Blender AgX look's cube (built on first use per look).
         kiln_look_luts: [OnceCell<Buffer>; 9],
         device_name: String,
-        /// kiln patch k41: optional OIDN GPU denoiser for path tracing, loaded on first use.
-        oidn: OnceCell<Option<crate::oidn::Oidn>>,
+        /// kiln patch k41 (k63): optional OIDN denoiser for path tracing, loaded on first use (`Err`: why not).
+        oidn: OnceCell<Result<crate::oidn::Oidn, String>>,
+        /// kiln patch k63: the last path-traced render's denoiser ("oidn-cuda", "kiln", "off") and its ms.
+        last_denoise: std::cell::Cell<(&'static str, f64)>,
         /// kiln patch k57: the path tracer's buffers from the last call, reused at the same resolution.
         pt_buffers: std::cell::RefCell<Option<PtBuffers>>,
     }
@@ -179,6 +209,41 @@ mod imp {
         rr_wpos: Buffer,
         rr_emit: Buffer,
         sharc_buf: Buffer,
+    }
+
+    impl PtBuffers {
+        /// Buffers for `n` pixels. kiln patch k40: the denoiser scratch is GPU-only (the path tracer and every RR pass
+        /// write each pixel before it is read), so it lives in device memory. Host-mapped buffers were zero-filled by
+        /// the CPU on every call (~150 MB at 1080p, across PCIe on Vulkan). `mapped` (`JOLTEON_DUMP_AOV`) maps them.
+        fn new(ctx: &GpuContext, n: usize, mapped: bool) -> Result<Self, String> {
+            let scratch = |bytes: usize| {
+                if mapped {
+                    ctx.device.new_buffer_empty(bytes)
+                } else {
+                    ctx.device.new_device_buffer(bytes)
+                }
+            };
+            Ok(Self {
+                n,
+                out_buf: ctx.device.new_readback_buffer(n * std::mem::size_of::<GpuPixelOut>())?,
+                rr_diff_a: scratch(n * 8)?,
+                rr_diff_b: scratch(n * 8)?,
+                rr_spec_a: scratch(n * 8)?,
+                rr_spec_b: scratch(n * 8)?,
+                rr_diff_alb: scratch(n * 8)?,
+                rr_spec_alb: scratch(n * 8)?,
+                rr_wpos: scratch(n * 16)?,
+                rr_emit: scratch(n * 8)?,
+                sharc_buf: ctx.device.new_buffer_empty(SHARC_SLOTS * 8)?,
+            })
+        }
+    }
+
+    impl GpuContext {
+        /// kiln patch k57: the last call's path-tracing buffers when the pixel count matches.
+        fn take_pt_buffers(&self, n: usize) -> Option<PtBuffers> {
+            self.pt_buffers.borrow_mut().take().filter(|b| b.n == n)
+        }
     }
 
     pub const BACKEND_NAME: &str = if cfg!(target_os = "macos") { "metal" } else { "vulkan" };
@@ -252,6 +317,9 @@ mod imp {
                 queue,
                 lib,
                 pso_realtime: OnceCell::new(),
+                #[cfg(target_os = "macos")]
+                lib_rich: OnceCell::new(),
+                pso_rich: Default::default(),
                 pso_shadow_denoise: OnceCell::new(),
                 pso_pathtrace: OnceCell::new(),
                 pso_tonemap_cas: OnceCell::new(),
@@ -269,6 +337,7 @@ mod imp {
                 kiln_look_luts: Default::default(),
                 device_name,
                 oidn: OnceCell::new(),
+                last_denoise: std::cell::Cell::new(("none", 0.0)),
                 pt_buffers: std::cell::RefCell::new(None),
             })
         }
@@ -283,6 +352,34 @@ mod imp {
             }
             let built = self.device.new_compute_pipeline(&self.lib, name)?;
             Ok(slot.get_or_init(|| built))
+        }
+
+        /// kiln patch k84: `kernel_realtime` / `kernel_pathtrace` with the rarely used features (`KILN_RICH`).
+        fn pso_rich(&self, slot: usize) -> Result<&ComputePipeline, String> {
+            if let Some(p) = self.pso_rich[slot].get() {
+                return Ok(p);
+            }
+            #[cfg(target_os = "macos")]
+            let built = {
+                if self.lib_rich.get().is_none() {
+                    let source = "#define KILN_RICH 1\n".to_string() + &crate::shader_preamble::generate() + MSL_SOURCE;
+                    let _ = self.lib_rich.set(self.device.new_library_with_source(&source)?);
+                }
+                let lib = self.lib_rich.get().ok_or("no rich library")?;
+                self.device.new_compute_pipeline(lib, ["kernel_realtime", "kernel_pathtrace"][slot])?
+            };
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let built = self.device.new_compute_pipeline(&self.lib, ["kernel_realtime_rich", "kernel_pathtrace_rich"][slot])?;
+            Ok(self.pso_rich[slot].get_or_init(|| built))
+        }
+
+        fn pso_realtime_for(&self, scene: &Scene) -> Result<&ComputePipeline, String> {
+            if crate::upload::kiln_rich(scene) { self.pso_rich(0) } else { self.pso_realtime() }
+        }
+
+        fn pso_pathtrace_for(&self, gpu: &GpuUploadedScene, scene: &Scene) -> Result<&ComputePipeline, String> {
+            // kiln patch k89: Vulkan's plain kernel has no particles
+            if crate::upload::kiln_rich(scene) || (cfg!(not(target_os = "macos")) && gpu.kiln_particles) { self.pso_rich(1) } else { self.pso_pathtrace() }
         }
 
         fn pso_realtime(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_realtime, "kernel_realtime") }
@@ -302,8 +399,8 @@ mod imp {
             &self.device_name
         }
 
-        /// kiln patch k41: the OIDN GPU device path tracing denoises with ("cuda", "metal", ...), or `None` when
-        /// it uses Jolteon's built-in denoiser (no OIDN library, `JOLTEON_OIDN=0`, or a CPU-only OIDN).
+        /// kiln patch k41 (k63): the OIDN device path tracing denoises with ("cuda", "metal", "cpu", ...), or `None`
+        /// when it uses Jolteon's built-in denoiser (no OIDN library, `KILN_OIDN=off`, no device).
         ///
         /// ```no_run
         /// let ctx = jolteon_gpu::GpuContext::new().unwrap();
@@ -313,8 +410,25 @@ mod imp {
             self.oidn().map(|o| o.kind_name())
         }
 
+        /// kiln patch k63: why OIDN is not used (`Ok(())` when it is).
+        pub fn oidn_error(&self) -> Result<(), String> {
+            self.oidn.get_or_init(crate::oidn::Oidn::probe).as_ref().map(|_| ()).map_err(Clone::clone)
+        }
+
+        /// kiln patch k63: the denoiser of the last path-traced render ("oidn-cuda", "oidn-cpu", "kiln", "off",
+        /// "none" before any) and the time it took in ms.
+        pub fn last_denoise(&self) -> (&'static str, f64) {
+            self.last_denoise.get()
+        }
+
         fn oidn(&self) -> Option<&crate::oidn::Oidn> {
-            self.oidn.get_or_init(crate::oidn::Oidn::load).as_ref()
+            let r = self.oidn.get_or_init(crate::oidn::Oidn::probe);
+            if let Err(e) = r {
+                if std::env::var_os("JOLTEON_PROFILE").is_some() {
+                    eprintln!("jolteon: OIDN off: {e}");
+                }
+            }
+            r.as_ref().ok()
         }
 
         /// Pre-warm the exact compute pipelines needed for `cfg` (safe to call on the background
@@ -380,6 +494,10 @@ mod imp {
         pub has_transmissive: bool,
         pub has_alpha_mask: bool,
         pub has_area_lights: bool,
+        /// kiln patch k81: instances and deformed vertex positions one shutter slice earlier.
+        kiln_prev: Option<(Buffer, Buffer)>,
+        /// kiln patch k89: particle quads or mesh copies were written (k90).
+        kiln_particles: bool,
     }
 
     impl GpuUploadedScene {
@@ -485,6 +603,8 @@ mod imp {
                     has_area_lights,
                 ) = rest;
                 Ok(Self {
+                    kiln_prev: None,
+                    kiln_particles: false,
                     accel,
                     verts,
                     tri_indices,
@@ -575,6 +695,8 @@ mod imp {
             let env_row_cdf = ctx.device.new_buffer_from_slice(&packed.env_row_cdf)?;
             let env_cond_cdf = ctx.device.new_buffer_from_slice(&packed.env_cond_cdf)?;
             Ok(Self {
+                kiln_prev: None,
+                kiln_particles: false,
                 accel,
                 verts,
                 tri_indices,
@@ -639,6 +761,8 @@ mod imp {
         // kiln patch k34: one-sample preview reconstruction filter (Gaussian sigma in px, 0 = off) and its pass.
         kiln_preview_filter: f32,
         kiln_film: Option<KilnFilm>,
+        // kiln patch e01: the caller's hook on the final linear beauty.
+        kiln_linear: Option<kiln_linear::KilnLinear>,
         // kiln patch k07: translucent-layer compositing pass for BLEND materials.
         kiln_transparent: Option<ComputePipeline>,
         // kiln patch k08: Blender bloom (compositor Glare, type Bloom) on the HDR beauty.
@@ -646,6 +770,8 @@ mod imp {
         // kiln patch k10: samples per frame (1 = preview) and the final-quality accumulation resources.
         kiln_samples: u32,
         kiln_accum: Option<KilnAccum>,
+        // kiln patch k81: motion-blur smear passes.
+        kiln_mb: Option<KilnMb>,
         // kiln patch k11: post-process depth of field.
         kiln_dof: Option<KilnDof>,
         // kiln patch k12: AO [reach m, floor]; reach 0 = upstream.
@@ -656,6 +782,7 @@ mod imp {
         kiln_sh_l1: bool,
         // kiln patch k20: EEVEE draw order for BLEND materials (`opts.x` bit 6).
         kiln_blend_overlap: bool,
+        kiln_particles: bool,
         // kiln patch k38: isotropic specular (`opts.x` bit 7).
         kiln_isotropic: bool,
         // kiln patch k52: EEVEE's light-centre shadow maps (`opts.x` bit 10).
@@ -749,6 +876,18 @@ mod imp {
         tiles: Buffer,
         coc_params: Buffer,
         tile_params: Buffer,
+        w: u32,
+        h: u32,
+    }
+
+    /// kiln patch k81: fast motion blur: pipelines, screen motion of the slice, longest motion per 16 px tile.
+    struct KilnMb {
+        velocity: ComputePipeline,
+        tile: ComputePipeline,
+        accum: ComputePipeline,
+        resolve: ComputePipeline,
+        vel: Buffer,
+        tiles: Buffer,
         w: u32,
         h: u32,
     }
@@ -913,15 +1052,18 @@ mod imp {
                 kiln_fxaa: None,
                 kiln_preview_filter: 0.0,
                 kiln_film: None,
+                kiln_linear: None,
                 kiln_transparent: None,
                 kiln_bloom: None,
                 kiln_samples: 1,
                 kiln_accum: None,
+                kiln_mb: None,
                 kiln_dof: None,
                 kiln_ao: [0.0, 0.0],
                 kiln_tex_lod: false,
                 kiln_sh_l1: false,
                 kiln_blend_overlap: false,
+                kiln_particles: false,
                 kiln_isotropic: false,
                 kiln_centre_shadows: false,
                 kiln_passes: false,
@@ -954,7 +1096,7 @@ mod imp {
             let prep = ctx.device.new_device_buffer(w as usize * h as usize * 16)?;
             let tiles = ctx.device.new_device_buffer(tw as usize * th as usize * 16)?;
             let coc_params = ctx.device.new_buffer_from_slice(&[w, h, 0u32, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
-            let tile_params = ctx.device.new_buffer_from_slice(&[w, h, tw, th])?;
+            let tile_params = ctx.device.new_buffer_from_slice(&[w, h, tw, th, 0, 0, 0, 0])?;
             self.kiln_dof = Some(KilnDof { coc, tile, gather, prep, tiles, coc_params, tile_params, w, h });
             Ok(())
         }
@@ -1016,6 +1158,18 @@ mod imp {
         /// ```
         pub fn set_kiln_blend_overlap(&mut self, on: bool) {
             self.kiln_blend_overlap = on;
+        }
+
+        /// kiln patch k90: the scene has particles, so BLEND surfaces are composited sorted by depth and up to 96
+        /// layers deep instead of in EEVEE's draw order (k20). Off by default.
+        ///
+        /// ```no_run
+        /// fn sparks(rt: &mut jolteon_gpu::GpuRealtimeSession) {
+        ///     rt.set_kiln_particles(true);
+        /// }
+        /// ```
+        pub fn set_kiln_particles(&mut self, on: bool) {
+            self.kiln_particles = on;
         }
 
         /// kiln patch k38: shade specular lobes isotropically in the realtime step (anisotropy ignored), as
@@ -1131,6 +1285,26 @@ mod imp {
                 params.push(ctx.device.new_buffer_from_slice(&[w, h, i, n])?);
             }
             self.kiln_accum = Some(KilnAccum { pso, acc, fps, params, w, h });
+            Ok(())
+        }
+
+        /// kiln patch k81: create (or resize) the motion-blur passes for `w` x `h`.
+        fn ensure_kiln_mb(&mut self, ctx: &GpuContext, w: u32, h: u32) -> Result<(), String> {
+            if self.kiln_mb.as_ref().is_some_and(|m| m.w == w && m.h == h) {
+                return Ok(());
+            }
+            let (velocity, tile, accum, resolve) = match self.kiln_mb.take() {
+                Some(m) => (m.velocity, m.tile, m.accum, m.resolve),
+                None => (
+                    ctx.device.new_compute_pipeline(&ctx.lib, "kernel_kiln_mb_velocity")?,
+                    ctx.device.new_compute_pipeline(&ctx.lib, "kernel_kiln_mb_tile")?,
+                    ctx.device.new_compute_pipeline(&ctx.lib, "kernel_kiln_mb_accum")?,
+                    ctx.device.new_compute_pipeline(&ctx.lib, "kernel_kiln_mb_resolve")?,
+                ),
+            };
+            let vel = ctx.device.new_device_buffer(w as usize * h as usize * 16)?;
+            let tiles = ctx.device.new_device_buffer(w.div_ceil(16) as usize * h.div_ceil(16) as usize * 16)?;
+            self.kiln_mb = Some(KilnMb { velocity, tile, accum, resolve, vel, tiles, w, h });
             Ok(())
         }
 
@@ -1386,7 +1560,7 @@ mod imp {
             cfg.lod_level,
         )?;
         let t_upload = t_up0.elapsed().as_secs_f64() * 1000.0;
-        render_scene_gpu_inner(ctx, &gpu_scene, scene, cfg, pixel_count, prof, t0, t_env, t_upload, None)
+        render_scene_gpu_inner(ctx, &gpu_scene, scene, cfg, pixel_count, prof, t0, t_env, t_upload, None, None)
     }
 
     /// kiln patch k03: render an already uploaded (e.g. resident) scene through the one-shot path: path tracing,
@@ -1399,7 +1573,7 @@ mod imp {
     ) -> Result<RenderOutput, String> {
         let pixel_count = pixel_count(cfg.width, cfg.height)?;
         let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
-        render_scene_gpu_inner(ctx, gpu_scene, scene, cfg, pixel_count, prof, Instant::now(), 0.0, 0.0, None)
+        render_scene_gpu_inner(ctx, gpu_scene, scene, cfg, pixel_count, prof, Instant::now(), 0.0, 0.0, None, None)
     }
 
     /// kiln patch k54: [`render_scene_gpu_uploaded`] with the scene's Glare Bloom (`scene.glare`) applied by `glare`
@@ -1414,7 +1588,167 @@ mod imp {
     ) -> Result<RenderOutput, String> {
         let pixel_count = pixel_count(cfg.width, cfg.height)?;
         let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
-        render_scene_gpu_inner(ctx, gpu_scene, scene, cfg, pixel_count, prof, Instant::now(), 0.0, 0.0, Some(glare))
+        render_scene_gpu_inner(ctx, gpu_scene, scene, cfg, pixel_count, prof, Instant::now(), 0.0, 0.0, Some(glare), None)
+    }
+
+    /// The caller's Glare Bloom ([`render_scene_gpu_uploaded_glare`]).
+    pub type GlareHook<'a> = &'a mut dyn FnMut(&mut [Vec3], u32, u32, &jolteon_ir::GlareBloom) -> Result<(), String>;
+
+    /// kiln patch k80: a scene that can be posed at the times of one frame's shutter interval.
+    pub trait KilnMotion {
+        /// Number of poses, in time order, spread evenly over the shutter.
+        fn poses(&self) -> u32;
+        /// Put the resident scene (and its camera, lights, ...) at pose `i` and finish the GPU updates. `-1` is the
+        /// pose one step before the first.
+        fn pose(&mut self, ctx: &GpuContext, i: i32) -> Result<(), String>;
+        /// Keep the present pose as the previous one of the next [`KilnMotion::pose`]
+        /// ([`ResidentScene::remember_pose`]).
+        fn remember(&mut self, ctx: &GpuContext) -> Result<(), String>;
+        /// The scene as last posed.
+        fn view(&self) -> (&GpuUploadedScene, &Scene);
+    }
+
+    /// kiln patch k80: how `poses` poses share `spp` samples of a pixel: the poses really used and the interleave
+    /// (1 = every pose traces every pixel, `R` = one pixel of every `R`-pixel tile). With at least as many poses as
+    /// samples the count becomes `spp x R` with `R` a power of two (at most 256), else it stays.
+    ///
+    /// ```
+    /// use jolteon_gpu::kiln_motion_split;
+    /// assert_eq!(kiln_motion_split(16, 64), (64, 4));
+    /// assert_eq!(kiln_motion_split(48, 64), (96, 2));
+    /// assert_eq!(kiln_motion_split(128, 32), (32, 1));
+    /// assert_eq!(kiln_motion_split(1, 32), (32, 32));
+    /// ```
+    pub fn kiln_motion_split(spp: u32, poses: u32) -> (u32, u32) {
+        let (spp, poses) = (spp.max(1), poses.max(1));
+        if poses <= spp {
+            return (poses, 1);
+        }
+        let r = poses.div_ceil(spp).next_power_of_two().min(256);
+        (spp * r, r)
+    }
+
+    /// kiln patch k80: path-trace one motion-blurred frame: every pose of the shutter traces its share of the frame's
+    /// samples into one set of buffers, then the frame is denoised, glared and tone-mapped once. Costs a frame of
+    /// `cfg.spp` samples plus the pose updates. `motion.poses()` must come from [`kiln_motion_split`]. Returns the
+    /// output and `(pose updates, tracing)` in ms. The scene is left at the last pose.
+    pub fn render_scene_gpu_motion(
+        ctx: &GpuContext,
+        motion: &mut dyn KilnMotion,
+        cfg: &RenderConfig,
+        glare: Option<GlareHook<'_>>,
+    ) -> Result<(RenderOutput, (f64, f64)), String> {
+        if cfg.engine != RenderEngineKind::Path {
+            return Err("render_scene_gpu_motion path-traces".into());
+        }
+        let n = pixel_count(cfg.width, cfg.height)?;
+        let (w, h) = (cfg.width as usize, cfg.height as usize);
+        let t0 = Instant::now();
+        let bufs = match ctx.take_pt_buffers(n) {
+            Some(b) => b,
+            None => PtBuffers::new(ctx, n, false)?,
+        };
+        let spp = cfg.spp.max(1);
+        let (poses, r) = kiln_motion_split(spp, motion.poses());
+        if poses != motion.poses() {
+            return Err(format!("{} poses do not split {spp} samples (use {poses})", motion.poses()));
+        }
+        let lr = r.trailing_zeros();
+        let (tx, ty) = (1usize << lr.div_ceil(2), 1usize << (lr / 2));
+        let (first, first_scene) = motion.view();
+        let pso = ctx.pso_pathtrace_for(first, first_scene)?;
+        let fp_buf = ctx.device.new_buffer_empty(std::mem::size_of::<GpuFrameParams>())?;
+        let mut fp_buf = fp_buf;
+        let (mut t_pose, mut t_trace) = (0.0f64, 0.0f64);
+        for p in 0..poses {
+            let t = Instant::now();
+            motion.pose(ctx, p as i32)?;
+            t_pose += t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            let (gpu_scene, scene) = motion.view();
+            let mut fp = pt_frame_params(gpu_scene, scene, cfg);
+            fp.path_clamp[3] = 0.0; // samples come in time order: no early stop
+            let (s0, s1) = if r > 1 { (p / r, p / r + 1) } else { (p * spp / poses, (p + 1) * spp / poses) };
+            fp.kiln_mb = [s0, s1, r | ((p % r) << 16), 1 | (u32::from(s1 == spp) << 1)];
+            fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
+            let out = [
+                &bufs.out_buf,
+                &bufs.rr_diff_a,
+                &bufs.rr_spec_a,
+                &bufs.rr_diff_alb,
+                &bufs.rr_spec_alb,
+                &bufs.rr_wpos,
+                &bufs.rr_emit,
+            ];
+            ctx.queue.dispatch_2d_args_sync(pso, &pt_args(gpu_scene, &fp_buf, &out), w.div_ceil(tx), h.div_ceil(ty))?;
+            t_trace += t.elapsed().as_secs_f64() * 1000.0;
+        }
+        let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
+        if prof {
+            eprintln!("PROFILE[gpu_motion]: poses={poses} interleave={r} pose={t_pose:.1}ms trace={t_trace:.1}ms");
+        }
+        let (gpu_scene, scene) = motion.view();
+        let out = render_scene_gpu_inner(ctx, gpu_scene, scene, cfg, n, prof, t0, 0.0, 0.0, glare, Some(bufs))?;
+        Ok((out, (t_pose, t_trace)))
+    }
+
+    /// Frame parameters of the path tracer (kiln patch k80: shared by still and motion-blurred frames).
+    fn pt_frame_params(gpu_scene: &GpuUploadedScene, scene: &Scene, cfg: &RenderConfig) -> GpuFrameParams {
+        let mut fp = build_frame_params(
+            &scene.camera,
+            cfg,
+            gpu_scene.num_decals,
+            gpu_scene.num_lights,
+            gpu_scene.has_transmissive,
+            gpu_scene.has_alpha_mask,
+            gpu_scene.has_area_lights,
+            0,
+            (0.0, 0.0),
+            None,
+            0.0,
+            true,
+        );
+        if let Some(s) = scene.cycles_sampling {
+            // kiln patch k50: total + Cycles' per-type limits.
+            fp.dims_spp_bounces[3] = s.packed_bounces();
+            fp.path_clamp = [s.direct_clamp, s.indirect_clamp, 1.0, fp.path_clamp[3]];
+            // kiln patch k56: Cycles' shadow rays stop at glass (only Transparent BSDF / alpha pass light); light
+            // through glass comes from BSDF paths that hit the light, which this tracer already weights fully
+            // after a smooth refraction. Without this, light reached a surface under glass twice (filtered
+            // shadow ray + caustic path) and the glass cast no shadow.
+            fp.opts[0] &= !frame::TRANSMISSIVE;
+        }
+        fp
+    }
+
+    /// `kernel_pathtrace` arguments; `out` = pixel output, RR diffuse, specular, diffuse / specular albedo, world
+    /// position, emission.
+    fn pt_args<'a>(gpu_scene: &'a GpuUploadedScene, fp_buf: &'a Buffer, out: &[&'a Buffer; 7]) -> [Arg<'a>; 23] {
+        [
+            Arg::Accel(&gpu_scene.accel),
+            Arg::Buffer(&gpu_scene.verts),
+            Arg::Buffer(&gpu_scene.tri_indices),
+            Arg::Buffer(&gpu_scene.tri_mats),
+            Arg::Buffer(&gpu_scene.instances),
+            Arg::Buffer(&gpu_scene.materials),
+            Arg::Buffer(&gpu_scene.tex_descs),
+            Arg::Buffer(&gpu_scene.tex_pixels),
+            Arg::Buffer(&gpu_scene.lights),
+            Arg::Buffer(&gpu_scene.env_header),
+            Arg::Buffer(&gpu_scene.env_pixels),
+            Arg::Buffer(&gpu_scene.env_row_cdf),
+            Arg::Buffer(&gpu_scene.env_cond_cdf),
+            Arg::Buffer(fp_buf),
+            Arg::Buffer(out[0]),
+            Arg::Buffer(out[1]),
+            Arg::Buffer(out[2]),
+            Arg::Buffer(out[3]),
+            Arg::Buffer(out[4]),
+            Arg::Buffer(out[5]),
+            Arg::Buffer(out[6]),
+            Arg::Buffer(&gpu_scene.shader_ops),
+            Arg::Buffer(&gpu_scene.decals),
+        ]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1428,7 +1762,8 @@ mod imp {
         t0: Instant,
         t_env: f64,
         t_upload: f64,
-        glare_hook: Option<&mut dyn FnMut(&mut [Vec3], u32, u32, &jolteon_ir::GlareBloom) -> Result<(), String>>,
+        glare_hook: Option<GlareHook<'_>>,
+        pretraced: Option<PtBuffers>,
     ) -> Result<RenderOutput, String> {
         let t_kern0 = Instant::now();
         // kiln patch k40: split of the path-tracing fixed cost for JOLTEON_PROFILE (buffer setup, CPU unpack).
@@ -1447,21 +1782,15 @@ mod imp {
                     .ok()
                     .filter(|s| !s.is_empty())
                     .map(std::path::PathBuf::from);
-                // kiln patch k40: the denoiser scratch is GPU-only (the path tracer and every RR pass write each pixel
-                // before it is read), so it lives in device memory. Host-mapped buffers were zero-filled by the CPU
-                // on every call (~150 MB at 1080p, across PCIe on Vulkan). `JOLTEON_DUMP_AOV` still maps them.
-                let scratch = |bytes: usize| {
-                    if dump_aov_dir.is_some() {
-                        ctx.device.new_buffer_empty(bytes)
-                    } else {
-                        ctx.device.new_device_buffer(bytes)
-                    }
-                };
                 // kiln patch k57: last call's buffers when the resolution matches (not with JOLTEON_DUMP_AOV).
-                let cached = if dump_aov_dir.is_none() {
-                    ctx.pt_buffers.borrow_mut().take().filter(|b| b.n == n)
-                } else {
-                    None
+                // kiln patch k80: a motion-blurred frame arrives already traced into them.
+                let traced = pretraced.is_some();
+                let bufs = match pretraced {
+                    Some(b) => b,
+                    None => match if dump_aov_dir.is_none() { ctx.take_pt_buffers(n) } else { None } {
+                        Some(b) => b,
+                        None => PtBuffers::new(ctx, n, dump_aov_dir.is_some())?,
+                    },
                 };
                 let PtBuffers {
                     n: _,
@@ -1475,75 +1804,16 @@ mod imp {
                     rr_wpos,
                     rr_emit,
                     mut sharc_buf,
-                } = match cached {
-                    Some(b) => b,
-                    None => PtBuffers {
-                        n,
-                        out_buf: ctx.device.new_readback_buffer(n * std::mem::size_of::<GpuPixelOut>())?,
-                        rr_diff_a: scratch(n * 8)?,
-                        rr_diff_b: scratch(n * 8)?,
-                        rr_spec_a: scratch(n * 8)?,
-                        rr_spec_b: scratch(n * 8)?,
-                        rr_diff_alb: scratch(n * 8)?,
-                        rr_spec_alb: scratch(n * 8)?,
-                        rr_wpos: scratch(n * 16)?,
-                        rr_emit: scratch(n * 8)?,
-                        sharc_buf: ctx.device.new_buffer_empty(SHARC_SLOTS * 8)?,
-                    },
-                };
+                } = bufs;
                 sharc_buf.as_mut_slice::<u64>(SHARC_SLOTS).fill(0);
 
-                let mut fp = build_frame_params(
-                    &scene.camera,
-                    cfg,
-                    gpu_scene.num_decals,
-                    gpu_scene.num_lights,
-                    gpu_scene.has_transmissive,
-                    gpu_scene.has_alpha_mask,
-                    gpu_scene.has_area_lights,
-                    0,
-                    (0.0, 0.0),
-                    None,
-                    0.0,
-                    true,
-                );
-                if let Some(s) = scene.cycles_sampling {
-                    // kiln patch k50: total + Cycles' per-type limits.
-                    fp.dims_spp_bounces[3] = s.packed_bounces();
-                    fp.path_clamp = [s.direct_clamp, s.indirect_clamp, 1.0, fp.path_clamp[3]];
-                    // kiln patch k56: Cycles' shadow rays stop at glass (only Transparent BSDF / alpha pass light); light
-                    // through glass comes from BSDF paths that hit the light, which this tracer already weights fully
-                    // after a smooth refraction. Without this, light reached a surface under glass twice (filtered
-                    // shadow ray + caustic path) and the glass cast no shadow.
-                    fp.opts[0] &= !1;
-                }
+                let fp = pt_frame_params(gpu_scene, scene, cfg);
                 let fp_buf = ctx.device.new_buffer_from_slice(&[fp])?;
                 t_alloc = t_kern0.elapsed().as_secs_f64() * 1000.0;
-                let pt_args: [Arg<'_>; 23] = [
-                    Arg::Accel(&gpu_scene.accel),
-                    Arg::Buffer(&gpu_scene.verts),
-                    Arg::Buffer(&gpu_scene.tri_indices),
-                    Arg::Buffer(&gpu_scene.tri_mats),
-                    Arg::Buffer(&gpu_scene.instances),
-                    Arg::Buffer(&gpu_scene.materials),
-                    Arg::Buffer(&gpu_scene.tex_descs),
-                    Arg::Buffer(&gpu_scene.tex_pixels),
-                    Arg::Buffer(&gpu_scene.lights),
-                    Arg::Buffer(&gpu_scene.env_header),
-                    Arg::Buffer(&gpu_scene.env_pixels),
-                    Arg::Buffer(&gpu_scene.env_row_cdf),
-                    Arg::Buffer(&gpu_scene.env_cond_cdf),
-                    Arg::Buffer(&fp_buf),
-                    Arg::Buffer(&out_buf),
-                    Arg::Buffer(&rr_diff_a),
-                    Arg::Buffer(&rr_spec_a),
-                    Arg::Buffer(&rr_diff_alb),
-                    Arg::Buffer(&rr_spec_alb),
-                    Arg::Buffer(&rr_wpos),
-                    Arg::Buffer(&rr_emit),
-                    Arg::Buffer(&gpu_scene.shader_ops),
-                    Arg::Buffer(&gpu_scene.decals),
+                let pt_out = [
+                    &out_buf, &rr_diff_a, &rr_spec_a, &rr_diff_alb, &rr_spec_alb, &rr_wpos, &rr_emit,
                 ];
+                let pt_args = pt_args(gpu_scene, &fp_buf, &pt_out);
 
                 let dump_raw_aovs = |dir: &std::path::Path| -> Result<(), String> {
                     std::fs::create_dir_all(dir)
@@ -1568,7 +1838,7 @@ mod imp {
                     Ok(())
                 };
 
-                let pso_pt = ctx.pso_pathtrace()?;
+                let pso_pt = ctx.pso_pathtrace_for(gpu_scene, scene)?;
                 // Limit work per command buffer for high-sample stills or `JOLTEON_GPU_LOAD` (0.1..1.0)
                 // duty-cycle throttling so the host GPU stays responsive and never trips macOS's 2s Metal watchdog.
                 let gpu_load = std::env::var("JOLTEON_GPU_LOAD")
@@ -1578,7 +1848,61 @@ mod imp {
                     .unwrap_or(1.0);
                 let total_spp = cfg.spp.max(1);
                 let max_chunk_spp: u32 = if gpu_load < 0.99 { 64 } else { 128 };
-                let multi_pass = total_spp > max_chunk_spp;
+                // kiln patch k85: the built-in denoiser needs its own inputs (lobes, albedos, emission) over all samples.
+                // They are gathered slice by slice into running means as for motion blur (k80). Before, a frame of more
+                // than 128 samples kept only its colour and went to jolteon's CPU filter, which splits a pixel by what
+                // its first sample hit: dark dots along outlines.
+                let own_denoiser = cfg.denoise != DenoiseMode::Off && !(cfg.oidn && ctx.oidn().is_some());
+                let sliced = total_spp > max_chunk_spp && !traced && own_denoiser;
+                let multi_pass = total_spp > max_chunk_spp && !traced && !sliced;
+                // kiln patch k40: a pass is one full-frame dispatch, as a single <= 128 spp render always was.
+                // Row tiles of 1.2 M sample-pixels made 256 spp ~5x the 128 spp cost (~230 synchronous 9-row
+                // dispatches at 1024 px). Metal keeps a watchdog-safe path: the first tile has that size and
+                // later tiles are sized to PT_TILE_BUDGET_S from the measured rate. `JOLTEON_GPU_LOAD`
+                // throttling keeps its tiles of at most 64 rows.
+                let mut worst_s_per_row = 0.0f64; // 128-spp equivalent, Metal only
+                let mut next_rows = 0usize; // 0 = probe tile
+                let mut trace_pass = |pass_fp: &GpuFrameParams, chunk: u32| -> Result<(), String> {
+                    let probe_rows = (1_200_000 / w.max(1) / chunk as usize).clamp(1, h);
+                    let mut y = 0usize;
+                    while y < h {
+                        let rows = if gpu_load < 0.99 {
+                            probe_rows.min(64)
+                        } else if PT_TILE_BUDGET_S.is_none() {
+                            h
+                        } else if next_rows == 0 {
+                            probe_rows
+                        } else {
+                            next_rows
+                        };
+                        let rows = rows.min(h - y);
+                        let t_tile = Instant::now();
+                        let mut tile = *pass_fp;
+                        tile.flags_seed[3] = y as u32;
+                        let uniforms = ctx.device.new_buffer_from_slice(&[tile])?;
+                        let mut args = pt_args;
+                        args[13] = Arg::Buffer(&uniforms);
+                        ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, rows)?;
+                        y += rows;
+                        if let Some(budget) = PT_TILE_BUDGET_S {
+                            // Size the next tile from the slowest rows so far (as a full 128-spp pass; a shorter
+                            // last pass only gets smaller tiles), growing at most 4x per tile so a cheap sky
+                            // strip cannot size one huge tile over heavy geometry.
+                            let r = t_tile.elapsed().as_secs_f64() / rows as f64
+                                * (max_chunk_spp as f64 / chunk as f64);
+                            worst_s_per_row = worst_s_per_row.max(r);
+                            next_rows = ((budget / worst_s_per_row.max(1e-9)) as usize).min(rows * 4).clamp(1, h);
+                        }
+                        if gpu_load < 0.99 {
+                            let busy = t_tile.elapsed();
+                            let rest_secs = busy.as_secs_f64() * ((1.0 / gpu_load as f64) - 1.0);
+                            if rest_secs > 0.001 {
+                                std::thread::sleep(std::time::Duration::from_secs_f64(rest_secs.min(0.4)));
+                            }
+                        }
+                    }
+                    Ok(())
+                };
 
                 if multi_pass {
                     let mut acc_beauty: Vec<[f32; 4]> = vec![[0.0; 4]; n];
@@ -1588,56 +1912,12 @@ mod imp {
                     let mut remaining = total_spp;
                     let mut pass_idx = 0u32;
                     let mut total_w = 0.0f32;
-                    // kiln patch k40: a pass is one full-frame dispatch, as a single <= 128 spp render always was.
-                    // Row tiles of 1.2 M sample-pixels made 256 spp ~5x the 128 spp cost (~230 synchronous 9-row
-                    // dispatches at 1024 px). Metal keeps a watchdog-safe path: the first tile has that size and
-                    // later tiles are sized to PT_TILE_BUDGET_S from the measured rate. `JOLTEON_GPU_LOAD`
-                    // throttling keeps its tiles of at most 64 rows.
-                    let mut worst_s_per_row = 0.0f64; // 128-spp equivalent, Metal only
-                    let mut next_rows = 0usize; // 0 = probe tile
                     while remaining > 0 {
                         let chunk = remaining.min(max_chunk_spp);
-                        let probe_rows = (1_200_000 / w.max(1) / chunk as usize).clamp(1, h);
                         let mut pass_fp = fp;
                         pass_fp.dims_spp_bounces[2] = chunk;
                         pass_fp.flags_seed[2] = cfg.seed.wrapping_add(pass_idx.wrapping_mul(0x9E37_79B9));
-                        let mut y = 0usize;
-                        while y < h {
-                            let rows = if gpu_load < 0.99 {
-                                probe_rows.min(64)
-                            } else if PT_TILE_BUDGET_S.is_none() {
-                                h
-                            } else if next_rows == 0 {
-                                probe_rows
-                            } else {
-                                next_rows
-                            };
-                            let rows = rows.min(h - y);
-                            let t_tile = Instant::now();
-                            let mut tile = pass_fp;
-                            tile.flags_seed[3] = y as u32;
-                            let uniforms = ctx.device.new_buffer_from_slice(&[tile])?;
-                            let mut args = pt_args;
-                            args[13] = Arg::Buffer(&uniforms);
-                            ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, rows)?;
-                            y += rows;
-                            if let Some(budget) = PT_TILE_BUDGET_S {
-                                // Size the next tile from the slowest rows so far (as a full 128-spp pass; a shorter
-                                // last pass only gets smaller tiles), growing at most 4x per tile so a cheap sky
-                                // strip cannot size one huge tile over heavy geometry.
-                                let r = t_tile.elapsed().as_secs_f64() / rows as f64
-                                    * (max_chunk_spp as f64 / chunk as f64);
-                                worst_s_per_row = worst_s_per_row.max(r);
-                                next_rows = ((budget / worst_s_per_row.max(1e-9)) as usize).min(rows * 4).clamp(1, h);
-                            }
-                            if gpu_load < 0.99 {
-                                let busy = t_tile.elapsed();
-                                let rest_secs = busy.as_secs_f64() * ((1.0 / gpu_load as f64) - 1.0);
-                                if rest_secs > 0.001 {
-                                    std::thread::sleep(std::time::Duration::from_secs_f64(rest_secs.min(0.4)));
-                                }
-                            }
-                        }
+                        trace_pass(&pass_fp, chunk)?;
                         let slice = out_buf.as_slice::<GpuPixelOut>(n);
                         if pass_idx == 0 {
                             first_meta = slice.to_vec();
@@ -1675,10 +1955,20 @@ mod imp {
                     unpack_gpu_pixels(&first_meta, &mut rb, cfg.width, cfg.height, scene.lights.len());
                     rb
                 } else {
+                let mut from = 0;
+                while sliced && from < total_spp {
+                    let to = (from + max_chunk_spp).min(total_spp);
+                    let mut pass_fp = fp;
+                    pass_fp.kiln_mb = [from, to, 1, 1 | (u32::from(to == total_spp) << 1)];
+                    trace_pass(&pass_fp, to - from)?;
+                    from = to;
+                }
+                let traced = traced || sliced;
                 let safe_rows = (1_200_000 / w.max(1) / total_spp as usize).clamp(1, h);
                 let rows = if gpu_load < 0.99 { safe_rows.min(64) } else { safe_rows };
-                let tiled = (rows < h && total_spp > 128) || (gpu_load < 0.99 && rows < h);
-                if tiled {
+                // kiln patch k80: `tiled` = the path-tracing dispatches ran before the denoiser chain.
+                let tiled = traced || (rows < h && total_spp > 128) || (gpu_load < 0.99 && rows < h);
+                if tiled && !traced {
                     for y in (0..h).step_by(rows) {
                         let t_tile = Instant::now();
                         let mut tile = fp;
@@ -1697,7 +1987,7 @@ mod imp {
                     }
                 }
                 // kiln patch k41: with OIDN the raw path-traced AOVs are denoised after the unpack instead.
-                let use_oidn = cfg.denoise != DenoiseMode::Off && ctx.oidn().is_some();
+                let use_oidn = cfg.denoise != DenoiseMode::Off && cfg.oidn && ctx.oidn().is_some();
                 if cfg.denoise != DenoiseMode::Off && !use_oidn {
                     let pso_rr_sharc_pre = ctx.pso_rr_sharc_pre()?;
                     let pso_rr_kpcn_diffuse = ctx.pso_rr_kpcn_diffuse()?;
@@ -1890,7 +2180,7 @@ mod imp {
                 let history_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 4]>())?;
                 let mv_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 2]>())?;
 
-                let pso_rt = ctx.pso_realtime()?;
+                let pso_rt = ctx.pso_realtime_for(scene)?;
                 let run_shadow_denoise = gpu_scene.num_lights > 0 && cfg.denoise != DenoiseMode::Off;
                 let pso_sd = if run_shadow_denoise { Some(ctx.pso_shadow_denoise()?) } else { None };
                 let use_metal_sr = cfg.engine == RenderEngineKind::Realtime && (rw != cfg.width || rh != cfg.height);
@@ -2166,7 +2456,7 @@ mod imp {
         // the request asked for the fast denoiser. A failure falls back to the built-in CPU a-trous below.
         let t_den0 = Instant::now();
         let mut oidn_applied: Option<&'static str> = None;
-        if cfg.engine == RenderEngineKind::Path && cfg.denoise != DenoiseMode::Off && !gpu_rr_applied {
+        if cfg.engine == RenderEngineKind::Path && cfg.denoise != DenoiseMode::Off && cfg.oidn && !gpu_rr_applied {
             if let Some(o) = ctx.oidn() {
                 let (bw, bh) = (buffers.width as usize, buffers.height as usize);
                 let high = cfg.denoise != DenoiseMode::Fast3x3;
@@ -2186,8 +2476,23 @@ mod imp {
             };
             buffers.noise_p95 *= denoise_atten;
         }
+        let t_atrous0 = Instant::now();
         if cfg.engine == RenderEngineKind::Path && !gpu_rr_applied && oidn_applied.is_none() {
             postfx::denoise_atrous(&mut buffers, cfg.denoise);
+        }
+        // kiln patch k63: which denoiser ran and its ms (the built-in GPU one runs with the kernels: not timed here).
+        if cfg.engine == RenderEngineKind::Path {
+            let name: &'static str = match oidn_applied {
+                Some("cuda") => "oidn-cuda",
+                Some("metal") => "oidn-metal",
+                Some("cpu") => "oidn-cpu",
+                Some("hip") => "oidn-hip",
+                Some("sycl") => "oidn-sycl",
+                Some(_) => "oidn",
+                None if cfg.denoise == DenoiseMode::Off => "off",
+                None => "kiln",
+            };
+            ctx.last_denoise.set((name, t_den + t_atrous0.elapsed().as_secs_f64() * 1000.0));
         }
         if (cfg.bloom_strength > 1e-4 || cfg.lens_dispersion > 1e-4)
             && cfg.engine != RenderEngineKind::Realtime
@@ -2284,6 +2589,59 @@ mod imp {
         cfg: &RenderConfig,
         session: &mut GpuRealtimeSession,
     ) -> Result<Vec<u8>, String> {
+        realtime_step(ctx, gpu_scene, scene, cfg, session, None)
+    }
+
+    /// kiln patch k80: one motion-blurred fast frame: each accumulated sample (`set_kiln_samples`, at least 2) has its own
+    /// pose, averaged in HDR before DOF, bloom and the view transform. `motion.poses()` must equal the sample count.
+    /// Poses run from just after the middle of the shutter to its end, then from its start to the middle, so the last
+    /// sample (the G-buffer DOF and the compositor passes read) shows the middle. Returns the image and the time spent on
+    /// pose updates (ms); the scene is left at the middle pose.
+    pub fn render_realtime_motion_gpu(
+        ctx: &GpuContext,
+        motion: &mut dyn KilnMotion,
+        cfg: &RenderConfig,
+        session: &mut GpuRealtimeSession,
+    ) -> Result<(Vec<u8>, f64), String> {
+        let n = motion.poses();
+        if n < 2 || n != session.kiln_samples || cfg.taa_frames > 1 || cfg.rt_render_scale < 1.0 {
+            return Err(format!("motion blur needs one pose per accumulated sample ({n} poses, {} samples)", session.kiln_samples));
+        }
+        let (mut t_pose, mut t_gpu) = (0.0f64, 0.0f64);
+        let mut out = Vec::new();
+        let mut at: Option<i32> = None;
+        for i in 0..n {
+            let t = Instant::now();
+            // kiln patch k81: the pose one step earlier gives this sample's motion.
+            let k = ((i + n / 2 + 1) % n) as i32;
+            if at != Some(k - 1) {
+                motion.pose(ctx, k - 1)?;
+            }
+            let prev_cam = motion.view().1.camera;
+            motion.remember(ctx)?;
+            motion.pose(ctx, k)?;
+            at = Some(k);
+            t_pose += t.elapsed().as_secs_f64() * 1000.0;
+            let (gpu_scene, scene) = motion.view();
+            out = realtime_step(ctx, gpu_scene, scene, cfg, session, Some((i, prev_cam)))?;
+            t_gpu += session.last_gpu_ms;
+        }
+        session.last_gpu_ms = t_gpu;
+        Ok((out, t_pose))
+    }
+
+    /// The realtime step. `part` (kiln patch k80): run only that accumulated sample; the last one also runs the post
+    /// passes and reads the image back (the others return an empty one).
+    fn realtime_step(
+        ctx: &GpuContext,
+        gpu_scene: &GpuUploadedScene,
+        scene: &Scene,
+        cfg: &RenderConfig,
+        session: &mut GpuRealtimeSession,
+        part: Option<(u32, Camera)>,
+    ) -> Result<Vec<u8>, String> {
+        let part_cam = part.map(|p| p.1); // kiln patch k81: the camera one shutter slice earlier
+        let part = part.map(|p| p.0);
         let scale = cfg.rt_render_scale.clamp(0.5, 1.0);
         let rw = scaled_extent(cfg.width, scale);
         let rh = scaled_extent(cfg.height, scale);
@@ -2310,7 +2668,7 @@ mod imp {
             session.kiln_transparent = Some(ctx.device.new_compute_pipeline(&ctx.lib, "kernel_kiln_transparent")?);
         }
         // kiln patch k08: Blender bloom on the HDR beauty before exposure + view transform (non-SR path).
-        let kiln_glare = if !use_metal_sr { scene.glare.filter(|g| g.strength > 0.0) } else { None };
+        let kiln_glare = if !use_metal_sr && session.kiln_linear.is_none() { scene.glare.filter(|g| g.strength > 0.0) } else { None };
         if let Some(g) = kiln_glare {
             session.ensure_kiln_bloom(ctx, rw, rh, g.size)?;
             if let Some(b) = session.kiln_bloom.as_mut() {
@@ -2357,27 +2715,31 @@ mod imp {
             is_still,
         );
         if kiln_blend {
-            fp.opts[0] |= 8;
+            fp.opts[0] |= frame::BLEND;
         }
         // kiln patch k15: ray-cone texture LOD on the mip chains.
         if session.kiln_tex_lod {
-            fp.opts[0] |= 16;
+            fp.opts[0] |= frame::TEX_LOD;
         }
         // kiln patch k16: L1 world irradiance.
         if session.kiln_sh_l1 {
-            fp.opts[0] |= 32;
+            fp.opts[0] |= frame::WORLD_SH_L1;
         }
         // kiln patch k20: EEVEE draw order for BLEND materials.
         if session.kiln_blend_overlap {
-            fp.opts[0] |= 64;
+            fp.opts[0] |= frame::BLEND_OVERLAP;
+        }
+        // kiln patch k90: particles.
+        if session.kiln_particles {
+            fp.opts[0] |= frame::PARTICLES;
         }
         // kiln patch k38: isotropic specular.
         if session.kiln_isotropic {
-            fp.opts[0] |= 128;
+            fp.opts[0] |= frame::ISOTROPIC;
         }
         // kiln patch k52: light-centre shadow maps.
         if session.kiln_centre_shadows {
-            fp.opts[0] |= 1024;
+            fp.opts[0] |= frame::CENTRE_SHADOWS;
         }
         // kiln patch k53: compositor passes (not on the MetalSR path).
         session.kiln_passes_out = None;
@@ -2404,11 +2766,11 @@ mod imp {
             if session.kiln_ssr_copy.is_none() {
                 session.kiln_ssr_copy = Some(ctx.device.new_compute_pipeline(&ctx.lib, "kernel_kiln_ssr_copy")?);
             }
-            fp.opts[0] |= 256;
+            fp.opts[0] |= frame::SSR;
             // Screen hits read the feedback only once it holds this history's previous frame (bit 9), so the first
             // frame after `reset_history` is deterministic (probe only) and later frames / samples use feedback.
             if session.kiln_ssr_valid {
-                fp.opts[0] |= 512;
+                fp.opts[0] |= frame::SSR_HISTORY;
             }
         }
         // kiln patch k43: Line Art pass resources and parameters (render resolution, this frame's camera).
@@ -2448,6 +2810,23 @@ mod imp {
         session.fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
         // kiln patch k10: final quality = n jittered samples averaged in HDR (one submission, no FXAA).
         let kiln_n = if !use_metal_sr { session.kiln_samples } else { 1 };
+        // kiln patch k53: the compositor passes come from the sample nearest the pixel centre.
+        let near_i = (0..kiln_n.max(1))
+            .min_by(|&a, &b| {
+                let r2 = |i: u32| {
+                    let (x, y) = kiln_film_jitter(i + 1, session.kiln_film_filter);
+                    x * x + y * y
+                };
+                r2(a).total_cmp(&r2(b))
+            })
+            .unwrap_or(0);
+        // kiln patch k80: with motion blur that is the last sample (the middle of the shutter): it swaps jitters.
+        let last_i = kiln_n.max(1) - 1;
+        let jitter_index = move |i: u32| match part {
+            Some(_) if i == last_i => near_i,
+            Some(_) if i == near_i => last_i,
+            _ => i,
+        };
         let use_kiln_fxaa = use_kiln_fxaa && kiln_n == 1;
         // kiln patch k34: the one-sample preview gets EEVEE's film reconstruction as a spatial filter.
         let use_kiln_film = kiln_n == 1 && !use_metal_sr && session.kiln_preview_filter > 1e-3;
@@ -2458,7 +2837,10 @@ mod imp {
             session.ensure_kiln_accum(ctx, rw, rh, kiln_n)?;
             if let Some(acc) = session.kiln_accum.as_mut() {
                 for (i, buf) in acc.fps.iter_mut().enumerate() {
-                    let k = i as u32 + 1;
+                    if part.is_some_and(|p| p as usize != i) {
+                        continue;
+                    }
+                    let k = jitter_index(i as u32) + 1;
                     let mut fpi = build_frame_params(
                         &scene.camera,
                         &rt_cfg,
@@ -2469,14 +2851,15 @@ mod imp {
                         gpu_scene.has_area_lights,
                         session.frame_idx.wrapping_add(i as _),
                         kiln_film_jitter(k, session.kiln_film_filter),
-                        session.prev_cam.as_ref(),
+                        part_cam.as_ref().or(session.prev_cam.as_ref()),
                         0.0,
                         false,
                     );
                     // DOF comes from the k11 post filter (EEVEE's default), so samples keep a pinhole camera.
-                    fpi.opts[0] |= fp.opts[0] & (8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024);
+                    let scene_bits = frame::TRANSMISSIVE | frame::ALPHA_MASK | frame::AREA_LIGHTS;
+                    fpi.opts[0] |= fp.opts[0] & !scene_bits;
                     if i > 0 && kiln_ssr {
-                        fpi.opts[0] |= 512; // feedback from this render's previous sample
+                        fpi.opts[0] |= frame::SSR_HISTORY; // feedback from this render's previous sample
                     }
                     fpi.aperture_scale[2] = fp.aperture_scale[2];
                     fpi.aperture_scale[3] = fp.aperture_scale[3];
@@ -2484,17 +2867,34 @@ mod imp {
                 }
             }
         }
+        // kiln patch k81: smear each pose's sample over its slice of the shutter.
+        if part.is_some() {
+            session.ensure_kiln_mb(ctx, rw, rh)?;
+        }
         // kiln patch k11: post-process DOF when the camera has an aperture (after accumulation, before bloom).
         let kiln_dof = !use_metal_sr && fp.lens[0] > 0.0 && fp.lens[1] > 0.0;
         if kiln_dof {
             session.ensure_kiln_dof(ctx, rw, rh)?;
             if let Some(d) = session.kiln_dof.as_mut() {
-                d.coc_params.as_mut_slice::<u32>(12)[4..9].copy_from_slice(&[
+                // kiln patch k93: orthographic cameras, panoramas and shifted frames too
+                let half = match scene.camera.projection {
+                    jolteon_ir::CameraProjection::Orthographic { ortho_scale } => 0.5 * ortho_scale,
+                    _ => fp.cam_right_hw[3],
+                };
+                d.coc_params.as_mut_slice::<u32>(12)[4..12].copy_from_slice(&[
                     fp.lens[0].to_bits(),
                     fp.lens[1].to_bits(),
-                    fp.cam_right_hw[3].to_bits(),
+                    half.to_bits(),
                     fp.cam_up_hh[3].to_bits(),
                     32.0f32.to_bits(),
+                    fp.opts[2],
+                    scene.camera.shift_x.to_bits(),
+                    scene.camera.shift_y.to_bits(),
+                ]);
+                d.tile_params.as_mut_slice::<u32>(8)[4..7].copy_from_slice(&[
+                    scene.camera.aperture_blades,
+                    scene.camera.aperture_rotation.to_bits(),
+                    fp.aperture_scale[0].to_bits(),
                 ]);
             }
         }
@@ -2558,12 +2958,13 @@ mod imp {
             Arg::Buffer(&session.history_buf),
         ];
 
-        let pso_rt = ctx.pso_realtime()?;
+        let pso_rt = ctx.pso_realtime_for(scene)?;
         let pso_sd = if gpu_scene.num_lights > 0 && cfg.denoise != DenoiseMode::Off {
             Some(ctx.pso_shadow_denoise()?)
         } else {
             None
         };
+        let mut kiln_linear = session.kiln_linear.take(); // kiln patch e01 (put back below)
         let t_gpu0 = Instant::now();
         if use_metal_sr {
             let pso_sr_analysis = ctx.pso_sr_analysis()?;
@@ -2771,22 +3172,51 @@ mod imp {
             let (rwu, rhu) = (rw as usize, rh as usize);
             // kiln patch k53: the passes kernel runs after the realtime pass of the sample nearest the pixel centre.
             let pass_res = if kiln_passes { session.kiln_passes_res.as_ref() } else { None };
-            let pass_i = (0..acc_rt.len().max(1))
-                .min_by(|&a, &b| {
-                    let r2 = |i: usize| {
-                        let (x, y) = kiln_film_jitter(i as u32 + 1, session.kiln_film_filter);
-                        x * x + y * y
-                    };
-                    r2(a).total_cmp(&r2(b))
-                })
-                .unwrap_or(0);
+            let pass_i = (if part.is_some() { last_i } else { near_i }) as usize;
             let pass_args: Option<[Arg<'_>; 3]> = pass_res.map(|(_, b, _)| {
                 let fpb = acc.map(|a| &a.fps[pass_i]).unwrap_or(&session.fp_buf);
                 [Arg::Buffer(fpb), Arg::Buffer(&session.out_buf), Arg::Buffer(b)]
             });
+            let kiln_lin_back; // kiln patch e01
+            // kiln patch k81: velocity -> tile maximum -> smear + accumulate [-> resolve] of this pose's sample.
+            type MbArgs<'a> = ([Arg<'a>; 12], [Arg<'a>; 3], [Arg<'a>; 5], [Arg<'a>; 3]);
+            let mb_args: Option<MbArgs<'_>> = match (part, acc, session.kiln_mb.as_ref(), gpu_scene.kiln_prev.as_ref()) {
+                (Some(p), Some(a), Some(m), Some((inst, pos))) => {
+                    let prm = Arg::Buffer(&a.params[p as usize]);
+                    Some((
+                        [
+                            Arg::Accel(&gpu_scene.accel),
+                            Arg::Buffer(&gpu_scene.verts),
+                            Arg::Buffer(&gpu_scene.tri_indices),
+                            Arg::Buffer(&gpu_scene.tri_mats),
+                            Arg::Buffer(&gpu_scene.instances),
+                            Arg::Buffer(&gpu_scene.materials),
+                            Arg::Buffer(&gpu_scene.tex_descs),
+                            Arg::Buffer(&gpu_scene.tex_pixels),
+                            Arg::Buffer(&a.fps[p as usize]),
+                            Arg::Buffer(inst),
+                            Arg::Buffer(pos),
+                            Arg::Buffer(&m.vel),
+                        ],
+                        [prm, Arg::Buffer(&m.vel), Arg::Buffer(&m.tiles)],
+                        [
+                            prm,
+                            Arg::Buffer(&session.out_buf),
+                            Arg::Buffer(&m.vel),
+                            Arg::Buffer(&m.tiles),
+                            Arg::Buffer(&a.acc),
+                        ],
+                        [prm, Arg::Buffer(&a.acc), Arg::Buffer(&session.out_buf)],
+                    ))
+                }
+                _ => None,
+            };
             let mut passes: Vec<(&ComputePipeline, &[Arg<'_>], usize, usize)> = Vec::new();
             if let Some(a) = acc {
                 for i in 0..acc_rt.len() {
+                    if part.is_some_and(|p| p as usize != i) {
+                        continue;
+                    }
                     passes.push((pso_rt, &acc_rt[i][..], rwu, rhu));
                     if let (true, Some((pp, _, _)), Some(pa)) = (i == pass_i, pass_res, pass_args.as_ref()) {
                         passes.push((pp, &pa[..], rwu, rhu));
@@ -2804,6 +3234,15 @@ mod imp {
                     if let (Some(r), Some((ea, da))) = (la_res, la_args.as_ref()) {
                         passes.push((&r.edges_pso, &ea[..], rwu, rhu));
                         passes.push((&r.draw_pso, &da[..], rwu, rhu));
+                    }
+                    if let (Some((v, t, c, r)), Some(m)) = (mb_args.as_ref(), session.kiln_mb.as_ref()) {
+                        passes.push((&m.velocity, &v[..], rwu, rhu));
+                        passes.push((&m.tile, &t[..], rwu.div_ceil(16), rhu.div_ceil(16)));
+                        passes.push((&m.accum, &c[..], rwu, rhu));
+                        if i + 1 == acc_rt.len() {
+                            passes.push((&m.resolve, &r[..], rwu, rhu));
+                        }
+                        continue;
                     }
                     passes.push((&a.pso, &acc_sum[i][..], rwu, rhu));
                 }
@@ -2827,11 +3266,29 @@ mod imp {
                     passes.push((&r.draw_pso, &da[..], rwu, rhu));
                 }
             }
+            // kiln patch k80: a pose before the last one ends here.
+            if part.is_some_and(|p| p != last_i) {
+                ctx.queue.dispatch_2d_chain_sync(&passes)?;
+                session.kiln_linear = kiln_linear; // e01: the last pose calls the hook
+                session.last_gpu_ms = t_gpu0.elapsed().as_secs_f64() * 1000.0;
+                session.kiln_ssr_valid = kiln_ssr;
+                return Ok(Vec::new());
+            }
             for (p, a, w, h) in &dof_steps {
                 passes.push((p, &a[..], *w, *h));
             }
             if let Some((p, a, w, h)) = &dof_gather {
                 passes.push((p, &a[..], *w, *h));
+            }
+            // kiln patch e01: the caller's compositor on the final linear beauty.
+            if let Some(k) = kiln_linear.as_mut() {
+                let r = k.prepare(ctx, rw, rh)?;
+                let out = r.out_args(&session.out_buf);
+                passes.push((&r.out, &out[..], rwu, rhu));
+                ctx.queue.dispatch_2d_chain_sync(&passes)?;
+                let r = k.run(pass_res.map(|(_, b, n)| b.as_slice::<[f32; 4]>(*n)))?;
+                kiln_lin_back = r.back_args(&session.out_buf);
+                passes = vec![(&r.back, &kiln_lin_back[..], rwu, rhu)];
             }
             for (p, a, w, h) in &bloom_steps {
                 passes.push((p, &a[..], *w, *h));
@@ -2853,6 +3310,7 @@ mod imp {
             }
         }
 
+        session.kiln_linear = kiln_linear;
         session.last_gpu_ms = t_gpu0.elapsed().as_secs_f64() * 1000.0;
         let t_rb0 = Instant::now();
         let rgba8 = session.rgba8_buf.as_slice::<u8>((ow * oh * 4) as usize).to_vec();
@@ -2927,7 +3385,17 @@ pub use imp::{
 };
 // kiln patch k02/k03: resident scenes, GPU deformation and one-shot renders of an uploaded scene.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub use imp::{render_scene_gpu_uploaded, render_scene_gpu_uploaded_glare, DeformInput, DeformMesh, ResidentScene};
+pub use imp::{
+    render_scene_gpu_uploaded, render_scene_gpu_uploaded_glare, DeformInput, DeformMesh, LinearFrame, LinearHook,
+    MeshCopy, ResidentScene,
+};
+// kiln patch k80: motion blur.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub use imp::{kiln_motion_split, render_realtime_motion_gpu, render_scene_gpu_motion, GlareHook, KilnMotion};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub use imp::{CardFrame, CardHook};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use vulkan::KilnVulkan;
 
 #[cfg(test)]
 mod tests {
@@ -3033,12 +3501,12 @@ mod tests {
         assert_eq!(std::mem::size_of::<Tri4SoA>(), 160);
         assert_eq!(std::mem::size_of::<upload::GpuVertex>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuInstance>(), 112);
-        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 320);
+        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 368);
         assert_eq!(std::mem::size_of::<upload::GpuDecal>(), 96);
         assert_eq!(std::mem::size_of::<upload::GpuTexDesc>(), 16);
         assert_eq!(std::mem::size_of::<upload::GpuLight>(), 128);
-        assert_eq!(std::mem::size_of::<upload::GpuEnvHeader>(), 240);
-        assert_eq!(std::mem::size_of::<upload::GpuFrameParams>(), 240);
+        assert_eq!(std::mem::size_of::<upload::GpuEnvHeader>(), 272);
+        assert_eq!(std::mem::size_of::<upload::GpuFrameParams>(), 304);
         assert_eq!(std::mem::size_of::<upload::GpuNeuralParams>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuPostParams>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuPixelOut>(), 64);
@@ -3150,6 +3618,14 @@ mod tests {
         );
     }
 
+    /// kiln patch e03: past the runner's capture, so skipped tests can be counted (as crates/kiln-skip).
+    pub(crate) fn test_skipped(reason: &str) {
+        use std::io::Write;
+        let t = std::thread::current();
+        let line = format!("\nSKIPPED {}: {}\n", t.name().unwrap_or("?"), reason.replace('\n', " "));
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+
     fn test_gpu_context() -> Option<GpuContext> {
         // If JOLTEON_REQUIRE_GPU=1 is set (host GPU gate), a GPU must be available (never silently skip!).
         let require_gpu = std::env::var("JOLTEON_REQUIRE_GPU")
@@ -3161,6 +3637,7 @@ mod tests {
                 if require_gpu {
                     panic!("JOLTEON_REQUIRE_GPU=1 set, but GpuContext::new() failed: {e}");
                 }
+                test_skipped(&e); // kiln patch e03
                 None
             }
         }
@@ -3918,6 +4395,7 @@ mod tests {
             height_base: 0.0,
             max_distance: 14.0,
             emission: Vec3::ZERO,
+            bounds: None,
         };
 
         let fog_rt = render_scene_gpu(&ctx, &scene, &rt_cfg).expect("fog RT");

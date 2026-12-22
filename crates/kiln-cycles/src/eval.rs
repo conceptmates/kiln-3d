@@ -89,10 +89,11 @@ pub fn pose(s: &Scene, tracks: &[Track], f: f32) -> Pose {
             Prop::Morph => {
                 p.morph.insert(t.target, v.clone());
             }
-            Prop::Focus | Prop::Fstop | Prop::Lens => {
+            Prop::Focus | Prop::Fstop | Prop::Lens | Prop::Shift => {
                 if let Some(c) = p.cams.get_mut(&t.target) {
                     match t.prop {
                         Prop::Lens => c.lens = v[0],
+                        Prop::Shift => c.shift = [v[0], v[1]],
                         _ => {
                             if let Some(dof) = c.dof.as_mut() {
                                 if t.prop == Prop::Focus {

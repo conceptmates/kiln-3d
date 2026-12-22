@@ -60,6 +60,31 @@ pub struct FrameReq {
     pub w: u32,
     pub h: u32,
     pub spp: u32,
+    /// `pt` denoiser (ignored by fast).
+    pub denoise: kiln_ir::Denoise,
+}
+
+/// What a `pt` reply says about its denoiser: the one that `ran`, and in a line of its own why it was not the OIDN
+/// that was `asked` for (`why`: what is missing, and what to set).
+///
+/// ```
+/// use kiln_ir::Denoise::*;
+/// use kiln_mcp::backend::denoise_txt;
+/// assert_eq!(denoise_txt(Oidn, "oidn-cuda", None), "; denoise oidn-cuda");
+/// assert_eq!(denoise_txt(Kiln, "kiln", None), "; denoise kiln");
+/// assert_eq!(denoise_txt(Oidn, "none", None), "");
+/// let why = "libOpenImageDenoise.so.2 not found (set KILN_OIDN to the OIDN install dir)";
+/// assert_eq!(denoise_txt(Oidn, "kiln", Some(why)), format!("; denoise kiln\nwarn: denoised without OIDN: {why}"));
+/// ```
+pub fn denoise_txt(asked: kiln_ir::Denoise, ran: &str, why: Option<&str>) -> String {
+    match (ran, why) {
+        ("none", _) => String::new(),
+        ("kiln", Some(w)) if asked == kiln_ir::Denoise::Oidn => {
+            let w = crate::out::clip(w, 200);
+            format!("; denoise {ran}\nwarn: denoised without OIDN: {w}")
+        }
+        _ => format!("; denoise {ran}"),
+    }
 }
 
 /// Native renderer (`kiln-render` resident session, or a stub).
@@ -68,6 +93,10 @@ pub trait RenderBackend {
     fn backend(&self) -> String;
     /// Engine label for a mode (`jolteon-vulkan`, `jolteon-metal`).
     fn engine(&self, mode: NativeMode) -> String;
+    /// After the frames of `req`: how they were denoised ([`denoise_txt`]), "" when there is nothing to say.
+    fn denoised(&self, _req: &FrameReq) -> String {
+        String::new()
+    }
     /// Bring the resident scene up to `scene` (first call loads; later calls apply the diff).
     fn sync(&mut self, scene: &Scene, dir: &Path) -> Result<(), BackendError>;
     /// Render one frame of the synced scene.
@@ -92,6 +121,9 @@ pub trait RenderBackend {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlenderReq {
     pub engine: Engine,
+    /// `engine=kiln-cycles`: the standalone Cycles build (`KILN_CYCLES`) and nothing else. False
+    /// is always Blender itself, also when that build is configured.
+    pub standalone: bool,
     pub frames: Vec<i32>,
     pub res: [u32; 2],
     pub spp: u32,

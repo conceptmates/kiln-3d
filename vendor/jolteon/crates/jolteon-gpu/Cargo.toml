@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "Opt-in native Metal and Vulkan compute backends for Jolteon (Real-Time + Path Tracing)."
 
+[features]
+default = ["oidn"]
+# kiln patch k63: Intel Open Image Denoise for path tracing, loaded at run time (no build-time dependency).
+oidn = []
+
 [dependencies]
 jolteon-ir = { path = "../jolteon-ir" }
 jolteon-bvh = { path = "../jolteon-bvh" }

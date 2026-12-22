@@ -130,7 +130,7 @@ const STUB: &[(&str, &str)] = &[("KILN_MCP_BACKEND", "stub")];
 fn no_gpu(out: &str) -> bool {
     let skip = out.contains("E_NO_GPU") || out.contains("E_NO_RENDER");
     if skip {
-        eprintln!("skip (no GPU): {out}");
+        kiln_skip::skip(format!("no GPU: {out}"));
     }
     skip
 }
@@ -152,11 +152,12 @@ fn version_and_help_list_every_command() {
     );
     #[cfg(all(
         feature = "render",
+        feature = "oidn",
         feature = "bridge",
         feature = "viewer",
         feature = "plugins"
     ))]
-    assert!(out.contains("render bridge viewer plugins"), "{out}");
+    assert!(out.contains("render oidn bridge viewer plugins"), "{out}");
     let (code, out, _) = kiln(&["--help"]);
     assert_eq!(code, 0);
     for c in [
@@ -173,9 +174,9 @@ fn doctor_text_and_json() {
     let h = home.to_str().unwrap();
     let (code, out, err) = kiln_env(&["doctor"], &[("KILN_HOME", h)]);
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 8, "{out}{err}");
+    assert_eq!(lines.len(), 9, "{out}{err}");
     let names = [
-        "kiln", "gpu", "blender", "cycles", "ffmpeg", "python", "home", "display",
+        "kiln", "gpu", "oidn", "blender", "cycles", "ffmpeg", "python", "home", "display",
     ];
     for (l, n) in lines.iter().zip(names) {
         let mut w = l.split_whitespace();
@@ -200,7 +201,7 @@ fn doctor_text_and_json() {
     let (jcode, j, _) = kiln_env(&["doctor", "--json"], &[("KILN_HOME", h)]);
     let v: serde_json::Value = serde_json::from_str(&j).expect("doctor --json is JSON");
     let checks = v["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 8);
+    assert_eq!(checks.len(), 9);
     assert_eq!(checks[1]["name"], "gpu");
     assert_eq!(v["ok"].as_bool().unwrap(), jcode == 0);
     assert_eq!(kiln(&["doctor", "--bogus"]).0, 2);
@@ -214,7 +215,23 @@ fn render_writes_png_and_mp4_stub() {
     let (code, out, err) = kiln_env(&["render", p(&f), "--mode", "fast", "-o", p(&png)], STUB);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.starts_with("done fast"), "{out}");
+    // a CLI final in fast mode is the fast final (32 samples), not the 1-sample preview
+    assert!(out.contains(" 32spp "), "{out}");
     assert_eq!(&std::fs::read(&png).unwrap()[1..4], b"PNG");
+    let (code, out, err) = kiln_env(
+        &[
+            "render",
+            p(&f),
+            "--mode",
+            "fast",
+            "--spp",
+            "8",
+            "-o",
+            p(&png),
+        ],
+        STUB,
+    );
+    assert!(code == 0 && out.contains(" 8spp "), "{out}{err}");
     // several frames: an MP4 through a waited job
     let mp4 = d.join("v.mp4");
     let (code, out, err) = kiln_env(
@@ -510,4 +527,72 @@ fn scene_tools_accept_and_keep_a_video_edit() {
         out.contains("only a video edit") && out.contains("kiln seq"),
         "{out}"
     );
+}
+
+const DROP: &str = "kiln 1
+scene drop
+timeline fps=24 frames=0..47
+mesh cube cube size=0.4
+mesh floor plane size=10
+obj Floor mesh=floor
+obj Box mesh=cube pos=0,0,1
+body Floor passive
+body Box active
+";
+
+#[test]
+fn sim_bakes_reports_and_reuses() {
+    let d = dir("cli_sim");
+    let _ = std::fs::remove_dir_all(d.join(".kiln-cache"));
+    let f = d.join("drop.kiln");
+    std::fs::write(&f, DROP).unwrap();
+    let (code, out, err) = kiln(&["sim", p(&f)]);
+    assert_eq!(code, 0, "{err}");
+    let first = out.lines().next().unwrap();
+    assert!(
+        first.starts_with("sim 0..47: 1 active bodies, 1 at rest, 1 contacts"),
+        "{out}"
+    );
+    assert!(
+        out.contains("body Box box 32.000 kg: first contact 10, at rest from"),
+        "{out}"
+    );
+    let bins = std::fs::read_dir(d.join(".kiln-cache/phys"))
+        .unwrap()
+        .count();
+    assert_eq!(bins, 1);
+    let (_, again, _) = kiln(&["sim", p(&f)]);
+    assert!(
+        again.lines().next().unwrap().contains("from the cache"),
+        "{again}"
+    );
+    // the exporter uses the same bake: no second file, and the glb holds the motion
+    let glb = d.join("drop.glb");
+    let (code, _, err) = kiln(&["export", p(&f), "-o", p(&glb)]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_dir(d.join(".kiln-cache/phys"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let raw = std::fs::read(&glb).unwrap();
+    assert!(raw.windows(9).any(|w| w == b"\"physics\""));
+    let (_, j, _) = kiln(&["sim", p(&f), "--json", "--fresh"]);
+    let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+    assert_eq!(v["cached"], false);
+    assert_eq!(v["report"]["bodies"][1]["name"], "Box");
+}
+
+#[test]
+fn sim_says_when_there_is_nothing_to_do() {
+    let d = dir("cli_sim_none");
+    let f = d.join("demo.kiln");
+    std::fs::write(&f, DEMO).unwrap();
+    let (code, out, _) = kiln(&["sim", p(&f)]);
+    assert_eq!((code, out.starts_with("no physics")), (0, true), "{out}");
+    assert!(!d.join(".kiln-cache").exists());
+    let (code, _, err) = kiln(&["sim", p(&f), "--bogus"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("unknown option --bogus"), "{err}");
 }

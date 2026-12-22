@@ -1,0 +1,18 @@
+kiln 1
+# Puffs of smoke: soft camera-facing cards, lit from both sides, growing as they rise.
+scene smoke
+timeline fps=30 frames=0..149
+render res=1280x720
+world color=#30405a strength=0.7
+mat Floor base=#54504c rough=0.8
+mat Pipe base=#7c3b22 rough=0.7
+mesh floor plane size=14
+mesh pipe cylinder r=0.28 depth=0.8 verts=48
+obj Floor mesh=floor mat=Floor
+obj Pipe mesh=pipe mat=Pipe pos=0,0,0.4
+light Sun sun strength=4.5 color=#ffe6c4 angle=2 rot=58,0,65
+physics wind=0.5,0,0 gust=0.4
+particles Smoke pos=0,0,0.85 from=disc area=0.2 rate=34 warm=4 life=3..4.5 vel=0,0,1.5 spread=9 gravity=-0.02 drag=0.5 spin=-30..30 size=0.5..0.75 draw=card soft=true color=#dcdcdc,#c6c8cc opacity=0.4 fade=0.12,0.6
+force Smoke turbulence strength=0.9 scale=0.9 speed=0.5
+rule Smoke size = size*(0.5 + 3*age)
+cam Cam pos=0.9,-6.5,2 rot=88,0,0 lens=35

@@ -5,9 +5,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 pub const USAGE: &str = "usage:
-  kiln seq render <file.kiln> <out.mp4> [--codec h264_nvenc|hevc_nvenc|h264_videotoolbox|...]
+  kiln seq render <file.kiln|frames_dir|f_####.png> <out.mp4> [--fps N] [--codec h264_nvenc|hevc_nvenc|h264_videotoolbox|...]
                   [--cq N] [--audio aac|opus] [--frames a..b] [--res WxH] [--spp N]
-                  [--comp graph.kiln]   finishing comp graph on every frame (render = the edit)
+                  [--finish look.kiln]  its comp lines on the light of every frame: grain, vignette, halation,
+                                        flares (pass the shot's own .kiln: it places and hides their light)
+                  [--comp graph.kiln]   the same on the display values, without a scene (render = the edit)
   kiln seq check <file.kiln>      errors as file:line:col: msg (hint); exit 1 on error
   kiln seq print <file.kiln>      canonical strips and sounds
 lines: strip NAME scene=|image=|images=|movie=|color=|text=|adjust frames=a..b ch=N [trim= speed=
@@ -62,6 +64,14 @@ pub fn parse_render(a: &[String]) -> Result<(String, String, Options), String> {
             "--frames" => o.frames = Some(range(&val("--frames")?)?),
             "--res" => o.res = Some(res(&val("--res")?)?),
             "--spp" => o.spp = val("--spp")?.parse().map_err(|_| "--spp N")?,
+            "--fps" => {
+                let v: f32 = val("--fps")?.parse().map_err(|_| "--fps N")?;
+                if !(v.is_finite() && v > 0.0) {
+                    return Err("--fps N".into());
+                }
+                o.fps = Some(v)
+            }
+            "--finish" => o = o.finish(Path::new(&val("--finish")?)).map_err(|e| e.to_string())?,
             "--comp" => {
                 let f = val("--comp")?;
                 let t = std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?;
@@ -81,6 +91,24 @@ pub fn parse_render(a: &[String]) -> Result<(String, String, Options), String> {
     }
 }
 
+/// The warning for glow that finished frames can't start: nothing in them is brighter than 1.
+///
+/// ```
+/// let g = kiln_comp::Graph::parse("comp a halation\ncomp b halation threshold=0.7").unwrap();
+/// assert!(kiln_seq::cli::dim_line(&g).unwrap().starts_with("warn: comp a does nothing here"));
+/// ```
+pub fn dim_line(g: &kiln_comp::Graph) -> Option<String> {
+    let n = g.nodes.iter().find(|n| match &n.op {
+        kiln_comp::Op::Glare { glare, .. } => glare.threshold >= 1.0,
+        kiln_comp::Op::Dirt { dirt, .. } => dirt.threshold >= 1.0,
+        _ => false,
+    })?;
+    Some(format!(
+        "warn: comp {} does nothing here: finished frames have no light above 1; set threshold=0.7",
+        n.name
+    ))
+}
+
 /// `kiln seq <cmd> ...`.
 pub fn run(args: Vec<String>) -> ExitCode {
     let Some(cmd) = args.first() else {
@@ -97,6 +125,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if let Some(l) = opts.comp.as_ref().filter(|_| opts.comp_linear).and_then(dim_line) {
+                eprintln!("{l}");
+            }
             match crate::render_file(Path::new(&file), Path::new(&out), &opts) {
                 Ok(r) => {
                     println!("{}", r.summary());

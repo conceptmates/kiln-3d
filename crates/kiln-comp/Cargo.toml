@@ -11,6 +11,8 @@ default = ["gpu"]
 # The wgpu compositor (`Comp`). Without it only the graph IR and the `comp` line parser/printer build
 # (kiln-lang uses that, so the language does not pull in wgpu).
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# Run on the vendored renderer's Vulkan device (kiln-render turns it on).
+jolteon = ["gpu", "dep:jolteon-gpu", "dep:objc2", "dep:objc2-metal"]
 
 [dependencies]
 # GPU compute (MIT OR Apache-2.0).
@@ -19,6 +21,13 @@ wgpu = { version = "30", optional = true }
 pollster = { version = "1", optional = true }
 # Uniform structs as bytes (Zlib OR Apache-2.0 OR MIT).
 bytemuck = { version = "1", features = ["derive"], optional = true }
+# The renderer, for its device and frame buffers.
+jolteon-gpu = { path = "../../vendor/jolteon/crates/jolteon-gpu", default-features = false, optional = true }
+
+# The renderer's Metal buffers, at wgpu-hal's versions (MIT; Zlib OR Apache-2.0 OR MIT).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-metal = { version = "0.3", optional = true }
 
 [[example]]
 name = "comp"
@@ -27,3 +36,6 @@ required-features = ["gpu"]
 [[test]]
 name = "gpu"
 required-features = ["gpu"]
+
+[dev-dependencies]
+kiln-skip = { path = "../kiln-skip" }

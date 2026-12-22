@@ -271,7 +271,12 @@ fn ranges(scene: &Scene, q: &Sequence, dir: &Path, out: &mut Vec<Item>) {
         };
         let (start, end) = (sc.timeline.start, sc.timeline.end);
         let sp = st.speed as f64;
-        let last = start as f64 + st.trim as f64 + (st.len().max(1) - 1) as f64 * sp;
+        let len = (end - start) as f64;
+        if !st.clock().is_plain() {
+            out.extend(keyed_range(st, &sc.name, len));
+            continue;
+        }
+        let last = start as f64 + st.clock().at(st.frames[1] as f64);
         if last <= end as f64 + 0.5 {
             continue;
         }
@@ -306,9 +311,55 @@ fn ranges(scene: &Scene, q: &Sequence, dir: &Path, out: &mut Vec<Item>) {
     }
 }
 
+/// The first and last frame of the longest run of `frames` on which `ok` holds.
+fn longest(frames: [i32; 2], ok: impl Fn(i32) -> bool) -> Option<[i32; 2]> {
+    let (mut best, mut from) = (None::<[i32; 2]>, None);
+    for f in frames[0]..=frames[1] + 1 {
+        if f <= frames[1] && ok(f) {
+            from.get_or_insert(f);
+        } else if let Some(a) = from.take() {
+            if best.is_none_or(|b| b[1] - b[0] < f - 1 - a) {
+                best = Some([a, f - 1]);
+            }
+        }
+    }
+    best
+}
+
+/// A scene strip with speed keys, `time=` or reverse that asks for frames its scene (`0..len`) does not have.
+fn keyed_range(st: &Strip, scene: &str, len: f64) -> Option<Item> {
+    let has = |v: f64| (-0.5..=len + 0.5).contains(&v);
+    let c = st.clock();
+    let bad = (st.frames[0]..=st.frames[1])
+        .filter(|f| !has(c.at(*f as f64)))
+        .count();
+    if bad == 0 {
+        return None;
+    }
+    let [lo, hi] = c.span(st.frames);
+    let it = Item::new(
+        "E_SEQ_RANGE",
+        format!(
+            "strip {} goes to source frames {}..{} but scene {scene} has 0..{}: {bad} frames hold still",
+            st.name,
+            num(lo),
+            num(hi),
+            num(len)
+        ),
+    );
+    // reverse starts at the far end: a shorter strip starts nearer, so look at it forwards
+    let mut fwd = st.clone();
+    fwd.reverse = false;
+    let run = longest(st.frames, |f| has(fwd.clock().at(f as f64)));
+    Some(match run {
+        Some([a, b]) if a == st.frames[0] => it.fix(format!("strip {} frames={a}..{b}", st.name)),
+        _ => it,
+    })
+}
+
 /// Scene shots whose scene runs at another frame rate than the edit: kiln-seq plays them frame
 /// for frame (scene frame = start + trim + (f - strip start) * speed), so their motion runs fast
-/// or slow. The fix sets the speed that keeps real time.
+/// or slow. The fix sets the speed that keeps real time. Speed and time keys are a choice: no word on those.
 fn rates(scene: &Scene, q: &Sequence, dir: &Path, out: &mut Vec<Item>) {
     let edit = fps(scene, q);
     for st in &q.strips {
@@ -316,7 +367,7 @@ fn rates(scene: &Scene, q: &Sequence, dir: &Path, out: &mut Vec<Item>) {
             continue;
         };
         let own = sc.timeline.fps;
-        if own <= 0.0 || edit <= 0.0 || (own - edit).abs() < 0.01 {
+        if own <= 0.0 || edit <= 0.0 || (own - edit).abs() < 0.01 || st.remap.is_some() {
             continue;
         }
         let want = st.speed as f64 * own as f64 / edit as f64;
@@ -659,9 +710,18 @@ pub fn summary(
                             w += &format!(" cam {c}");
                         }
                         if let Some(Ok(sc)) = shot_scene(scene, dir, s) {
-                            let first = sc.timeline.start + s.trim;
-                            let last = first as f64 + (s.len().max(1) - 1) as f64 * s.speed as f64;
-                            w += &format!(" (scene f{first}..{})", last.round());
+                            let at = |f: i32| {
+                                (sc.timeline.start as f64 + s.clock().at(f as f64)).round()
+                            };
+                            let how = match (&s.remap, s.reverse) {
+                                (Some(Remap::Speed(_)), false) => ", speed keys",
+                                (Some(Remap::Speed(_)), true) => ", speed keys, backwards",
+                                (Some(Remap::Time(_)), _) => ", time keys",
+                                (None, true) => ", backwards",
+                                (None, false) => "",
+                            };
+                            w +=
+                                &format!(" (scene f{}..{}{how})", at(s.frames[0]), at(s.frames[1]));
                         }
                         w
                     }
@@ -705,6 +765,10 @@ pub fn summary(
                 String::new()
             }
         );
+        #[cfg(feature = "render")]
+        if let Some(l) = a.loudness {
+            t += &format!(", {} LUFS, true peak {} dBTP", num(l.lufs), num(l.peak));
+        }
     }
     if items.is_empty() {
         t += "\nno black frames, nothing hidden or cut";
@@ -728,6 +792,12 @@ pub struct Audio {
     pub clipped: usize,
     /// Seconds of audio in each sound's file (as `q.sounds`).
     pub secs: Vec<f64>,
+    /// What the sounds take from the picture.
+    #[cfg(feature = "render")]
+    pub links: kiln_seq::motion::Links,
+    /// Loudness and true peak of the finished mix, when the edit sets them.
+    #[cfg(feature = "render")]
+    pub loudness: Option<kiln_seq::master::Loudness>,
 }
 
 /// Decoded sound files, kept while their file is unchanged.
@@ -738,6 +808,37 @@ pub struct AudioCache {
         std::path::PathBuf,
         (std::time::SystemTime, u64, std::sync::Arc<Vec<f32>>),
     >,
+}
+
+/// The longest run of timeline frames `frames` on which `s` has sound, and the longest on which its file of `secs`
+/// seconds has none, as the mix reads it.
+fn sounding(
+    q: &Sequence,
+    s: &Sound,
+    frames: [i32; 2],
+    fps: f32,
+    a: &Audio,
+    secs: f64,
+) -> [Option<[i32; 2]>; 2] {
+    if s.looped {
+        return [Some(frames), None];
+    }
+    let end = secs * fps as f64;
+    let mut t = s.clone();
+    t.frames = frames;
+    let run = |t: &Sound, want: bool| {
+        #[cfg(feature = "render")]
+        let place = kiln_seq::audio::Position::new(q, t, fps, &a.links);
+        #[cfg(not(feature = "render"))]
+        let place = (q.sound_clock(t), a).0;
+        longest(frames, |f| {
+            (0.0..end).contains(&place.at(f as f64 + 1e-6)) == want
+        })
+    };
+    let silent = run(&t, false);
+    // reverse starts at the far end: a shorter sound starts nearer, so look at it forwards
+    t.reverse &= t.follow.is_some();
+    [run(&t, true), silent]
 }
 
 /// Sound items from the mix: peak, sounds that run dry before their strip ends, past the
@@ -776,30 +877,29 @@ pub fn audio_items(q: &Sequence, fps: f32, a: &Audio) -> Vec<Item> {
     let fade = |len: u32| (fps.round() as u32 / 2).min(len / 3).max(1);
     for (i, s) in q.sounds.iter().enumerate() {
         let Some(secs) = a.secs.get(i) else { continue };
-        // the timeline frame where the file runs dry
-        let dry = s.frames[0] as f64 + (secs * fps as f64 - s.trim as f64) / s.speed as f64;
-        if dry < s.frames[1] as f64 - 2.0 {
-            let end = (dry.ceil() as i32 - 1).max(s.frames[0]);
-            let len = (end - s.frames[0] + 1).max(1) as u32;
-            out.push(
-                Item::new(
-                    "E_AUDIO_SHORT",
-                    format!(
-                        "sound {}: {} holds {} s, so it is silent from f{} to f{}",
-                        s.name,
-                        s.file,
-                        num(*secs),
-                        end + 1,
-                        s.frames[1]
-                    ),
-                )
-                .fix(format!(
-                    "sound {} frames={}..{end} fade_out={}",
+        // the timeline frames the file has no sound for
+        let [keep, silent] = sounding(q, s, s.frames, fps, a, *secs);
+        if let Some(gap) = silent.filter(|g| g[1] - g[0] >= 2) {
+            let mut it = Item::new(
+                "E_AUDIO_SHORT",
+                format!(
+                    "sound {}: {} holds {} s, so it is silent from f{} to f{}",
                     s.name,
-                    s.frames[0],
-                    fade(len)
-                )),
+                    s.file,
+                    num(*secs),
+                    gap[0],
+                    gap[1]
+                ),
             );
+            if let Some([k0, k1]) = keep {
+                let len = (k1 - k0 + 1).max(1) as u32;
+                it = it.fix(format!(
+                    "sound {} frames={k0}..{k1} fade_out={}",
+                    s.name,
+                    fade(len)
+                ));
+            }
+            out.push(it);
             continue;
         }
         let Some(p) = pic else { continue };
@@ -809,11 +909,20 @@ pub fn audio_items(q: &Sequence, fps: f32, a: &Audio) -> Vec<Item> {
             let a1 = if late { p[1] } else { s.frames[1] };
             if a0 <= a1 {
                 let mut f = format!("sound {} frames={a0}..{a1}", s.name);
-                if early {
-                    f += &format!(
-                        " trim={}",
-                        s.trim + ((p[0] - s.frames[0]) as f32 * s.speed).round() as i32
-                    );
+                // a sound that follows a strip or has time= stays in place by itself; one played backwards loses
+                // its head by itself, and its tail by the trim
+                let timed = s.follow.is_some() || matches!(s.remap, Some(Remap::Time(_)));
+                let mut fwd = s.clone();
+                fwd.reverse = false;
+                let trim = match s.reverse {
+                    false => fwd.clock().at(a0 as f64),
+                    true => {
+                        let c = fwd.clock();
+                        s.trim as f64 + c.at(s.frames[1] as f64) - c.at(a1 as f64)
+                    }
+                };
+                if !timed && trim.round() as i32 != s.trim {
+                    f += &format!(" trim={}", trim.round());
                 }
                 if late {
                     f += &format!(" fade_out={}", fade((a1 - a0 + 1) as u32));
@@ -864,10 +973,12 @@ pub fn audio_items(q: &Sequence, fps: f32, a: &Audio) -> Vec<Item> {
                     p[1]
                 ),
             );
-            let dry = a.secs.get(i).map(|secs| {
-                s.frames[0] as f64 + (secs * fps as f64 - s.trim as f64) / s.speed as f64
-            });
-            if dry.is_some_and(|d| d >= p[1] as f64) {
+            let whole = [s.frames[0], p[1]];
+            let more = a
+                .secs
+                .get(i)
+                .is_some_and(|secs| sounding(q, s, whole, fps, a, *secs)[0] == Some(whole));
+            if more {
                 it = it.fix(format!("sound {} frames={}..{}", s.name, s.frames[0], p[1]));
             } else {
                 it.text += "; its file has no more: end the picture there or use a longer file";
@@ -882,11 +993,14 @@ pub fn audio_items(q: &Sequence, fps: f32, a: &Audio) -> Vec<Item> {
 pub const SEQ_HELP: &str = "video edit lines (edit adds, sets and rm's them by name, like objects; render then renders the edit to one MP4 with audio):
 seq fps=30 res=1920x1080 frames=1..300 bg=#000000   (optional; default: scene fps and size, first..last strip)
 strip shot1 scene=<scene name or file.kiln> cam=CamA frames=1..150 ch=1   (a live shot; trim= skips scene frames, speed=)
+time of any clip: speed=0.5 or keys speed=30:1,45:0.2,80:0.2,95:1 (ramp; 0 holds, <0 runs back) | time=1:0,40:39,80:39 (source frame keys; time=12 a freeze) | reverse=1
 strip title text=\"KILN\" size=120 color=#ffcc00 pos=0.5,0.8 frames=20..110 ch=2 fade=12
 strip logo image=logo.png frames=200..300 ch=3 scale=0.5 offset=0,-200 opacity=0.8 blend=over|add|mul
 strip c color=#000000 / images=f_####.png / movie=clip.mp4 / adjust gain= lift= sat=
 transitions: fade=N (cross, both ends) fade_in= fade_out= in=/out=wipe|wipe_left|wipe_up|wipe_down|black:N
-sound music file=music.wav frames=1..300 vol=0.8 (or 1:0,30:0.8 keys) pan=-1..1 fade_in= fade_out= trim=
+sound music file=music.wav frames=1..300 vol=0.8 (or 1:0,30:0.8 keys) pan=-1..1 fade_in= fade_out= trim=, time as clips; keep_pitch=1; follow=clip1 (same time as that strip); loop=1 pitch=1.2 lowpass=800 (keys too)
+sound from motion of an object or camera on screen: vol_from=\"Car.speed 0:0.1,20:1\" pitch_from=\"Car.height 0:0.8,5:1.4\" lowpass_from=\"Car.dist 2:12000,40:800\"
+seq loudness=-14 peak=-1: LUFS and true-peak limit of the mix
 higher ch draws on top; frames inclusive; text pos 0..1 from top-left. render (no Blender, GPU encode): no frames or a range = the MP4 with AAC audio, reviewed (scene strips 8 samples; mode=fast out=x.mp4 = 1-sample draft); listed frames or mode=fast = a contact sheet. inspect what=seq: the edit per channel, sounds, mix peak and every item with its fix.";
 
 #[cfg(feature = "render")]
@@ -1203,11 +1317,16 @@ impl AudioCache {
             return Ok(Audio::default());
         };
         let owned: Vec<Vec<f32>> = srcs.iter().map(|d| d.as_ref().clone()).collect();
-        let m = kiln_seq::audio::mix(&q.sounds, &owned, r, fps(scene, q));
+        let edit = fps(scene, q);
+        let links = kiln_seq::motion::links(q, Some(scene), dir, edit)
+            .map_err(|e| Item::hard(e.code, format!("{} ({})", e.msg, e.hint)))?;
+        let m = kiln_seq::audio::mix(q, &owned, r, edit, &links);
         Ok(Audio {
             peak: m.peak,
             clipped: m.clipped,
             secs,
+            links,
+            loudness: m.loudness,
         })
     }
 }
@@ -1269,6 +1388,7 @@ mod tests {
             peak: 1.3,
             clipped: 10,
             secs: vec![2.0, 5.0],
+            ..Default::default()
         };
         let items = audio_items(&s, 30.0, &a);
         assert_eq!(codes(&items), vec!["E_AUDIO_PEAK", "E_AUDIO_SHORT"]);
@@ -1293,6 +1413,7 @@ mod tests {
             peak: 0.5,
             clipped: 0,
             secs: vec![10.0, 5.0],
+            ..Default::default()
         };
         let items = audio_items(&s, 30.0, &a);
         assert_eq!(codes(&items), vec!["E_AUDIO_LONG"]);
@@ -1303,6 +1424,7 @@ mod tests {
             peak: 0.5,
             clipped: 0,
             secs: vec![12.0],
+            ..Default::default()
         };
         let items = audio_items(&s, 30.0, &a);
         assert_eq!(codes(&items), vec!["E_AUDIO_ENDS"]);
@@ -1317,5 +1439,155 @@ mod tests {
         assert_eq!(codes(&v), vec!["E_SEQ_RANGE"]);
         assert_eq!(v[0].fixes, vec!["strip a frames=1..100".to_string()]);
         assert!(v[0].text.contains("speed=0.664"), "{}", v[0].text);
+    }
+
+    /// Codes and fixes of a strip on the 100-frame scene.
+    fn range_of(line: &str) -> Vec<String> {
+        let mut v = vec![];
+        ranges(&scene(), &q(line), &std::env::temp_dir(), &mut v);
+        v.into_iter().flat_map(|i| i.fixes).collect()
+    }
+
+    #[test]
+    fn keyed_time_is_checked_as_it_plays() {
+        for (what, long, just, fix) in [
+            // 1 to f50, then half: f149 is source frame 98.75; f151 is 99.75
+            (
+                "speed keys",
+                "frames=1..160 speed=50:1,51:0.5",
+                "frames=1..150 speed=50:1,51:0.5",
+                "frames=1..150",
+            ),
+            (
+                "time keys",
+                "frames=1..60 time=1:0,60:118",
+                "frames=1..60 time=1:0,60:99",
+                "frames=1..50",
+            ),
+            (
+                "reverse",
+                "frames=1..140 reverse=1",
+                "frames=1..100 reverse=1",
+                "frames=1..100",
+            ),
+            (
+                "hold",
+                "frames=1..200 speed=110:1,111:0",
+                "frames=1..200 speed=99:1,100:0",
+                "frames=1..100",
+            ),
+        ] {
+            let l = |t: &str| format!("strip a scene=s cam=C {t}");
+            assert_eq!(range_of(&l(long)), [format!("strip a {fix}")], "{what}");
+            let mut v = vec![];
+            ranges(&scene(), &q(&l(just)), &std::env::temp_dir(), &mut v);
+            assert!(v.is_empty(), "{what}: {}", v[0].text);
+        }
+        // running back past the first frame counts too
+        let mut v = vec![];
+        let s = q("strip a scene=s frames=1..60 speed=10:1,20:-1");
+        ranges(&scene(), &s, &std::env::temp_dir(), &mut v);
+        assert_eq!(codes(&v), vec!["E_SEQ_RANGE"]);
+    }
+
+    #[test]
+    fn keyed_sounds_run_dry_where_the_mix_does() {
+        // files of 2 s = 60 frames
+        for (what, long, just, fix) in [
+            (
+                "speed keys",
+                "frames=1..100 speed=1:2",
+                "frames=1..30 speed=1:2",
+                "frames=1..30",
+            ),
+            (
+                "time keys",
+                "frames=1..60 time=1:0,61:120",
+                "frames=1..60 time=1:0,61:60",
+                "frames=1..30",
+            ),
+            (
+                "reverse",
+                "frames=1..90 reverse=1",
+                "frames=1..60 reverse=1",
+                "frames=1..60",
+            ),
+            (
+                "hold",
+                "frames=1..90 speed=80:1,81:0",
+                "frames=1..90 speed=55:1,56:0",
+                "frames=1..60",
+            ),
+        ] {
+            let of = |t: &str| {
+                let s = q(&format!(
+                    "strip a color=#000 frames=1..100\nsound m file=m.wav {t}"
+                ));
+                let a = Audio {
+                    peak: 0.5,
+                    secs: vec![2.0],
+                    ..Default::default()
+                };
+                audio_items(&s, 30.0, &a)
+            };
+            let v = of(long);
+            assert_eq!(codes(&v), vec!["E_AUDIO_SHORT"], "{what}");
+            assert!(
+                v[0].fixes[0].starts_with(&format!("sound m {fix} ")),
+                "{what}: {}",
+                v[0].fixes[0]
+            );
+            let v: Vec<_> = of(just)
+                .into_iter()
+                .filter(|i| i.code == "E_AUDIO_SHORT")
+                .collect();
+            assert!(v.is_empty(), "{what}: {}", v[0].text);
+        }
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn a_followed_sound_is_checked_on_the_strips_clock() {
+        // half speed: 100 timeline frames need 50 source frames; the scene runs at 15 fps, so twice the seconds
+        let s = q("strip a scene=s frames=1..100 speed=0.5\nsound m file=m.wav follow=a");
+        let a = |links| Audio {
+            peak: 0.5,
+            secs: vec![2.0],
+            links,
+            ..Default::default()
+        };
+        assert!(audio_items(&s, 30.0, &a(Default::default())).is_empty());
+        let mut links = kiln_seq::motion::Links::default();
+        links.scene_fps.insert("a".into(), 15.0);
+        let v = audio_items(&s, 30.0, &a(links));
+        assert_eq!(
+            v[0].fixes,
+            vec!["sound m frames=1..60 fade_out=15".to_string()]
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn pitch_and_loops_change_how_long_a_file_lasts() {
+        let a = Audio {
+            peak: 0.5,
+            secs: vec![2.0],
+            ..Default::default()
+        };
+        let of = |t: &str| {
+            let s = q(&format!(
+                "strip a color=#000 frames=1..60\nsound m file=m.wav frames=1..60 {t}"
+            ));
+            audio_items(&s, 30.0, &a)
+        };
+        assert!(of("").is_empty());
+        // an octave up the file lasts half as long, unless only the pitch moves or it repeats
+        let v = of("pitch=2");
+        assert_eq!(
+            v[0].fixes,
+            vec!["sound m frames=1..30 fade_out=10".to_string()]
+        );
+        assert!(of("pitch=2 keep_pitch=1").is_empty());
+        assert!(of("pitch=2 loop=1").is_empty());
     }
 }

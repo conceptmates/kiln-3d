@@ -99,6 +99,14 @@ pub fn sheet(frames: &[Image], tile: u32) -> Image {
     Image { w, h, rgba }
 }
 
+/// Inline JPEG of rendered frames: one as [`jpeg`], several as a [`sheet`] (at most [`SHEET_MAX`]).
+pub fn sheet_jpeg(frames: &[Image]) -> Result<Vec<u8>, String> {
+    match frames {
+        [one] => jpeg(one),
+        many => jpeg_max(&sheet(&many[..many.len().min(SHEET_MAX)], 320), SHEET_SIDE),
+    }
+}
+
 /// Downscale to `w` px wide (never up), keeping the aspect.
 fn downscale_w(img: &Image, w: u32) -> Image {
     let max = (w as f64 * img.w.max(img.h) as f64 / img.w.max(1) as f64).round() as u32;

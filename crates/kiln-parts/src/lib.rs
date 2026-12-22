@@ -1,6 +1,6 @@
 //! # kiln-parts
 //!
-//! Kiln's standard parts library: 9 primitives and 20 parametric parts (table, chair, mug, laptop, ...)
+//! Kiln's standard parts library: 9 primitives and 28 parametric parts (table, chair, mug, sofa, ...)
 //! built with the vendored Sculta kernel (`vendor/sculta`), so agents can assemble scenes with no Blender and
 //! no hand-written geometry.
 //!
@@ -33,13 +33,13 @@ use sculta_core::{MeshInvariants, PolyMesh};
 use std::path::{Path, PathBuf};
 
 /// The compact agent-facing catalog (`kiln-parts list`): one line per part, `name: what | params`,
-/// then one line naming the metarigs ([`rigs`]). Budget: about 410 o200k tokens (398 for the parts,
-/// the rig line adds 12).
+/// then one line naming the metarigs ([`rigs`]). Budget: about 520 o200k tokens with the room parts
+/// (only `inspect what=parts` returns it, not tools/list).
 ///
 /// ```
 /// let t = kiln_parts::list_text();
 /// assert_eq!(t.lines().count(), 2 + kiln_parts::catalog().len());
-/// assert!(t.len() <= 1372, "catalog listing grew: {} chars", t.len());
+/// assert!(t.len() <= 1830, "catalog listing grew: {} chars", t.len());
 /// ```
 pub fn list_text() -> String {
     let mut s =

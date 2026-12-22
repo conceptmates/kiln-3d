@@ -18,6 +18,75 @@ pub enum JobState {
     Failed(ToolError),
 }
 
+/// Frames a pt film needs before its first reply gives a time ([`Film`]).
+pub const FILM_MIN: usize = 12;
+
+/// A pt film: what is rendered, and the time it takes as measured on its first frames.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Film {
+    /// Scene file, first and last frame.
+    pub of: (PathBuf, i32, i32),
+    /// Seconds per pt frame, and how many frames that is measured on.
+    pub frame: Option<(f64, usize)>,
+    /// Seconds of the same frame with `mode=fast`.
+    pub fast: Option<f64>,
+    /// Another render takes its place: stop at the next frame.
+    pub stop: bool,
+}
+
+impl Film {
+    /// Enough is measured for an estimate: a second frame, or a first one so long that starting
+    /// up hardly counts.
+    fn known(&self) -> bool {
+        self.frame.is_some_and(|(s, n)| n > 1 || s > 10.0)
+    }
+
+    /// The time of `n` frames, and what fast needs for them.
+    ///
+    /// ```
+    /// use kiln_mcp::jobs::Film;
+    /// let f = Film { frame: Some((13.1, 2)), fast: Some(0.83), ..Default::default() };
+    /// assert_eq!(f.line(870).unwrap(), "pt, 870 frames, about 3 h 10 min; fast about 12 min");
+    /// assert_eq!(Film::default().line(870), None);
+    /// ```
+    pub fn line(&self, n: usize) -> Option<String> {
+        let (s, _) = self.frame?;
+        let fast = self
+            .fast
+            .map(|f| format!("; fast about {}", span(f * n as f64)))
+            .unwrap_or_default();
+        Some(format!(
+            "pt, {n} frames, about {}{fast}",
+            span(s * n as f64)
+        ))
+    }
+}
+
+/// A duration in the words a person plans with.
+///
+/// ```
+/// use kiln_mcp::jobs::span;
+/// assert_eq!((span(0.2), span(42.0), span(300.0)), ("1 s".into(), "42 s".into(), "5 min".into()));
+/// assert_eq!((span(5400.0), span(11400.0)), ("1 h 30 min".into(), "3 h 10 min".into()));
+/// assert_eq!(span(200_000.0), "56 h");
+/// ```
+pub fn span(secs: f64) -> String {
+    let min = secs / 60.0;
+    if secs < 90.0 {
+        format!("{:.0} s", secs.max(1.0))
+    } else if min < 59.5 {
+        format!("{min:.0} min")
+    } else if min < 1195.0 {
+        let m = (min / 10.0).round() as u64 * 10;
+        match (m / 60, m % 60) {
+            (h, 0) => format!("{h} h"),
+            (h, m) => format!("{h} h {m} min"),
+        }
+    } else {
+        format!("{:.0} h", min / 60.0)
+    }
+}
+
 /// One job.
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -29,6 +98,8 @@ pub struct Job {
     pub state: JobState,
     pub t0: Instant,
     pub secs: f64,
+    /// A pt film of [`FILM_MIN`] frames or more.
+    pub film: Option<Film>,
 }
 
 impl Job {
@@ -36,20 +107,28 @@ impl Job {
     ///
     /// ```
     /// use kiln_mcp::jobs::*;
-    /// let j = Job { id: 2, what: "pt x 2f".into(), total: 2, done: 1, state: JobState::Running, t0: std::time::Instant::now(), secs: 0.0 };
+    /// let j = Job { id: 2, what: "pt x 2f".into(), total: 2, done: 1, state: JobState::Running, t0: std::time::Instant::now(), secs: 0.0, film: None };
     /// assert!(j.line().starts_with("job 2 running 1/2f "));
     /// ```
     pub fn line(&self) -> String {
         match &self.state {
             JobState::Queued => format!("job {} queued {}", self.id, self.what),
-            JobState::Running => format!(
-                "job {} running {}/{}f {:.1}s {}",
-                self.id,
-                self.done,
-                self.total,
-                self.t0.elapsed().as_secs_f64(),
-                self.what
-            ),
+            JobState::Running => {
+                let left = self
+                    .film
+                    .as_ref()
+                    .and_then(|f| f.line(self.total.saturating_sub(self.done)))
+                    .map(|l| format!("; left: {l}"))
+                    .unwrap_or_default();
+                format!(
+                    "job {} running {}/{}f {:.1}s {}{left}",
+                    self.id,
+                    self.done,
+                    self.total,
+                    self.t0.elapsed().as_secs_f64(),
+                    self.what
+                )
+            }
             JobState::Done(r) => {
                 format!("job {} done {:.1}s {} {r}", self.id, self.secs, self.what)
             }
@@ -131,6 +210,7 @@ impl Jobs {
             state: JobState::Queued,
             t0: Instant::now(),
             secs: 0.0,
+            film: None,
         });
         id
     }
@@ -150,6 +230,84 @@ impl Jobs {
             j.state = JobState::Running;
             j.t0 = Instant::now();
         });
+    }
+
+    /// Job `id` is a pt film: scene file, first and last frame.
+    pub fn film(&self, id: u32, of: (PathBuf, i32, i32)) {
+        self.with(id, |j| {
+            j.film = Some(Film {
+                of,
+                ..Default::default()
+            })
+        });
+    }
+
+    fn with_film(&self, id: u32, f: impl FnOnce(&mut Film)) {
+        self.with(id, |j| {
+            if let Some(x) = &mut j.film {
+                f(x);
+            }
+        });
+    }
+
+    /// Wait (up to `timeout`) until the film `id` has measured itself or is finished.
+    ///
+    /// ```
+    /// let j = kiln_mcp::jobs::Jobs::default();
+    /// let id = j.add("pt".into(), 20);
+    /// j.film(id, ("a.kiln".into(), 0, 19));
+    /// j.finish(id, Ok("-> a.mp4".into()));
+    /// assert!(j.first_frames(id, std::time::Duration::from_secs(9)).unwrap().finished());
+    /// ```
+    pub fn first_frames(&self, id: u32, timeout: Duration) -> Option<Job> {
+        let end = Instant::now() + timeout;
+        let mut v = self.m.lock().unwrap();
+        loop {
+            let j = v.iter().find(|j| j.id == id)?.clone();
+            let now = Instant::now();
+            if j.finished() || now >= end || j.film.as_ref().is_none_or(|f| f.known()) {
+                return Some(j);
+            }
+            v = self.cv.wait_timeout(v, end - now).unwrap().0;
+        }
+    }
+
+    /// Stop the unfinished pt films of the same scene file and frames (a fast render of them was
+    /// asked for); returns their ids.
+    ///
+    /// ```
+    /// let j = kiln_mcp::jobs::Jobs::default();
+    /// let id = j.add("pt".into(), 20);
+    /// j.film(id, ("a.kiln".into(), 0, 19));
+    /// assert!(j.replace(&("a.kiln".into(), 0, 9)).is_empty());
+    /// assert_eq!(j.replace(&("a.kiln".into(), 0, 19)), vec![id]);
+    /// ```
+    pub fn replace(&self, of: &(PathBuf, i32, i32)) -> Vec<u32> {
+        let mut v = self.m.lock().unwrap();
+        let mut ids = vec![];
+        for j in v.iter_mut().filter(|j| !j.finished()) {
+            if let Some(f) = j.film.as_mut().filter(|f| f.of == *of && !f.stop) {
+                f.stop = true;
+                ids.push(j.id);
+            }
+        }
+        ids
+    }
+
+    /// Was the film `id` told to stop?
+    fn stopped(&self, id: Option<u32>) -> Result<(), BackendError> {
+        let v = self.m.lock().unwrap();
+        let stop = v
+            .iter()
+            .any(|j| Some(j.id) == id && j.film.as_ref().is_some_and(|f| f.stop));
+        if stop {
+            return Err(BackendError::new(
+                "E_STOPPED",
+                "a fast render of the same frames took its place",
+                "",
+            ));
+        }
+        Ok(())
     }
 
     /// Frames done so far.
@@ -235,6 +393,8 @@ impl Jobs {
 pub struct NativeDone {
     pub backend: String,
     pub engine: String,
+    /// How the frames were denoised ([`crate::backend::denoise_txt`]).
+    pub denoised: String,
     pub files: Vec<PathBuf>,
     pub ms: f64,
     pub image: Option<Image>,
@@ -579,6 +739,7 @@ pub fn render_worker(factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork
                                         )
                                     });
                                     done_txt(&w.dir, &d.files, &w.stills)
+                                        + &d.denoised
                                         + &tail.unwrap_or_default()
                                 })
                                 .map_err(|e| e.clone().into()),
@@ -649,12 +810,16 @@ pub fn files_txt(dir: &std::path::Path, files: &[PathBuf]) -> String {
     }
 }
 
+/// Samples of the PNG stills of a `pt` video (`render stills=`).
+pub const STILL_SPP: u32 = 256;
+
 fn run_native(
     b: &mut dyn RenderBackend,
     w: &NativeWork,
     jobs: &Jobs,
     t0: Instant,
 ) -> Result<NativeDone, BackendError> {
+    jobs.stopped(w.job)?;
     b.sync(&w.scene, &w.dir)?;
     let mut files = vec![];
     let mut image = None;
@@ -672,19 +837,79 @@ fn run_native(
             }
             let mut n = 0;
             let mut first = None;
-            b.video(&w.frames, w.fps, &w.req, out, &mut |f, img| {
+            let mut stills: Vec<Image> = vec![];
+            let film = w
+                .job
+                .filter(|_| w.req.mode == NativeMode::Pt && w.frames.len() >= FILM_MIN);
+            // what fast would take, on this scene and machine: the second frame (the first one
+            // builds pipelines)
+            if let (Some(j), Some(f)) = (film, w.frames.first()) {
+                let req = FrameReq {
+                    mode: NativeMode::Fast,
+                    spp: crate::tools::FAST_FINAL_SPP,
+                    ..w.req
+                };
+                if b.frame(*f, &req).is_ok() {
+                    let t = Instant::now();
+                    if b.frame(*f, &req).is_ok() {
+                        let s = t.elapsed().as_secs_f64();
+                        jobs.with_film(j, |x| x.fast = Some(s));
+                    }
+                }
+            }
+            let start = Instant::now();
+            let mut one = start;
+            let r = b.video(&w.frames, w.fps, &w.req, out, &mut |f, img| {
+                jobs.stopped(film)?;
                 if let Some((_, p)) = w.stills.iter().find(|s| s.0 == f) {
                     crate::backend::write_file(p, &crate::backend::png_bytes(img))?;
+                    if w.inline {
+                        stills.push(img.clone());
+                    }
                 }
                 if n == 0 && w.inline {
                     first = crate::preview::jpeg(img).ok();
                 }
                 n += 1;
+                if let Some(j) = film {
+                    let s = if n == 1 {
+                        one = Instant::now();
+                        (one - start).as_secs_f64()
+                    } else {
+                        one.elapsed().as_secs_f64() / (n - 1) as f64
+                    };
+                    jobs.with_film(j, |x| x.frame = Some((s, n)));
+                }
                 prog(n);
                 Ok(())
-            })?;
+            });
+            if r.as_ref().is_err_and(|e| e.code == "E_STOPPED") {
+                let _ = std::fs::remove_file(out);
+            }
+            r?;
             jpeg = first;
             files.push(out.clone());
+            // pt stills are hero frames: rendered again at 256+ spp (rm6 spent 6 calls setting
+            // samples and re-rendering its hero frame after the video)
+            if w.req.mode == NativeMode::Pt && w.req.spp < STILL_SPP {
+                let mut imgs = vec![];
+                for (f, p) in &w.stills {
+                    let img = b.frame(
+                        *f,
+                        &FrameReq {
+                            spp: STILL_SPP,
+                            ..w.req
+                        },
+                    )?;
+                    crate::backend::write_file(p, &crate::backend::png_bytes(&img))?;
+                    imgs.push(img);
+                }
+                stills = imgs;
+            }
+            // inline: the stills (several: one sheet) say more than the first video frame
+            if w.inline && !stills.is_empty() {
+                jpeg = crate::preview::sheet_jpeg(&stills).ok();
+            }
         }
         (out, _) => {
             let many = w.frames.len() > 1;
@@ -711,6 +936,7 @@ fn run_native(
     Ok(NativeDone {
         backend: b.backend(),
         engine: b.engine(w.req.mode),
+        denoised: b.denoised(&w.req),
         files,
         ms: t0.elapsed().as_secs_f64() * 1000.0,
         image,

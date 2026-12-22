@@ -1,0 +1,16 @@
+kiln 1
+# Dust in a sunbeam: specks everywhere, seen only where the light falls on them.
+scene dust
+timeline fps=30 frames=0..149
+render res=1280x720
+world color=#11141a strength=0.6
+mat Wall base=#4a4038 rough=0.95
+mat Floor base=#5c4230 rough=0.6
+mesh floor plane size=12
+mesh wall cube size=1
+obj Floor mesh=floor mat=Floor
+obj Back mesh=wall mat=Wall pos=0,2.6,2 scale=12,0.1,5
+light Beam spot power=26000 color=#ffdca8 radius=0.05 cone=24 blend=0.25 pos=-4.5,0.6,4.6 rot=0,-50,0
+particles Dust pos=0,0,1.8 from=box area=8,4,3.6 rate=1400 warm=8 life=6..10 gravity=0.002 drag=1.5 size=0.004..0.011 color=#ffffff,#ffeed8 fade=0.2,0.2 soft=true
+force Dust turbulence strength=0.12 scale=0.8 speed=0.2
+cam Cam pos=0,-6,1.8 rot=88,0,0 lens=35

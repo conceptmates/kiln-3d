@@ -181,6 +181,34 @@ impl<'a> Bits<'a> {
     }
 }
 
+/// MSB-first bit reader that peeks up to 56 bits, reading zeros past the end (the caller checks
+/// the stream's bit count).
+struct Peek<'a> {
+    b: &'a [u8],
+    p: usize,
+    c: u64,
+    lc: u32,
+}
+
+impl Peek<'_> {
+    #[inline]
+    fn peek(&mut self, n: u32) -> u64 {
+        while self.lc < n {
+            let byte = self.b.get(self.p).copied().unwrap_or(0);
+            self.c = (self.c << 8) | byte as u64;
+            self.p += 1;
+            self.lc += 8;
+        }
+        (self.c >> (self.lc - n)) & ((1u64 << n) - 1)
+    }
+    #[inline]
+    fn skip(&mut self, n: u32) {
+        self.lc -= n;
+    }
+}
+
+/// Lookup bits of the table-driven Huffman decode (OpenEXR's `HUF_DECBITS`).
+const HUF_DECBITS: u32 = 14;
 const HUF_ENCSIZE: usize = (1 << 16) + 1;
 const SHORT_ZEROCODE_RUN: u64 = 59;
 const LONG_ZEROCODE_RUN: u64 = 63;
@@ -243,30 +271,58 @@ pub fn huf_decompress(src: &[u8], n_raw: usize) -> Result<Vec<u16>, String> {
             syms[l as usize].push(s as u32);
         }
     }
-    // Decode bit by bit: a prefix code matches at length l iff the value is in that length's range.
+    // Codes up to HUF_DECBITS long decode with one table lookup (kiln patch k64: PIZ sends every
+    // sample through here); longer ones go on bit by bit: a prefix code matches at length l iff
+    // the value is in that length's range.
+    let mut table = vec![0u32; 1 << HUF_DECBITS];
+    for (l, ls) in syms.iter().enumerate().take(HUF_DECBITS as usize + 1).skip(1) {
+        for (k, &s) in ls.iter().enumerate() {
+            let code = first[l] + k as u64;
+            if code >> l != 0 {
+                return Err("exr dwa: bad huffman code table".into());
+            }
+            let base = (code << (HUF_DECBITS as usize - l)) as usize;
+            table[base..base + (1 << (HUF_DECBITS as usize - l))].fill(s | ((l as u32) << 17));
+        }
+    }
     let mut out: Vec<u16> = Vec::with_capacity(n_raw);
-    let mut br = Bits { b: data, p: 0, c: 0, lc: 0 };
+    let mut br = Peek { b: data, p: 0, c: 0, lc: 0 };
     let mut used = 0u64;
     while used < n_bits {
-        let mut v = 0u64;
-        let mut l = 0usize;
-        let sym = loop {
-            if used >= n_bits || l >= 58 {
+        let e = table[br.peek(HUF_DECBITS) as usize];
+        let sym = if e != 0 {
+            let l = (e >> 17) as u64;
+            if used + l > n_bits {
                 return Err("exr dwa: bad huffman code".into());
             }
-            v = (v << 1) | br.get(1)?;
-            used += 1;
-            l += 1;
-            let n = syms[l].len() as u64;
-            if n > 0 && v >= first[l] && v - first[l] < n {
-                break syms[l][(v - first[l]) as usize];
+            br.skip(l as u32);
+            used += l;
+            e & 0x1_ffff
+        } else {
+            let mut v = br.peek(HUF_DECBITS);
+            br.skip(HUF_DECBITS);
+            used += HUF_DECBITS as u64;
+            let mut l = HUF_DECBITS as usize;
+            loop {
+                if used >= n_bits || l >= 58 {
+                    return Err("exr dwa: bad huffman code".into());
+                }
+                v = (v << 1) | br.peek(1);
+                br.skip(1);
+                used += 1;
+                l += 1;
+                let n = syms[l].len() as u64;
+                if n > 0 && v >= first[l] && v - first[l] < n {
+                    break syms[l][(v - first[l]) as usize];
+                }
             }
         };
         if sym as usize == i_max {
             if used + 8 > n_bits {
                 return Err("exr dwa: huffman run truncated".into());
             }
-            let cs = br.get(8)? as usize;
+            let cs = br.peek(8) as usize;
+            br.skip(8);
             used += 8;
             let last = *out.last().ok_or("exr dwa: huffman run with no value")?;
             if out.len() + cs > n_raw {

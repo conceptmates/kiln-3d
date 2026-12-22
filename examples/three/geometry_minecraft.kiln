@@ -1,0 +1,35 @@
+kiln 1
+scene geometry_minecraft
+render res=1280x720 view=Standard
+world color=0.52,0.64,0.79 strength=1
+light Sun sun strength=3 angle=1 rot=48,0,116
+code World n=128 seed=2 {
+  // one picture: grass above, soil under a ragged edge of grass below; 8 x 8 pixels per square keep it sharp
+  px = []
+  for j in 0..256 { for i in 0..128 {
+    x = floor(i/8); y = floor(j/8); s = white([x, y, 3])
+    px.push(y < 18 + 3*white([x, 1, 1]) ? mix([0.06, 0.2, 0.001], [0.33, 0.52, 0.004], s) : mix([0.12, 0.06, 0.025], [0.36, 0.23, 0.12], s))
+  } }
+  image(Atlas, 128, px)
+  mat(Block, base_tex=Atlas, rough=1, specular=0)
+  fn high(x, y) {
+    h = 0
+    for k in 0..4 { q = 2*4**k; h += (2*noise([x/q, y/q, 7.3]) - 1)*q }
+    return floor(h*0.15)
+  }
+  cam(Eye, pos=[0, 0, high(n/2, n/2) + 1.2], rot=[90, 0, 0], lens=20.8)
+  verts = []; faces = []; uvs = []
+  fn quad(c, u, v, top) {
+    k = verts.count
+    for s in [[-1, -1], [1, -1], [1, 1], [-1, 1]] { verts.push(c + (u*s.x + v*s.y + cross(u, v))*0.5); uvs.push([s.x/2 + 0.5, top - s.y*0.25]) }
+    faces.push([k, k + 1, k + 2, k + 3])
+  }
+  for x in 0..n { for y in 0..n {
+    h = high(x, y); p = [x - n/2, y - n/2, h]
+    quad(p, [1, 0, 0], [0, 1, 0], 0.25)
+    for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]] {
+      for z in high(x + d.x, y + d.y)..h { quad([p.x, p.y, z + 1], cross([0, 0, 1], d), [0, 0, 1], 0.75) }
+    }
+  } }
+  obj(Land, mesh={verts=verts, faces=faces, uvs=uvs, smooth=0}, mat=Block)
+}

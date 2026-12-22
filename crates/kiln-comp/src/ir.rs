@@ -11,6 +11,7 @@
 //! defaults to the previous node (`render` for the first). Values are Blender's node inputs with the same
 //! defaults; angles are in degrees.
 
+use crate::look::{self, Dirt, Flare, Grain, Vignette};
 use crate::{Error, Result};
 
 /// A node input.
@@ -542,6 +543,22 @@ pub enum Op {
         input: Src,
         map: MapRange,
     },
+    Vignette {
+        input: Src,
+        vignette: Vignette,
+    },
+    Grain {
+        input: Src,
+        grain: Grain,
+    },
+    Flare {
+        input: Src,
+        flare: Flare,
+    },
+    Dirt {
+        input: Src,
+        dirt: Dirt,
+    },
 }
 
 impl Op {
@@ -552,6 +569,10 @@ impl Op {
             | Op::Blur { input, .. }
             | Op::Exposure { input, .. }
             | Op::BrightContrast { input, .. }
+            | Op::Vignette { input, .. }
+            | Op::Grain { input, .. }
+            | Op::Flare { input, .. }
+            | Op::Dirt { input, .. }
             | Op::Lens { input, .. } => vec![input],
             Op::Filter { input, fac, .. }
             | Op::Hsv { input, fac, .. }
@@ -600,6 +621,10 @@ impl Op {
             Op::Math { .. } => "math",
             Op::VectorMath { .. } => "vector_math",
             Op::MapRange { .. } => "map_range",
+            Op::Vignette { .. } => "vignette",
+            Op::Grain { .. } => "grain",
+            Op::Flare { .. } => "flare",
+            Op::Dirt { .. } => "dirt",
         }
     }
 }
@@ -956,7 +981,7 @@ fn name_of<T: PartialEq + Copy>(t: T, table: &[(&'static str, T)]) -> &'static s
 pub fn parse_comp(line: &str, prev: &Graph) -> Result<Node> {
     let mut toks = line.split_whitespace();
     toks.next(); // "comp"
-    let usage = "comp <name> <op> key=value ... (ops: glare blur filter mix exposure bright_contrast hsv color_balance curves lens ellipse_mask box_mask alpha_over math vector_math map_range)";
+    let usage = "comp <name> <op> key=value ... (ops: glare blur filter mix exposure bright_contrast hsv color_balance curves lens ellipse_mask box_mask alpha_over math vector_math map_range vignette grain flare dirt halation anamorphic)";
     let name = toks
         .next()
         .ok_or_else(|| bad("comp: missing name", usage))?;
@@ -1002,8 +1027,13 @@ pub fn parse_comp(line: &str, prev: &Graph) -> Result<Node> {
     }
     let input = opt!("in", src, default_in.clone());
     let op = match op {
-        "glare" => {
-            let d = Glare::default();
+        // halation and anamorphic are glare nodes with other defaults
+        "glare" | "halation" | "anamorphic" => {
+            let d = match op {
+                "halation" => look::halation(),
+                "anamorphic" => look::anamorphic(),
+                _ => Glare::default(),
+            };
             let kind = opt!("type", |k, v| pick(k, v, GLARE_KINDS), d.kind);
             Op::Glare {
                 input,
@@ -1167,6 +1197,58 @@ pub fn parse_comp(line: &str, prev: &Graph) -> Result<Node> {
             scale: opt!("scale", src, Src::Value(1.0)),
             op: opt!("op", |k, v| pick(k, v, VEC_OPS), VecOp::Add),
         },
+        "vignette" => {
+            let d = Vignette::default();
+            Op::Vignette {
+                input,
+                vignette: Vignette {
+                    amount: opt!("amount", num, d.amount),
+                    size: opt!("size", num, d.size),
+                    soft: opt!("soft", num, d.soft),
+                },
+            }
+        }
+        "grain" => {
+            let d = Grain::default();
+            Op::Grain {
+                input,
+                grain: Grain {
+                    amount: opt!("amount", num, d.amount),
+                    size: opt!("size", num, d.size),
+                    color: opt!("color", num, d.color),
+                    seed: opt!("seed", int, d.seed),
+                },
+            }
+        }
+        "flare" => {
+            let d = Flare::default();
+            Op::Flare {
+                input,
+                flare: Flare {
+                    strength: opt!("strength", num, d.strength),
+                    size: opt!("size", num, d.size),
+                    tint: opt!("tint", v3, d.tint),
+                    light: get("light").map(str::to_string),
+                    at: match get("at") {
+                        Some(v) => Some(v2("at", v)?),
+                        None => None,
+                    },
+                },
+            }
+        }
+        "dirt" => {
+            let d = Dirt::default();
+            Op::Dirt {
+                input,
+                dirt: Dirt {
+                    threshold: opt!("threshold", num, d.threshold),
+                    strength: opt!("strength", num, d.strength),
+                    size: opt!("size", num, d.size),
+                    scale: opt!("scale", num, d.scale),
+                    seed: opt!("seed", int, d.seed),
+                },
+            }
+        }
         "map_range" => {
             let d = MapRange::default();
             Op::MapRange {
@@ -1440,6 +1522,39 @@ pub fn print_comp(n: &Node) -> String {
             put("scale", fmt_src(scale));
             put("op", name_of(*op, VEC_OPS).into());
         }
+        Op::Vignette { input, vignette: v } => {
+            put("in", fmt_src(input));
+            put("amount", fmt_f(v.amount));
+            put("size", fmt_f(v.size));
+            put("soft", fmt_f(v.soft));
+        }
+        Op::Grain { input, grain: g } => {
+            put("in", fmt_src(input));
+            put("amount", fmt_f(g.amount));
+            put("size", fmt_f(g.size));
+            put("color", fmt_f(g.color));
+            put("seed", g.seed.to_string());
+        }
+        Op::Flare { input, flare: f } => {
+            put("in", fmt_src(input));
+            put("strength", fmt_f(f.strength));
+            put("size", fmt_f(f.size));
+            put("tint", fmt_v(&f.tint));
+            if let Some(l) = &f.light {
+                put("light", l.clone());
+            }
+            if let Some(a) = &f.at {
+                put("at", fmt_v(a));
+            }
+        }
+        Op::Dirt { input, dirt: d } => {
+            put("in", fmt_src(input));
+            put("threshold", fmt_f(d.threshold));
+            put("strength", fmt_f(d.strength));
+            put("size", fmt_f(d.size));
+            put("scale", fmt_f(d.scale));
+            put("seed", d.seed.to_string());
+        }
         Op::MapRange { input, map } => {
             put("in", fmt_src(input));
             put("type", name_of(map.vector, MAP_TYPES).into());
@@ -1495,7 +1610,14 @@ mod tests {
                     comp i vector_math in=a op=length\n\
                     comp j map_range in=i from_max=0.5 interp=smoothstep\n\
                     comp k math in=j b=i op=smooth_min c=0.2 clamp=true\n\
-                    comp l map_range in=render type=vector to_min=1,0,0 steps=3,4,5 interp=stepped\n";
+                    comp l map_range in=render type=vector to_min=1,0,0 steps=3,4,5 interp=stepped\n\
+                    comp w1 vignette amount=0.5\n\
+                    comp w2 grain seed=3\n\
+                    comp w3 flare light=Sun tint=1,0.5,0.2\n\
+                    comp w4 flare at=0.2,0.8\n\
+                    comp w5 dirt scale=2\n\
+                    comp w6 halation size=0.2\n\
+                    comp w7 anamorphic\n";
         let g = Graph::parse(text).unwrap();
         let g2 = Graph::parse(&g.print()).unwrap();
         assert_eq!(g, g2);

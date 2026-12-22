@@ -4,8 +4,9 @@
 //!   then brings it up to each committed revision with `BlenderSession::apply` (incremental: a
 //!   transform is ~1 ms, a material ~3 ms; mesh/skin changes fall back to a reload, and the job
 //!   line says so).
-//! - Cycles jobs use standalone Cycles when `kiln_cycles::standalone::unsupported` is empty and
-//!   the binary exists, else the bridge; the job line names the backend and the reason.
+//! - `engine=cycles` is always Blender's Cycles. The standalone Cycles build (`KILN_CYCLES`, Cycles
+//!   XML, not Blender) runs only for `engine=kiln-cycles`, which fails when the build is missing or
+//!   cannot render the scene; neither ever stands in for the other.
 //! - `run` executes bpy in the same session; its output is capped by the caller and nothing is
 //!   written back. A snippet may change Blender behind the IR, so the next render reloads first.
 //! - A Blender crash returns `E_BRIDGE` and drops the session; the next call starts a fresh one.
@@ -99,6 +100,41 @@ pub fn conv(e: BridgeError) -> BackendError {
         }
         other => BackendError::new("E_BRIDGE", cap(other.to_string()), ""),
     }
+}
+
+/// The standalone Cycles build for `engine=kiln-cycles`, or why it cannot render `s` (`particles`: it had some).
+fn standalone_cfg(
+    s: &Scene,
+    particles: bool,
+    work: &Path,
+) -> Result<kiln_cycles::standalone::CyclesCfg, BackendError> {
+    let hint = "engine=cycles is Blender Cycles";
+    let cfg = kiln_bridge::cycles_cfg(work);
+    if !cfg.binary.is_file() {
+        return Err(BackendError::new(
+            "E_NO_CYCLES",
+            format!("no standalone Cycles at {}", cfg.binary.display()),
+            format!("set KILN_CYCLES to its binary; {hint}"),
+        ));
+    }
+    let mut un = kiln_cycles::standalone::unsupported(s);
+    if crate::riglower::has_rig(s) {
+        un.push("rig lines".into());
+    }
+    if particles {
+        un.push("particles".into());
+    }
+    if un.is_empty() {
+        return Ok(cfg);
+    }
+    Err(BackendError::new(
+        "E_UNSUPPORTED",
+        format!(
+            "standalone Cycles lacks {}",
+            crate::out::clip(&un.join(", "), 200)
+        ),
+        hint,
+    ))
 }
 
 fn engine_name(e: Engine) -> &'static str {
@@ -251,9 +287,16 @@ impl KilnBridge {
 
     /// Bring the warm session to `scene` (start + load, apply, or nothing). `render` reloads a
     /// session a `run` snippet touched.
-    fn sync(&mut self, scene: &Scene, dir: &Path, render: bool) -> Result<String, BackendError> {
+    fn sync(
+        &mut self,
+        scene: &Scene,
+        dir: &Path,
+        render: Option<&[i32]>,
+    ) -> Result<String, BackendError> {
         // Blender binds materials per mesh here: overrides become mesh copies, loaded in full
-        let (geo, _) = crate::geolower::lowered(scene, dir);
+        let frames = render.and_then(|f| crate::geolower::span(scene, f));
+        let render = render.is_some();
+        let (geo, _) = crate::geolower::lowered_at(scene, dir, frames);
         // rigs: Blender poses them; skinned meshes go over with their rest mesh and weights
         let (geo, _) = crate::riglower::for_bridge(&geo, dir, &mut self.rigs);
         let geo = geo.into_owned();
@@ -335,7 +378,7 @@ impl KilnBridge {
         tmp: &Path,
         progress: &mut dyn FnMut(usize),
     ) -> Result<Frames, BackendError> {
-        let sync = self.sync(scene, dir, true)?;
+        let sync = self.sync(scene, dir, Some(&req.frames))?;
         let mut files = vec![];
         let t = Instant::now();
         for (i, f) in req.frames.iter().enumerate() {
@@ -390,7 +433,7 @@ impl BlenderBridge for KilnBridge {
     }
 
     fn run(&mut self, scene: &Scene, dir: &Path, code: &str) -> Result<String, BackendError> {
-        let sync = self.sync(scene, dir, false)?;
+        let sync = self.sync(scene, dir, None)?;
         let r = self.sess.as_mut().expect("session").run_bpy(code);
         self.stale = true;
         let alive = self.sess.as_mut().is_some_and(|s| s.alive());
@@ -446,6 +489,20 @@ impl KilnBridge {
         progress: &mut dyn FnMut(usize),
     ) -> Result<BridgeDone, BackendError> {
         let n = req.frames.len();
+        // standalone Cycles reads plain meshes and keyframes: run code, parametric shapes and physics here (the
+        // bridge session does it for Blender)
+        let made = if req.standalone {
+            let at = crate::geolower::span(s, &req.frames);
+            let geo = crate::geolower::lowered_at(s, dir, at).0.into_owned();
+            let mut assets = kiln_io::glb::Assets::new(dir);
+            let baked = kiln_io::phys::lowered_all(&geo, &mut assets).map_err(|e| {
+                BackendError::new("E_RENDER", e.to_string(), "engine=cycles is Blender Cycles")
+            })?;
+            Some((baked.0.into_owned(), !baked.1.is_empty()))
+        } else {
+            None
+        };
+        let (s, particles) = made.as_ref().map_or((s, false), |m| (&m.0, m.1));
         // standalone Cycles and shot sequences bind materials per mesh: lower overrides first
         let lowered = s.lower_mat_overrides();
         let (note, files): (String, Vec<(i32, PathBuf)>) = if s
@@ -462,7 +519,11 @@ impl KilnBridge {
                 engine: req.engine,
                 out: tmp.to_path_buf(),
                 spp: Some(spp),
-                backend: kiln_bridge::BackendPick::Auto,
+                backend: if req.standalone {
+                    kiln_bridge::BackendPick::Standalone
+                } else {
+                    kiln_bridge::BackendPick::Bridge
+                },
                 mp4: false,
                 session: self.cfg.clone(),
                 cycles: None,
@@ -479,32 +540,16 @@ impl KilnBridge {
                 files,
             )
         } else {
-            let mut why = String::new();
-            let mut standalone = None;
-            if req.engine == Engine::Cycles {
-                let mut un = kiln_cycles::standalone::unsupported(&lowered, dir);
-                if crate::riglower::has_rig(&lowered) {
-                    un.push("rig lines".into());
-                }
-                let cfg = kiln_bridge::cycles_cfg(&self.cfg.work);
-                if !un.is_empty() {
-                    let mut u = un.join(", ");
-                    if u.len() > 100 {
-                        u = format!("{}...", &u[..u.floor_char_boundary(100)]);
-                    }
-                    why = format!(" (standalone lacks {u})");
-                } else if !cfg.binary.is_file() {
-                    why = " (standalone Cycles binary not found)".into();
-                } else {
-                    standalone = Some(cfg);
-                }
-            }
+            let standalone = req
+                .standalone
+                .then(|| standalone_cfg(&lowered, particles, &self.cfg.work))
+                .transpose()?;
             match standalone {
                 Some(cfg) => {
                     let fr =
                         kiln_cycles::standalone::render(&lowered, dir, &req.frames, spp, tmp, &cfg)
                             .map_err(|m| {
-                                BackendError::new("E_RENDER", m, "retry with engine=eevee")
+                                BackendError::new("E_RENDER", m, "engine=cycles is Blender Cycles")
                             })?;
                     progress(n);
                     let per = fr.iter().map(|x| x.ms).sum::<f64>() / n.max(1) as f64;
@@ -517,10 +562,7 @@ impl KilnBridge {
                 None => {
                     let (sync, files, per) = self.bridge_frames(s, dir, req, spp, tmp, progress)?;
                     (
-                        format!(
-                            "blender-bridge{why} spp={spp}; {sync}; {:.2}s/f",
-                            per / 1000.0
-                        ),
+                        format!("blender-bridge spp={spp}; {sync}; {:.2}s/f", per / 1000.0),
                         files,
                     )
                 }

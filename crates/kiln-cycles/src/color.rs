@@ -444,18 +444,18 @@ mod tests {
         let ocio = Path::new(&home)
             .join("sdk/blender-5.3.1-linux-x64/5.3/datafiles/colormanagement/config.ocio");
         let Some(samples) = std::env::var_os("KILN_AGX_SAMPLES") else {
-            eprintln!("agx_matches_ocio skipped: KILN_AGX_SAMPLES (PyOpenColorIO samples) not set");
+            kiln_skip::skip("KILN_AGX_SAMPLES (PyOpenColorIO samples) not set");
             return;
         };
         let (Ok(v), Ok(src)) = (
             View::new("AgX", "None", 0.0, 1.0, &ocio),
             std::fs::read_to_string(&samples),
         ) else {
-            eprintln!(
-                "agx_matches_ocio skipped: no Blender config.ocio at {} or no samples at {}",
+            kiln_skip::skip(format!(
+                "no Blender config.ocio at {} or no samples at {}",
                 ocio.display(),
                 Path::new(&samples).display()
-            );
+            ));
             return;
         };
         let st = View::new("Standard", "None", 0.0, 1.0, &ocio).unwrap();

@@ -189,6 +189,10 @@ pub fn print(s: &Scene) -> String {
     if r.spp != d.spp || r.spp_set {
         kv.push(("spp".into(), r.spp.to_string()));
     }
+    if r.denoise != d.denoise {
+        kv.push(("denoise".into(), r.denoise.as_str().into()));
+    }
+    nd!(kv, "shutter", r.shutter, d.shutter, f);
     if let Some(b) = r.bounces {
         let n = b[0];
         let one = b == [n, n.min(4), n, n, n];
@@ -243,6 +247,16 @@ pub fn print(s: &Scene) -> String {
     nd!(kv, "rot", w.rot, [0.0; 3], |v: &[f32; 3]| degs(v));
     if let Some(r) = w.reflect {
         kv.push(("reflect".into(), f(&r)));
+    }
+    if let Some(fg) = &w.fog {
+        let d = kiln_ir::Fog::default();
+        kv.push(("fog".into(), f(&fg.density)));
+        nd!(kv, "fog_color", fg.color, d.color, |v: &[f32; 3]| nums(v));
+        nd!(kv, "fog_aniso", fg.anisotropy, d.anisotropy, f);
+        if let Some([lo, hi]) = &fg.bounds {
+            kv.push(("fog_min".into(), nums(lo)));
+            kv.push(("fog_max".into(), nums(hi)));
+        }
     }
     if !w.extras.is_empty() {
         kv.push(("x".into(), json(&w.extras)));
@@ -376,6 +390,16 @@ pub fn print(s: &Scene) -> String {
             kv.push(("toon".into(), p.n(t)));
         }
         nd!(kv, "rim", m.rim, d.rim, f);
+        nd!(kv, "bevel", m.bevel, d.bevel, f);
+        nd!(kv, "translucency", m.translucency, d.translucency, f);
+        if let Some(c) = &m.translucency_color {
+            kv.push(("translucency_color".into(), nums(c)));
+        }
+        nd!(kv, "subsurface", m.subsurface, d.subsurface, f);
+        if m.subsurface_radius != d.subsurface_radius {
+            kv.push(("subsurface_radius".into(), nums(&m.subsurface_radius)));
+        }
+        nd!(kv, "subsurface_anisotropy", m.subsurface_anisotropy, d.subsurface_anisotropy, f);
         for t in &m.tex {
             let k = t.slot.key();
             kv.push((format!("{k}_tex"), quote(&t.src.to_string())));
@@ -548,7 +572,47 @@ pub fn print(s: &Scene) -> String {
                 if c.proj == Proj::Ortho {
                     kv.push(("ortho".into(), f(&c.ortho_scale)));
                 }
+                if let Some(r) = &c.ray {
+                    kv.push(("ray".into(), quote(r)));
+                }
+                let deg = |v: &[f32; 2]| format!("{}..{}", fmt_deg(v[0]), fmt_deg(v[1]));
+                if let Some(p) = &c.pano {
+                    use kiln_ir::camera::Pano;
+                    kv.push(("pano".into(), p.name().into()));
+                    match p {
+                        Pano::Equirect { lat, lon } => {
+                            kv.push(("lat".into(), deg(lat)));
+                            kv.push(("lon".into(), deg(lon)));
+                        }
+                        Pano::Equidistant { fov } | Pano::Equisolid { fov, .. } => {
+                            kv.push(("fov".into(), fmt_deg(*fov)));
+                        }
+                        Pano::Poly { fov, k } => {
+                            kv.push(("fov".into(), fmt_deg(*fov)));
+                            kv.push(("k".into(), k.map(fmt_f32).join(",")));
+                        }
+                        Pano::Cylinder { lon, tall, radius } => {
+                            kv.push(("lon".into(), deg(lon)));
+                            kv.push(("tall".into(), format!("{}..{}", fmt_f32(tall[0]), fmt_f32(tall[1]))));
+                            kv.push(("radius".into(), f(radius)));
+                        }
+                        Pano::Mirror | Pano::Face => {}
+                    }
+                }
                 kv.push(("lens".into(), f(&c.lens)));
+                nd!(kv, "shift", c.shift, d.shift, |v: &[f32; 2]| v.map(fmt_f32).join(","));
+                if let Some(s) = &c.stereo {
+                    let d = kiln_ir::camera::Stereo::default();
+                    kv.push(("stereo".into(), format!("{:?}", s.mode).to_lowercase()));
+                    nd!(kv, "ipd", s.ipd, d.ipd, f);
+                    nd!(kv, "converge", s.converge, d.converge, f);
+                    nd!(kv, "pivot", s.pivot, d.pivot, |v: &i8| crate::schema::PIVOTS[(*v + 1).clamp(0, 2) as usize].to_string());
+                    nd!(kv, "spherical", s.spherical, d.spherical, |v: &bool| b(*v));
+                    if let Some(v) = &s.poles {
+                        kv.push(("poles".into(), deg(v)));
+                    }
+                    nd!(kv, "eyes", s.layout, d.layout, |v: &kiln_ir::camera::Layout| format!("{v:?}").to_lowercase());
+                }
                 nd!(kv, "sensor", c.sensor, d.sensor, f);
                 nd!(kv, "sensor_height", c.sensor_height, d.sensor_height, f);
                 if c.fit != d.fit {
@@ -698,6 +762,10 @@ pub fn print(s: &Scene) -> String {
     for o in &s.objects {
         p.out += &crate::rig::print(o);
     }
+    p.out += &crate::parse::moves::print(s);
+    p.out += &crate::parse::phys::print(s);
+    p.out += &crate::parse::particles::print(s);
+    p.out += &crate::code::print(s);
     let _ = p.s;
     p.out
 }

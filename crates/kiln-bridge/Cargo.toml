@@ -23,3 +23,6 @@ gltf = { version = "1.4", default-features = false, features = ["utils", "names"
 [[bin]]
 name = "kiln-blender"
 path = "src/bin/kiln-blender.rs"
+
+[dev-dependencies]
+kiln-skip = { path = "../kiln-skip" }

@@ -26,6 +26,7 @@ The test scenes are `<name>/scene.glb` + `extras.json`, exported from Blender 5.
 | `TIKTOKEN_CACHE_DIR` | tiktoken's cache (optional; else tiktoken's default) | kiln-mcp `token_budget` |
 | `KILN_AGX_SAMPLES` | a text file of PyOpenColorIO AgX / Standard samples | kiln-cycles `agx_matches_ocio` |
 | `KILN_CYCLES` | a standalone Cycles build's `install/cycles` | standalone Cycles (runtime, `kiln doctor`, bridge tests) |
+| `KILN_OIDN` | an Open Image Denoise 2.x release folder (see the README) | kiln-render `pt_denoise_modes` and jolteon-gpu `oidn_smooths_a_noisy_flat_image_when_available` run OIDN (else they check the fallback) |
 | `KILN_REQUIRE_GPU` | `1` on a GPU machine | GPU suites fail instead of skipping when the GPU or scenes are missing |
 | `KILN_OUT` | optional, default `target/kiln-scenes` | kiln-io `real_scenes_roundtrip` output |
 | `KILN_BLESS` | set to rewrite goldens | kiln-mcp golden tests |
@@ -41,13 +42,35 @@ Scripts (manual tools, not run by `cargo test`):
 Runtime variables (`KILN_BLENDER`, `KILN_OCIO`, `KILN_HOME`, `KILN_PYTHON`, `KILN_MCP_LOCKS`, ...) are in the
 [README](../README.md#environment).
 
+## Skipped tests
+
+A test that can't run here (no GPU, no scenes, no Blender) returns early, and `cargo test` calls that `ok`. Each one
+also prints a line past the runner's capture, so count them before you trust a green run:
+
+```sh
+cargo test --workspace > test.log 2>&1; grep "^SKIPPED " test.log
+# SKIPPED bloom_spreads_a_hot_pixel_symmetrically: set KILN_REQUIRE_GPU=1 to run GPU tests
+```
+
+In a new test call `kiln_skip::skip("reason")` before the early return. A line that starts with "only" means that part
+of a test did not run. Tests marked `#[ignore]` show up in the runner's own `ignored` count instead.
+
 ## GPU suites
 
 Run them on an otherwise idle GPU, with `KILN_REQUIRE_GPU=1` and the scene variables set, for example:
 
 ```sh
-KILN_REQUIRE_GPU=1 cargo test --release -p kiln-render --test gpu_session
+KILN_REQUIRE_GPU=1 cargo test --release -p kiln-render --features oidn --test gpu_session --test oidn_off
 cargo test -p kiln-mcp --features bridge --test bridge -- --ignored      # needs Blender 5.3
 (cd vendor/jolteon && JOLTEON_REQUIRE_GPU=1 cargo test --release -p jolteon-gpu)
 ```
 
+
+`oidn` is a kiln-render feature (on in `kiln`'s defaults). The library is never linked at build time: jolteon-gpu
+opens it with `dlopen` from `KILN_OIDN` (or the loader path) and declares the few C functions it calls, so a
+build without the library still runs and `pt` falls back to Kiln's own denoiser. Measurement knobs (not for
+users): `KILN_OIDN_DEVICE=cpu` forces OIDN's CPU device, `KILN_OIDN_AUX=prefilter|raw|clean` picks how the albedo /
+normal reach OIDN (default `prefilter`, OIDN's own recipe; `raw` on Metal to save unified memory), `KILN_OIDN_MAX_MB` caps each filter's
+scratch memory (default 1024), `JOLTEON_PROFILE=1` prints the denoise time and why OIDN is off.
+`kiln-render-bench --mode pt --denoise oidn|kiln|off --seed N --seeds N` renders the denoiser comparisons in
+[RESULTS.md](RESULTS.md).

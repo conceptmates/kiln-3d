@@ -22,6 +22,9 @@ pub mod audio;
 pub mod cli;
 pub mod encode;
 pub mod gpu;
+pub mod master;
+pub mod motion;
+pub mod retime;
 pub mod sources;
 pub mod timeline;
 
@@ -131,6 +134,102 @@ pub struct Options {
     /// Finishing graph (kiln-comp `comp` lines, `render` = the composited frame) run on every
     /// frame on the GPU before encoding: glow, grade, blur over the whole edit.
     pub comp: Option<kiln_comp::Graph>,
+    /// Run `comp` on the light the frame's values stand for (sRGB decoded), as a renderer does, not on the values.
+    pub comp_linear: bool,
+    /// The scene the finished frames show (`.kiln`): places a lens flare's light and hides it behind geometry.
+    pub comp_scene: Option<PathBuf>,
+    /// Frame rate (default: the `seq` line, the scene, or 30).
+    pub fps: Option<f32>,
+}
+
+impl Options {
+    /// Run the `comp` lines of `file` on every frame, in linear light (`kiln seq render --finish`, MCP `finish=`). When
+    /// `file` is the shot's own scene, a flare finds its light there and the geometry hides it.
+    pub fn finish(mut self, file: &Path) -> Result<Options> {
+        let at = file.display();
+        let t = std::fs::read_to_string(file)
+            .map_err(|e| Error::new("E_FILE", format!("{at}: {e}"), "a .kiln with comp lines"))?;
+        let g = kiln_comp::Graph::parse(&t).map_err(|e| Error::new(e.code, format!("{at}: {}", e.msg), e.hint))?;
+        if g.nodes.is_empty() {
+            return Err(Error::new("E_COMP", format!("{at}: no comp lines"), "e.g. comp film grain amount=0.1"));
+        }
+        self.comp = Some(g);
+        self.comp_linear = true;
+        self.comp_scene = Some(file.into());
+        Ok(self)
+    }
+}
+
+/// The finishing graph's view of each frame: its number, and the lights of its flares from [`Options::comp_scene`].
+struct Finish {
+    graph: kiln_comp::Graph,
+    /// The first frame of the whole sequence is the scene's first frame.
+    first: i32,
+    fps: f64,
+    start: f64,
+    shot: Option<kiln_render::Session>,
+}
+
+impl Finish {
+    fn new(gpu: &mut gpu::Gpu, opts: &Options, first: i32, fps: f32) -> Result<Option<Finish>> {
+        let Some(graph) = opts.comp.clone() else {
+            return Ok(None);
+        };
+        gpu.set_post(graph.clone(), opts.comp_linear)?;
+        let mut f = Finish { graph, first, fps: f64::from(fps), start: 0.0, shot: None };
+        let lit = |n: &kiln_comp::Node| matches!(&n.op, kiln_comp::Op::Flare { flare, .. } if flare.at.is_none());
+        let Some(n) = f.graph.nodes.iter().find(|n| lit(n)) else {
+            return Ok(Some(f));
+        };
+        let no_scene = || {
+            Error::new(
+                "E_COMP",
+                format!("comp {}: a flare on finished frames needs its light", n.name),
+                "put the comp lines in the shot's own .kiln and pass that to --finish, or fix the place: at=0.7,0.8",
+            )
+        };
+        let path = opts.comp_scene.as_ref().ok_or_else(no_scene)?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| Error::new("E_FILE", format!("{}: {e}", path.display()), ""))?;
+        let scene = kiln_lang::seq::parse_doc(&text)
+            .map_err(|es| Error::new("E_PARSE", format!("{}:{}", path.display(), es[0]), "kiln check <file>"))?
+            .scene
+            .ok_or_else(no_scene)?;
+        let err = |e: kiln_render::RenderError| Error::new("E_RENDER", e.to_string(), "");
+        let mut s = kiln_render::Session::new().map_err(err)?;
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        s.load(&scene, &mut kiln_render::Assets::new(dir)).map_err(err)?;
+        f.start = f64::from(scene.timeline.start) / f64::from(scene.timeline.fps.max(1e-3));
+        f.shot = Some(s);
+        Ok(Some(f))
+    }
+
+    fn frame(&mut self, gpu: &mut gpu::Gpu, frame: i32) -> Result<()> {
+        let mut shot = kiln_comp::Shot { frame: frame as f32, flares: vec![] };
+        if let Some(s) = self.shot.as_mut() {
+            let err = |e: kiln_render::RenderError| Error::new("E_RENDER", e.to_string(), "");
+            s.set_time(self.start + f64::from(frame - self.first) / self.fps.max(1e-3)).map_err(err)?;
+            shot.flares = s.comp_shot(&self.graph, gpu.w, gpu.h).map_err(err)?.flares;
+        }
+        gpu.set_post_shot(shot);
+        Ok(())
+    }
+}
+
+/// The document of finished frames, for `kiln seq render <frames>`: `path` is a directory of images or a
+/// `f_####.png` pattern. One image is one frame, from frame 1, at the size of the first image.
+pub fn frames_doc(path: &Path) -> Result<Doc> {
+    let files = sources::sequence_files(&path.to_string_lossy(), Path::new("."))?;
+    let (w, h) = image::image_dimensions(&files[0])
+        .map_err(|e| Error::new("E_IMAGE", format!("{}: {e}", files[0].display()), "png or jpeg"))?;
+    let text = format!(
+        "kiln 1\nseq res={}x{}\nstrip frames images={:?} frames=1..{} ch=1\n",
+        w & !1,
+        h & !1,
+        path.to_string_lossy(),
+        files.len()
+    );
+    kiln_lang::seq::parse_doc(&text).map_err(|es| Error::new("E_PARSE", es[0].to_string(), "a plain path without quotes"))
 }
 
 /// What a render did.
@@ -160,6 +259,9 @@ pub struct Report {
     pub blocked_ms: f64,
     pub audio_ms: f64,
     pub finish_ms: f64,
+    /// Loudness and true peak of the mix, when `seq loudness=` or `peak=` is set, and the loudness asked for.
+    pub loudness: Option<master::Loudness>,
+    pub loudness_target: Option<f32>,
     pub peak: f32,
     pub clipped: usize,
     pub gpu: String,
@@ -194,6 +296,14 @@ impl Report {
             "\nper frame ms: scene {:.2} (readback {:.2}) decode {:.2} upload {:.2} submit {:.2} wait {:.2} enc-block {:.2}; audio {:.0} ms; gpu {}",
             self.scene_ms, self.scene_readback_ms, self.decode_ms, self.upload_ms, self.submit_ms, self.wait_ms, self.blocked_ms, self.audio_ms, self.gpu
         ));
+        if let Some(l) = self.loudness {
+            s.push_str(&format!("\nmix {:.1} LUFS, true peak {:.1} dBTP", l.lufs, l.peak));
+            if let Some(t) = self.loudness_target.filter(|t| l.lufs < *t as f64 - 0.5) {
+                s.push_str(&format!(
+                    "\nwarn: {t} LUFS not reached: the limiter would have to flatten it (lower loudness=, or even out the levels)"
+                ));
+            }
+        }
         if self.clipped > 0 {
             s.push_str(&format!(
                 "\nwarn: audio peak {:.2}, {} samples clipped (lower vol=)",
@@ -207,8 +317,9 @@ impl Report {
 /// Frame rate, size and range for a doc.
 pub fn settings(doc: &Doc, opts: &Options) -> Result<(f32, [u32; 2], [i32; 2])> {
     let q = &doc.seq;
-    let fps = q
+    let fps = opts
         .fps
+        .or(q.fps)
         .or(doc.scene.as_ref().map(|s| s.timeline.fps))
         .unwrap_or(30.0);
     let res = opts.res.or(q.res).unwrap_or_else(|| match &doc.scene {
@@ -244,9 +355,7 @@ pub fn stills(doc: &Doc, dir: &Path, frames: &[i32], opts: &Options) -> Result<V
     let (fps, [w, h], _) = settings(doc, opts)?;
     let q: &Sequence = &doc.seq;
     let mut gpu = gpu::Gpu::new(w, h)?;
-    if let Some(g) = &opts.comp {
-        gpu.set_post(g.clone())?;
-    }
+    let mut finish = Finish::new(&mut gpu, opts, q.range().map_or(1, |r| r[0]), fps)?;
     let mut srcs =
         sources::Sources::new(&gpu, q, doc.scene.as_ref(), dir, fps, &opts.tools, opts.spp)?;
     let bg = q.bg.unwrap_or([0.0, 0.0, 0.0, 1.0]);
@@ -254,6 +363,9 @@ pub fn stills(doc: &Doc, dir: &Path, frames: &[i32], opts: &Options) -> Result<V
     for &f in frames {
         let layers = timeline::layers(q, f);
         srcs.prepare(&gpu, &layers)?;
+        if let Some(p) = finish.as_mut() {
+            p.frame(&mut gpu, f)?;
+        }
         let ops = srcs.ops(&gpu, q, &layers);
         let yuv = gpu.compose_now(bg, &ops)?;
         out.push(Still {
@@ -266,8 +378,12 @@ pub fn stills(doc: &Doc, dir: &Path, frames: &[i32], opts: &Options) -> Result<V
     Ok(out)
 }
 
-/// Parse a `.kiln` file and render its sequence to `out`.
+/// Parse a `.kiln` file and render its sequence to `out`. A directory of images or a `f_####.png` pattern is rendered
+/// as it is ([`frames_doc`]).
 pub fn render_file(path: &Path, out: &Path, opts: &Options) -> Result<Report> {
+    if path.is_dir() || path.to_string_lossy().contains('#') {
+        return render(&frames_doc(path)?, Path::new("."), out, opts);
+    }
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::new("E_FILE", format!("{}: {e}", path.display()), ""))?;
     let doc = kiln_lang::seq::parse_doc(&text).map_err(|es| {
@@ -326,6 +442,14 @@ fn drain(
     enc.push(buf)
 }
 
+/// Film grain is the first thing an encoder drops: at their defaults VideoToolbox keeps an eighth of it and NVENC 40 %,
+/// at these values both keep it (about 16 Mbit/s at 1080p).
+fn grain_cq(opts: &Options, codec: &str) -> Option<u32> {
+    let grain = |n: &kiln_comp::Node| matches!(n.op, kiln_comp::Op::Grain { .. });
+    let q = if codec.ends_with("_videotoolbox") { 90 } else { 10 };
+    opts.comp.as_ref()?.nodes.iter().any(grain).then_some(q)
+}
+
 /// Render a doc's sequence to `out` (paths in the doc resolve against `dir`).
 pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Report> {
     let t_all = Instant::now();
@@ -342,21 +466,34 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
     let mut wav: Option<PathBuf> = None;
     let mut mix = audio::Mix::default();
     if !q.sounds.is_empty() {
-        mix = audio::mix_files(&opts.tools.ffmpeg, dir, q, range, fps)?;
+        let links = motion::links(q, doc.scene.as_ref(), dir, fps)?;
+        mix = audio::mix_files(&opts.tools.ffmpeg, dir, q, range, fps, &links)?;
         let name = out
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "out".into());
         let p = out.with_file_name(format!(".{name}.kiln-mix.wav"));
         audio::write_wav(&p, &mix)?;
+        // the ceiling is for the file people hear: give back what the codec puts on top
+        if let Some(top) = mix.loudness.map(|_| q.peak.map_or(-1.0, f64::from)) {
+            let mut ceiling = top;
+            for _ in 0..3 {
+                let over = opts.audio.true_peak(&opts.tools.ffmpeg, &p)? - top;
+                if over <= 0.0 {
+                    break;
+                }
+                ceiling -= over + 0.05;
+                master::limit(&mut mix.samples, ceiling);
+                audio::write_wav(&p, &mix)?;
+            }
+            mix.loudness = Some(master::measure(&mix.samples));
+        }
         wav = Some(p);
     }
     let audio_ms = ms(t_audio);
     let result = (|| {
         let mut gpu = gpu::Gpu::new(w, h)?;
-        if let Some(g) = &opts.comp {
-            gpu.set_post(g.clone())?;
-        }
+        let mut finish = Finish::new(&mut gpu, opts, q.range().map_or(range[0], |r| r[0]), fps)?;
         let mut srcs =
             sources::Sources::new(&gpu, q, doc.scene.as_ref(), dir, fps, &opts.tools, opts.spp)?;
         let eo = EncodeOptions {
@@ -364,7 +501,7 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
             h,
             fps,
             codec: codec.clone(),
-            cq: opts.cq,
+            cq: opts.cq.or_else(|| grain_cq(opts, &codec)),
             audio: wav.clone().map(|p| (p, opts.audio)),
         };
         let mut enc = Encoder::start(&opts.tools.ffmpeg, &eo, out)?;
@@ -378,6 +515,9 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
                 let layers = timeline::layers(q, f);
                 srcs.prepare(&gpu, &layers)?;
                 let t = Instant::now();
+                if let Some(p) = finish.as_mut() {
+                    p.frame(&mut gpu, f)?;
+                }
                 let ops = srcs.ops(&gpu, q, &layers);
                 let p = gpu.compose(bg, &ops, i % gpu::RING)?;
                 submit_ms += ms(t);
@@ -442,6 +582,8 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
             blocked_ms: blocked / nf,
             audio_ms,
             finish_ms,
+            loudness: mix.loudness,
+            loudness_target: q.loudness,
             peak: mix.peak,
             clipped: mix.clipped,
             gpu: gpu.name.clone(),
@@ -456,4 +598,17 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
     r.wall_ms = ms(t_all);
     r.encode_fps = r.frames as f64 / (r.wall_ms / 1000.0).max(1e-9);
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grain_is_encoded_finer() {
+        let with = |t: &str| Options { comp: Some(kiln_comp::Graph::parse(t).unwrap()), ..Default::default() };
+        assert_eq!(grain_cq(&with("comp g grain"), "hevc_videotoolbox"), Some(90));
+        assert_eq!(grain_cq(&with("comp g grain"), "h264_nvenc"), Some(10));
+        assert_eq!(grain_cq(&with("comp v vignette"), "h264_nvenc"), None);
+    }
 }

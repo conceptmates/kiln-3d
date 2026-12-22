@@ -10,12 +10,17 @@
 //!
 //! Units: metres, radians, linear colour, Z-up (Blender). glTF is Y-up: converted here, nowhere else.
 pub mod bounds;
+pub mod code;
 pub mod conv;
 pub mod export;
 pub mod extras;
 pub mod glb;
 pub mod import;
 pub mod load;
+pub mod moves;
+pub mod phys;
+/// Baked particle systems (`Exported::clouds`).
+pub use kiln_phys::cloud;
 pub mod prim;
 pub mod sequence;
 pub mod tex2d;
@@ -32,6 +37,10 @@ pub enum Error {
     Json(String),
     /// Unresolvable asset reference.
     Ref(String),
+    /// The physics of a scene cannot be simulated.
+    Phys(String),
+    /// A `code` block of the scene has a mistake.
+    Code(String),
 }
 
 impl std::fmt::Display for Error {
@@ -41,6 +50,7 @@ impl std::fmt::Display for Error {
             Error::Gltf(m) => write!(f, "glTF: {m}"),
             Error::Json(m) => write!(f, "json: {m}"),
             Error::Ref(m) => write!(f, "asset ref: {m}"),
+            Error::Phys(m) | Error::Code(m) => write!(f, "{m}"),
         }
     }
 }

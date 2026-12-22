@@ -101,7 +101,7 @@ fn errors_point_at_the_problem() {
     );
     assert_eq!(
         e("objct A"),
-        vec!["1:1: unknown statement 'objct' (did you mean 'obj'? statements: kiln scene timeline render bloom world extra ramp mat mesh obj light cam skin clip track shot lineart tex geo comp bone pose ik con)"]
+        vec!["1:1: unknown statement 'objct' (did you mean 'obj'? statements: kiln scene timeline render bloom world extra ramp mat mesh obj light cam skin clip track shot lineart tex geo comp bone pose ik con physics body cloth joint particles force rule move code)"]
     );
     assert_eq!(
         e("light S sun power=3"),
@@ -309,6 +309,38 @@ fn agent_near_misses_are_accepted() {
 }
 
 #[test]
+fn render_denoise_parse_print() {
+    let d = parse("kiln 1\nscene s\nrender mode=pt\n").unwrap();
+    assert_eq!(d.render.denoise, kiln_ir::Denoise::Oidn);
+    assert!(!print(&d).contains("denoise"));
+    for v in ["kiln", "off"] {
+        let s = parse(&format!("kiln 1\nscene s\nrender mode=pt denoise={v}\n")).unwrap();
+        assert_eq!(s.render.denoise.as_str(), v);
+        let out = print(&s);
+        assert!(out.contains(&format!(" denoise={v}")), "{out}");
+        assert_eq!(parse(&out).unwrap(), s);
+    }
+    let e = parse("kiln 1\nscene s\nrender denoise=optix\n").unwrap_err();
+    assert!(format!("{e:?}").contains("oidn"), "{e:?}");
+}
+
+#[test]
+fn render_shutter_parse_print() {
+    let d = parse("kiln 1\nscene s\nrender mode=pt\n").unwrap();
+    assert_eq!(d.render.shutter, 0.0);
+    assert!(!print(&d).contains("shutter"));
+    for line in ["shutter=0.5", "motion_blur=0.5"] {
+        let s = parse(&format!("kiln 1\nscene s\nrender mode=pt {line}\n")).unwrap();
+        assert_eq!(s.render.shutter, 0.5);
+        let out = print(&s);
+        assert!(out.contains(" shutter=0.5"), "{out}");
+        assert_eq!(parse(&out).unwrap(), s);
+    }
+    let s = parse("kiln 1\nscene s\nrender shutter=-1\n").unwrap();
+    assert_eq!(s.render.shutter, 0.0);
+}
+
+#[test]
 fn render_bounces_parse_print() {
     let s = parse("kiln 1\nscene s\nrender bounces=16\n").unwrap();
     assert_eq!(s.render.bounces, Some([16, 4, 16, 16, 16]));
@@ -349,6 +381,35 @@ fn uniform_scale_and_hdri_none() {
     assert_eq!(s.world.reflect, Some(0.5));
     assert!(print(&s).contains(" reflect=0.5"), "{}", print(&s));
     assert!(!print(&parse("kiln 1\nscene s\n").unwrap()).contains("reflect"));
+    // world fog= (render8): density turns it on, colour/aniso default to Blender's white scatter, g = 0
+    let s = parse("kiln 1\nscene s\nworld fog=0.05 fog_aniso=0.7\n").unwrap();
+    let fog = s.world.fog.unwrap();
+    assert_eq!(
+        (fog.density, fog.color, fog.anisotropy),
+        (0.05, [1.0; 3], 0.7)
+    );
+    let p = print(&s);
+    assert!(
+        p.contains(" fog=0.05") && p.contains(" fog_aniso=0.7") && !p.contains("fog_color"),
+        "{p}"
+    );
+    assert_eq!(parse(&p).unwrap().world.fog, s.world.fog);
+    // fog_min= fog_max= (both): a fog box, corners sorted
+    let s = parse("kiln 1\nscene s\nworld fog=0.1 fog_min=2,2,3 fog_max=-2,-2,0\n").unwrap();
+    let b = s.world.fog.unwrap().bounds;
+    assert_eq!(b, Some([[-2.0, -2.0, 0.0], [2.0, 2.0, 3.0]]));
+    assert_eq!(parse(&print(&s)).unwrap().world.fog.unwrap().bounds, b);
+    assert!(parse("kiln 1\nscene s\nworld fog=0\n")
+        .unwrap()
+        .world
+        .fog
+        .is_none());
+    // mat bevel= (render8): radius in metres, 0 = off and not printed
+    let s = parse("kiln 1\nscene s\nmat m bevel=0.004\nmat n\n").unwrap();
+    assert_eq!((s.materials[0].bevel, s.materials[1].bevel), (0.004, 0.0));
+    let p = print(&s);
+    assert_eq!(p.matches("bevel=").count(), 1, "{p}");
+    assert_eq!(parse(&p).unwrap().materials[0].bevel, 0.004);
 }
 
 #[test]
@@ -462,4 +523,97 @@ fn comp_errors_say_what_fits() {
     assert!(e.contains("bloom line"), "{e}");
     let e = err("comp b blur size=4 kind=box");
     assert!(e.contains("kind"), "{e}");
+}
+
+#[test]
+fn physics_lines_round_trip() {
+    let src = "kiln 1\nscene s\nmesh c cube\nmesh p plane\nobj A mesh=c pos=0,0,3\nobj B mesh=c\nobj F mesh=p\nobj T mesh=p\n\
+physics gravity=0,0,-1.62 substeps=20 frames=5..90 wind=1,0,0.5 gust=0.3 seed=7\n\
+body A active shape=capsule mass=0.6 friction=0.2 bounce=0.7 damping=0.04,0.1 vel=0,1,0 spin=0,0,90 start=12\n\
+body B animated friction=0.9\n\
+body F passive shape=mesh\n\
+cloth T silk pin=top/8,@A detail=0.02 density=0.2 thickness=0.002 self=false\n\
+joint A spring to=B at=0,0,1 length=0.5 stiffness=40 damping=2 collide=true\n";
+    let s = kiln_lang::parse(src).unwrap();
+    assert!(s.has_phys());
+    let out = kiln_lang::print(&s);
+    assert_eq!(kiln_lang::parse(&out).unwrap(), s, "{out}");
+    assert_eq!(kiln_lang::print(&kiln_lang::parse(&out).unwrap()), out);
+    // only what was said is printed
+    assert!(out.contains("\nbody F passive shape=mesh\n"), "{out}");
+    let plain = kiln_lang::parse("kiln 1\nscene s\nmesh c cube\nobj A mesh=c\n").unwrap();
+    assert!(!plain.has_phys());
+    assert!(!kiln_lang::print(&plain).contains("phys"));
+}
+
+#[test]
+fn physics_errors_say_what_fits() {
+    let head = "kiln 1\nscene s\nmesh c cube\nobj A mesh=c\nobj E\n";
+    let err = |l: &str| kiln_lang::parse(&format!("{head}{l}\n")).unwrap_err()[0].to_string();
+    for (line, want) in [
+        ("body Aa active", "unknown obj 'Aa'"),
+        ("body A shape=bal", "bal"),
+        ("body A mass=-1", "mass"),
+        ("cloth A cotton pin=topp", "topp"),
+        ("joint A hinge to=E", "body"),
+        ("cloth A wool", "wool"),
+    ] {
+        let e = err(line);
+        assert!(e.contains(want), "{line}: {e}");
+    }
+}
+
+#[test]
+fn material_translucency_parse_print() {
+    let t = "kiln 1\nscene s\nmat leaf base=0.2,0.5,0.1 translucency=0.5\n\
+             mat lamp translucency=0.4 translucency_color=1,0.8,0.6 translucency_tex=\"a.png\" translucency_color_tex=\"b.png\"\n";
+    let s = kiln_lang::parse(t).unwrap();
+    assert_eq!((s.materials[0].translucency, s.materials[0].translucency_color), (0.5, None));
+    assert_eq!(s.materials[1].translucency_color, Some([1.0, 0.8, 0.6]));
+    assert_eq!(s.materials[1].tex.len(), 2);
+    let printed = kiln_lang::print(&s);
+    assert!(printed.contains("translucency=0.4") && printed.contains("translucency_color=1,0.8,0.6"), "{printed}");
+    assert_eq!(kiln_lang::parse(&printed).unwrap(), s);
+}
+
+#[test]
+fn material_subsurface_parse_print() {
+    let t = "kiln 1\nscene s\nmat skin subsurface=1\nmat wax subsurface=0.8 subsurface_radius=0.02,0.012,0.006 subsurface_anisotropy=0.5\n";
+    let s = kiln_lang::parse(t).unwrap();
+    assert_eq!((s.materials[0].subsurface, s.materials[0].subsurface_radius), (1.0, kiln_ir::SKIN_RADIUS));
+    assert_eq!((s.materials[1].subsurface_radius, s.materials[1].subsurface_anisotropy), ([0.02, 0.012, 0.006], 0.5));
+    let printed = kiln_lang::print(&s);
+    assert_eq!(printed.matches("subsurface_radius=").count(), 1, "{printed}");
+    assert_eq!(kiln_lang::parse(&printed).unwrap(), s);
+}
+
+#[test]
+fn camera_kinds_roundtrip() {
+    let g = Grammar::parse(GRAMMAR).unwrap();
+    for (line, want) in [
+        ("lens=portrait sensor=super35", "lens=58.76805 sensor=24.89 sensor_height=18.66"),
+        ("fov=90", "lens=18"),
+        ("fov=90 fit=vertical", "lens=12 fit=vertical"),
+        ("shift=0.1,-0.2", "shift=0.1,-0.2"),
+        ("pano=equirect", "pano=equirect lat=-90..90 lon=-180..180"),
+        ("pano=equirect lat=-30..50 lon=0..90", "pano=equirect lat=-30..50 lon=0..90"),
+        ("pano=fisheye fov=200", "pano=fisheye fov=200"),
+        ("pano=equisolid lens=8", "pano=equisolid fov=180 lens=8"),
+        ("pano=mirror", "pano=mirror"),
+        ("pano=face", "pano=face"),
+        ("pano=cylinder tall=-0.5..1", "pano=cylinder lon=-180..180 tall=-0.5..1 radius=1"),
+        ("stereo=toe ipd=0.1 pivot=left eyes=tb", "stereo=toe ipd=0.1 pivot=left eyes=tb"),
+        ("pano=equirect stereo=offaxis spherical=true poles=60..75", "stereo=offaxis spherical=true poles=60..75"),
+        ("ray=\"dir = vec3(x, y, -1.5)\"", "ray=\"dir = vec3(x, y, -1.5)\""),
+    ] {
+        let s = parse(&format!("kiln 1\nscene s\ncam C {line}\n")).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        let out = print(&s);
+        assert!(out.contains(want), "{line}: {out}");
+        assert_eq!(parse(&out).unwrap(), s, "{line}");
+        assert!(g.matches("root", &out), "{line}: {out}");
+    }
+    let bad = |line: &str| format!("{:?}", parse(&format!("kiln 1\nscene s\ncam C {line}\n")).unwrap_err());
+    assert!(bad("lens=giant").contains("portrait"), "{}", bad("lens=giant"));
+    assert!(bad("pano=poly k=1,2").contains("k needs 5 numbers"), "{}", bad("pano=poly k=1,2"));
+    assert!(bad("ray=\"pos = vec3(1, 0, 0)\"").contains("dir"), "{}", bad("ray=\"pos = vec3(1, 0, 0)\""));
 }

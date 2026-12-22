@@ -529,7 +529,7 @@ fn structured_errors() {
     let dir = tmpdir("err");
     let e = |r: Result<kiln_parts::Added, kiln_parts::PartError>| r.unwrap_err().code;
     assert_eq!(
-        e(add_part(&mut s, &dir, "sofa", &[], &Default::default())),
+        e(add_part(&mut s, &dir, "ottoman", &[], &Default::default())),
         "unknown_part"
     );
     assert_eq!(
@@ -610,7 +610,7 @@ fn catalog_is_complete_and_described() {
         .filter(|d| d.kind == Kind::Primitive)
         .count();
     let parts = catalog().iter().filter(|d| d.kind == Kind::Part).count();
-    assert_eq!((prims, parts), (9, 20));
+    assert_eq!((prims, parts), (9, 28));
     let mut names: Vec<_> = catalog().iter().map(|d| d.name).collect();
     names.sort();
     names.dedup();

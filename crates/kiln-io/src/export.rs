@@ -22,6 +22,12 @@ pub struct Exported {
     pub extras: Value,
     /// What could not be written (sorted, unique).
     pub dropped: Vec<String>,
+    /// Baked particle systems: glTF has no particles, so the GLB only holds a placeholder object for each.
+    pub clouds: Vec<crate::cloud::Cloud>,
+    /// The object of every glTF node, in order (objects added by baking come after the scene's own).
+    pub nodes: Vec<Id>,
+    /// Lens and focus keys the camera moves of the scene amount to (glTF has no place for them).
+    pub camera_tracks: Vec<Track>,
 }
 
 /// Properties carried by glTF animation channels (the rest go to `extras.json` `kiln.tracks`).
@@ -564,6 +570,30 @@ fn material_json(
         }
         ext.insert("KHR_materials_anisotropy".into(), e);
     }
+    let (wt, ct) = (
+        tex.remove(&TexSlot::Translucency),
+        tex.remove(&TexSlot::TranslucencyColor),
+    );
+    if m.translucency != 0.0 || wt.is_some() {
+        // no colour of its own: the light that comes through has the base colour
+        let (c, ct) = match m.translucency_color {
+            Some(c) => (c, ct),
+            None if ct.is_some() => ([1.0; 3], ct),
+            None => (
+                [m.base[0], m.base[1], m.base[2]],
+                j["pbrMetallicRoughness"].get("baseColorTexture").cloned(),
+            ),
+        };
+        let mut e = json!({"diffuseTransmissionFactor": f(m.translucency),
+            "diffuseTransmissionColorFactor": c.map(|x| x as f64)});
+        if let Some(t) = wt {
+            e["diffuseTransmissionTexture"] = t;
+        }
+        if let Some(t) = ct {
+            e["diffuseTransmissionColorTexture"] = t;
+        }
+        ext.insert("KHR_materials_diffuse_transmission".into(), e);
+    }
     if m.unlit {
         ext.insert("KHR_materials_unlit".into(), json!({}));
     }
@@ -575,6 +605,7 @@ fn material_json(
             "KHR_materials_specular" => "KHR_materials_specular",
             "KHR_materials_clearcoat" => "KHR_materials_clearcoat",
             "KHR_materials_anisotropy" => "KHR_materials_anisotropy",
+            "KHR_materials_diffuse_transmission" => "KHR_materials_diffuse_transmission",
             _ => "KHR_materials_unlit",
         });
     }
@@ -594,22 +625,47 @@ fn is_cl(o: &Object) -> bool {
 /// Keys of an Euler track for glTF: cubic becomes linear, and linear segments are split so no
 /// step rotates more than 30° about any axis (quaternion slerp would otherwise take the short way:
 /// a 0..360° spin would vanish).
-fn euler_keys(
-    t: &Track,
-    interp: &mut Interp,
-    dropped: &mut BTreeSet<String>,
-) -> (Vec<f32>, Vec<[f64; 3]>) {
+fn euler_keys(t: &Track, interp: &mut Interp, fps: f32) -> (Vec<f32>, Vec<[f64; 3]>) {
     let per = if *interp == Interp::Cubic { 3 } else { 1 };
-    if per == 3 {
-        dropped.insert("track rot (cubic Euler tangents; exported linear)".into());
-        *interp = Interp::Linear;
-    }
     let w = t.width();
+    let (mut times, mut out) = (Vec::new(), Vec::new());
+    if per == 3 {
+        // Cubic Euler keys cannot stay cubic in glTF (rotation is a quaternion there), so they are sampled once
+        // per frame on the same cubic spline the position tracks export (glTF CUBICSPLINE: Hermite, tangents per
+        // second) and written as linear keys. Zero tangents = Blender's flat end handles: a two-key track eases
+        // like Blender's Bezier (was: linear between the keys, yaw 11.65 vs Blender 15.83 deg at f40 of 0..149).
+        *interp = Interp::Linear;
+        let at = |k: usize, j: usize| [0, 1, 2].map(|i| t.values[(k * 3 + j) * w + i] as f64);
+        for k in 0..t.times.len() {
+            if k > 0 {
+                let (t0, t1) = (t.times[k - 1] as f64, t.times[k] as f64);
+                let dt = (t1 - t0) / fps.max(1e-6) as f64;
+                let (v0, b0, a1, v1) = (at(k - 1, 1), at(k - 1, 2), at(k, 0), at(k, 1));
+                let n = ((t1 - t0) - 1e-6).ceil().max(1.0) as usize;
+                for j in 1..n {
+                    let s = j as f64 / n as f64;
+                    let (s2, s3) = (s * s, s * s * s);
+                    let h = [
+                        2.0 * s3 - 3.0 * s2 + 1.0,
+                        s3 - 2.0 * s2 + s,
+                        -2.0 * s3 + 3.0 * s2,
+                        s3 - s2,
+                    ];
+                    times.push((t0 + (t1 - t0) * s) as f32);
+                    out.push([0, 1, 2].map(|i| {
+                        h[0] * v0[i] + h[1] * dt * b0[i] + h[2] * v1[i] + h[3] * dt * a1[i]
+                    }));
+                }
+            }
+            times.push(t.times[k]);
+            out.push(at(k, 1));
+        }
+        return (times, out);
+    }
     let key = |k: usize| {
         let o = (k * per + per / 2) * w;
         [0, 1, 2].map(|i| t.values[o + i] as f64)
     };
-    let (mut times, mut out) = (Vec::new(), Vec::new());
     for k in 0..t.times.len() {
         let e = key(k);
         if k > 0 && *interp == Interp::Linear {
@@ -643,6 +699,12 @@ fn euler_keys(
 /// assert_eq!(doc.meshes().count(), 1);
 /// ```
 pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
+    // physics: simulated here (or read from the bake cache), so no native route renders it unbaked
+    let moves = s.has_moves();
+    let (baked, clouds) = crate::phys::lowered_all(s, assets)?;
+    let s: &Scene = &baked;
+    let keyed = s.clips.last().filter(|_| moves).map_or(&[][..], |c| &c.tracks);
+    let camera_tracks = keyed.iter().filter(|t| matches!(t.prop, Prop::Lens | Prop::Focus)).cloned().collect();
     // glTF binds materials per mesh: per-object overrides become mesh copies
     let lowered = s.lower_mat_overrides();
     let s: &Scene = &lowered;
@@ -769,7 +831,8 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
             }
             ObjKind::Camera(c) => {
                 let cj = match c.proj {
-                    Proj::Persp => json!({"type": "perspective", "name": o.name, "perspective": {
+                    // glTF has neither panoramas nor rays as code: a plain lens there, the rest in the extras
+                    Proj::Persp | Proj::Pano | Proj::Custom => json!({"type": "perspective", "name": o.name, "perspective": {
                         "yfov": f(conv::camera_yfov(c, aspect)), "aspectRatio": f(aspect),
                         "znear": f(c.clip[0]), "zfar": f(c.clip[1])}}),
                     Proj::Ortho => {
@@ -877,7 +940,7 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
                         .collect(),
                 ),
                 _ => {
-                    let (times, eulers) = euler_keys(t, &mut interp, &mut dropped);
+                    let (times, eulers) = euler_keys(t, &mut interp, fps);
                     let mut prev: Option<[f64; 4]> = None;
                     let mut out = Vec::new();
                     for e in eulers {
@@ -972,6 +1035,9 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
         glb: glb_bytes,
         extras: ex,
         dropped: dropped.into_iter().collect(),
+        clouds,
+        camera_tracks,
+        nodes: s.objects.iter().map(|o| o.id).collect(),
     })
 }
 
@@ -983,7 +1049,21 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
 /// kiln_io::export::export_glb(&s, &mut kiln_io::glb::Assets::new("."), std::path::Path::new("out.glb")).unwrap();
 /// ```
 pub fn export_glb(s: &Scene, assets: &mut Assets, out: &Path) -> Result<Exported, Error> {
-    let r = export(s, assets)?;
+    // a file on disk cannot carry particles: leave their placeholders out
+    let (mut plain, clouds) = crate::phys::lowered_all(s, assets)?;
+    for c in &clouds {
+        for o in plain.to_mut().objects.iter_mut() {
+            if o.id == c.host || c.protos.contains(&o.id) {
+                o.visible = false;
+            }
+        }
+    }
+    let mut r = export(&plain, assets)?;
+    r.dropped.extend(
+        clouds
+            .iter()
+            .map(|c| format!("particles '{}': glTF has no particles", c.name)),
+    );
     let io = |p: &Path| {
         let p = p.display().to_string();
         move |e: std::io::Error| Error::Io(p.clone(), e.to_string())

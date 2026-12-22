@@ -5,6 +5,7 @@ use crate::eval::{self, light_strength, xdir, xform, Pose};
 use crate::graph::{self, Graph, Kind as GK, Val};
 use crate::imgcache::ImageCache;
 use kiln_io::glb::{self, Assets};
+use kiln_ir::camera::Pano;
 use kiln_ir::math::{mat4_mul, Mat4};
 use kiln_ir::{
     AreaShape, AssetRef, Id, LightKind, MeshData, MeshSrc, ObjKind, Proj, Scene, SensorFit,
@@ -88,22 +89,27 @@ pub struct Frame {
     pub lights: usize,
 }
 
-/// Features of `s` that standalone Cycles cannot reproduce (empty = supported). `base` is the
-/// directory asset paths are relative to.
+/// Features of `s` that standalone Cycles cannot reproduce (empty = supported).
 ///
 /// ```
 /// let mut s = kiln_ir::Scene::new("s");
-/// assert!(kiln_cycles::xml::unsupported(&s, std::path::Path::new(".")).is_empty());
+/// assert!(kiln_cycles::xml::unsupported(&s).is_empty());
 /// s.render.look = "Punchy".into();
-/// assert_eq!(kiln_cycles::xml::unsupported(&s, std::path::Path::new(".")), vec!["view look Punchy"]);
+/// assert_eq!(kiln_cycles::xml::unsupported(&s), vec!["view look Punchy"]);
 /// ```
-pub fn unsupported(s: &Scene, base: &Path) -> Vec<String> {
+pub fn unsupported(s: &Scene) -> Vec<String> {
     let mut u: Vec<String> = Vec::new();
     let mut add = |x: String| {
         if !u.contains(&x) {
             u.push(x)
         }
     };
+    if s.has_phys() {
+        add("physics that is not baked".into());
+    }
+    if !s.code.is_empty() {
+        add("code that has not run".into());
+    }
     if s.reflect() > 0.0 && s.world.hdri.is_none() {
         add("world reflect".into());
     }
@@ -116,6 +122,9 @@ pub fn unsupported(s: &Scene, base: &Path) -> Vec<String> {
     }
     if r.transparent {
         add("film transparent".into());
+    }
+    if r.shutter > 0.0 {
+        add("motion blur (shutter)".into());
     }
     for k in r.extras.keys() {
         match k.as_str() {
@@ -138,8 +147,10 @@ pub fn unsupported(s: &Scene, base: &Path) -> Vec<String> {
         if m.tex(TexSlot::Aniso).is_some() {
             add("anisotropy texture".into());
         }
-        if m.vertex_color {
-            add("vertex colours (COLOR_0)".into());
+        if m.vertex_color
+            && (m.tex(TexSlot::Normal).is_some() || m.tex(TexSlot::ClearcoatNormal).is_some())
+        {
+            add("vertex colours (COLOR_0) with a normal map".into());
         }
         if m.extras.contains_key("bpy") {
             add("Blender-only material extras".into());
@@ -158,6 +169,12 @@ pub fn unsupported(s: &Scene, base: &Path) -> Vec<String> {
             if c.dof.as_ref().is_some_and(|d| d.focus_obj.is_some()) {
                 add("DOF focus object".into());
             }
+            if c.stereo.is_some() {
+                add("stereo camera".into());
+            }
+            if c.proj == Proj::Custom {
+                add("camera rays written as code".into());
+            }
         }
     }
     if s.extras.contains_key("bpy") {
@@ -165,25 +182,6 @@ pub fn unsupported(s: &Scene, base: &Path) -> Vec<String> {
     }
     if s.timeline.shots.iter().any(|sh| sh.ext.is_some()) {
         add("external shots (render per shot)".into());
-    }
-    // vertex colours: the glTF importer would use COLOR_0 (not carried by the IR graph)
-    let mut seen = Vec::new();
-    for me in &s.meshes {
-        if let MeshSrc::Ref(r) = &me.src {
-            let f = abs(base, &r.file);
-            if seen.contains(&f) {
-                continue;
-            }
-            seen.push(f.clone());
-            if let Ok(doc) = glb::read_doc(Path::new(&f)) {
-                if doc.meshes().any(|m| {
-                    m.primitives()
-                        .any(|p| p.get(&gltf::Semantic::Colors(0)).is_some())
-                }) {
-                    add("vertex colours (COLOR_0)".into());
-                }
-            }
-        }
     }
     u
 }
@@ -350,6 +348,12 @@ impl<'a> Exporter<'a> {
             if n.kind == GK::Output {
                 continue;
             }
+            // normal maps need the mesh's UV tangents, where the colours travel (`frame`): white, reported above
+            let mapped = |n: &graph::Node| matches!(n.kind, GK::NormalMap(_));
+            if n.kind == GK::VertexColor && g.nodes.iter().any(mapped) {
+                let _ = writeln!(x, "  <color name=\"{}\" value=\"1 1 1\"/>", n.key);
+                continue;
+            }
             // Blender's UI defaults where the Cycles node default differs (Emission strength is 10 in Cycles)
             let defaults: &[(&str, &str)] = match &n.kind {
                 GK::Principled => PRINCIPLED_DEFAULTS,
@@ -365,6 +369,9 @@ impl<'a> Exporter<'a> {
                 GK::Image(r) => self.image_attrs(r)?,
                 GK::UvMap(_) => "attribute=\"\" from_dupli=\"false\"".into(),
                 GK::NormalMap(_) => "space=\"tangent\" attribute=\"\"".into(),
+                // the XML reader has no colours: they travel in the mesh's UV tangents (`frame`)
+                GK::VertexColor => "attribute=\"tangent\"".into(),
+                GK::Bevel => format!("samples=\"{}\"", graph::BEVEL_SAMPLES),
                 GK::Mapping => "mapping_type=\"point\"".into(),
                 GK::SepColor => "color_type=\"rgb\"".into(),
                 GK::Math(op) => format!("math_type=\"{}\" use_clamp=\"false\"", op.to_lowercase()),
@@ -426,6 +433,15 @@ impl<'a> Exporter<'a> {
         let cw = p.world[&cam_id];
         let (loc, q, _) = kiln_ir::math::mat4_decompose(&cw);
         let mut cm = kiln_ir::math::trs_to_mat4(loc, q, [1.0, 1.0, -1.0]);
+        if let Some(p) = cam.pano {
+            // Cycles' panoramas look along x with z up, its mirror ball along y (blender_camera_matrix)
+            let turn = if p == Pano::Mirror {
+                [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+            } else {
+                [[0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+            };
+            cm = kiln_ir::math::mat4_mul(&kiln_ir::math::trs_to_mat4(loc, q, [1.0; 3]), &turn);
+        }
         cm[3] = [0.0, 0.0, 0.0, 1.0];
         let (xr, yr) = (w as f64, h as f64);
         let horiz = match cam.fit {
@@ -462,13 +478,26 @@ impl<'a> Exporter<'a> {
             let k = cam.ortho_scale as f64 / 2.0;
             vp = (vp.0 * k, vp.1 * k, vp.2 * k, vp.3 * k);
             "orthograph"
+        } else if cam.pano.is_some() {
+            vp = (0.0, 1.0, 0.0, 1.0);
+            "panorama"
         } else {
             "perspective"
         };
+        let mv = match cam.proj {
+            Proj::Persp => 2.0 * ar,
+            Proj::Ortho => f64::from(cam.ortho_scale),
+            _ => 1.0,
+        };
+        let (dx, dy) = (mv * f64::from(cam.shift[0]), mv * f64::from(cam.shift[1]));
+        vp = (vp.0 + dx, vp.1 + dx, vp.2 + dy, vp.3 + dy);
+        let mm = if horiz { [sensor, sensor / ar as f32] } else { [sensor / ar as f32, sensor] };
+        let pano = cam.pano.map(pano_xml).unwrap_or_default();
+        let mm = if cam.pano.is_some() { mm } else { [cam.sensor, cam.sensor_height] };
         let _ = writeln!(
             x,
-            "<transform matrix=\"{}\">\n  <camera camera_type=\"{ty}\" width=\"{w}\" height=\"{h}\" fov=\"{}\" nearclip=\"{}\" farclip=\"{}\" aperturesize=\"{}\" focaldistance=\"{}\" blades=\"{blades}\" bladesrotation=\"{brot}\" aperture_ratio=\"{ratio}\" sensorwidth=\"{}\" sensorheight=\"{}\" viewplane.left=\"{}\" viewplane.right=\"{}\" viewplane.bottom=\"{}\" viewplane.top=\"{}\"/>\n</transform>",
-            colmajor(&cm), fov as f32, cam.clip[0], cam.clip[1], ap as f32, fd as f32, cam.sensor, cam.sensor_height, vp.0 as f32, vp.1 as f32, vp.2 as f32, vp.3 as f32
+            "<transform matrix=\"{}\">\n  <camera camera_type=\"{ty}\" width=\"{w}\" height=\"{h}\" fov=\"{}\" nearclip=\"{}\" farclip=\"{}\" aperturesize=\"{}\" focaldistance=\"{}\" blades=\"{blades}\" bladesrotation=\"{brot}\" aperture_ratio=\"{ratio}\" sensorwidth=\"{}\" sensorheight=\"{}\" viewplane.left=\"{}\" viewplane.right=\"{}\" viewplane.bottom=\"{}\" viewplane.top=\"{}\"{pano}/>\n</transform>",
+            colmajor(&cm), fov as f32, cam.clip[0], cam.clip[1], ap as f32, fd as f32, mm[0], mm[1], vp.0 as f32, vp.1 as f32, vp.2 as f32, vp.3 as f32
         );
         // world
         let wo = &s.world;
@@ -497,8 +526,35 @@ impl<'a> Exporter<'a> {
                 );
             }
         }
+        // `world fog=` without a box: Principled Volume on the world's Volume output (as kiln-bridge)
+        let fog_node = |f: &kiln_ir::Fog| {
+            format!(
+                "  <principled_volume name=\"fog\" color=\"{}\" density=\"{}\" anisotropy=\"{}\"/>\n  <connect from=\"fog volume\" to=\"output volume\"/>\n",
+                v3(f.color),
+                f.density,
+                f.anisotropy
+            )
+        };
+        if let Some(f) = wo.fog.as_ref().filter(|f| f.bounds.is_none()) {
+            x.push_str(&fog_node(f));
+        }
         x.push_str("</background>\n<state shader=\"default_background\">\n  <light light_type=\"background\" map_resolution=\"0\" use_mis=\"true\" max_bounces=\"1024\" use_caustics=\"false\" cast_shadow=\"true\"/>\n</state>\n");
         x.push_str(&self.shaders);
+        // `world fog= fog_min= fog_max=`: a volume-only cube (kiln-bridge's KilnFog)
+        if let Some((f, [lo, hi])) = wo.fog.as_ref().and_then(|f| Some((f, f.bounds?))) {
+            let _ = write!(x, "<shader name=\"kiln_fog\">\n{}</shader>\n", fog_node(f));
+            x.push_str("<object name=\"KilnFog\" visibility=\"255\"/>\n<state object=\"KilnFog\" shader=\"kiln_fog\">\n    <mesh P=\"");
+            let c: Vec<[f32; 3]> = (0..8)
+                .map(|i| {
+                    let pick = |k: usize| if i >> k & 1 == 1 { hi[k] } else { lo[k] };
+                    [pick(0), pick(1), pick(2)]
+                })
+                .collect();
+            join3(&mut x, &c);
+            x.push_str("\" nverts=\"");
+            x.push_str("3 ".repeat(12).trim_end());
+            x.push_str("\" verts=\"0 2 3 0 3 1 4 5 7 4 7 6 0 1 5 0 5 4 2 6 7 2 7 3 0 4 6 0 6 2 1 3 7 1 7 5\"/>\n</state>\n");
+        }
         // lights
         let mut n_lights = 0;
         for o in &s.objects {
@@ -644,6 +700,9 @@ impl<'a> Exporter<'a> {
                 let needs_tangent = mat.and_then(|m| s.material(*m)).is_some_and(|m| {
                     m.tex(TexSlot::Normal).is_some() || m.tex(TexSlot::ClearcoatNormal).is_some()
                 });
+                let vcol = mat
+                    .and_then(|m| s.material(*m))
+                    .is_some_and(|m| m.vertex_color);
                 let smooth = nor.len() == pos.len();
                 let uv: Option<Vec<[f32; 2]>> = (pr.uv0.len() == pos.len())
                     .then(|| pr.uv0.iter().map(|t| [t[0], 1.0 - t[1]]).collect());
@@ -695,6 +754,17 @@ impl<'a> Exporter<'a> {
                         }
                         x.push('"');
                     }
+                }
+                if vcol && !(needs_tangent && smooth && uv.is_some()) {
+                    // no colours = white, as in fast and pt
+                    let c = |v: u32| match pr.colors.get(v as usize) {
+                        Some(c) => [c[0], c[1], c[2]].map(|x| x.clamp(0.0, 1.0)),
+                        None => [1.0; 3],
+                    };
+                    let c: Vec<[f32; 3]> = idx[..ntri * 3].iter().map(|v| c(*v)).collect();
+                    x.push_str(" tangent=\"");
+                    join3(&mut x, &c);
+                    x.push('"');
                 }
                 x.push_str("/>\n  </state>\n</transform>\n");
                 n_obj += 1;
@@ -781,4 +851,43 @@ pub fn tangents(
         .map(|t| if t[3] < 0.0 { -1.0 } else { 1.0 })
         .collect();
     (t, s)
+}
+
+/// The camera attributes of a panorama, in Cycles' names.
+fn pano_xml(p: Pano) -> String {
+    let (kind, n): (&str, Vec<(&str, f32)>) = match p {
+        Pano::Equirect { lat, lon } => (
+            "equirectangular",
+            vec![("latitude_min", lat[0]), ("latitude_max", lat[1]), ("longitude_min", lon[0]), ("longitude_max", lon[1])],
+        ),
+        Pano::Equidistant { fov } => ("fisheye_equidistant", vec![("fisheye_fov", fov)]),
+        Pano::Equisolid { fov, lens } => ("fisheye_equisolid", vec![("fisheye_fov", fov), ("fisheye_lens", lens)]),
+        Pano::Poly { fov, k } => (
+            "fisheye_lens_polynomial",
+            vec![
+                ("fisheye_fov", fov),
+                ("fisheye_polynomial_k0", k[0]),
+                ("fisheye_polynomial_k1", k[1]),
+                ("fisheye_polynomial_k2", k[2]),
+                ("fisheye_polynomial_k3", k[3]),
+                ("fisheye_polynomial_k4", k[4]),
+            ],
+        ),
+        Pano::Mirror => ("mirrorball", vec![]),
+        Pano::Cylinder { lon, tall, radius } => (
+            "central_cylindrical",
+            vec![
+                ("central_cylindrical_range_u_min", lon[0]),
+                ("central_cylindrical_range_u_max", lon[1]),
+                ("central_cylindrical_range_v_min", tall[0] / radius),
+                ("central_cylindrical_range_v_max", tall[1] / radius),
+            ],
+        ),
+        Pano::Face => ("equiangular_cubemap_face", vec![]),
+    };
+    let mut x = format!(" panorama_type=\"{kind}\"");
+    for (k, v) in n {
+        let _ = write!(x, " {k}=\"{v}\"");
+    }
+    x
 }

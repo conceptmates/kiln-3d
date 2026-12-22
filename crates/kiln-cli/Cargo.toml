@@ -11,9 +11,11 @@ name = "kiln"
 path = "src/main.rs"
 
 [features]
-default = ["render", "bridge", "viewer", "plugins", "seq"]
+default = ["render", "oidn", "bridge", "viewer", "plugins", "seq"]
 # Native GPU renderer (fast / pt) via kiln-mcp's kiln-render backend; the doctor GPU check.
 render = ["kiln-mcp/render", "dep:kiln-render"]
+# Intel Open Image Denoise for `pt` renders, loaded at run time from KILN_OIDN (kiln-render feature `oidn`).
+oidn = ["render", "kiln-mcp/oidn", "kiln-render?/oidn"]
 # Blender-identical mode (warm Blender, standalone Cycles) via kiln-bridge; `kiln blender`.
 bridge = ["kiln-mcp/bridge", "dep:kiln-bridge"]
 # `kiln view`: the live viewer (kiln-viewer).
@@ -27,7 +29,9 @@ seq = ["dep:kiln-seq"]
 kiln-ir = { path = "../kiln-ir" }
 kiln-lang = { path = "../kiln-lang" }
 kiln-io = { path = "../kiln-io" }
+kiln-code = { path = "../kiln-code" }
 kiln-parts = { path = "../kiln-parts" }
+kiln-phys = { path = "../kiln-phys" }
 kiln-mcp = { path = "../kiln-mcp", default-features = false }
 kiln-render = { path = "../kiln-render", optional = true }
 kiln-bridge = { path = "../kiln-bridge", optional = true }
@@ -37,4 +41,5 @@ kiln-seq = { path = "../kiln-seq", optional = true }
 serde_json = "1"
 
 [dev-dependencies]
+kiln-skip = { path = "../kiln-skip" }
 kiln-oracle = { path = "../kiln-oracle" }

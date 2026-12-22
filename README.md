@@ -26,10 +26,10 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-![Blender Cycles (128 spp, left) vs Kiln's path tracer (96 spp, right), 1920×1080, laptop RTX 3050](docs/img/hero_cycles_vs_kiln_pt.jpg)
+![Blender Cycles (128 spp, left) vs Kiln's path tracer (96 spp + OIDN, right), 1920×1080, laptop RTX 3050](docs/img/hero_cycles_vs_kiln_pt.jpg)
 
-*Left: Blender 5.3.1 Cycles, 128 spp + OIDN, 13.8 s. Right: Kiln's path tracer, 96 spp, 3.2 s. Same scene, same
-laptop RTX 3050, 1920×1080; SSIM 0.987. Scene assets are CC0 from Poly Haven (see [Credits](#credits)).*
+*Left: Blender 5.3.1 Cycles, 128 spp + OIDN, 13.8 s. Right: Kiln's path tracer, 96 spp + OIDN, 3.4 s. Same
+scene, same laptop RTX 3050, 1920×1080; SSIM 0.992 (0.987 with Kiln's own denoiser). Scene assets are CC0 from Poly Haven (see [Credits](#credits)).*
 
 > [!WARNING]
 > **Kiln is alpha.** It works end to end on our own scenes and is tested on Linux + NVIDIA, but the file format,
@@ -124,26 +124,28 @@ Scores and method: [RESULTS.md](docs/RESULTS.md#agent-test-second-round).*
 - **Rigging, Geometry Nodes subset, plugins:** armatures, IK, skinning, automatic weights; over MCP an agent adds a
   `biped_rig` part, fits it, binds the mesh and keys bones with no Blender, and bone and vertex positions match
   Blender's to within 2.2e-6 ([RIG.md](docs/RIG.md));
-  scatter/array/grid/tube recipes ([GEO.md](docs/GEO.md)); sandboxed WASM and Python plugins ([PLUGINS.md](docs/PLUGINS.md)).
+  scatter/array/grid/tube recipes ([GEO.md](docs/GEO.md)); `code` blocks that make and animate anything, compiled and
+  sandboxed ([CODE.md](docs/CODE.md)); sandboxed WASM and Python plugins ([PLUGINS.md](docs/PLUGINS.md)).
 - **Live viewer** (`kiln view`): orbit, scrub, play, reload on save; headless stills.
 - **Blender, optional:** with Blender 5.3 installed, `--mode blender` renders the same scene in Blender (EEVEE or
-  Cycles) through a warm bridge process; a standalone Cycles build can stand in for Blender on Cycles jobs.
+  Cycles) through a warm bridge process; a standalone Cycles build runs only when asked for (`kiln-cycles`).
 
 ## What doesn't work yet
 
 - No GUI editor: Kiln is CLI / MCP / viewer only.
 - Fast finals reach SSIM ≥ 0.98 vs EEVEE on 10 of our 14 test scenes; the other 4 need screen-space reflections
   and shading alignment. The path tracer has a ~0.4 s fixed cost per frame, and without the optional OIDN library
-  its built-in denoiser leaves grain in soft shadows. Glass renders too dark in some scenes.
-- The path tracer gets no world light from PIZ- or DWAB-compressed EXR HDRIs yet (common in downloaded HDRIs): re-save
-  them as ZIP EXR or `.hdr`, or use `--mode blender` (Kiln reports the drop).
+  (`KILN_OIDN`) its built-in denoiser leaves grain in soft shadows. Glass renders too dark in some scenes.
 - Our 10 2D-card "shorts" import natively and now average SSIM 0.964 (`fast`) and 0.953 (`pt`) against Blender,
   up from 0.574 / 0.545 (lowest: 0.894, `pt`); depth of field and EEVEE contact shadows are still open
   ([SHORTS.md](docs/SHORTS.md)).
 - Toon / NPR looks (toon ramp, Line Art) are behind EEVEE; texture-painting and 2D-shape tools for agents are missing.
 - Metal timings have not been re-measured on an idle Mac; Windows is untested.
-- Large parts of Blender (physics, Grease Pencil, tracking, sculpting) are reachable only through the Blender bridge.
-  The full feature map is in [PLAN.md](docs/PLAN.md).
+- An MCP `edit` writes the scene file as Kiln prints it: comments, and changes made by hand while the server has the
+  scene open, can be lost. Keep a copy (or use git) until this is fixed. `render out=` overwrites the file it is given.
+- Rigid bodies, joints, cloth, wind and particles are native ([PHYSICS.md](docs/PHYSICS.md),
+  [PARTICLES.md](docs/PARTICLES.md)); liquids, smoke and fire simulation, Grease Pencil, tracking and sculpting are
+  reachable only through the Blender bridge. The full feature map is in [PLAN.md](docs/PLAN.md).
 
 ## Measured
 
@@ -152,7 +154,7 @@ All on one **laptop NVIDIA RTX 3050 (4 GB)**, Linux, Vulkan, Blender 5.3.1; meth
 
 | Test | Blender | Kiln | Match |
 |---|---:|---:|---|
-| Path-traced final, 1024², Cycles 128 spp + OIDN vs Kiln `pt` 96 spp | 7.4 s | **1.7 s** | SSIM 0.98 |
+| Path-traced final, 1024², Cycles 128 spp + OIDN vs Kiln `pt` 96 spp + OIDN (Kiln's own denoiser: 1.7 s, SSIM 0.98) | 7.4 s | **1.9 s** | SSIM 0.99 |
 | Raster final, 1024², EEVEE vs Kiln `fast` final | 748 ms | **185 ms** | SSIM 0.981 |
 | Final render, 12 test scenes, 3 frames at 1080p (wall time incl. start): `blender` mode (8 scenes in Blender, 4 in standalone Cycles) vs Kiln native `fast` | 10.5–36.6 s | **2.0–11.0 s** | native by default |
 | Agent test: Claude makes the same 4 videos via Kiln MCP vs by writing Blender Python (medians, 8 runs each) | 675k tokens, $1.22, 2 failed runs | **150k tokens, $0.29, 0 failed runs** | 4.5× fewer tokens, 4.2× cheaper; blind-judged quality within judge noise |
@@ -169,17 +171,21 @@ Rust 1.99 or newer. All dependencies are in the repo or on crates.io (`vendor/` 
 - **Linux (Vulkan):** a Vulkan driver with ray-query support (tested: NVIDIA), and `ffmpeg` (with NVENC for
   hardware encoding). `kiln view` needs X11 or Wayland.
 - **macOS (Metal):** Apple silicon, Xcode command-line tools, and `ffmpeg` (VideoToolbox).
-- **Optional:** [Intel Open Image Denoise](https://www.openimagedenoise.org/) 2.x for the path tracer's denoiser,
-  found on the loader path or through `JOLTEON_OIDN_LIB` ([KILN_PATCHES.md](vendor/jolteon/KILN_PATCHES.md), k41).
+- **Optional, for cleaner path-traced finals:** [Intel Open Image Denoise](https://github.com/RenderKit/oidn/releases)
+  2.x. Unpack the release for your platform (e.g. `oidn-2.5.1.x86_64.linux.tar.gz` or `oidn-2.5.1.arm64.macos.tar.gz`)
+  in a folder of its own and set `KILN_OIDN` to it. `pt` renders then denoise with OIDN on the GPU (CUDA on NVIDIA,
+  Metal on Apple silicon; CPU when the library has no GPU device for this machine). Without it they use Kiln's own
+  denoiser.
 
 ```sh
-git clone <this repo> kiln && cd kiln
+git clone https://github.com/conceptmates/kiln-3d kiln && cd kiln
 cargo build --release -p kiln-cli               # target/release/kiln
 cargo install --path crates/kiln-cli            # or install `kiln` on your PATH, all features
 cargo install --path crates/kiln-cli --no-default-features --features render   # lean: no Blender, viewer or plugins
 ```
 
-Features: `render` (GPU fast/pt renderer), `bridge` (Blender-identical mode, standalone Cycles), `viewer` (`kiln view`),
+Features: `render` (GPU fast/pt renderer), `oidn` (Open Image Denoise for `pt`, loaded at run time from
+`KILN_OIDN`; no build-time dependency), `bridge` (Blender-identical mode, standalone Cycles), `viewer` (`kiln view`),
 `plugins` (WASM/Python plugins), `seq` (video sequencer). All are on by default.
 
 ### 2. Check the machine
@@ -189,7 +195,7 @@ kiln doctor          # one line per check: ok / warn / fail, with a fix
 kiln doctor --json
 ```
 
-It checks the GPU backend (Vulkan on Linux, Metal on macOS), Blender 5.3 (`KILN_BLENDER`), standalone Cycles
+It checks the GPU backend (Vulkan on Linux, Metal on macOS), Open Image Denoise (`KILN_OIDN`), Blender 5.3 (`KILN_BLENDER`), standalone Cycles
 (`KILN_CYCLES`), ffmpeg and its hardware encoder (NVENC or VideoToolbox, with a real test encode), the Python used
 for plugins (`KILN_PYTHON`), a writable `KILN_HOME` (default `~/.kiln`) and a display for `kiln view`. Only the
 GPU and ffmpeg are needed for fast previews and MP4s; the rest unlock Blender finals, plugins and the window.
@@ -262,17 +268,21 @@ Kiln does not need Blender. Install Blender 5.3 only for:
   warm bridge process (`kiln-bridge`), for Blender-identical finals and parity checks;
 - `kiln blender import file.blend`: Blender exports a `.blend` and Kiln imports it.
 
-For Cycles jobs, a **standalone Cycles build** (the "Cycles pack", Apache-2.0) can replace Blender: build Cycles,
-point `KILN_CYCLES` at its `install/cycles` binary and `KILN_OCIO` at Blender's `config.ocio`. Without it, Cycles
-jobs go through Blender.
+For Cycles jobs, a **standalone Cycles build** (the "Cycles pack", Apache-2.0) can render instead of
+Blender: build Cycles, point `KILN_CYCLES` at its `install/cycles` binary and `KILN_OCIO` at Blender's
+`config.ocio`, then ask for it by name: `--engine kiln-cycles`, or `engine=kiln-cycles` in the MCP `render` tool. It
+fails with the reason when the build is missing or a scene needs something it lacks. `engine=cycles` is always
+Blender's Cycles, whether `KILN_CYCLES` is set or not.
 
 ## Environment
 
 | Variable | Default | What |
 |---|---|---|
 | `KILN_BLENDER` | `~/sdk/blender-5.3.1-linux-x64/blender`, then `blender` on `PATH` | Blender for `--mode blender` |
-| `KILN_CYCLES` | none (Cycles jobs use Blender) | standalone Cycles binary |
+| `KILN_CYCLES` | none | standalone Cycles binary, used only by `engine=kiln-cycles` |
 | `KILN_OCIO` | Blender's `config.ocio` under `~/sdk/blender-5.3.1-linux-x64` | colour config for standalone Cycles |
+| `KILN_OIDN` | none (`pt` uses Kiln's own denoiser) | Open Image Denoise 2.x folder (the unpacked release; or its `lib` dir or library file); `off` disables it |
+| `KILN_OIDN_DEVICE` | `auto` (a GPU when the library has one, else CPU) | `cuda`, `metal`, `hip`, `sycl` or `cpu` |
 | `KILN_HOME` | `~/.kiln` | user plugins (`plugins/`), WASM cache |
 | `KILN_PYTHON` | `python3` | interpreter for Python plugins and scripts |
 | `KILN_MCP_LOCKS` | none | `a.lock:b.lock` held around each GPU job (shared GPU boxes) |
@@ -306,11 +316,15 @@ with a scene file; the issue templates ask for the same details.
 ## Credits
 
 - **[Jolteon](https://github.com/wrong-nebula/jolteon)** (renderer), MIT: vendored and patched in `vendor/jolteon`
-  (its `LICENSE` kept; patches in [KILN_PATCHES.md](vendor/jolteon/KILN_PATCHES.md)). Two files there carry their
-  own notices: a port of OpenEXR's DWA codec (BSD-3-Clause) and AgX tables baked from Blender's colour config
-  (GPL-2.0-or-later).
+  (its `LICENSE` kept; patches in [KILN_PATCHES.md](vendor/jolteon/KILN_PATCHES.md)). Files with
+  a licence of their own there: ports of OpenEXR's DWA and PIZ codecs (BSD-3-Clause), ports of parts of Blender Cycles
+  (Apache-2.0, BSD-3-Clause) and AgX tables baked from Blender's colour config (GPL-2.0-or-later). Texts and places:
+  [LICENSES](LICENSES/README.md).
 - **[Sculta](https://github.com/wrong-nebula/sculta)** (modelling kernel for the parts catalog), GPL-3.0-or-later:
   vendored in `vendor/sculta` (its `LICENSE` kept; [KILN_PATCHES.md](vendor/sculta/KILN_PATCHES.md)).
+- **[Open Image Denoise](https://github.com/RenderKit/oidn)** (Intel), Apache-2.0: not included in this repository;
+  `pt` loads the library at run time when `KILN_OIDN` points at an official release (Kiln declares the few C
+  functions it calls itself).
 - **Blender** (GPL-2.0-or-later) is the reference for parity; Kiln ports some of its algorithms, with notices in
   the files.
 - **Image assets** (not included in this repository; all CC0 1.0 from [Poly Haven](https://polyhaven.com/license)):
@@ -329,4 +343,4 @@ with a scene file; the issue templates ask for the same details.
 ## License
 
 Kiln is **GPL-3.0-or-later** ([LICENSE](LICENSE)). Vendored code keeps its own license: `vendor/jolteon` is MIT,
-`vendor/sculta` is GPL-3.0-or-later.
+`vendor/sculta` is GPL-3.0-or-later. Open Image Denoise, when you install it, is Apache-2.0.

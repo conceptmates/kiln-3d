@@ -1,0 +1,38 @@
+kiln 1
+scene lines_colors
+timeline fps=30 frames=0..120
+render res=1280x720 view=Standard
+world color=0,0,0 strength=0
+mat Glow vcol=true unlit=true
+cam Eye pos=0,-10,2 rot=78.7,0,0 lens=34.2
+code Hilbert {
+  fn fold(c, s, it, o) {
+    h = s/2
+    v = [[-1, -1, 1], [-1, -1, -1], [-1, 1, -1], [-1, 1, 1], [1, 1, 1], [1, 1, -1], [1, -1, -1], [1, -1, 1]]
+    q = []
+    for k in o { q.push(c + v[k]*h*[1, -1, 1]) }
+    if it <= 0 { return q }
+    n = [[o[0], o[3], o[4], o[7], o[6], o[5], o[2], o[1]], [o[0], o[7], o[6], o[1], o[2], o[5], o[4], o[3]],
+      [o[0], o[7], o[6], o[1], o[2], o[5], o[4], o[3]], [o[2], o[3], o[0], o[1], o[6], o[7], o[4], o[5]],
+      [o[2], o[3], o[0], o[1], o[6], o[7], o[4], o[5]], [o[4], o[3], o[2], o[5], o[6], o[1], o[0], o[7]],
+      [o[4], o[3], o[2], o[5], o[6], o[1], o[0], o[7]], [o[6], o[5], o[2], o[1], o[0], o[3], o[4], o[7]]]
+    all = []
+    for k, x in q { for y in fold(x, h, it - 1, n[k]) { all.push(y) } }
+    return all
+  }
+  fn hsl(h, l) { return (l + (1 - abs(2*l - 1))*(hsv(h, 1, 1) - 0.5))**2.2 }
+  pts = fold([0, 0, 0], 2, 1, [0, 1, 2, 3, 4, 5, 6, 7])
+  for k in 0..6 {
+    path = k < 3 ? curve(pts, 12) : pts
+    m = tube(path, r=0.012, n=8)
+    colors = []
+    for p in m.verts {
+      best = 0
+      for j, q in path { if distance(p, q) < distance(p, path[best]) { best = j } }
+      q = path[best]; t = best/path.count
+      colors.push(k == 0 ? hsl(0.6, max(0, -q.x/2) + 0.5) : k == 1 ? hsl(0.9, max(0, -q.z/2) + 0.5) : k == 3 ? hsl(0.6, max(0, (2 - q.x)/4)/2 + 0.5) : k == 4 ? hsl(0.3, max(0, (2 + q.x)/4)/2) : hsl(t, 0.5))
+    }
+    obj("Line{k}", mesh={verts=m.verts, faces=m.faces, colors=colors}, pos=[(k % 3 - 1)*2.25, 0, k < 3 ? -1.125 : 1.125], scale=0.45, mat=Glow)
+  }
+}
+code Spin frame on=Hilbert { rot.z = degrees(time*0.5)*(i % 2 == 0 ? -1 : 1) }

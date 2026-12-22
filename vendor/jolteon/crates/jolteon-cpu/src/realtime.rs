@@ -189,7 +189,7 @@ pub fn render_realtime_frame_into(
                 let ndc_x = 2.0 * sx - 1.0 + 2.0 * cam.shift_x;
 
                 let ray = match cam.projection {
-                    CameraProjection::Perspective => {
+                    CameraProjection::Perspective | CameraProjection::Lens(_) | CameraProjection::Rays { .. } => {
                         let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
                         Ray::new(cam.pos, dir, cam.z_near, cam.z_far)
                     }
@@ -506,7 +506,7 @@ pub(crate) fn apply_world_volume_raymarch(
                     let hh = hw / aspect.max(0.01);
                     (scene.camera.pos + cam_r * (ndc_x * hw) + cam_u * (ndc_y * hh), cam_f)
                 }
-                CameraProjection::Perspective => {
+                CameraProjection::Perspective | CameraProjection::Lens(_) | CameraProjection::Rays { .. } => {
                     let d = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
                     (scene.camera.pos, d)
                 }

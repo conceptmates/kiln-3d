@@ -243,6 +243,104 @@ pub(crate) struct WasmPlugin {
     mtime: Option<SystemTime>,
 }
 
+/// One instance kept alive over many calls: particle code (`crate::particles`).
+pub(crate) struct Session {
+    eng: WasmEngine,
+    store: Store<Ctx>,
+    inst: wasmtime::Instance,
+    mem: wasmtime::Memory,
+    step: wasmtime::TypedFunc<(i32, i32, f64, f64), i32>,
+    timeout_ms: u64,
+    memory_mb: u64,
+    out_cap: usize,
+}
+
+impl Session {
+    fn call<A: wasmtime::WasmParams, R: wasmtime::WasmResults>(
+        &mut self,
+        f: &wasmtime::TypedFunc<A, R>,
+        a: A,
+        what: &str,
+    ) -> Result<R, PluginError> {
+        let _tick = self.eng.ticker.enter();
+        self.store
+            .set_epoch_deadline(self.timeout_ms.div_ceil(TICK_MS) + 1);
+        f.call(&mut self.store, a).map_err(|e| {
+            let spec = CallSpec {
+                timeout_ms: self.timeout_ms,
+                memory_mb: self.memory_mb,
+                out_cap: 0,
+                assets: vec![],
+                root: Path::new("."),
+            };
+            trap_err(e, self.store.data(), &spec, what)
+        })
+    }
+    fn func<A: wasmtime::WasmParams, R: wasmtime::WasmResults>(
+        &mut self,
+        name: &str,
+    ) -> Result<wasmtime::TypedFunc<A, R>, PluginError> {
+        self.inst
+            .get_typed_func(&mut self.store, name)
+            .map_err(|e| PluginError::new("E_ABI", format!("{name}: {e}"), PARTICLE_ABI))
+    }
+    /// `kiln_particles_init`: JSON in, JSON out.
+    pub(crate) fn init(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let reserve = self.func::<i32, i32>("kiln_reserve")?;
+        let init = self.func::<i32, i64>("kiln_particles_init")?;
+        let at = self.call(&reserve, input.len() as i32, "kiln_reserve")? as u32 as usize;
+        self.bytes(at, input.len())?.copy_from_slice(input);
+        let r = self.call(&init, input.len() as i32, "kiln_particles_init")? as u64;
+        let n = (r & 0xffff_ffff) as usize;
+        if n > self.out_cap {
+            return Err(PluginError::new(
+                "E_OUTPUT",
+                format!("the answer is {n} bytes"),
+                "",
+            ));
+        }
+        Ok(self.bytes((r >> 32) as usize, n)?.to_vec())
+    }
+    /// Room for `bytes` in the plugin's memory.
+    pub(crate) fn block(&mut self, bytes: usize) -> Result<usize, PluginError> {
+        let f = self.func::<i32, i32>("kiln_particles_block")?;
+        let n = i32::try_from(bytes).map_err(|_| {
+            PluginError::new(
+                "E_MEMORY",
+                format!("{bytes} bytes of particles"),
+                "lower max= or \"most\"",
+            )
+        })?;
+        Ok(self.call(&f, n, "kiln_particles_block")? as u32 as usize)
+    }
+    pub(crate) fn bytes(&mut self, at: usize, n: usize) -> Result<&mut [u8], PluginError> {
+        self.mem
+            .data_mut(&mut self.store)
+            .get_mut(at..at.saturating_add(n))
+            .ok_or_else(|| {
+                PluginError::new(
+                    "E_ABI",
+                    format!("{n} bytes at {at} are outside the plugin's memory"),
+                    "",
+                )
+            })
+    }
+    pub(crate) fn step(
+        &mut self,
+        n: usize,
+        cap: usize,
+        time: f64,
+        dt: f64,
+    ) -> Result<usize, PluginError> {
+        let f = self.step.clone();
+        let r = self.call(&f, (n as i32, cap as i32, time, dt), "kiln_particles_step")?;
+        Ok(r.max(0) as usize)
+    }
+}
+
+const PARTICLE_ABI: &str =
+    "particle code exports kiln_particles_init, kiln_particles_block and kiln_particles_step (docs/PARTICLES.md)";
+
 /// Limits and grants for one call.
 pub(crate) struct CallSpec<'a> {
     pub timeout_ms: u64,
@@ -413,6 +511,31 @@ impl WasmPlugin {
             Ok(i) => Ok((store, i)),
             Err(e) => Err(trap_err(e, store.data(), spec, "instantiate")),
         }
+    }
+
+    /// An instance for particle code; it owns the engine.
+    pub(crate) fn session(&self, eng: WasmEngine, spec: &CallSpec) -> Result<Session, PluginError> {
+        let (mut store, inst) = {
+            let _tick = eng.ticker.enter();
+            self.instance(&eng, spec)?
+        };
+        let abi = |m: String| PluginError::new("E_ABI", m, PARTICLE_ABI);
+        let mem = inst
+            .get_memory(&mut store, "memory")
+            .ok_or_else(|| abi("no exported memory".into()))?;
+        let step = inst
+            .get_typed_func(&mut store, "kiln_particles_step")
+            .map_err(|e| abi(format!("kiln_particles_step: {e}")))?;
+        Ok(Session {
+            eng,
+            store,
+            inst,
+            mem,
+            step,
+            timeout_ms: spec.timeout_ms,
+            memory_mb: spec.memory_mb,
+            out_cap: spec.out_cap,
+        })
     }
 
     /// Run one call: input JSON bytes in, output JSON bytes + log out.

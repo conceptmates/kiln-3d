@@ -204,6 +204,26 @@ pub fn hex_to_linear(s: &str) -> Option<[f32; 4]> {
     ])
 }
 
+/// Linear RGB to the nearest sRGB hex colour.
+///
+/// ```
+/// use kiln_lang::num::{hex_to_linear, linear_to_hex};
+/// let c = hex_to_linear("#ff8a02").unwrap();
+/// assert_eq!(linear_to_hex([c[0], c[1], c[2]]), "#ff8a02");
+/// ```
+pub fn linear_to_hex(c: [f32; 3]) -> String {
+    let b = c.map(|v| {
+        let v = v as f64;
+        let s = if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    });
+    format!("#{:02x}{:02x}{:02x}", b[0], b[1], b[2])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

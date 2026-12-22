@@ -17,6 +17,8 @@ plugins = ["dep:kiln-plugin"]
 # Real native renderer: kiln-render resident GPU session (fast / pt modes), and the video
 # sequencer (kiln-seq: strip/sound lines rendered to MP4 with audio, GPU encode only).
 render = ["dep:kiln-render", "dep:kiln-seq"]
+# Intel Open Image Denoise for `pt` renders (kiln-render feature `oidn`, library loaded at run time).
+oidn = ["render", "kiln-render?/oidn"]
 # Blender-identical mode: warm Blender through kiln-bridge, standalone Cycles when supported.
 bridge = ["dep:kiln-bridge", "dep:kiln-cycles"]
 
@@ -27,6 +29,8 @@ kiln-io = { path = "../kiln-io" }
 kiln-oracle = { path = "../kiln-oracle" }
 # `geo` lines: Geometry Nodes graphs, evaluated on the CPU and lowered to plain IR
 kiln-geo = { path = "../kiln-geo" }
+# `code` blocks
+kiln-code = { path = "../kiln-code" }
 # `bone`/`pose`/`ik`/`con` lines: armatures posed on the CPU, skinned meshes lowered to plain IR
 kiln-rig = { path = "../kiln-rig" }
 # compositor IR only (the GPU part stays off until kiln-render shares a linear frame)
@@ -45,3 +49,6 @@ png = "0.18"
 # tex reads: JPEG images inside glb files (MIT/Apache-2.0)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 jpeg-encoder = "0.7"
+
+[dev-dependencies]
+kiln-skip = { path = "../kiln-skip" }

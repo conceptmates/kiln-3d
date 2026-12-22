@@ -182,6 +182,8 @@ pub struct FrameDeltas {
     /// Every morph weight of the snapshot's deform spec; empty = unchanged.
     pub morph_weights: Vec<f32>,
     pub camera: Option<Camera>,
+    /// The ray table of `camera`, if its rays are written as code.
+    pub rays: Option<std::sync::Arc<jolteon_ir::KilnRays>>,
     /// `(light index, state)`.
     pub lights: Vec<(u32, LightState)>,
     /// `(material index, params)`.
@@ -203,6 +205,7 @@ impl FrameDeltas {
         self.joint_rows.clear();
         self.morph_weights.clear();
         self.camera = None;
+        self.rays = None;
         self.lights.clear();
         self.materials.clear();
     }
@@ -235,6 +238,16 @@ pub trait SceneSource {
     fn snapshot(&self) -> &SceneSnapshot;
     /// Fill `out` with the absolute state of every animated property at `t` seconds (`out` arrives cleared).
     fn sample(&mut self, t: f64, out: &mut FrameDeltas);
+    /// The state at `t`, a moment of the shutter interval around `centre` (motion blur). Held (constant) keys keep
+    /// their value at `centre`, so a cut or a teleport on a frame does not smear. Default: [`SceneSource::sample`].
+    fn sample_shutter(&mut self, centre: f64, t: f64, out: &mut FrameDeltas) {
+        let _ = centre;
+        self.sample(t, out);
+    }
+    /// Shutter time in frames, centred on the frame (0 = no motion blur), as Blender's Motion Blur > Shutter.
+    fn shutter(&self) -> f64 {
+        0.0
+    }
 }
 
 /// A source that never animates.

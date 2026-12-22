@@ -62,6 +62,7 @@ pub fn namespace(kw: &str) -> Option<&'static str> {
         "clip" => "clip",
         "shot" => "shot",
         "lineart" => "lineart",
+        "code" => "code",
         // sequencer strips and sounds share one name space (kiln_lang::seq)
         "strip" | "sound" => "strip",
         _ => return None,
@@ -229,6 +230,39 @@ pub fn merge(old: &str, edit: &str) -> Result<String, String> {
     kiln_lang::edit::patch_line(old, edit)
 }
 
+/// `mat X base_tex= ...` (also `""` or `none`): the statement without those words, and the texture
+/// slots to take off the material. The tokenizer reads `k= v` as `k=v`, so an empty value would
+/// swallow the next key.
+///
+/// ```
+/// use kiln_mcp::text::cleared_tex;
+/// assert_eq!(cleared_tex("mat W base_tex= base=1,0,0"), Some(("mat W base=1,0,0".into(), vec!["base".into()])));
+/// assert_eq!(cleared_tex("mat W normal_tex=\"\" mr_tex=none").unwrap().1, vec!["normal", "mr"]);
+/// assert_eq!(cleared_tex("mat W base_tex = a.png"), None);
+/// assert_eq!(cleared_tex("mat W base_tex=a.png"), None);
+/// ```
+pub fn cleared_tex(st: &str) -> Option<(String, Vec<String>)> {
+    if keyword(st.split_whitespace().next()?) != "mat" || !st.contains("_tex=") {
+        return None;
+    }
+    let mut slots = vec![];
+    let mut keep = vec![];
+    let words: Vec<&str> = st.split(' ').collect();
+    for (i, w) in words.iter().enumerate() {
+        let slot = w.split_once("_tex=").and_then(|(s, v)| {
+            // an empty value: the end, or the next word is another key
+            let next = words[i + 1..].iter().find(|x| !x.is_empty());
+            let empty = v.is_empty() && next.is_none_or(|n| kv(n).is_some());
+            (empty || matches!(v, "\"\"" | "none")).then_some(s)
+        });
+        match slot {
+            Some(s) => slots.push(s.to_string()),
+            None => keep.push(*w),
+        }
+    }
+    (!slots.is_empty()).then(|| (keep.join(" "), slots))
+}
+
 /// Drop key `k` from a line (used when the parser reports it twice under an alias).
 ///
 /// ```
@@ -252,7 +286,15 @@ pub fn drop_key(line: &str, k: &str, nth: usize) -> String {
     out.join(" ")
 }
 
-/// Split edit text into statements: lines, and `;` outside quotes and brackets.
+/// Is this a `code` statement?
+pub fn is_code(line: &str) -> bool {
+    line.split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("code"))
+}
+
+/// Split edit text into statements: lines, and `;` outside quotes and brackets. A `code` block is one statement,
+/// folded to one line ([`kiln_lang::code::fold`]).
 ///
 /// ```
 /// let s = kiln_mcp::text::statements("obj A pos=0,0,1; mat red base=\"#f00;\"\n\nrm B");
@@ -260,7 +302,15 @@ pub fn drop_key(line: &str, k: &str, nth: usize) -> String {
 /// ```
 pub fn statements(src: &str) -> Vec<(usize, String)> {
     let mut out = vec![];
+    let src = kiln_lang::code::fold(src);
+    let mut folded = 0;
     for (i, line) in src.lines().enumerate() {
+        let i = i + folded;
+        folded += line.matches(kiln_lang::code::FOLD).count();
+        if is_code(line) {
+            out.push((i + 1, line.trim().to_string()));
+            continue;
+        }
         let mut cur = String::new();
         let (mut q, mut depth) = (false, 0i32);
         for c in line.chars() {

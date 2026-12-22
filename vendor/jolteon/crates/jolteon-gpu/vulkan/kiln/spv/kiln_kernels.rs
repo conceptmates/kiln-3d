@@ -13,6 +13,8 @@ pub(super) fn lookup(name: &str) -> Option<(&'static [u8], usize, bool)> {
         "kernel_kiln_dof_tile" => Some((include_bytes!("kernel_kiln_dof_tile.spv"), 3, false)),
         "kernel_kiln_film" => Some((include_bytes!("kernel_kiln_film.spv"), 3, false)),
         "kernel_kiln_fxaa" => Some((include_bytes!("kernel_kiln_fxaa.spv"), 3, false)),
+        "kernel_kiln_linear_in" => Some((include_bytes!("kernel_kiln_linear_in.spv"), 3, false)),
+        "kernel_kiln_linear_out" => Some((include_bytes!("kernel_kiln_linear_out.spv"), 4, false)),
         _ => None,
     }
 }

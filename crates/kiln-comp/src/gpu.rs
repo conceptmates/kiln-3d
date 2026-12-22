@@ -7,13 +7,14 @@
 
 use crate::curves;
 use crate::ir::*;
+use crate::look::{self, Shot};
 use crate::{Error, Result};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::time::Instant;
 
-const WGSL: &str = include_str!("comp.wgsl");
+const WGSL: &str = concat!(include_str!("comp.wgsl"), include_str!("look.wgsl"));
 const ENTRIES: &[&str] = &[
     "copy",
     "fill",
@@ -36,6 +37,9 @@ const ENTRIES: &[&str] = &[
     "math",
     "vector_math",
     "map_range",
+    "vignette",
+    "grain",
+    "flare",
 ];
 const STRIDE: u64 = 256;
 const MAX_GLARE_ITERATIONS: i32 = 5;
@@ -130,9 +134,10 @@ pub struct Comp {
     free: Vec<wgpu::Buffer>,
     cmds: Vec<Cmd>,
     adapter: String,
+    shot: Shot,
 }
 
-fn gpu_err(msg: impl Into<String>) -> Error {
+pub(crate) fn gpu_err(msg: impl Into<String>) -> Error {
     Error::new("E_GPU", msg, "")
 }
 
@@ -163,6 +168,15 @@ fn k4(s: &Src) -> Option<[f32; 4]> {
     }
 }
 
+/// The limits the compositor asks for: wgpu's defaults with the adapter's buffer sizes.
+pub(crate) fn comp_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits {
+        max_storage_buffer_binding_size: adapter.max_storage_buffer_binding_size,
+        max_buffer_size: adapter.max_buffer_size,
+        ..wgpu::Limits::default()
+    }
+}
+
 impl Comp {
     /// Open the default high-performance GPU (Vulkan / Metal / DX12). CPU rasterizers are refused.
     pub fn new() -> Result<Comp> {
@@ -190,11 +204,7 @@ impl Comp {
             ));
         }
         let lim = adapter.limits();
-        let limits = wgpu::Limits {
-            max_storage_buffer_binding_size: lim.max_storage_buffer_binding_size,
-            max_buffer_size: lim.max_buffer_size,
-            ..wgpu::Limits::default()
-        };
+        let limits = comp_limits(&lim);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("kiln-comp"),
             required_features: wgpu::Features::empty(),
@@ -289,7 +299,13 @@ impl Comp {
             free: Vec::new(),
             cmds: Vec::new(),
             adapter: String::new(),
+            shot: Shot::default(),
         }
+    }
+
+    /// The frame the next graphs run on: film grain and lens flares need it.
+    pub fn set_shot(&mut self, shot: Shot) {
+        self.shot = shot;
     }
 
     /// Adapter name and backend.
@@ -529,6 +545,10 @@ impl Comp {
     /// Submit recorded work and wait for it.
     fn flush(&mut self) -> Result<()> {
         let enc = self.encode();
+        self.submit(enc)
+    }
+
+    fn submit(&self, enc: wgpu::CommandEncoder) -> Result<()> {
         let idx = self.queue.submit([enc.finish()]);
         self.device
             .poll(wgpu::PollType::Wait {
@@ -575,6 +595,18 @@ impl Comp {
         let (out, _) = self.run_inner(graph, input, false)?;
         self.flush()?;
         Ok(out)
+    }
+
+    /// Run a graph and copy its output over `img`, in one submission. Returns when the GPU is done.
+    #[cfg(feature = "jolteon")]
+    pub(crate) fn run_in_place(&mut self, graph: &Graph, img: &Image) -> Result<()> {
+        let (out, _) = self.run_inner(graph, img, false)?;
+        let mut enc = self.encode();
+        let size = u64::from(img.w) * u64::from(img.h) * 16;
+        enc.copy_buffer_to_buffer(&out.buf, 0, &img.buf, 0, size);
+        self.submit(enc)?;
+        self.release(out);
+        Ok(())
     }
 
     /// Like [`Comp::run`] but submits and waits after every node, returning per-node GPU wall times.
@@ -631,7 +663,7 @@ impl Comp {
                 }
             };
             let srcs: Vec<In> = n.op.sources().into_iter().map(resolve).collect();
-            let out = self.node(&n.op, &srcs, input.w as i32, input.h as i32)?;
+            let out = self.node(n, &srcs, input.w as i32, input.h as i32)?;
             if timed {
                 self.flush()?;
                 times.push(NodeTime {
@@ -666,7 +698,7 @@ impl Comp {
     }
 
     /// Record one node; `srcs` follows [`Op::sources`].
-    fn node(&mut self, op: &Op, srcs: &[In], w: i32, h: i32) -> Result<Image> {
+    fn node(&mut self, n: &Node, srcs: &[In], w: i32, h: i32) -> Result<Image> {
         let img = |i: usize| -> Result<Image> {
             match &srcs[i] {
                 In::Img(x) | In::Node(x, _) => Ok(x.clone()),
@@ -674,17 +706,41 @@ impl Comp {
                     "E_COMP_INPUT",
                     format!(
                         "{}: the image input must be an image, not a constant",
-                        op.keyword()
+                        n.op.keyword()
                     ),
                     "use in=render or a node name",
                 )),
             }
         };
+        let op = &n.op;
         let mut p = P::default();
         match op {
             Op::Glare { glare, .. } => {
                 let inp = img(0)?;
                 return self.glare(&inp, glare);
+            }
+            Op::Dirt { dirt, .. } => {
+                let inp = img(0)?;
+                return self.glare_on(&inp, &dirt.glare(), Some(dirt.noise()));
+            }
+            Op::Vignette { vignette: v, .. } => {
+                // distances from the centre: a corner is at sqrt(2)
+                let c = std::f32::consts::SQRT_2;
+                p.f[0] = [v.amount, v.size * c, (v.size + v.soft.max(1e-3)) * c, 0.0];
+                return self.look("vignette", p, &img(0)?, None);
+            }
+            Op::Grain { grain: g, .. } => {
+                let z = g.depth() + 2.0 * self.shot.frame;
+                p.f[0] = [g.amount, g.scale(), z, g.color.clamp(0.0, 1.0)];
+                p.f[1] = [165.445_28, 162.768_2, 193.408_4, 0.0];
+                p.f[2] = [155.580_92, 177.154_63, 138.140_03, 0.0];
+                return self.look("grain", p, &img(0)?, None);
+            }
+            Op::Flare { flare, .. } => {
+                let rows = self.flare_rows(&n.name, flare, w, h)?;
+                p.n = rows.len() as i32 / 2;
+                let rows = self.table(&rows);
+                return self.look("flare", p, &img(0)?, Some(rows));
             }
             Op::Blur {
                 size,
@@ -972,21 +1028,57 @@ impl Comp {
     fn weights_buf(&mut self, kernel: BlurKernel, radius: f32) -> (Image, i32) {
         let w = blur_weights(kernel, radius);
         let v: Vec<[f32; 4]> = w.iter().map(|x| [*x, 0.0, 0.0, 0.0]).collect();
+        (self.table(&v), w.len() as i32)
+    }
+
+    /// A small constant table for a kernel.
+    fn table(&self, v: &[[f32; 4]]) -> Image {
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kiln-comp blur weights"),
+            label: Some("kiln-comp table"),
             size: (v.len() * 16) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&buf, 0, bytemuck::cast_slice(&v));
-        (
-            Image {
-                buf,
-                w: v.len() as u32,
-                h: 1,
-            },
-            w.len() as i32,
-        )
+        self.queue.write_buffer(&buf, 0, bytemuck::cast_slice(v));
+        Image {
+            buf,
+            w: v.len() as u32,
+            h: 1,
+        }
+    }
+
+    /// One lens look kernel over the whole image.
+    fn look(&mut self, entry: &'static str, p: P, a: &Image, b: Option<Image>) -> Result<Image> {
+        let o = self.alloc(a.w as i32, a.h as i32);
+        self.push(entry, p, Some(&In::Img(a.clone())), b.map(In::Img).as_ref(), None, &o);
+        Ok(o)
+    }
+
+    /// The flare kernel's table: the glow, then the ghosts.
+    fn flare_rows(&self, name: &str, f: &look::Flare, w: i32, h: i32) -> Result<Vec<[f32; 4]>> {
+        let l = match f.at {
+            Some(at) => look::FlareLight { at, seen: 1.0, color: [1.0; 3] },
+            None => self.shot.flares.iter().find(|(n, _)| n == name).map(|(_, l)| *l).ok_or_else(|| {
+                Error::new(
+                    "E_COMP_LIGHT",
+                    format!("comp {name}: no light for the flare"),
+                    "name a light (light=Sun), or a fixed place (at=0.2,0.8)",
+                )
+            })?,
+        };
+        let (fw, fh) = (w as f32, h as f32);
+        let m = fw.max(fh);
+        let s = [(l.at[0] * 2.0 - 1.0) * fw / m, (l.at[1] * 2.0 - 1.0) * fh / m];
+        let c = |k: f32, t: [f32; 3]| {
+            let v: [f32; 3] = std::array::from_fn(|i| f.strength * l.seen * k * t[i] * f.tint[i] * l.color[i]);
+            [v[0], v[1], v[2], 0.0]
+        };
+        let mut rows = vec![[s[0], s[1], look::GLOW * f.size, 0.0], c(1.0, [1.0; 3])];
+        for (k, r, weight, tint) in look::GHOSTS {
+            rows.push([s[0] * k, s[1] * k, r * f.size, 0.0]);
+            rows.push(c(weight, tint));
+        }
+        Ok(rows)
     }
 
     /// Symmetric separable blur (Blender `symmetric_separable_blur`): horizontal pass written transposed,
@@ -1033,6 +1125,11 @@ impl Comp {
 
     /// Blender's Glare node on a GPU image (records the work; call [`Comp::run_image`] or download to submit).
     pub fn glare(&mut self, input: &Image, g: &Glare) -> Result<Image> {
+        self.glare_on(input, g, None)
+    }
+
+    /// `dirt`: the glare shows only where marks on the lens scatter it ([`look::Dirt::noise`]).
+    fn glare_on(&mut self, input: &Image, g: &Glare, dirt: Option<[f32; 3]>) -> Result<Image> {
         let (w, h) = (input.w as i32, input.h as i32);
         let qf = g.quality.factor();
         let (gw, gh) = (div_ceil(w, qf), div_ceil(h, qf));
@@ -1095,6 +1192,10 @@ impl Comp {
         let mut p = P::default();
         let tint = g.tint.map(|x| x.max(0.0));
         p.f[0] = [tint[0] * s, tint[1] * s, tint[2] * s, g.saturation.max(0.0)];
+        if let Some(d) = dirt {
+            p.flag |= FLAG_X;
+            p.f[1] = [d[0], d[1], d[2], 0.0];
+        }
         let out = self.alloc(w, h);
         self.push(
             "glare_mix",

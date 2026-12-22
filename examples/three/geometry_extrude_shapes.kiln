@@ -1,0 +1,22 @@
+kiln 1
+scene geometry_extrude_shapes
+render res=1280x720 view=Standard
+world color=0.016,0.016,0.016 strength=1
+mat Red base=0.434,0,0 rough=0.5 specular=0
+mat Edge base=1,0.216,0 rough=0.5 specular=0 bevel=0.03
+mat Orange base=1,0.216,0 rough=0.5 specular=0
+light Front sun strength=3 angle=2 rot=90,0,0
+light Top sun strength=0.6 angle=5 rot=20,0,30
+cam Eye pos=0,-5,0 rot=90,0,0 lens=24.1
+code Shapes seed=3 {
+  tri = []; star = []; rim = []
+  for i in 0..3 { a = tau*i/3; tri.push([cos(a), sin(a)]*0.2) }
+  for i in 0..10 { a = pi*i/5; p = [cos(a), sin(a)]*(i % 2 == 1 ? 0.1 : 0.2); star.push(p); rim.push(p*1.2) }
+  loop = curve([[-0.6, -0.6, -1], [-0.6, -0.6, 0.2], [-0.6, -0.6, 1.2], [0.6, 0.6, 0.2], [0.6, 0.6, -1]], 40, closed=true)
+  obj(Loop, mesh=sweep(tri, loop, closed=true), mat=Red)
+  way = []
+  for i in 0..10 { way.push([(i - 4.5)*0.5, rand(-0.5, 0.5), rand(-0.5, 0.5)]) }
+  obj(Ribbon, mesh=sweep(star, curve(way, 24)), mat=Orange)
+  obj(Star, mesh=extrude(rim, 0.2), pos=[0.5, -0.5, 1], rot=[90, 0, 0], mat=Edge)
+  obj(mesh=extrude(star, 0.24), parent=Star, mat=Red)
+}

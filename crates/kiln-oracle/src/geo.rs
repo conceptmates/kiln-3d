@@ -265,6 +265,18 @@ impl Anim {
                 Err(e) => a.warnings.push(format!("clip {}: {e}", c.name)),
             }
         }
+        if s.has_moves() {
+            match kiln_io::moves::of_scene(s, assets) {
+                Ok(ts) => {
+                    for t in &ts {
+                        let v = a.tracks.entry(t.target).or_default();
+                        v.retain(|o| o.prop != t.prop && !(t.prop == Prop::Quat && o.prop == Prop::Rot));
+                    }
+                    ts.into_iter().for_each(|t| a.tracks.entry(t.target).or_default().push(t));
+                }
+                Err(e) => a.warnings.push(format!("camera moves: {e}")),
+            }
+        }
         a
     }
 

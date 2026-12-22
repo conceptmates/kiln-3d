@@ -404,3 +404,72 @@ pub fn info(s: &Scene, dir: &Path, sel: Option<&str>) -> String {
     }
     t.trim_start().to_string()
 }
+
+/// `scene open` lines for card images (base / emit with alpha): the shape their alpha draws, so
+/// an agent sees what a card shows without rendering it. Agent test P2 motion: a "star" card whose
+/// image drew a 10-spike blob cost 10-19 calls to find out and rebuild. At most 4 lines.
+///
+/// ```
+/// let d = std::env::temp_dir().join(format!("kiln-texshape-{}", std::process::id()));
+/// std::fs::create_dir_all(&d).unwrap();
+/// let s = kiln_lang::parse("kiln 1\nscene s\ntex star star points=5 size=128\nmat card base_tex=\"tex/star.png\" alpha=blend\n").unwrap();
+/// kiln_io::tex2d::write_all(&s, &d).unwrap();
+/// let t = kiln_mcp::texinfo::shape_lines(&s, &d);
+/// assert!(t.starts_with("\ntex: mat card star.png draws a 5-point star"), "{t}");
+/// std::fs::remove_dir_all(&d).unwrap();
+/// ```
+pub fn shape_lines(s: &Scene, dir: &Path) -> String {
+    let mut t = String::new();
+    let mut n = 0;
+    for m in &s.materials {
+        let Some(x) = m
+            .tex
+            .iter()
+            .find(|x| matches!(x.slot, kiln_ir::TexSlot::Base | kiln_ir::TexSlot::Emit))
+        else {
+            continue;
+        };
+        let f = &x.src.file;
+        let bytes = if x.src.frag.is_empty() {
+            let p = dir.join(f);
+            if std::fs::metadata(&p)
+                .map(|md| md.len() > 8 << 20)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            std::fs::read(p).map_err(|e| e.to_string())
+        } else {
+            embedded(dir, f, &x.src.frag)
+        };
+        let Ok(bytes) = bytes else { continue };
+        if !header(&bytes).2 {
+            continue;
+        }
+        let Ok(i) = decode(&bytes) else { continue };
+        let Some((share, shape, _, _)) = read(i.w, i.h, &i.rgba) else {
+            continue;
+        };
+        if share > 0.995 {
+            continue;
+        }
+        let name = Path::new(f)
+            .file_name()
+            .map(|x| x.to_string_lossy().into_owned())
+            .unwrap_or_else(|| f.clone());
+        let a = if shape.starts_with(|c: char| c.is_ascii_digit()) {
+            "a "
+        } else {
+            ""
+        };
+        t += &format!(
+            "\ntex: mat {} {name} draws {a}{shape} (inspect what=tex sel={}; a `tex` line redraws it)",
+            m.name, m.name
+        );
+        n += 1;
+        if n == 4 {
+            break;
+        }
+    }
+    t
+}

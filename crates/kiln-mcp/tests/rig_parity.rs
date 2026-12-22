@@ -20,6 +20,7 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 #[test]
 fn rig_parity_vs_blender() {
     let Ok(dir) = std::env::var("KILN_RIG_PARITY") else {
+        kiln_skip::skip("KILN_RIG_PARITY not set");
         return;
     };
     let dir = PathBuf::from(dir);

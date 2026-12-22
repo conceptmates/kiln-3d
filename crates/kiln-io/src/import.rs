@@ -160,7 +160,7 @@ const KEPT_ATTR: [&str; 8] = [
     "WEIGHTS_0",
 ];
 
-const SUPPORTED_EXT: [&str; 11] = [
+const SUPPORTED_EXT: [&str; 12] = [
     "EXT_texture_webp",
     "KHR_lights_punctual",
     "KHR_materials_emissive_strength",
@@ -171,6 +171,7 @@ const SUPPORTED_EXT: [&str; 11] = [
     "KHR_texture_transform",
     "KHR_materials_clearcoat",
     "KHR_materials_anisotropy",
+    "KHR_materials_diffuse_transmission",
     "KHR_mesh_quantization",
 ];
 
@@ -742,6 +743,27 @@ pub(crate) fn material(cx: &mut Cx, m: &gltf::Material, id: Id, name: &str) -> M
         mat.aniso_rot = f(an, "anisotropyRotation", 0.0);
         tex.extend(tex_json(cx, TexSlot::Aniso, &an["anisotropyTexture"]));
     }
+    if let Some(dt) = m.extension_value("KHR_materials_diffuse_transmission") {
+        mat.translucency = f(dt, "diffuseTransmissionFactor", 0.0);
+        let mut c = [1.0f32; 3];
+        for (i, x) in c.iter_mut().enumerate() {
+            *x = dt["diffuseTransmissionColorFactor"][i].as_f64().unwrap_or(1.0) as f32;
+        }
+        let ct = tex_json(cx, TexSlot::TranslucencyColor, &dt["diffuseTransmissionColorTexture"]);
+        // the base colour and its texture again: "the base colour comes through"
+        let base = tex.iter().find(|t| t.slot == TexSlot::Base);
+        let same = match (&ct, base) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.src == b.src && a.uv == b.uv && a.xf == b.xf,
+            _ => false,
+        };
+        let near = (0..3).all(|i| (c[i] - mat.base[i]).abs() < 1e-5);
+        if !(same && near) {
+            mat.translucency_color = Some(c);
+            tex.extend(ct);
+        }
+        tex.extend(tex_json(cx, TexSlot::Translucency, &dt["diffuseTransmissionTexture"]));
+    }
     tex.sort_by_key(|t| t.slot);
     mat.tex = tex;
     if let Some(Value::Object(neg)) = neg {
@@ -765,6 +787,8 @@ fn slot_of(key: &str) -> Option<TexSlot> {
         "specularTexture" => TexSlot::Specular,
         "specularColorTexture" => TexSlot::SpecularColor,
         "anisotropyTexture" => TexSlot::Aniso,
+        "diffuseTransmissionTexture" => TexSlot::Translucency,
+        "diffuseTransmissionColorTexture" => TexSlot::TranslucencyColor,
         _ => return None,
     })
 }

@@ -8,12 +8,15 @@
 //! strip g1 adjust sat=0 frames=60..90 ch=4
 //! sound m1 file=music.wav frames=1..120 vol=0.8 fade_out=24
 //! sound v1 file=vo.flac frames=20..80 vol=20:0,30:1 pan=-0.3
+//! strip c1 movie=run.mp4 frames=1..120 ch=5 speed=30:1,45:0.2,80:0.2,95:1   (speed ramp)
+//! sound e1 file=engine.wav frames=1..120 loop=1 vol_from="Car.speed 0:0.1,20:1" pitch_from="Car.speed 0:0.7,20:1.5"
+//! sound a1 file=run.mp4 follow=c1 keep_pitch=1   (the clip's own sound, same time)
 //! ```
 //!
 //! Strip types: `scene=` (name of the scene in this file, or a `.kiln` path; `cam=`), `image=`,
 //! `images=` (`f_####.png` or a directory), `movie=`, `color=`, `text=` (`font= size= color=
 //! pos=`), `adjust` (`gain= lift= sat=`). Every strip: `frames=a..b` (inclusive, required)
-//! `ch=` `trim=` `speed=` `opacity=` `blend=over|add|mul` `offset=x,y` `scale=`, transitions
+//! `ch=` `trim=` `speed=` (or keys) `time=` (source frame, keys) `reverse=1` `opacity=` `blend=over|add|mul` `offset=x,y` `scale=`, transitions
 //! `fade=N` / `fade_in=N` / `fade_out=N` (crossfade with what is below) and
 //! `in=`/`out=` `wipe|wipe_left|wipe_up|wipe_down|black:N`. Keyed values: `1:0,30:1`
 //! (`frame:value` pairs). Sequencer colours are display sRGB.
@@ -39,15 +42,33 @@ use std::collections::HashMap;
 /// Statement words handled here (the rest of the file goes to the scene parser).
 pub const SEQ_KEYWORDS: [&str; 3] = ["seq", "strip", "sound"];
 
-const SEQ_KEYS: &[&str] = &["fps", "res", "frames", "bg"];
+const SEQ_KEYS: &[&str] = &["fps", "res", "frames", "bg", "loudness", "peak"];
 const KIND_KEYS: &[&str] = &["scene", "image", "images", "movie", "text", "color"];
 const STRIP_KEYS: &[&str] = &[
     "scene", "cam", "image", "images", "movie", "color", "text", "font", "size", "pos", "gain",
-    "lift", "sat", "frames", "ch", "trim", "speed", "opacity", "blend", "offset", "scale", "fade",
-    "fade_in", "fade_out", "in", "out",
+    "lift", "sat", "frames", "ch", "trim", "speed", "time", "reverse", "opacity", "blend",
+    "offset", "scale", "fade", "fade_in", "fade_out", "in", "out",
 ];
 const SOUND_KEYS: &[&str] = &[
-    "file", "frames", "trim", "speed", "vol", "pan", "fade", "fade_in", "fade_out",
+    "file",
+    "frames",
+    "follow",
+    "trim",
+    "speed",
+    "time",
+    "reverse",
+    "keep_pitch",
+    "pitch",
+    "lowpass",
+    "loop",
+    "vol_from",
+    "pitch_from",
+    "lowpass_from",
+    "vol",
+    "pan",
+    "fade",
+    "fade_in",
+    "fade_out",
 ];
 
 /// A `.kiln` file: the 3D scene (absent in a sequencer-only file) and the sequence.
@@ -74,8 +95,10 @@ pub fn parse_doc(src: &str) -> Result<Doc, Vec<Error>> {
     let mut rest = String::with_capacity(src.len());
     let mut seq_src = String::new();
     let mut has_scene = false;
-    for line in src.lines() {
-        if is_seq_line(line) {
+    // a line of code may start with any word
+    let inside = crate::code::inside(src);
+    for (i, line) in src.lines().enumerate() {
+        if !inside[i] && is_seq_line(line) {
             seq_src.push_str(line);
             seq_src.push('\n');
             rest.push('\n');
@@ -536,6 +559,7 @@ pub fn parse_seq(src: &str) -> Result<Sequence, Vec<Error>> {
     let mut q = Sequence::default();
     let mut names: HashMap<String, usize> = HashMap::new();
     let mut seen_seq = None;
+    let clips = clips(&ls);
     for ln in &ls {
         let r = match ln.kw.as_str() {
             "seq" => {
@@ -569,7 +593,7 @@ pub fn parse_seq(src: &str) -> Result<Sequence, Vec<Error>> {
                     if ln.kw == "strip" {
                         strip_line(ln, n).map(|s| q.strips.push(s))
                     } else {
-                        sound_line(ln, n).map(|s| q.sounds.push(s))
+                        sound_line(ln, n, &clips).map(|s| q.sounds.push(s))
                     }
                 }
             },
@@ -626,6 +650,86 @@ fn unknown_pos(ln: &Line, keys: &[&str]) -> Result<(), Error> {
     }
 }
 
+fn within(t: &Tok, no: usize, lo: f32, hi: f32, hint: &str) -> Result<f32, Error> {
+    let v = float(t, no)?;
+    if (lo..=hi).contains(&v) {
+        return Ok(v);
+    }
+    Err(Error::new(
+        no,
+        t.col,
+        format!("{} is outside {lo}..{hi}", t.text),
+        hint,
+    ))
+}
+
+/// Keyed value whose every key lies in `lo..=hi`.
+fn keyed_within(t: &Tok, no: usize, lo: f32, hi: f32, hint: &str) -> Result<Keyed, Error> {
+    let k = keyed(t, no)?;
+    let ok = |v: f32| (lo..=hi).contains(&v);
+    let fine = match &k {
+        Keyed::Const(v) => ok(*v),
+        Keyed::Keys(ks) => ks.iter().all(|k| ok(k.1)),
+    };
+    if fine {
+        return Ok(k);
+    }
+    Err(Error::new(
+        no,
+        t.col,
+        format!("'{}' leaves {lo}..{hi}", t.text),
+        hint,
+    ))
+}
+
+/// `"Car.speed 0:0.2,20:1"`: a setting read off an object's motion.
+fn drive(t: &Tok, no: usize, lo: f32, hi: f32) -> Result<Drive, Error> {
+    let eg = "e.g. vol_from=\"Car.speed 0:0.2,20:1\" (object.speed|height|dist, then value:setting pairs)";
+    let bad = |msg: String| Error::new(no, t.col, msg, eg);
+    let s = unquote(t, no)?;
+    let (from, keys) = s
+        .trim()
+        .rsplit_once(char::is_whitespace)
+        .ok_or_else(|| bad(format!("'{s}' has no pairs")))?;
+    let (obj, what) = from
+        .trim()
+        .rsplit_once('.')
+        .ok_or_else(|| bad(format!("'{from}' is not object.motion")))?;
+    let what = Motion::parse(&what.to_lowercase()).ok_or_else(|| {
+        bad(format!(
+            "unknown motion '{what}' ({})",
+            Motion::NAMES.join(" ")
+        ))
+    })?;
+    let mut out: Vec<(f32, f32)> = vec![];
+    for p in keys.split(',') {
+        let kv = p
+            .split_once(':')
+            .and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)));
+        let Some((x, v)) = kv.filter(|k| k.0.is_finite() && (lo..=hi).contains(&k.1)) else {
+            return Err(bad(format!("bad pair '{p}' (settings {lo}..{hi})")));
+        };
+        if out.last().is_some_and(|k| k.0 >= x) {
+            return Err(bad(format!("{x} is not above the pair before it")));
+        }
+        out.push((x, v));
+    }
+    Ok(Drive {
+        obj: obj.trim().to_string(),
+        what,
+        keys: out,
+    })
+}
+
+fn fmt_drive(d: &Drive) -> String {
+    let keys: Vec<String> = d
+        .keys
+        .iter()
+        .map(|(x, v)| format!("{}:{}", fmt_f32(*x), fmt_f32(*v)))
+        .collect();
+    quote(&format!("{}.{} {}", d.obj, d.what.name(), keys.join(",")))
+}
+
 fn seq_line(ln: &Line, q: &mut Sequence) -> Result<(), Error> {
     unknown_pos(ln, SEQ_KEYS)?;
     for (k, v) in &ln.kv {
@@ -655,6 +759,16 @@ fn seq_line(ln: &Line, q: &mut Sequence) -> Result<(), Error> {
             }
             "frames" => q.frames = Some(range(v, ln.no)?),
             "bg" => q.bg = Some(color(v, ln.no)?),
+            "loudness" => {
+                q.loudness = Some(within(
+                    v,
+                    ln.no,
+                    -40.0,
+                    -5.0,
+                    "LUFS, e.g. -14 (web) or -23 (TV)",
+                )?)
+            }
+            "peak" => q.peak = Some(within(v, ln.no, -20.0, 0.0, "dBTP, e.g. -1")?),
             _ => {
                 return Err(Error::new(
                     ln.no,
@@ -815,10 +929,7 @@ fn strip_line(ln: &Line, name: &Tok) -> Result<Strip, Error> {
             ));
         }
     }
-    st.speed = f("speed", 1.0)?;
-    if st.speed <= 0.0 {
-        return Err(Error::new(no, 1, "speed must be > 0", "e.g. speed=0.5"));
-    }
+    (st.speed, st.remap, st.reverse) = clip_time(ln)?;
     if let Some(v) = get("opacity") {
         st.opacity = keyed(v, no)?;
     }
@@ -866,6 +977,74 @@ fn strip_line(ln: &Line, name: &Tok) -> Result<Strip, Error> {
     Ok(st)
 }
 
+/// `key=1` / `key=0`.
+fn flag(ln: &Line, key: &str) -> Result<bool, Error> {
+    match ln.kv.iter().find(|(x, _)| x.text == key) {
+        None => Ok(false),
+        Some((_, v)) => match v.text.as_str() {
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
+            t => Err(Error::new(
+                ln.no,
+                v.col,
+                format!("bad {key} '{t}'"),
+                format!("{key}=1"),
+            )),
+        },
+    }
+}
+
+/// `speed=`, `time=`, `reverse=`: constant speed, keys, direction.
+fn clip_time(ln: &Line) -> Result<(f32, Option<Remap>, bool), Error> {
+    let no = ln.no;
+    let get = |k: &str| ln.kv.iter().find(|(x, _)| x.text == k).map(|(_, v)| v);
+    let reverse = flag(ln, "reverse")?;
+    if let Some(t) = get("time") {
+        if let Some(k) = ["speed", "trim", "reverse"]
+            .iter()
+            .find(|k| get(k).is_some())
+        {
+            return Err(Error::new(
+                no,
+                t.col,
+                format!("'time' and '{k}' both set"),
+                "time= names the source frames themselves: time=1:0,40:20,60:20 (falling values run backwards)",
+            ));
+        }
+        return Ok((1.0, Some(Remap::Time(keyed(t, no)?)), false));
+    }
+    let Some(v) = get("speed") else {
+        return Ok((1.0, None, reverse));
+    };
+    match keyed(v, no)? {
+        Keyed::Keys(k) => Ok((1.0, Some(Remap::Speed(k)), reverse)),
+        Keyed::Const(s) if s > 0.0 => Ok((s, None, reverse)),
+        Keyed::Const(_) => Err(Error::new(
+            no,
+            v.col,
+            "speed must be > 0",
+            "e.g. speed=0.5; backwards: reverse=1; hold source frame 40: time=40; ramp: speed=1:1,30:0.2",
+        )),
+    }
+}
+
+fn fmt_time(o: &mut String, trim: i32, speed: f32, remap: Option<&Remap>, reverse: bool) {
+    if trim != 0 && !matches!(remap, Some(Remap::Time(_))) {
+        o.push_str(&format!(" trim={trim}"));
+    }
+    match remap {
+        None if speed == 1.0 => {}
+        None => o.push_str(&format!(" speed={}", fmt_f32(speed))),
+        Some(Remap::Speed(k)) => {
+            o.push_str(&format!(" speed={}", fmt_keyed(&Keyed::Keys(k.clone()))))
+        }
+        Some(Remap::Time(k)) => o.push_str(&format!(" time={}", fmt_keyed(k))),
+    }
+    if reverse {
+        o.push_str(" reverse=1");
+    }
+}
+
 /// `fade=`, `fade_in=`, `fade_out=` (and conflicts with `in=`/`out=`).
 fn fades(ln: &Line) -> Result<(Transition, Transition), Error> {
     let get = |k: &str| ln.kv.iter().find(|(x, _)| x.text == k);
@@ -894,7 +1073,24 @@ fn fades(ln: &Line) -> Result<(Transition, Transition), Error> {
     ))
 }
 
-fn sound_line(ln: &Line, name: &Tok) -> Result<Sound, Error> {
+/// Strips a sound can follow: name, frames, and whether their source runs in time.
+type Clips = HashMap<String, ([i32; 2], bool)>;
+
+fn clips(ls: &[Line]) -> Clips {
+    let mut out = Clips::new();
+    for ln in ls.iter().filter(|l| l.kw == "strip") {
+        let get = |k: &str| ln.kv.iter().find(|(x, _)| x.text == k).map(|(_, v)| v);
+        if let (Some(n), Some(f)) = (&ln.name, get("frames").and_then(|v| range(v, ln.no).ok())) {
+            let runs = ["scene", "images", "movie"]
+                .iter()
+                .any(|k| get(k).is_some());
+            out.insert(n.text.clone(), (f, runs));
+        }
+    }
+    out
+}
+
+fn sound_line(ln: &Line, name: &Tok, clips: &Clips) -> Result<Sound, Error> {
     let no = ln.no;
     unknown_pos(ln, SOUND_KEYS)?;
     let get = |k: &str| ln.kv.iter().find(|(x, _)| x.text == k).map(|(_, v)| v);
@@ -916,30 +1112,93 @@ fn sound_line(ln: &Line, name: &Tok) -> Result<Sound, Error> {
             "e.g. file=music.wav (wav flac mp3 ogg)",
         )
     })?;
-    let frames = get("frames").ok_or_else(|| {
-        Error::new(
-            no,
-            name.col,
-            format!("sound {} needs frames=", name.text),
-            "e.g. frames=1..120",
-        )
-    })?;
-    let mut s = Sound::new(&name.text, &unquote(file, no)?, range(frames, no)?);
+    let follow = match get("follow") {
+        None => None,
+        Some(v) => {
+            let n = unquote(v, no)?;
+            match clips.get(&n) {
+                Some((f, true)) => Some((n, *f)),
+                Some(_) => {
+                    return Err(Error::new(
+                        no,
+                        v.col,
+                        format!("strip {n} has no running time to follow"),
+                        "follow a scene, images or movie strip",
+                    ))
+                }
+                None => {
+                    let mut all: Vec<&str> = clips
+                        .iter()
+                        .filter(|c| c.1 .1)
+                        .map(|c| c.0.as_str())
+                        .collect();
+                    all.sort_unstable();
+                    return Err(Error::new(
+                        no,
+                        v.col,
+                        format!("no strip '{n}' to follow"),
+                        format!("strips: {}", all.join(" ")),
+                    ));
+                }
+            }
+        }
+    };
+    let frames = match (get("frames"), &follow) {
+        (Some(v), _) => range(v, no)?,
+        (None, Some((_, f))) => *f,
+        _ => {
+            return Err(Error::new(
+                no,
+                name.col,
+                format!("sound {} needs frames=", name.text),
+                "e.g. frames=1..120",
+            ))
+        }
+    };
+    let mut s = Sound::new(&name.text, &unquote(file, no)?, frames);
     if let Some(v) = get("trim") {
         s.trim = int(v, no)?;
         if s.trim < 0 {
             return Err(Error::new(no, v.col, "trim must be >= 0", "frames to skip"));
         }
     }
-    if let Some(v) = get("speed") {
-        s.speed = float(v, no)?;
-        if s.speed <= 0.0 {
-            return Err(Error::new(no, v.col, "speed must be > 0", "e.g. speed=1"));
+    (s.speed, s.remap, s.reverse) = clip_time(ln)?;
+    s.keep_pitch = flag(ln, "keep_pitch")?;
+    if let Some((n, _)) = follow {
+        if let Some(k) = ["trim", "speed", "time", "reverse"]
+            .iter()
+            .find(|k| get(k).is_some())
+        {
+            return Err(Error::new(
+                no,
+                name.col,
+                format!("'follow' and '{k}' both set"),
+                "follow= takes the time from the strip; set it there",
+            ));
         }
+        s.follow = Some(n);
     }
     if let Some(v) = get("vol") {
         s.vol = keyed(v, no)?;
     }
+    let (p, l) = ((0.05, 16.0), (20.0, 24_000.0));
+    if let Some(v) = get("pitch") {
+        s.pitch = Some(keyed_within(
+            v,
+            no,
+            p.0,
+            p.1,
+            "1 = as recorded, 2 = an octave up",
+        )?);
+    }
+    if let Some(v) = get("lowpass") {
+        s.lowpass = Some(keyed_within(v, no, l.0, l.1, "cutoff in Hz, e.g. 800")?);
+    }
+    s.looped = flag(ln, "loop")?;
+    let from = |k: &str, lo, hi| get(k).map(|v| drive(v, no, lo, hi)).transpose();
+    s.vol_from = from("vol_from", 0.0, 100.0)?;
+    s.pitch_from = from("pitch_from", p.0, p.1)?;
+    s.lowpass_from = from("lowpass_from", l.0, l.1)?;
     if let Some(v) = get("pan") {
         s.pan = keyed(v, no)?;
     }
@@ -1018,7 +1277,13 @@ fn fmt_trans(o: &mut String, side: &str, t: Transition) {
 /// Canonical sequencer lines (empty for an empty sequence).
 pub fn print_seq(q: &Sequence) -> String {
     let mut o = String::new();
-    if q.fps.is_some() || q.res.is_some() || q.frames.is_some() || q.bg.is_some() {
+    if q.fps.is_some()
+        || q.res.is_some()
+        || q.frames.is_some()
+        || q.bg.is_some()
+        || q.loudness.is_some()
+        || q.peak.is_some()
+    {
         o.push_str("seq");
         if let Some(f) = q.fps {
             o.push_str(&format!(" fps={}", fmt_f32(f)));
@@ -1031,6 +1296,11 @@ pub fn print_seq(q: &Sequence) -> String {
         }
         if let Some(c) = q.bg {
             o.push_str(&format!(" bg={}", fmt_color(c)));
+        }
+        for (k, v) in [("loudness", q.loudness), ("peak", q.peak)] {
+            if let Some(v) = v {
+                o.push_str(&format!(" {k}={}", fmt_f32(v)));
+            }
         }
         o.push('\n');
     }
@@ -1085,12 +1355,7 @@ pub fn print_seq(q: &Sequence) -> String {
             " frames={}..{} ch={}",
             s.frames[0], s.frames[1], s.ch
         ));
-        if s.trim != 0 {
-            o.push_str(&format!(" trim={}", s.trim));
-        }
-        if s.speed != 1.0 {
-            o.push_str(&format!(" speed={}", fmt_f32(s.speed)));
-        }
+        fmt_time(&mut o, s.trim, s.speed, s.remap.as_ref(), s.reverse);
         if !s.opacity.is(1.0) {
             o.push_str(&format!(" opacity={}", fmt_keyed(&s.opacity)));
         }
@@ -1123,11 +1388,29 @@ pub fn print_seq(q: &Sequence) -> String {
             s.frames[0],
             s.frames[1]
         ));
-        if s.trim != 0 {
-            o.push_str(&format!(" trim={}", s.trim));
+        if let Some(f) = &s.follow {
+            o.push_str(&format!(" follow={}", text(f)));
         }
-        if s.speed != 1.0 {
-            o.push_str(&format!(" speed={}", fmt_f32(s.speed)));
+        fmt_time(&mut o, s.trim, s.speed, s.remap.as_ref(), s.reverse);
+        if s.keep_pitch {
+            o.push_str(" keep_pitch=1");
+        }
+        for (k, v) in [("pitch", &s.pitch), ("lowpass", &s.lowpass)] {
+            if let Some(v) = v {
+                o.push_str(&format!(" {k}={}", fmt_keyed(v)));
+            }
+        }
+        if s.looped {
+            o.push_str(" loop=1");
+        }
+        for (k, v) in [
+            ("vol_from", &s.vol_from),
+            ("pitch_from", &s.pitch_from),
+            ("lowpass_from", &s.lowpass_from),
+        ] {
+            if let Some(v) = v {
+                o.push_str(&format!(" {k}={}", fmt_drive(v)));
+            }
         }
         if !s.vol.is(1.0) {
             o.push_str(&format!(" vol={}", fmt_keyed(&s.vol)));
@@ -1164,15 +1447,21 @@ strip m1 movie=clip.mp4 frames=30..60 ch=5 opacity=30:0,40:1 out=wipe_left:5
 strip c1 color=0.25,0.5,0.75,0.5 frames=0..95 ch=6 fade=12
 strip t1 text=\"KILN \\\"seq\\\"\" font=DejaVuSans size=120 color=#ffcc00 pos=0.5,0.8 frames=10..50 ch=7 fade_in=6 out=wipe_down:4
 strip a1 adjust gain=1.2 lift=-0.05 sat=0 frames=60..90 ch=8
+strip r1 movie=a.mp4 frames=200..260 ch=1 trim=5 speed=200:1,220:0.25,240:-1 reverse=1
+strip r2 images=shots frames=200..260 ch=2 time=200:0,220:20,240:20,260:0
+strip r3 movie=a.mp4 frames=200..260 ch=3 time=12
 sound m1x file=music.wav frames=0..95 vol=0.8 fade_out=24
 sound v1 file=\"vo take 2.flac\" frames=20..80 trim=3 speed=1.5 vol=20:0,30:1 pan=-0.3 fade=4
+sound r4 file=a.mp4 frames=200..260 follow=r1 keep_pitch=1
+sound r5 file=a.wav frames=200..260 trim=4 speed=0.5 reverse=1
+sound r6 file=a.wav frames=200..260 pitch=200:1,260:1.5 lowpass=900 loop=1 vol_from=\"Car.speed 0:0.2,20:1\" pitch_from=\"Big Car.001.height 0:0.5,3:2\" lowpass_from=\"Car.dist 2:12000,40:600\"
 ";
 
     #[test]
     fn round_trip_is_lossless() {
         let d = parse_doc(FULL).unwrap();
-        assert_eq!(d.seq.strips.len(), 8);
-        assert_eq!(d.seq.sounds.len(), 2);
+        assert_eq!(d.seq.strips.len(), 11);
+        assert_eq!(d.seq.sounds.len(), 5);
         let p = print_doc(&d);
         assert_eq!(p, FULL);
         assert_eq!(parse_doc(&p).unwrap(), d);
@@ -1273,5 +1562,60 @@ sound v1 file=\"vo take 2.flac\" frames=20..80 trim=3 speed=1.5 vol=20:0,30:1 pa
     fn scene_errors_keep_line_numbers() {
         let e = err("kiln 1\nstrip a color=#000 frames=1..3\nscene x\nbogus y\n");
         assert_eq!(e.line, 4);
+    }
+
+    #[test]
+    fn clip_time_lines() {
+        let q = |l: &str| parse_seq(&format!("strip c movie=a.mp4 frames=1..60\n{l}\n"));
+        let s = q("sound a file=a.mp4 follow=c").unwrap();
+        assert_eq!(s.sounds[0].frames, [1, 60]);
+        assert_eq!(s.sounds[0].follow.as_deref(), Some("c"));
+        // `follow` finds strips further down too
+        let s =
+            parse_seq("sound a file=a.mp4 follow=c\nstrip c movie=a.mp4 frames=3..9\n").unwrap();
+        assert_eq!(s.sounds[0].frames, [3, 9]);
+        for (l, want) in [
+            ("sound a file=a.mp4 follow=x", "no strip 'x'"),
+            (
+                "sound a file=a.wav frames=1..9 vol_from=\"Car.size 0:1\"",
+                "unknown motion 'size'",
+            ),
+            (
+                "sound a file=a.wav frames=1..9 pitch_from=\"Car.speed 9:1,3:2\"",
+                "not above the pair",
+            ),
+            (
+                "sound a file=a.wav frames=1..9 lowpass_from=\"Car.dist 0:5\"",
+                "bad pair '0:5'",
+            ),
+            (
+                "sound a file=a.wav frames=1..9 pitch=1:1,5:0",
+                "leaves 0.05..16",
+            ),
+            ("seq loudness=14", "outside -40..-5"),
+            (
+                "sound a file=a.mp4 follow=c speed=2",
+                "'follow' and 'speed'",
+            ),
+            (
+                "strip b movie=a.mp4 frames=70..80 speed=0",
+                "speed must be > 0",
+            ),
+            (
+                "strip b movie=a.mp4 frames=70..80 time=70:0,80:9 trim=3",
+                "'time' and 'trim'",
+            ),
+            (
+                "strip b movie=a.mp4 frames=70..80 reverse=yes",
+                "bad reverse",
+            ),
+            (
+                "strip b color=#000 frames=70..80\nsound a file=a.mp4 follow=b",
+                "no running time",
+            ),
+        ] {
+            let e = q(l).unwrap_err();
+            assert!(e[0].msg.contains(want), "{l}: {}", e[0].msg);
+        }
     }
 }

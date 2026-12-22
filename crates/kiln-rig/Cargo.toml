@@ -9,5 +9,6 @@ rust-version.workspace = true
 [dependencies]
 
 [dev-dependencies]
+kiln-skip = { path = "../kiln-skip" }
 # Parity harness JSON (MIT OR Apache-2.0).
 serde_json = "1"

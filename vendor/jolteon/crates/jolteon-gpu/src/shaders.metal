@@ -3,6 +3,12 @@
 using namespace metal;
 using namespace metal::raytracing;
 
+// kiln patch k89: the particles (k90) stay out of Vulkan's plain path tracer, where their extra ray query cost scenes
+// without any 8 to 14 % (NVIDIA); scenes with particles take the `_rich` one. vulkan/compile.py defines it there.
+#if defined(__METAL_VERSION__)
+#define KILN_PARTICLES 1
+#endif
+
 constant float PI = 3.14159265359f;
 constant float TAU = 6.28318530718f;
 constant float INV_PI = 0.31830988618f;
@@ -64,7 +70,7 @@ struct GpuMaterial {
     int4 tex_ids_a;
     float4 tex_ids_b;
     float4 alpha_uv_rot; // opacity, alpha_cutoff, uv_rotation, dispersion
-    float4 det0;         // bevel_radius, grain_kind (0..3), grain_scale, bump_amplitude
+    float4 det0;         // bevel_radius (< 0: Cycles Bevel node radius, kiln k75), grain_kind (0..3), grain_scale, bump_amplitude
     float4 det1;         // smudge_roughness, smudge_scale, edge_wear, wear_radius
     float4 det2;         // wear_color.rgb, wear_roughness
     float4 det3;         // wear_bias.xyz, wear_substrate (0=Auto,1=Metal,2=Dielectric)
@@ -73,6 +79,9 @@ struct GpuMaterial {
     float4 det6;         // scratch_depth, specular_anisotropy, specular_rotation, coat_darkening
     float4 det7;         // collimated_axis.xyz, eyebox_cos
     float4 det8;         // laser_speckle, speckle_scale, triplanar_scale, toon ramp tex id + 1 bits (kiln k14)
+    float4 det9;         // kiln k82: translucency colour.rgb, weight
+    uint4 det10;         // kiln k82: translucency weight texture id + 1, colour texture id + 1, colour = base colour (0/1); k83: subsurface anisotropy (float bits)
+    float4 det11;        // kiln k83: subsurface mean free path.rgb (m), weight
 };
 
 struct GpuDecal {
@@ -101,7 +110,7 @@ struct GpuLight {
     float4 color_sy;
     float4 extra;
     float4 cdf_info;
-    float4 shape; // x = feather (0..0.98), y = spread_rad, z = 0, w = 0
+    float4 shape; // x = feather (0..0.98), y = spread_rad, z = 0, w = 1: one shadow ray for the group (kiln patch k90)
 };
 
 struct GpuEnvHeader {
@@ -112,6 +121,8 @@ struct GpuEnvHeader {
     float4 vol_sigma;  // rgb = scatter_albedo (0..1), w = extinction density sigma_t (m^-1)
     float4 vol_params; // x = anisotropy g, y = max_distance, z = height_falloff k, w = height_base z0
     float4 vol_emit;   // rgb = volumetric emission radiance/m, w = 0
+    float4 vol_box_min; // kiln patch k72: xyz = fog box min, w = 1 when the medium is confined to the box
+    float4 vol_box_max; // kiln patch k72: xyz = fog box max
 };
 
 struct GpuFrameParams {
@@ -130,6 +141,14 @@ struct GpuFrameParams {
     float4 prev_fwd_still;
     float4 prev_right_hw;
     float4 prev_up_hh;
+    // kiln patch k80: one pose of a motion-blurred path-traced frame (w = 0: off). x, y = this dispatch's sample range
+    // [x, y) of the frame's spp; z = interleave R (low 16 bits, power of two) | phase << 16; w = 1 | last visit << 1.
+    uint4 kiln_mb;
+    // kiln patch k93: with opts.z = 2 the eight numbers of the lens `opts.w`; eye offset, convergence, pole latitudes.
+    // With opts.z = 3 `kiln_lens0.xyz` = first byte in the texture heap, width and height of the ray table (as uint).
+    float4 kiln_lens0;
+    float4 kiln_lens1;
+    float4 kiln_lens2;
 };
 
 struct GpuNeuralParams {
@@ -473,6 +492,15 @@ inline float4 sample_tex_nearest(
     return fetch_texel(d.offset, d.width, ix, iy, d.is_srgb & 1u, pixels);
 }
 
+// kiln patch k68: toon ramp colour at Fac. The ramp texture holds 256 texels per unit of Fac and spans
+// 0..width/256: jolteon-cpu makes it 256 x ceil(top stop) wide, so a ramp with stops past 1 (kiln's toon=N
+// presets under strong lights) keeps them, as kiln-cycles does by dividing the stops and the 0.8 diffuse by the
+// top stop. Past the span, Blender's ramp clamps to the last stop (k42: the nearest lookup would wrap u = 1).
+inline float3 kiln_toon_ramp(int tex_id, float fac, device const GpuTexDesc* descs, device const uchar* pixels) {
+    float span = max(float(descs[tex_id].width) * (1.0f / 256.0f), 1.0f);
+    return sample_tex_nearest(tex_id, float2(clamp(fac / span, 0.0f, 0.99999f), 0.5f), descs, pixels).xyz;
+}
+
 // ── Metal 3 Native 2-Level Hardware BVH Intersector (`MTLInstanceAccelerationStructure`) ──
 struct HitInfo {
     float t;
@@ -481,6 +509,38 @@ struct HitInfo {
     uint inst_id;
     uint prim_id;
 };
+
+// kiln patch k90: particles. `GpuInstance.meta.y` bit 5 (32) = a particle system's quads: `attr.z` holds a corner's
+// colour (RGB9E5) and `attr.w` its opacity (unorm16) and glow (half << 16); bit 6 (64) = a mesh copy, the same two
+// words in `meta.z` / `meta.w`. Bit 7 (128) = round and soft at the rim, bit 8 (256) = half of the light passes through.
+inline float3 kiln_rgb9e5(uint v) {
+    return float3(float(v & 511u), float((v >> 9) & 511u), float((v >> 18) & 511u)) * exp2(float(v >> 27) - 24.0f);
+}
+inline float kiln_glow(uint v) {
+    uint e = (v >> 26) & 31u;
+    float m = float((v >> 16) & 1023u) * (1.0f / 1024.0f);
+    return (e == 0u) ? m * exp2(-14.0f) : (1.0f + m) * exp2(float(e) - 15.0f);
+}
+inline float kiln_particle_alpha(GpuInstance inst, GpuVertex v0, GpuVertex v1, GpuVertex v2, float2 bary) {
+    if ((inst.meta.y & 96u) == 0u) return 1.0f;
+    if ((inst.meta.y & 64u) != 0u) return float(inst.meta.w & 65535u) * (1.0f / 65535.0f);
+    float wb = max(1.0f - bary.x - bary.y, 0.0f);
+    float a = (float(v0.attr.w & 65535u) * wb + float(v1.attr.w & 65535u) * bary.x + float(v2.attr.w & 65535u) * bary.y) * (1.0f / 65535.0f);
+    if ((inst.meta.y & 128u) != 0u) {
+        float2 uv = float2(v0.pos_u.w, as_type<float>(v0.attr.y)) * wb + float2(v1.pos_u.w, as_type<float>(v1.attr.y)) * bary.x
+            + float2(v2.pos_u.w, as_type<float>(v2.attr.y)) * bary.y;
+        float r = clamp(1.0f - length(uv * 2.0f - 1.0f), 0.0f, 1.0f);
+        a *= r * r * (3.0f - 2.0f * r);
+    }
+    return a;
+}
+
+// Width of the card a corner triple belongs to (its corners 0 and 1 are one side of the quad).
+inline float kiln_card_width(GpuInstance inst, uint prim_id, device const GpuVertex* verts, device const uint* tri_indices) {
+    uint vo = as_type<uint>(inst.nrm_r0.w);
+    uint i = (as_type<uint>(inst.nrm_r1.w) + (prim_id & ~1u)) * 3u;
+    return length(verts[vo + tri_indices[i + 1u]].pos_u.xyz - verts[vo + tri_indices[i]].pos_u.xyz);
+}
 
 inline float2 apply_uv_xform(float2 uv, float4 xform, float rot) {
     float u = uv.x * xform.z;
@@ -537,6 +597,9 @@ inline float kiln_tri_alpha(
     float2 uv2 = float2(v2.pos_u.w, as_type<float>(v2.attr.y));
     float2 uv = apply_uv_xform(uv0 * wb + uv1 * bary.x + uv2 * bary.y, m.uv_xform, m.alpha_uv_rot.z);
     float alpha = m.alpha_uv_rot.x;
+#ifdef KILN_PARTICLES
+    alpha *= kiln_particle_alpha(inst, v0, v1, v2, bary); // kiln patch k90
+#endif
     if (m.tex_ids_a.x >= 0) {
         // kiln patch k15: `cone_w` = pixel footprint width at the hit (0 = mip 0); EEVEE clips the filtered alpha.
         float lod_uv = -64.0f;
@@ -578,7 +641,8 @@ inline bool tri_passes_alpha_mask(
     device const uchar* tex_pixels,
     float blend_xi,
     float cone_w = 0.0f,
-    float3 ray_dir = float3(0.0f)
+    float3 ray_dir = float3(0.0f),
+    float near_t = -1.0f // kiln patch k90: distance from where a shadow or bounce ray starts
 ) {
     GpuInstance inst = instances[inst_id];
     if ((inst.meta.y & 4u) == 0u) return true;
@@ -587,6 +651,13 @@ inline bool tri_passes_alpha_mask(
     uint flags = as_type<uint>(m.tex_ids_b.w);
     if ((flags & 3072u) == 0u) return true; // LOBE_ALPHA_MASK (1 << 10) | LOBE_ALPHA_BLEND (1 << 11)
     float alpha = kiln_tri_alpha(m, inst, prim_id, bary, verts, tri_indices, tex_descs, tex_pixels, cone_w, ray_dir);
+#ifdef KILN_PARTICLES
+    // kiln patch k90: a soft particle fades in along rays that start next to it, else two cards that cut through each
+    // other shadow one another on one side of the cut only and the line shows.
+    if (near_t >= 0.0f && (inst.meta.y & 256u) != 0u) {
+        alpha *= smoothstep(0.0f, 1.0f, near_t / max(0.35f * kiln_card_width(inst, prim_id, verts, tri_indices), 1e-5f));
+    }
+#endif
     if ((flags & 2048u) != 0u && blend_xi >= 0.0f) {
         float thr = (blend_xi >= 1.0f) ? (blend_xi - 1.0f) : fract(blend_xi + kiln_hash01(inst_id * 2654435769u + prim_id));
         return alpha > thr;
@@ -682,7 +753,7 @@ inline bool hw_closest(
         if (has_alpha_mask && !shadow_ray && !camera_ray && tri_ink(res.instance_id, res.primitive_id, tri_mats, instances, mats)) {
             culled = true; // kiln patch k61
         }
-        if (!culled && (!has_alpha_mask || tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, blend_xi, res.distance * cone_spread, d))) {
+        if (!culled && (!has_alpha_mask || tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, blend_xi, res.distance * cone_spread, d, camera_ray ? -1.0f : res.distance))) {
             best.t = res.distance;
             best.u = res.triangle_barycentric_coord.x;
             best.v = res.triangle_barycentric_coord.y;
@@ -743,7 +814,7 @@ inline bool hw_occluded(
     for (int s = 0; s < 64; ++s) {
         auto res = inter.intersect(r, accel, alpha_mask);
         if (res.type != intersection_type::triangle) return false;
-        if (!tri_unlit(res.instance_id, res.primitive_id, tri_mats, instances, mats) && tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, blend_xi)) {
+        if (!tri_unlit(res.instance_id, res.primitive_id, tri_mats, instances, mats) && tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, blend_xi, 0.0f, float3(0.0f), res.distance)) {
             return true;
         }
         r.min_distance = res.distance + 1e-4f;
@@ -997,6 +1068,11 @@ struct Surface {
     uint obj_id;
     bool shadow_catcher;
     bool front;
+    float3 transl_col;   // kiln patch k82: colour of the light that comes through a thin surface
+    float transl_w;      // its share of the material, like the factor of a Principled / Translucent Mix Shader
+    float3 sss_radius;   // kiln patch k83: subsurface mean free path per channel (m)
+    float sss_w;         // Principled Subsurface Weight: this share of the diffuse goes through the volume
+    float sss_g;         // its anisotropy
 };
 
 inline void make_onb(float3 n, thread float3& t, thread float3& b) {
@@ -1102,6 +1178,17 @@ inline void shade_program(thread Surface& sp, float2 uv, device const uint4* pro
     }
 }
 
+// kiln patch c01: linear colour of one vertex (GpuVertex.attr.w above the tangent bit, 10 bits per channel, square root).
+inline float3 kiln_vertex_color(uint w) {
+    float3 c = float3(float((w >> 1u) & 1023u), float((w >> 11u) & 1023u), float((w >> 21u) & 1023u)) * (1.0f / 1023.0f);
+    return c * c;
+}
+
+// kiln patch c01: vertex colour at a hit, linear, white on a mesh without colours.
+inline float3 kiln_hit_color(uint w0, uint w1, uint w2, float b0, float b1, float b2) {
+    return kiln_vertex_color(w0) * b0 + kiln_vertex_color(w1) * b1 + kiln_vertex_color(w2) * b2;
+}
+
 inline Surface resolve_surface(
     HitInfo hit,
     float3 ray_o,
@@ -1205,6 +1292,15 @@ inline Surface resolve_surface(
     sp.obj_id = packed_oid & 0x3FFFFFFFu;
     sp.shadow_catcher = (packed_oid & 0x80000000u) != 0u;
     sp.front = front;
+    sp.transl_col = m.det9.xyz;
+    sp.transl_w = m.det9.w;
+    sp.sss_radius = m.det11.xyz;
+#ifdef KILN_RICH // kiln patch k84: kernel_*_rich only; plain scenes keep the small kernels
+    sp.sss_w = m.det11.w;
+#else
+    sp.sss_w = 0.0f;
+#endif
+    sp.sss_g = as_type<float>(m.det10.w);
     float3 surf_t, surf_b;
     make_onb(sp.n, surf_t, surf_b);
     if ((inst.meta.y & 2u) != 0u) {
@@ -1220,7 +1316,7 @@ inline Surface resolve_surface(
             float tol = length(to);
             if (tol > 1e-4f) {
                 surf_t = to / tol;
-                float tsgn = (v0.attr.w != 0u) ? -1.0f : 1.0f;
+                float tsgn = ((v0.attr.w & 1u) != 0u) ? -1.0f : 1.0f;
                 surf_b = cross(sp.n, surf_t) * tsgn;
             }
         }
@@ -1230,6 +1326,14 @@ inline Surface resolve_surface(
     float a_init = max(sp.roughness * sp.roughness, 0.004f);
     sp.alpha_x = a_init;
     sp.alpha_y = a_init;
+#ifdef KILN_PARTICLES
+    if ((inst.meta.y & 96u) != 0u) { // kiln patch k90
+        bool copy = (inst.meta.y & 64u) != 0u;
+        float3 tint = kiln_rgb9e5(copy ? inst.meta.z : v0.attr.z);
+        sp.base_color *= tint;
+        sp.emission = sp.emission * tint + tint * kiln_glow(copy ? inst.meta.w : v0.attr.w);
+    }
+#endif
 
     bool fast_tex = (bounce >= 2u);
     if (m.tex_ids_a.x >= 0) {
@@ -1238,6 +1342,8 @@ inline Surface resolve_surface(
             : sample_tex_lod(m.tex_ids_a.x, uv, lod_uv, tex_descs, tex_pixels);
         sp.base_color *= bc.xyz;
     }
+    // kiln patch c01; not on a particle quad (k90, bit 5): its attr.w is opacity and glow
+    if ((sp.material_flags & (1u << 17)) != 0u && (inst.meta.y & 32u) == 0u) sp.base_color *= kiln_hit_color(v0.attr.w, v1.attr.w, v2.attr.w, wb, hit.u, hit.v);
     if (m.tex_ids_a.y >= 0) {
         float4 mr = fast_tex
             ? sample_tex_nearest(m.tex_ids_a.y, uv, tex_descs, tex_pixels)
@@ -1256,6 +1362,12 @@ inline Surface resolve_surface(
             : sample_tex_lod(em_id, uv, lod_uv, tex_descs, tex_pixels);
         sp.emission *= em.xyz;
     }
+    if (sp.transl_w > 0.0f) { // kiln patch k82: KHR_materials_diffuse_transmission's textures (weight in A, colour in RGB)
+        if (m.det10.x != 0u) sp.transl_w *= sample_tex_lod(int(m.det10.x) - 1, uv, lod_uv, tex_descs, tex_pixels).w;
+        if (m.det10.y != 0u) sp.transl_col *= sample_tex_lod(int(m.det10.y) - 1, uv, lod_uv, tex_descs, tex_pixels).xyz;
+        if (m.det10.z != 0u) sp.transl_col = sp.base_color;
+        sp.emission *= 1.0f - sp.transl_w; // the Mix Shader scales the Principled's emission too
+    }
     if (m.tex_ids_a.z >= 0 && (bounce == 0u || (bounce == 1u && sp.roughness < 0.35f))) {
         float3 tan_w = float3(1.0f, 0.0f, 0.0f);
         float t_sign = 1.0f;
@@ -1265,7 +1377,7 @@ inline Surface resolve_surface(
             float3 t2 = decode_oct_u32(v2.attr.z);
             float3 t_loc = t0 * wb + t1 * hit.u + t2 * hit.v;
             tan_w = is_static ? t_loc : inst_xform_dir(inst, t_loc);
-            t_sign = (v0.attr.w != 0u) ? -1.0f : 1.0f;
+            t_sign = ((v0.attr.w & 1u) != 0u) ? -1.0f : 1.0f;
         }
         float twl = length(tan_w);
         if (twl > 1e-12f) {
@@ -1766,6 +1878,133 @@ inline uint resolve_hit_oid_and_normal(
     }
     uint packed_oid = is_static ? instances[tri_mats[t_off + h.prim_id] >> 16u].meta.x : inst.meta.x;
     return packed_oid & 0x3FFFFFFFu;
+}
+
+// kiln patch k75: Cycles' Bevel node in the path tracer, a port of svm_bevel and its cubic falloff from Blender
+// intern/cycles/kernel/svm/bevel.h (SPDX-FileCopyrightText: 2011-2022 Blender Foundation;
+// SPDX-License-Identifier: Apache-2.0). Kiln `mat bevel=` (det0.x < 0: radius = -det0.x), 8 samples like Kiln's
+// Bevel node. Each sample picks one axis of the geometric-normal frame (N 1/2, T 1/4, B 1/4), a point on the disk
+// around the shading point with the cubic BSSRDF falloff, and traces through the surface along that axis against the
+// same object only (Cycles scene_intersect_local, up to 4 hits); the hits' normals are summed with Cycles' MIS and
+// falloff weights. Differences: Cycles keeps a random 4 of more than 4 hits, this the 4 nearest; jolteon's rng
+// instead of Cycles' stratified sequence.
+inline float kiln_bevel_cubic_pdf(float rm, float r) {
+    if (r >= rm) return 0.0f;
+    float rm5 = (rm * rm) * (rm * rm) * rm;
+    float f = rm - r;
+    return (10.0f * (f * f * f)) / (rm5 * PI);
+}
+
+// Solve 10x^2 - 20x^3 + 15x^4 - 4x^5 - xi = 0 (Newton-Raphson, as Cycles).
+inline float kiln_bevel_quintic_root(float xi) {
+    float x = 0.25f;
+    for (int i = 0; i < 10; ++i) {
+        float x2 = x * x;
+        float x3 = x2 * x;
+        float nx = 1.0f - x;
+        float f = 10.0f * x2 - 20.0f * x3 + 15.0f * x2 * x2 - 4.0f * x2 * x3 - xi;
+        float fd = 20.0f * (x * nx) * (nx * nx);
+        if (abs(f) < 1e-6f || fd == 0.0f) break;
+        x = clamp(x - f / fd, 0.0f, 1.0f);
+    }
+    return x;
+}
+
+// Geometric normal of a hit triangle in world space (winding order, not flipped towards the ray).
+inline float3 kiln_hit_geom_n(HitInfo h, device const GpuVertex* verts, device const uint* tri_indices,
+                              device const GpuInstance* instances) {
+    GpuInstance inst = instances[h.inst_id];
+    uint v_off = as_type<uint>(inst.nrm_r0.w);
+    uint t_off = as_type<uint>(inst.nrm_r1.w);
+    bool is_static = (inst.meta.y & 16u) != 0u;
+    float3 p0 = verts[v_off + tri_indices[(t_off + h.prim_id) * 3u + 0u]].pos_u.xyz;
+    float3 p1 = verts[v_off + tri_indices[(t_off + h.prim_id) * 3u + 1u]].pos_u.xyz;
+    float3 p2 = verts[v_off + tri_indices[(t_off + h.prim_id) * 3u + 2u]].pos_u.xyz;
+    float3 e1 = is_static ? (p1 - p0) : inst_xform_dir(inst, p1 - p0);
+    float3 e2 = is_static ? (p2 - p0) : inst_xform_dir(inst, p2 - p0);
+    float3 g = cross(e1, e2);
+    float gl = length(g);
+    return (gl > 1e-20f) ? (g / gl) : float3(0.0f, 0.0f, 1.0f);
+}
+
+// The bevelled normal at `p` (geometric normal `ng` and smooth normal `n` flipped towards the viewer, as Cycles'
+// sd->Ng / sd->N), or `n` when no sample found the surface.
+inline float3 kiln_cycles_bevel(
+    float3 p,
+    float3 ng,
+    float3 n,
+    bool backfacing,
+    uint obj_id,
+    float radius,
+    thread uint& rng,
+    instance_acceleration_structure accel,
+    bool has_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels
+) {
+    float3 sum_n = float3(0.0f);
+    for (int s = 0; s < 8; ++s) {
+        float2 rd = rng_f32_2(rng);
+        float3 dn = ng;
+        float3 dt, db;
+        make_onb(dn, dt, db);
+        float pick_n = 0.5f, pick_t = 0.25f, pick_b = 0.25f;
+        if (rd.x < 0.5f) {
+            rd.x *= 2.0f;
+        } else if (rd.x < 0.75f) {
+            float3 tmp = dn;
+            dn = dt;
+            dt = tmp;
+            pick_n = 0.25f;
+            pick_t = 0.5f;
+            rd.x = (rd.x - 0.5f) * 4.0f;
+        } else {
+            float3 tmp = dn;
+            dn = db;
+            db = tmp;
+            pick_n = 0.25f;
+            pick_b = 0.5f;
+            rd.x = (rd.x - 0.75f) * 4.0f;
+        }
+        float phi = TAU * rd.x;
+        float disk_r = kiln_bevel_quintic_root(rd.y) * radius;
+        float disk_h = sqrt(max(radius * radius - disk_r * disk_r, 0.0f));
+        float disk_pdf = kiln_bevel_cubic_pdf(radius, disk_r);
+        if (disk_pdf <= 0.0f || disk_h <= 0.0f) continue;
+        float3 o = p + dn * disk_h + (dt * cos(phi) + db * sin(phi)) * disk_r;
+        float t_max = 2.0f * disk_h;
+        float t0 = 0.0f;
+        float3 s_sum = float3(0.0f);
+        int hits = 0;
+        for (int it = 0; it < 8; ++it) {
+            HitInfo hh;
+            if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o, -dn, t0, t_max, hh, false, MASK_ALL_BOUNCE)) break;
+            t0 = hh.t + max(1e-3f * t_max, 1e-6f);
+            float3 hn;
+            if (resolve_hit_oid_and_normal(hh, verts, tri_indices, tri_mats, instances, hn) != obj_id) continue;
+            hits += 1;
+            if (hits > 4) continue;
+            float3 hng = kiln_hit_geom_n(hh, verts, tri_indices, instances);
+            float pdf_n = pick_n * abs(dot(dn, hng));
+            float pdf_t = pick_t * abs(dot(dt, hng));
+            float pdf_b = pick_b * abs(dot(db, hng));
+            float den = pdf_n * pdf_n + pdf_t * pdf_t + pdf_b * pdf_b;
+            if (den <= 0.0f) continue;
+            float r = length(o - dn * hh.t - p);
+            s_sum += hn * ((pdf_n / den) * (kiln_bevel_cubic_pdf(radius, r) / disk_pdf));
+        }
+        if (hits > 4) s_sum *= float(hits) / 4.0f;
+        sum_n += s_sum;
+    }
+    float l = length(sum_n);
+    if (!(l > 1e-30f)) return n;
+    float3 bn = sum_n / l;
+    return backfacing ? -bn : bn;
 }
 
 struct GpuProbeCache {
@@ -2494,7 +2733,7 @@ inline bool eval_rough_transmission_gpu(Surface sp, float3 wo, float3 wi,
     return true;
 }
 
-inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3& out_diff, thread float3& out_spec) {
+inline void kiln_eval_principled(Surface sp, float3 wo, float3 wi, thread float3& out_diff, thread float3& out_spec) {
     float ndl = dot(sp.n, wi);
     if (ndl < -1e-5f) {
         out_diff = float3(0.0f);
@@ -2562,11 +2801,22 @@ inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3&
     // kiln patch k35: Principled layering (Blender EEVEE/Cycles): the metallic lobe takes `metalness` of the weight and the
     // lower layers keep (1 - metalness); the diffuse is then attenuated by the DIELECTRIC reflectance only. `1 - F` with
     // the metal-tinted F tinted partial metals' diffuse with the complement of the base colour (brass -> teal).
-    float kd = (1.0f - sp.spec_w * f_diel) * (1.0f - sp.metalness) * (1.0f - sp.trans_w);
+    float kd = (1.0f - sp.spec_w * f_diel) * (1.0f - sp.metalness) * (1.0f - sp.trans_w) * (1.0f - sp.sss_w); // kiln patch k83
     float3 mb_ao = multi_bounce_ao_gpu(sp.base_color, sp.micro_ao);
     float3 diff = sp.base_color * (kd * INV_PI) * mb_ao;
     out_diff = diff * coat_atten * coat_darken + sheen;
     out_spec = spec * coat_atten + coat;
+}
+
+// kiln patch k82: light through thin surfaces (leaves, paper, cloth): Blender's Mix Shader of Principled and Translucent
+// BSDF. The translucent part is a white-noise diffuser on the far side: colour / pi, cosine-sampled about -N.
+inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3& out_diff, thread float3& out_spec) {
+    kiln_eval_principled(sp, wo, wi, out_diff, out_spec);
+    if (sp.transl_w > 0.0f) {
+        out_diff *= 1.0f - sp.transl_w;
+        out_spec *= 1.0f - sp.transl_w;
+        if (dot(sp.n, wi) < -1e-5f) out_diff += sp.transl_col * (sp.transl_w * INV_PI);
+    }
 }
 
 inline float3 eval_bsdf_pbr(Surface sp, float3 wo, float3 wi) {
@@ -2582,7 +2832,7 @@ inline float specular_pick_probability(Surface sp) {
     return clamp(mix(0.25f, 0.92f, sp.metalness + (1.0f - sp.roughness) * 0.35f), 0.1f, 0.95f);
 }
 
-inline float eval_bsdf_pdf_pbr(Surface sp, float3 wo, float3 wi) {
+inline float kiln_pdf_principled(Surface sp, float3 wo, float3 wi) {
     float ndl = dot(sp.n, wi);
     if (ndl < -1e-5f) {
         float3 tf = float3(0.0f);
@@ -2600,7 +2850,13 @@ inline float eval_bsdf_pdf_pbr(Surface sp, float3 wo, float3 wi) {
     float p_spec = specular_pick_probability(sp);
     float pdf_diff = ndl * INV_PI;
     float pdf_spec = (D * ndh) / max(4.0f * voh, 1e-5f);
-    return p_refl * (p_spec * pdf_spec + (1.0f - p_spec) * pdf_diff);
+    return p_refl * (p_spec * pdf_spec + (1.0f - p_spec) * (1.0f - sp.sss_w) * pdf_diff); // kiln patch k83
+}
+
+inline float eval_bsdf_pdf_pbr(Surface sp, float3 wo, float3 wi) { // kiln patch k82
+    float pdf = kiln_pdf_principled(sp, wo, wi);
+    if (sp.transl_w > 0.0f) pdf = pdf * (1.0f - sp.transl_w) + sp.transl_w * max(-dot(sp.n, wi), 0.0f) * INV_PI;
+    return pdf;
 }
 
 inline float power_heuristic(float a, float b) {
@@ -2612,6 +2868,89 @@ inline float power_heuristic(float a, float b) {
     return a2 / (a2 + rb * rb);
 }
 
+// kiln patch k93: panoramic lenses. Formulas from Cycles' kernel/camera/projection.h (BSD-3-Clause, 2009-2010 Sony
+// Pictures Imageworks Inc., et al.; 2011-2022 Blender Foundation), in the axes right, up, forward. (0, 0, 0): the lens
+// shows nothing there. `u`, `v` = 0..1 from the left and the bottom.
+inline float3 kiln_round_dir(float2 q, float angle) {
+    float r = max(length(q), 1e-9f);
+    return float3(q / r * sin(angle), cos(angle));
+}
+
+inline float3 kiln_lens_ray(uint kind, float4 a, float4 b, float u, float v) {
+    if (kind == 1u || kind == 6u) {
+        float lon = a.x + (a.y - a.x) * u;
+        float h = a.z + (a.w - a.z) * v;
+        if (kind == 6u) return normalize(float3(sin(lon), h, cos(lon)));
+        return float3(sin(lon) * cos(h), sin(h), cos(lon) * cos(h));
+    }
+    if (kind == 7u) return normalize(float3(tan((u - 0.5f) * (0.5f * PI)), tan((v - 0.5f) * (0.5f * PI)), 1.0f));
+    float2 q = float2(2.0f * u - 1.0f, 2.0f * v - 1.0f);
+    if (kind == 5u) {
+        float rest = 1.0f - dot(q, q);
+        if (rest < 0.0f) return float3(0.0f);
+        float y = sqrt(rest);
+        return float3(2.0f * y * q.x, 2.0f * y * q.y, 2.0f * rest - 1.0f);
+    }
+    if (kind == 2u) {
+        float r = length(q);
+        return r > 1.0f ? float3(0.0f) : kiln_round_dir(q, r * a.x * 0.5f);
+    }
+    if (kind == 3u) {
+        q *= 0.5f * a.zw;
+        float r = length(q);
+        if (r > 2.0f * a.y * sin(a.x * 0.25f)) return float3(0.0f);
+        return kiln_round_dir(q, 2.0f * asin(min(r / (2.0f * a.y), 1.0f)));
+    }
+    q *= 0.5f * b.zw;
+    float r = length(q);
+    float t = -(a.y + r * (a.z + r * (a.w + r * (b.x + r * b.y))));
+    return abs(t) > 0.5f * a.x ? float3(0.0f) : kiln_round_dir(q, t);
+}
+
+// The inverse: where in the picture (0..1) direction `d` is.
+inline float2 kiln_lens_point(uint kind, float4 a, float4 b, float3 d) {
+    d = normalize(d);
+    if (kind == 1u || kind == 6u) {
+        float lon = atan2(d.x, d.z);
+        float lo = min(a.x, a.y), hi = max(a.x, a.y);
+        if (lon < lo && lon + TAU <= hi) lon += TAU;
+        if (lon > hi && lon - TAU >= lo) lon -= TAU;
+        float h = kind == 1u ? asin(clamp(d.y, -1.0f, 1.0f)) : d.y / max(length(d.xz), 1e-9f);
+        return float2((lon - a.x) / (a.y - a.x), (h - a.z) / (a.w - a.z));
+    }
+    if (kind == 7u) return float2(atan2(d.x, d.z), atan2(d.y, d.z)) / (0.5f * PI) + 0.5f;
+    if (kind == 5u) {
+        float k = 2.0f * sqrt(max(0.5f * (1.0f + d.z), 1e-9f));
+        return d.xy / k * 0.5f + 0.5f;
+    }
+    float angle = atan2(length(d.xy), d.z);
+    float2 q = d.xy / max(length(d.xy), 1e-9f);
+    if (kind == 2u) return q * (angle / a.x) + 0.5f;
+    if (kind == 3u) return q * (2.0f * a.y * sin(angle * 0.5f)) / a.zw + 0.5f;
+    float r = (-angle - a.y) / a.z;
+    for (int i = 0; i < 6; i++) {
+        float f = a.y + r * (a.z + r * (a.w + r * (b.x + r * b.y))) + angle;
+        r -= f / (a.z + r * (2.0f * a.w + r * (3.0f * b.x + r * 4.0f * b.y)));
+    }
+    return q * r / b.zw + 0.5f;
+}
+
+// Spherical stereo (Cycles' spherical_stereo_transform): the eye beside the view direction, turned towards the
+// convergence distance; between the pole latitudes the eyes meet.
+inline float3 kiln_eye(thread float3& d, float4 s) {
+    float off = s.x;
+    if (off == 0.0f) return float3(0.0f);
+    if (s.w > 0.0f) {
+        float alt = abs(asin(clamp(d.y, -1.0f, 1.0f)));
+        if (alt > s.w) off = 0.0f;
+        else if (alt > s.z) off *= cos((alt - s.z) / (s.w - s.z) * (0.5f * PI));
+    }
+    float3 side = float3(d.z, 0.0f, -d.x);
+    float3 o = side / max(length(side), 1e-9f) * off;
+    if (s.y > 0.0f) d = normalize(d * s.y - o);
+    return o;
+}
+
 inline float3 generate_primary_dir(uint2 gid, thread const GpuFrameParams& fp, float2 u_pix, thread float3& out_o) {
     float w = float(fp.dims_spp_bounces.x);
     float h = float(fp.dims_spp_bounces.y);
@@ -2619,7 +2958,7 @@ inline float3 generate_primary_dir(uint2 gid, thread const GpuFrameParams& fp, f
     float sy = (float(gid.y) + u_pix.y - fp.shift_jit.w) / h;
     float ndc_x = 2.0f * sx - 1.0f + 2.0f * fp.shift_jit.x;
     float ndc_y = 1.0f - 2.0f * sy + 2.0f * fp.shift_jit.y;
-    if (fp.opts.z != 0u) {
+    if (fp.opts.z == 1u) {
         float ortho_s = as_type<float>(fp.opts.w);
         float hw = ortho_s * 0.5f;
         float hh = hw * (h / max(w, 1.0f));
@@ -2627,7 +2966,50 @@ inline float3 generate_primary_dir(uint2 gid, thread const GpuFrameParams& fp, f
         return fp.cam_fwd_far.xyz;
     }
     out_o = fp.cam_pos_near.xyz;
+    if (fp.opts.z >= 2u) {
+        float3 d = kiln_lens_ray(fp.opts.w, fp.kiln_lens0, fp.kiln_lens1, 0.5f * ndc_x + 0.5f, 0.5f * ndc_y + 0.5f);
+        if (all(d == 0.0f)) return d;
+        float3 o = kiln_eye(d, fp.kiln_lens2);
+        out_o += fp.cam_right_hw.xyz * o.x + fp.cam_up_hh.xyz * o.y + fp.cam_fwd_far.xyz * o.z;
+        return normalize(fp.cam_right_hw.xyz * d.x + fp.cam_up_hh.xyz * d.y + fp.cam_fwd_far.xyz * d.z);
+    }
     return normalize(fp.cam_fwd_far.xyz + fp.cam_right_hw.xyz * (ndc_x * fp.cam_right_hw.w) + fp.cam_up_hh.xyz * (ndc_y * fp.cam_up_hh.w));
+}
+
+// kiln patch k93: the same with a custom camera's ray table, which lies behind the textures.
+inline float4 kiln_table(device const uchar* heap, uint at) {
+    float4 r;
+    for (uint c = 0u; c < 4u; c++) {
+        uint o = at + 4u * c;
+        r[c] = as_type<float>(uint(heap[o]) | (uint(heap[o + 1u]) << 8u) | (uint(heap[o + 2u]) << 16u) | (uint(heap[o + 3u]) << 24u));
+    }
+    return r;
+}
+
+inline float3 kiln_primary_ray(uint2 gid, thread const GpuFrameParams& fp, float2 u_pix, device const uchar* heap, thread float3& out_o) {
+    if (fp.opts.z != 3u) return generate_primary_dir(gid, fp, u_pix, out_o);
+    out_o = fp.cam_pos_near.xyz;
+    uint first = as_type<uint>(fp.kiln_lens0.x);
+    uint2 n = uint2(as_type<uint>(fp.kiln_lens0.y), as_type<uint>(fp.kiln_lens0.z));
+    float2 uv = float2((float(gid.x) + u_pix.x - fp.shift_jit.z) / float(fp.dims_spp_bounces.x) + fp.shift_jit.x,
+                       1.0f - (float(gid.y) + u_pix.y - fp.shift_jit.w) / float(fp.dims_spp_bounces.y) + fp.shift_jit.y);
+    float2 g = clamp(uv, 0.0f, 1.0f) * float2(n - 1u);
+    uint2 c = min(uint2(g), n - 2u);
+    float2 f = g - float2(c);
+    float3 o = float3(0.0f), d = float3(0.0f);
+    float ok = 1.0f;
+    for (uint k = 0u; k < 4u; k++) {
+        uint2 q = c + uint2(k & 1u, k >> 1u);
+        float w = ((k & 1u) != 0u ? f.x : 1.0f - f.x) * ((k >> 1u) != 0u ? f.y : 1.0f - f.y);
+        uint at = first + 32u * (q.y * n.x + q.x);
+        o += kiln_table(heap, at).xyz * w;
+        float4 e = kiln_table(heap, at + 16u);
+        d += e.xyz * w;
+        ok = min(ok, e.w);
+    }
+    if (ok < 0.5f || dot(d, d) < 1e-12f) return float3(0.0f);
+    out_o += fp.cam_right_hw.xyz * o.x + fp.cam_up_hh.xyz * o.y + fp.cam_fwd_far.xyz * o.z;
+    return normalize(fp.cam_right_hw.xyz * d.x + fp.cam_up_hh.xyz * d.y + fp.cam_fwd_far.xyz * d.z);
 }
 
 inline float dispersed_ior(float ior, float dispersion, uint channel) {
@@ -2651,6 +3033,13 @@ inline void sample_lens(thread const GpuFrameParams& fp, float2 sample_xy,
         float angle = horizontal ? (PI * 0.25f) * (s.y / s.x)
                                  : PI * 0.5f - (PI * 0.25f) * (s.x / s.y);
         disk = (horizontal ? s.x : s.y) * float2(cos(angle), sin(angle));
+    }
+    if (fp.opts.z >= 2u) { // kiln patch k93: Cycles' panoramas focus on a sphere, the lens faces every ray
+        float3 at = origin + dir * fp.lens.y;
+        float3 a = normalize(fp.cam_fwd_far.xyz - dir * dot(dir, fp.cam_fwd_far.xyz) + 1e-6f * fp.cam_up_hh.xyz);
+        origin += fp.lens.x * (a * disk.x * fp.aperture_scale.x + cross(dir, a) * disk.y);
+        dir = normalize(at - origin);
+        return;
     }
     float3 focus = origin + dir * (fp.lens.y / max(dot(dir, fp.cam_fwd_far.xyz), 0.05f));
     origin += fp.lens.x * (fp.cam_right_hw.xyz * disk.x * fp.aperture_scale.x + fp.cam_up_hh.xyz * disk.y);
@@ -2960,7 +3349,24 @@ inline float vol_optical_depth_above(float z_start, float z_end, float len, floa
     return d0 * len * (ea - eb) / dz_k;
 }
 
-inline float vol_optical_depth(float3 o, float3 d, float t, device const GpuEnvHeader& eh) {
+// kiln patch k72: the fog box (Kiln `world fog_min= fog_max=`, Blender's Principled Volume cube). The ray segment
+// [0, t] is clipped to the box (slab test); outside it the air is clear. Unbounded media keep [0, t].
+inline bool vol_clip(float3 o, float3 d, float t, device const GpuEnvHeader& eh, thread float& t0, thread float& t1) {
+    t0 = 0.0f;
+    t1 = t;
+    if (eh.vol_box_min.w < 0.5f) return t1 > t0;
+    float3 dd = float3(abs(d.x) < 1e-12f ? 1e-12f : d.x, abs(d.y) < 1e-12f ? 1e-12f : d.y,
+                       abs(d.z) < 1e-12f ? 1e-12f : d.z);
+    float3 a = (eh.vol_box_min.xyz - o) / dd;
+    float3 b = (eh.vol_box_max.xyz - o) / dd;
+    float3 lo = min(a, b);
+    float3 hi = max(a, b);
+    t0 = max(t0, max(max(lo.x, lo.y), lo.z));
+    t1 = min(t1, min(min(hi.x, hi.y), hi.z));
+    return t1 > t0;
+}
+
+inline float vol_optical_depth_seg(float3 o, float3 d, float t, device const GpuEnvHeader& eh) {
     float d0 = eh.vol_sigma.w;
     if (d0 <= 1e-6f || t <= 0.0f) return 0.0f;
     float k = eh.vol_params.z;
@@ -2977,6 +3383,12 @@ inline float vol_optical_depth(float3 o, float3 d, float t, device const GpuEnvH
     return vol_optical_depth_above(za, z0, t_cross, d0, k, z0) + d0 * (t - t_cross);
 }
 
+inline float vol_optical_depth(float3 o, float3 d, float t, device const GpuEnvHeader& eh) {
+    float t0, t1;
+    if (eh.vol_sigma.w <= 1e-6f || !vol_clip(o, d, t, eh, t0, t1)) return 0.0f;
+    return vol_optical_depth_seg(o + d * t0, d, t1 - t0, eh);
+}
+
 inline float vol_invert_above(float z_start, float dz, float target_tau, float max_len, float d0, float k, float z0) {
     float rho_a = d0 * exp(-k * max(z_start - z0, 0.0f));
     if (rho_a <= 1e-9f) return max_len;
@@ -2986,7 +3398,7 @@ inline float vol_invert_above(float z_start, float dz, float target_tau, float m
     return clamp(-log(arg) / kd, 1e-5f, max_len);
 }
 
-inline bool vol_sample_free_flight(
+inline bool vol_sample_free_flight_seg(
     float3 o,
     float3 d,
     float t_seg,
@@ -2997,7 +3409,7 @@ inline bool vol_sample_free_flight(
     float d0 = eh.vol_sigma.w;
     if (d0 <= 1e-6f || t_seg <= 1e-6f) return false;
     float xi = -log(max(1.0f - clamp(u, 0.0f, 0.999999f), 1e-7f));
-    float tau_tot = vol_optical_depth(o, d, t_seg, eh);
+    float tau_tot = vol_optical_depth_seg(o, d, t_seg, eh);
     if (xi >= tau_tot) return false;
     float k = eh.vol_params.z;
     if (k <= 1e-5f) {
@@ -3027,6 +3439,21 @@ inline bool vol_sample_free_flight(
         }
     }
     t_vol = clamp(tv, 1e-5f, t_seg);
+    return true;
+}
+
+inline bool vol_sample_free_flight(
+    float3 o,
+    float3 d,
+    float t_seg,
+    float u,
+    device const GpuEnvHeader& eh,
+    thread float& t_vol
+) {
+    float t0, t1;
+    if (eh.vol_sigma.w <= 1e-6f || !vol_clip(o, d, t_seg, eh, t0, t1)) return false;
+    if (!vol_sample_free_flight_seg(o + d * t0, d, t1 - t0, u, eh, t_vol)) return false;
+    t_vol += t0;
     return true;
 }
 
@@ -3098,10 +3525,15 @@ inline float3 vol_raymarch_single_scatter(
 ) {
     float max_d = eh.vol_params.y;
     float t_end = min(t_march, max_d);
-    if (eh.vol_sigma.w <= 1e-6f || t_end <= 1e-4f) {
+    float m_t0, m_t1;
+    if (eh.vol_sigma.w <= 1e-6f || t_end <= 1e-4f || !vol_clip(ray_o, ray_d, t_end, eh, m_t0, m_t1) ||
+        m_t1 - m_t0 <= 1e-4f) {
         out_tr = 1.0f;
         return float3(0.0f);
     }
+    // kiln patch k72: march the part inside the fog box
+    float3 m_o = ray_o + ray_d * m_t0;
+    float m_len = m_t1 - m_t0;
     float3 albedo = eh.vol_sigma.xyz;
     float d0 = eh.vol_sigma.w;
     float g = eh.vol_params.x;
@@ -3118,13 +3550,13 @@ inline float3 vol_raymarch_single_scatter(
     for (uint s = 0u; s < N_STEPS; ++s) {
         // Quadratic-biased step spacing gives dense shafts near camera/windows & smooth far haze
         float u1 = float(s + 1u) * inv_n;
-        float next_t = t_end * (u1 * sqrt(u1));
+        float next_t = m_len * (u1 * sqrt(u1));
         float dt = next_t - prev_t;
         float t_mid = prev_t + dt * ign_jit;
         prev_t = next_t;
         if (dt <= 1e-5f) continue;
 
-        float3 p = ray_o + ray_d * t_mid;
+        float3 p = m_o + ray_d * t_mid;
         float rho = vol_density_at(p.z, eh);
         if (rho <= 1e-7f) continue;
 
@@ -3207,6 +3639,294 @@ inline bool kiln_light_blocked(
     return true;
 }
 
+// kiln patch k83: subsurface scattering (skin, wax, ears), Blender's Principled Subsurface.
+//
+// The path tracer walks through the shape: `kiln_sss_walk` is a port of Cycles' subsurface_random_walk.h and the entry
+// bounce of subsurface.h (Blender 5.3, method "Random Walk"; SPDX-FileCopyrightText: 2011-2022 Blender Foundation;
+// SPDX-License-Identifier: Apache-2.0), with Dwivedi guiding towards both walls and MIS over the colour channels.
+// Differences: jolteon's rng, no legacy albedo mapping, and paths that already had a diffuse bounce get a plain diffuse.
+
+// Share of the light that the reflecting layers leave for the body (Cycles scales by the layers' albedo).
+inline float3 kiln_sss_layer(Surface sp, float3 wo) {
+    float nov = clamp(dot(sp.n, wo), 0.01f, 1.0f);
+    float f0 = pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f);
+    float keep = (1.0f - min(sp.spec_w * env_brdf_approx(float3(f0), sp.roughness, nov).x, 1.0f)) * (1.0f - sp.metalness) * (1.0f - sp.trans_w);
+    float3 col = float3(keep);
+    if (sp.coat_w > 1e-3f) {
+        float3 dark = clamp(sp.base_color * 0.65f + 0.12f, 0.08f, 1.0f);
+        col *= (1.0f - sp.coat_w * env_brdf_approx(float3(0.04f), sp.coat_r, nov).x)
+            * mix(float3(1.0f), dark, clamp(sp.coat_w * sp.coat_darkening * (1.0f - sp.metalness), 0.0f, 1.0f));
+    }
+    return col;
+}
+
+// Nearest hit on one instance (Cycles' scene_intersect_local); surfaces of other objects are passed.
+inline bool kiln_hit_local(
+    instance_acceleration_structure accel, bool has_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    uint inst, float3 o, float3 d, float t_max, thread HitInfo& h
+) {
+    bool found = false;
+    float t0 = 0.0f;
+    for (uint i = 0u; i < 8u && !found && t0 < t_max; ++i) {
+        if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o, d, t0, t_max, h, true, MASK_ALL_BOUNCE)) {
+            found = h.inst_id == inst;
+            t0 = h.t + max(1e-6f, h.t * 1e-6f);
+        } else {
+            t0 = t_max;
+        }
+    }
+    return found;
+}
+
+inline float kiln_sss_phase(float v, float phase_log, float cos_t) { return 1.0f / ((v - cos_t) * phase_log); }
+
+// Walks from `p` along `d` (both change) until the ray leaves the instance through `h`; `thru` gets the walk's weight.
+inline bool kiln_sss_walk(
+    instance_acceleration_structure accel, bool has_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    uint inst, float3 n, float3 albedo, float3 radius, float aniso,
+    thread uint& rng, thread float3& p, thread float3& d, thread float3& thru, thread HitInfo& h
+) {
+    // Single-scattering albedo from the surface colour: "A Hitchhiker's Guide to Multiple Scattering", d'Eon, Eq. 53.7.
+    float g = clamp(aniso, -0.95f, 0.95f);
+    float3 sq = 4.20863f * albedo - sqrt(9.59217f + 41.6808f * albedo + 17.7126f * albedo * albedo) + 4.09712f;
+    sq *= sq;
+    float3 alpha = clamp((1.0f - sq) / max(1.0f - g * sq, float3(1e-6f)), float3(0.0f), float3(0.999999f));
+    float3 sig_t = 1.0f / max(radius, float3(1e-6f));
+    float3 w = thru / max(albedo, float3(1e-6f));
+    w *= min(alpha / 0.2f, float3(1.0f));
+    alpha = max(alpha, float3(0.2f));
+    float3 sig_s = sig_t * alpha;
+    float am = max(max(alpha.x, alpha.y), alpha.z);
+    float v = 1.0f / sqrt(max(1.0f - pow(am, 2.44294f - 0.0215813f * am + 0.578637f / am), 1e-7f));
+    float phase_log = log((v + 1.0f) / max(v - 1.0f, 1e-6f));
+    float guide = 1.0f - max(0.5f, pow(abs(g), 0.125f));
+    float3 p0 = p;
+    bool have_far = false, hit = false, alive = true;
+    float far_d = 0.0f;
+    for (uint b = 0u; b < 256u && alive && !hit; ++b) {
+        if (b == 10u) { // similarity relation: isotropic from here on
+            float3 s_star = sig_s * (1.0f - g);
+            sig_t = sig_t - sig_s + s_star;
+            sig_s = s_star;
+            g = 0.0f;
+            guide = 0.75f;
+        }
+        float3 cw = abs(w * alpha);
+        float cs = cw.x + cw.y + cw.z;
+        cw = (cs > 1e-20f) ? cw / cs : float3(1.0f / 3.0f);
+        float uc = rng_f32(rng);
+        float st = (uc < cw.x) ? sig_t.x : ((uc < cw.x + cw.y) ? sig_t.y : sig_t.z);
+        float back = 0.0f, f_pdf = 0.0f, b_pdf = 0.0f, f_str = 1.0f, b_str = 1.0f;
+        if (b > 0u) {
+            bool guided = rng_f32(rng) < guide;
+            bool to_far = false;
+            if (have_far) {
+                float x = clamp(dot(p0 - p, n), 0.0f, far_d);
+                back = 1.0f / (1.0f + exp(clamp((far_d - 2.0f * x) / v, -60.0f, 60.0f)));
+                to_far = rng_f32(rng) < back;
+            }
+            float2 u = rng_f32_2(rng);
+            float ct;
+            float3 nd;
+            if (guided) {
+                ct = v - (v + 1.0f) * exp(-u.x * phase_log);
+                if (to_far) ct = -ct;
+                float3 t_b, b_b;
+                make_onb(n, t_b, b_b);
+                float s_t = sqrt(max(1.0f - ct * ct, 0.0f));
+                nd = normalize(t_b * (s_t * cos(TAU * u.y)) + b_b * (s_t * sin(TAU * u.y)) + n * ct);
+            } else {
+                nd = vol_sample_hg(d, g, u);
+                ct = dot(nd, n);
+            }
+            float hg = max(vol_eval_hg(dot(d, nd), g), 1e-7f);
+            d = nd;
+            f_pdf = 0.5f * INV_PI * kiln_sss_phase(v, phase_log, ct) / hg;
+            b_pdf = 0.5f * INV_PI * kiln_sss_phase(v, phase_log, -ct) / hg;
+            f_str = 1.0f - ct / v;
+            b_str = 1.0f + ct / v;
+            if (guided) st *= to_far ? b_str : f_str;
+        }
+        float t = -log(max(1.0f - rng_f32(rng), 1e-12f)) / st;
+        float t_max = (b == 0u) ? max(t, 10.0f / min(min(sig_t.x, sig_t.y), sig_t.z)) : t;
+        HitInfo lh;
+        hit = kiln_hit_local(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, inst, p, d, t_max, lh);
+        if (b == 0u && hit) {
+            have_far = true;
+            far_d = max(dot(p + d * lh.t - p0, -n), 0.0f);
+            hit = lh.t < t;
+        }
+        if (hit) {
+            t = lh.t;
+            h = lh;
+        }
+        p += d * t;
+        float3 tr = exp(-sig_t * t);
+        float3 pdf = hit ? tr : sig_t * tr;
+        if (b > 0u) {
+            float3 fs = sig_t * f_str;
+            float3 gp = exp(-fs * t);
+            if (!hit) gp *= fs;
+            gp *= f_pdf;
+            if (have_far) {
+                float3 bs = sig_t * b_str;
+                float3 bp = exp(-bs * t);
+                if (!hit) bp *= bs;
+                gp = mix(gp, bp * b_pdf, back);
+            }
+            pdf = mix(pdf, gp, guide);
+        }
+        w *= (hit ? tr : sig_s * tr) / max(dot(cw, pdf), 1e-30f);
+        alive = max(max(w.x, w.y), w.z) > 1e-6f;
+    }
+    thru = w;
+    return hit && alive && all(isfinite(w));
+}
+
+// Fast mode: the diffusion profile of the same medium (Christensen and Burley 2015, "Approximate Reflectance Profiles
+// for Efficient Subsurface Scattering"): R(r) = (e^(-r/d) + e^(-r/3d)) / (8 pi d r), d = mean free path / s(albedo).
+inline float3 kiln_sss_d(Surface sp) {
+    float3 a = clamp(sp.base_color, 0.0f, 1.0f);
+    float3 k = abs(a - 0.8f);
+    return max(sp.sss_radius, float3(1e-7f)) / (1.85f - a + 7.0f * k * k * k);
+}
+
+// Light a sheet of thickness `t` sends back and lets through (Kubelka and Munk 1931), with the base colour as the
+// reflectance of an endless one. KILN_SSS_KM: scattering per mean free path, fits the walk above within some percent.
+constant float KILN_SSS_KM = 0.55f;
+
+inline void kiln_sss_sheet(Surface sp, float t, thread float3& refl, thread float3& trans) {
+    float3 al = clamp(sp.base_color, 0.001f, 0.999f);
+    float3 a = 0.5f * (1.0f / al + al), b = 0.5f * (1.0f / al - al);
+    float3 x = min(b * (KILN_SSS_KM * (1.0f - sp.sss_g) * t) / max(sp.sss_radius, float3(1e-7f)), float3(20.0f));
+    float3 e = exp(-2.0f * x);
+    float3 k = 2.0f / (a * (1.0f - e) + b * (1.0f + e));
+    float3 dk = 1.0f - al; // light enters refracted, so dark colours come back a little darker (as from the walk)
+    refl = 0.5f * (1.0f - e) * k * (1.0f - 0.25f * dk * sqrt(dk));
+    trans = b * exp(-x) * k;
+}
+
+// Light that reaches the skin at `p`, times what a sheet of the local thickness sends back or lets through.
+inline float3 kiln_sss_lit(
+    Surface sp, uint inst, float3 p, float3 ng, float3 n, float t_far, uint n_lights, uint sh_spp, float2 l_ign, float sh_l2w, float3 ao,
+    instance_acceleration_structure accel, bool has_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    device const GpuLight* lights,
+    device const GpuEnvHeader& eh
+) {
+    // What a thin part lets through is missing on the lit side.
+    HitInfo bh;
+    bool have_back = kiln_hit_local(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, inst, p - ng * 2e-5f, -ng, t_far, bh);
+    float thick = have_back ? bh.t : t_far;
+    float3 refl, trans;
+    kiln_sss_sheet(sp, thick, refl, trans);
+    float3 e = (eval_env_sh(n, eh, sh_l2w) * refl + eval_env_sh(-n, eh, sh_l2w) * trans) * ao;
+    uint loop_n = min(n_lights, 16u);
+    for (uint li = 0u; li < loop_n; ++li) {
+        GpuLight l = lights[li];
+        int lkind = int(l.pos_kind.w + 0.5f);
+        uint taps = (light_soft_radius(l) > 1e-4f) ? sh_spp : 1u;
+        float2 li_ign = fract(l_ign + float(li) * float2(0.61803399f, 0.32471796f));
+        for (uint tap = 0u; tap < taps; ++tap) {
+            float3 wi, lrad;
+            float ldist, lpdf;
+            bool is_d;
+            if (sample_gpu_light(l, p, vogel_light_uv(lkind, tap, taps, li_ign.x, li_ign.y), wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
+                float ndl = dot(n, wi);
+                float3 share = refl;
+                float3 o = p + ng * 2e-4f;
+                if (ndl <= 0.0f || dot(ng, wi) <= 0.0f) {
+                    HitInfo fh;
+                    ndl = 0.0f;
+                    if (kiln_hit_local(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, inst, p - ng * 2e-5f, wi, min(t_far, ldist), fh)) {
+                        ndl = abs(dot(kiln_hit_geom_n(fh, verts, tri_indices, instances), wi));
+                        float3 r_l;
+                        kiln_sss_sheet(sp, min(fh.t, thick), r_l, share);
+                        o = p + wi * (fh.t + 2e-4f);
+                        ldist -= fh.t + 2e-4f;
+                    }
+                }
+                float3 c = lrad * share * (ndl / (float(taps) * max(lpdf, 1e-5f)));
+                if (max(max(c.x, c.y), c.z) > 1e-4f &&
+                    !hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o, wi, 1e-4f, ldist - 1e-4f)) {
+                    e += c;
+                }
+            }
+        }
+    }
+    return e;
+}
+
+// The profile is sampled with one point per frame sample. The estimate is the light at the shaded point plus the
+// weighted difference to that point, so even light and probes that miss at an edge add no noise. Specular light keeps
+// the sharp point and normal.
+inline float3 kiln_sss_fast(
+    Surface sp, HitInfo hit, float3 wo, float3 u3, float px_m, uint n_lights, uint sh_spp, float2 l_ign, float sh_l2w, float3 ao,
+    instance_acceleration_structure accel, bool has_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    device const GpuLight* lights,
+    device const GpuEnvHeader& eh,
+    device const uint4* shader_ops
+) {
+    float3 d = kiln_sss_d(sp);
+    float dm = max(max(d.x, d.y), d.z);
+    float3 p = sp.pos, ng = sp.geom_n, n = sp.n, w = float3(1.0f), e = float3(0.0f);
+    bool go = true;
+    for (uint i = 0u; i < 2u && go; ++i) { // one call of kiln_sss_lit: half the code for the driver to compile
+        if (i == 1u) {
+            float dc = (u3.z < 1.0f / 3.0f) ? d.x : ((u3.z < 2.0f / 3.0f) ? d.y : d.z);
+            float ur = clamp((u3.x < 0.25f) ? 1.0f - 4.0f * u3.x : 1.0f - (u3.x - 0.25f) / 0.75f, 1e-4f, 1.0f);
+            float r = -log(ur) * ((u3.x < 0.25f) ? dc : 3.0f * dc);
+            float3 k = (exp(-r / d) + exp(-r / (3.0f * d))) / d;
+            w = k * (3.0f / max(k.x + k.y + k.z, 1e-20f));
+            float3 t_b, b_b;
+            make_onb(sp.geom_n, t_b, b_b);
+            float lift = max(r, 2e-4f);
+            float3 o = sp.pos + (t_b * cos(TAU * u3.y) + b_b * sin(TAU * u3.y)) * r + sp.geom_n * lift;
+            HitInfo ph;
+            go = dm > 0.1f * px_m &&
+                kiln_hit_local(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, hit.inst_id, o, -sp.geom_n, 2.0f * lift, ph);
+            if (go) {
+                Surface q = resolve_surface(ph, o, -sp.geom_n, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, 1u, 0.0f);
+                p = q.pos;
+                ng = q.geom_n;
+                n = q.n;
+            }
+        }
+        if (go) {
+            e += w * (kiln_sss_lit(sp, hit.inst_id, p, ng, n, 24.0f * dm, n_lights, sh_spp, l_ign, sh_l2w, ao,
+                                   accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, lights, eh) - e);
+        }
+    }
+    return e * kiln_sss_layer(sp, wo) * (sp.sss_w * INV_PI);
+}
+
 // kiln patch k51: Metal compiles kiln_shade_blend as a function of its own. Inlined into
 // kernel_kiln_transparent's layer loop, Apple's compiler (macOS 27, Apple M6) made blended surfaces come out with
 // random 8x4-pixel blocks (one SIMD group each) that changed from run to run on the same frame (motion_graphics
@@ -3236,6 +3956,8 @@ KILN_SHADE_BLEND_FN kiln_shade_blend(
     float3 wo = -ray_d;
     Surface sp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, 0u, cone_spread);
     if ((sp.material_flags & 256u) != 0u) return sp.base_color;
+    bool soft = (instances[hit.inst_id].meta.y & 256u) != 0u; // kiln patch k90
+    sp.sss_w = 0.0f; // kiln patch k83: a layer seen through others is lit without subsurface scattering
     // kiln patch k38: isotropic specular (Blender EEVEE has no anisotropy).
     if (iso) {
         sp.alpha_x = max(sp.roughness * sp.roughness, 0.004f);
@@ -3246,6 +3968,9 @@ KILN_SHADE_BLEND_FN kiln_shade_blend(
     // kiln patch k37: lights are sampled like kernel_realtime does (stratified Vogel / R2 taps rotated by the
     // per-pixel, per-frame IGN `l_ign`), so blended surfaces get soft shadows and area-light shapes over the
     // accumulated samples. One fixed sample (u = 0.5) gave hard shadows from a tilted sun direction.
+    // kiln patch k90: one shadow ray for a group of lights, as in kernel_realtime
+    float3 grp_sum = float3(0.0f), grp_wi = float3(0.0f), grp_o = float3(0.0f);
+    float grp_w = 0.0f, grp_dist = 0.0f, grp_u = fract(l_ign.y + float(hit.prim_id & 1023u) * 0.75487767f);
     for (uint li = 0u; li < n_lights; ++li) {
         GpuLight l = lights[li];
         int lkind = int(l.pos_kind.w + 0.5f);
@@ -3260,11 +3985,40 @@ KILN_SHADE_BLEND_FN kiln_shade_blend(
             float2 u = vogel_light_uv(lkind, tap, l_taps, l_ign1, l_ign2);
             if (!sample_gpu_light(l, sp.pos, u, wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) continue;
             float ndl = dot(sp.n, wi);
+            bool behind = sp.transl_w > 0.0f && ndl < 0.0f; // kiln patch k82
+            if (behind && !soft) ndl = -ndl;
+            float3 sh_p = behind ? (sp.pos - sp.geom_n * 2e-4f) : sh_o;
+            if (l.shape.w > 0.5f) { // kiln patch k90
+                if (!soft && ndl <= 1e-4f) continue;
+                float3 c = soft ? sp.base_color * (0.5f * INV_PI * abs(ndl)) : eval_bsdf_pbr(sp, wo, wi) * ndl;
+                c *= lrad * (inv_taps / max(lpdf, 1e-5f));
+                float gw = luma(c);
+                grp_w += gw;
+                grp_sum += c;
+                if (gw > 0.0f && grp_u * grp_w < gw) {
+                    grp_wi = wi;
+                    grp_dist = ldist;
+                    grp_o = soft ? sp.pos + wi * 2e-4f : sh_p;
+                    grp_u *= grp_w / gw; // still even in 0..1 after the choice
+                } else if (grp_w > gw) {
+                    grp_u = (grp_u * grp_w - gw) / (grp_w - gw);
+                }
+                continue;
+            }
+            if (soft) { // kiln patch k90: half diffuse, half translucent
+                if (hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sp.pos + wi * 2e-4f, wi, 1e-4f, ldist - 1e-4f)) continue;
+                col += sp.base_color * lrad * (0.5f * INV_PI * abs(ndl) * inv_taps / max(lpdf, 1e-5f));
+                continue;
+            }
             if (ndl <= 1e-4f) continue;
-            if (hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f)) continue;
+            if (hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_p, wi, 1e-4f, ldist - 1e-4f)) continue;
             col += eval_bsdf_pbr(sp, wo, wi) * lrad * (ndl * inv_taps / max(lpdf, 1e-5f));
         }
     }
+    if (grp_w > 0.0f && !hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, grp_o, grp_wi, 1e-4f, grp_dist - 1e-4f)) {
+        col += grp_sum;
+    }
+    if (soft) return col + (eval_env_sh(sp.n, eh, sh_l2w) + eval_env_sh(-sp.n, eh, sh_l2w)) * sp.base_color * (0.5f * INV_PI); // k90
     float nov = clamp(dot(sp.n, wo), 0.01f, 1.0f);
     float f0_d = pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f) * sp.spec_w;
     float3 f0 = mix(float3(f0_d), sp.base_color, sp.metalness);
@@ -3304,7 +4058,9 @@ kernel void kernel_realtime(
 
     uint rng = (gid.x * 1973u ^ gid.y * 9277u ^ (fp.flags_seed.w * 26699u + fp.flags_seed.z * 911u)) | 1u;
     float3 ray_o;
-    float3 ray_d = generate_primary_dir(gid, fp, float2(0.5f, 0.5f), ray_o);
+    float3 ray_d = kiln_primary_ray(gid, fp, float2(0.5f, 0.5f), tex_pixels, ray_o);
+    bool no_ray = all(ray_d == 0.0f); // kiln patch k93: black outside the lens
+    if (no_ray) ray_d = fp.cam_fwd_far.xyz;
 
     // Screen-space Interleaved Gradient Noise (IGN) with temporal frame offset for blue-noise soft shadows, RTAO, and god rays
     float frame_f = float(fp.flags_seed.w & 31u);
@@ -3320,10 +4076,10 @@ kernel void kernel_realtime(
     float prim_bxi = ((fp.opts.x & 8u) != 0u) ? (((fp.opts.x & 64u) != 0u) ? 2.5f : 1.995f) : -1.0f;
     bool kiln_edge = (fp.opts.x & 1024u) != 0u; // kiln patch k52
     // kiln patch k15: pixel cone angle for texture LOD when `opts.x` bit 4 is set (perspective cameras).
-    float cone_spread = ((fp.opts.x & 16u) != 0u && fp.opts.z == 0u) ? 2.0f * fp.cam_up_hh.w / float(h) : 0.0f;
-    if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, fp.cam_pos_near.w, fp.cam_fwd_far.w, hit, false, MASK_ALL_VISIBLE, prim_bxi, cone_spread, true)) {
-        float3 bg = eval_env_bg(ray_d, *env_hdr, env_pix);
-        if (env_hdr->vol_sigma.w > 1e-6f) {
+    float cone_spread = ((fp.opts.x & 16u) != 0u && fp.opts.z != 1u) ? 2.0f * fp.cam_up_hh.w / float(h) : 0.0f;
+    if (no_ray || !hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, fp.cam_pos_near.w, fp.cam_fwd_far.w, hit, false, MASK_ALL_VISIBLE, prim_bxi, cone_spread, true)) {
+        float3 bg = no_ray ? float3(0.0f) : eval_env_bg(ray_d, *env_hdr, env_pix);
+        if (!no_ray && env_hdr->vol_sigma.w > 1e-6f) {
             float vol_jit = fract(ign + float(fp.flags_seed.w) * 0.61803399f);
             float vol_tr = 1.0f;
             float3 vol_in = vol_raymarch_single_scatter(
@@ -3359,9 +4115,21 @@ kernel void kernel_realtime(
     }
     float3 wo = normalize(-ray_d);
     float3 sh_o = sp.pos + sp.geom_n * 2e-4f;
+    // kiln patch k82: a closed translucent shape (instance flag 32: an ear, a balloon) has two walls. With `t` through and
+    // `r` back into the shape at each, parallel walls pass t^2 / (1 - r^2) and send t^2 r / (1 - r^2) back to the lit side.
+    bool solid = sp.transl_w > 0.0f && (instances[hit.inst_id].meta.y & 1024u) != 0u;
+    if (solid) {
+        float3 t = sp.transl_col * sp.transl_w;
+        float3 r = min(sp.base_color * ((1.0f - sp.transl_w) * (1.0f - sp.metalness)), float3(0.95f));
+        float3 both = t * t / (1.0f - r * r);
+        sp.base_color += both * r * ((1.0f - sp.metalness) / max(1.0f - sp.transl_w, 0.05f));
+        sp.transl_col = both / sp.transl_w;
+    }
     // kiln patch k14: toon ramp texture of the hit material (det8.w = id + 1; 0 = none) and its diffuse irradiance.
     uint hit_mat = resolve_mat_idx(instances[hit.inst_id], hit.prim_id, tri_mats);
-    int toon_tex = int(as_type<uint>(mats[hit_mat].det8.w)) - 1;
+    // kiln patch k66: det8.w bits = ramp tex id + 1 (low 16 bits) | rim width x 255 (bits 16..23).
+    uint toon_bits = as_type<uint>(mats[hit_mat].det8.w);
+    int toon_tex = int(toon_bits & 0xFFFFu) - 1;
     float3 toon_e = float3(0.0f);
 
     // Direct lights with IGN Vogel-disk soft shadows + physical contact-hardening blocker distance
@@ -3373,6 +4141,9 @@ kernel void kernel_realtime(
     float penumbra_px = 0.0f;
     float sh_occ_sum = 0.0f;
     float sh_den = 0.0f;
+    // kiln patch k90: the lights of a group share one shadow ray, sent to one of them picked by what each would add.
+    float3 grp_sum = float3(0.0f), grp_toon = float3(0.0f), grp_wi = float3(0.0f), grp_c = float3(0.0f), grp_o = float3(0.0f);
+    float grp_w = 0.0f, grp_dist = 0.0f, grp_r = 0.0f;
     // kiln patch k21: unlit surfaces (k17) skip the lights and their shadow rays.
     uint loop_n = ((sp.material_flags & 256u) != 0u) ? 0u : ((n_lights <= 16u) ? n_lights : 4u);
     for (uint ti = 0u; ti < loop_n; ++ti) {
@@ -3396,13 +4167,38 @@ kernel void kernel_realtime(
             float2 u = vogel_light_uv(lkind, tap, l_taps, l_ign1, l_ign2);
             if (sample_gpu_light(l, sp.pos, u, wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
                 float ndl = dot(sp.n, wi);
+                bool behind = sp.transl_w > 0.0f && ndl < 0.0f; // kiln patch k82: light from the far side
+                if (behind) ndl = -ndl;
+                float3 sh_p = behind ? (sp.pos - sp.geom_n * 2e-4f) : sh_o;
+                if (behind && solid) { // the light enters at the far wall: shadow and cosine are taken there
+                    HitInfo wall;
+                    if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_p, wi, 1e-4f, ldist - 1e-4f, wall, true, MASK_ALL_BOUNCE) && wall.inst_id == hit.inst_id) {
+                        ndl = abs(dot(kiln_hit_geom_n(wall, verts, tri_indices, instances), wi));
+                        sh_p += wi * (wall.t + 2e-4f);
+                        ldist -= wall.t + 2e-4f;
+                    }
+                }
                 if (ndl > 1e-4f && max(max(lrad.x, lrad.y), lrad.z) * ndl > 1e-3f) {
                     float3 f = eval_bsdf_pbr(sp, wo, wi);
                     float3 contrib = f * lrad * ((ndl * weight_mul * inv_taps) / max(lpdf, 1e-5f));
                     if (env_hdr->vol_sigma.w > 1e-6f) {
-                        contrib *= exp(-vol_optical_depth(sh_o, wi, min(ldist, env_hdr->vol_params.y), *env_hdr));
+                        contrib *= exp(-vol_optical_depth(sh_p, wi, min(ldist, env_hdr->vol_params.y), *env_hdr));
                     }
                     direct_unocc += contrib;
+                    if (l.shape.w > 0.5f) { // kiln patch k90
+                        float gw = luma(contrib);
+                        grp_w += gw;
+                        grp_sum += contrib;
+                        if (!behind) grp_toon += lrad * ((ndl * weight_mul * inv_taps) / max(lpdf, 1e-5f));
+                        if (rng_f32(rng) * grp_w < gw) {
+                            grp_wi = wi;
+                            grp_dist = ldist;
+                            grp_r = soft_r;
+                            grp_c = l.pos_kind.xyz;
+                            grp_o = sh_p;
+                        }
+                        continue;
+                    }
                     sh_den += inv_taps;
                     bool occ;
                     // kiln patch k52: EEVEE's light-centre shadow map (point, spot and area lights).
@@ -3410,8 +4206,8 @@ kernel void kernel_realtime(
                     if (measure_blocker) {
                         HitInfo bhit;
                         occ = edge
-                            ? kiln_light_blocked(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, ldist - 1e-4f, l.pos_kind.xyz, bhit)
-                            : hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f, bhit, true, MASK_ALL_BOUNCE); // kiln patch k55: camera-hidden casters too
+                            ? kiln_light_blocked(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_p, wi, ldist - 1e-4f, l.pos_kind.xyz, bhit)
+                            : hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_p, wi, 1e-4f, ldist - 1e-4f, bhit, true, MASK_ALL_BOUNCE); // kiln patch k55: camera-hidden casters too
                         if (occ) {
                             float r_world = (lkind == 0)
                                 ? (bhit.t * soft_r)
@@ -3421,20 +4217,35 @@ kernel void kernel_realtime(
                     } else {
                         HitInfo ehit;
                         occ = edge
-                            ? kiln_light_blocked(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, ldist - 1e-4f, l.pos_kind.xyz, ehit)
-                            : hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f);
+                            ? kiln_light_blocked(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_p, wi, ldist - 1e-4f, l.pos_kind.xyz, ehit)
+                            : hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_p, wi, 1e-4f, ldist - 1e-4f);
                         if (occ && soft_r > 1e-4f) {
                             penumbra_px = max(penumbra_px, clamp(soft_r * 0.25f * px_per_m, 0.0f, 4.0f));
                         }
                     }
                     if (!occ) {
                         direct_occ += contrib;
-                        toon_e += lrad * ((ndl * weight_mul * inv_taps) / max(lpdf, 1e-5f));
+                        if (!behind) toon_e += lrad * ((ndl * weight_mul * inv_taps) / max(lpdf, 1e-5f));
                     } else {
                         sh_occ_sum += inv_taps;
                     }
                 }
             }
+        }
+    }
+    if (grp_w > 0.0f) { // kiln patch k90
+        HitInfo ghit;
+        sh_den += 1.0f;
+        bool occ = kiln_edge
+            ? kiln_light_blocked(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, grp_o, grp_wi, grp_dist - 1e-4f, grp_c, ghit)
+            : hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, grp_o, grp_wi, 1e-4f, grp_dist - 1e-4f, ghit, true, MASK_ALL_BOUNCE);
+        if (occ) {
+            sh_occ_sum += 1.0f;
+            float r_world = (ghit.t / max(grp_dist - ghit.t, 1e-3f)) * grp_r;
+            penumbra_px = max(penumbra_px, clamp(r_world * px_per_m, 0.0f, 10.0f));
+        } else {
+            direct_occ += grp_sum;
+            toon_e += grp_toon;
         }
     }
     float3 direct = sp.emission + direct_occ;
@@ -3588,16 +4399,37 @@ kernel void kernel_realtime(
         trans_ibl = transmitted * sp.trans_col * (sp.trans_w * (1.0f - fresnel_schlick_s(nov, f0_d)) * (1.0f - sp.metalness));
     }
 
+#ifdef KILN_RICH
+    if (sp.sss_w > 0.0f && (sp.material_flags & 256u) == 0u) { // kiln patch k83
+        float2 s_px = float2(fract(52.9829189f * fract(0.06711056f * float(gid.x + 23u) + 0.00583715f * float(gid.y + 7u))),
+                             fract(52.9829189f * fract(0.06711056f * float(gid.x + 71u) + 0.00583715f * float(gid.y + 13u))));
+        float3 s_u = fract(float3(s_px, s_px.x + s_px.y) + frame_f * float3(0.8191725f, 0.6710436f, 0.5497005f));
+        diff_ibl = diff_ibl * (1.0f - sp.sss_w)
+            + kiln_sss_fast(sp, hit, wo, s_u, 1.0f / px_per_m, n_lights, sh_spp, float2(ign, ign2), sh_l2w, mb_ao,
+                            accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, lights, *env_hdr, shader_ops);
+    }
+#endif
+    if (sp.transl_w > 0.0f) { // kiln patch k82: world light from behind
+        float keep = 1.0f - sp.transl_w;
+        diff_ibl = diff_ibl * keep + eval_env_sh(-sp.n, *env_hdr, sh_l2w) * sp.transl_col * (sp.transl_w * INV_PI) * ao;
+        spec_ibl *= keep;
+        sheen_ibl *= keep;
+        trans_ibl *= keep;
+    }
+
     float3 col = direct + diff_ibl + spec_ibl + sheen_ibl + trans_ibl;
     // kiln patch k14: toon shading, Blender's Diffuse BSDF (0.8) -> Shader to RGB -> Color Ramp, times the material
     // colour (carried as emission): ramp(luminance of the lit white diffuse) x emission. Lighting is final here, so
     // the shadow denoiser gets nothing to re-light.
     if (toon_tex >= 0) {
         float3 l_diff = (0.8f * INV_PI) * (toon_e + eval_env_sh(sp.n, *env_hdr, sh_l2w));
-        // kiln patch k42: below 1, since the nearest-texel lookup wraps u (fac = 1 fetched the first stop: the most lit
-        // spots came out in the darkest band); Blender's ramp clamps Fac to [0, 1].
-        float fac = clamp(dot(l_diff, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 0.99999f);
-        col = sample_tex_nearest(toon_tex, float2(fac, 0.5f), tex_descs, tex_pixels).xyz * sp.emission;
+        // kiln patch k68: the ramp spans 0..top stop (k42 clamp inside kiln_toon_ramp).
+        float fac = dot(l_diff, float3(0.2126f, 0.7152f, 0.0722f));
+        col = kiln_toon_ramp(toon_tex, fac, tex_descs, tex_pixels) * sp.emission;
+        // kiln patch k66: toon rim as kiln-cycles' graph: Layer Weight (blend 0.5) facing 1 - |N.V| > 1 - rim
+        // adds 0.5 grey (Mix Add) to ramp x colour.
+        float toon_rim = float((toon_bits >> 16) & 0xFFu) * (1.0f / 255.0f);
+        if (toon_rim > 0.0f && 1.0f - abs(dot(sp.n, wo)) > 1.0f - toon_rim) col += float3(0.5f);
         direct_unocc = float3(0.0f);
     }
     // kiln patch k17: KHR_materials_unlit (LOBE_UNLIT, 1 << 8) is Blender importer's Emission-for-camera-rays graph:
@@ -3684,7 +4516,344 @@ kernel void kernel_kiln_passes(
     }
     float3 o;
     float3 d = generate_primary_dir(gid, fp, float2(0.5f, 0.5f), o);
-    passes[idx] = float4(nd.xyz, nd.w * dot(d, fp.cam_fwd_far.xyz));
+    passes[idx] = float4(nd.xyz, fp.opts.z >= 2u ? nd.w : nd.w * dot(d, fp.cam_fwd_far.xyz)); // panoramas: distance (k93)
+}
+
+// kiln patch k81: fast motion blur without visible steps. Every accumulated sample shows one moment (k80), so an edge
+// that moves 8 px between two samples left copies 8 px apart. Each sample is now smeared over its own slice of the
+// shutter, along the screen motion since the previous slice, before it is accumulated (EEVEE blurs its accumulation
+// steps the same way). Passes per sample: velocity (one camera ray: the hit's position now and one slice earlier, with
+// deformed vertices), longest velocity per 16 px tile, smear + accumulate; after the last sample, resolve.
+struct GpuKilnPrev {
+    float4 r0; // object-to-world rows one slice earlier
+    float4 r1;
+    float4 r2;
+    uint4 meta; // x = 1: deformed, y = first vertex in `prev_pos`, z = first vertex in `verts`
+};
+
+// Positions of a deforming mesh before it is posed again. params[0] = vertex count, first in `verts`, first in `prev_pos`.
+kernel void kernel_kiln_mb_save(
+    device const uint4* params [[buffer(0)]],
+    device const GpuVertex* verts [[buffer(1)]],
+    device float4* prev_pos [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint v = gid.y * 1024u + gid.x;
+    if (gid.x >= 1024u || v >= params[0].x) return;
+    prev_pos[params[0].z + v] = verts[params[0].y + v].pos_u;
+}
+
+// kiln patch k91: particles move while the shutter is open. The CPU writes them once, for the middle of the shutter
+// (s = 0), with two steps each: from the opening (s = -1) to the middle, and from there to the closing (s = 1). Every
+// pose of the frame adds the piece of that path since the last one, and keeps where it was for the velocity pass.
+struct GpuKilnMover {
+    uint4 n; // count, 0 = quads / 1 = copies, first vertex / instance, vertices per particle
+    uint4 o; // first instance record, 1 = Metal's column order, first saved vertex, 1 = keep the last place
+    float4 s; // from, to
+};
+
+inline float4 kiln_step(float4 open, float4 close, float4 s) {
+    float4 b = s.y < 0.0f ? open * s.y : close * s.y;
+    float4 a = s.x < 0.0f ? open * s.x : close * s.x;
+    return b - a;
+}
+
+kernel void kernel_kiln_particle_move(
+    device const GpuKilnMover* mover [[buffer(0)]],
+    device const float4* steps [[buffer(1)]], // quads: 2 a particle; copies: 2 x 3 matrix rows
+    device GpuVertex* verts [[buffer(2)]],
+    device GpuInstance* inst [[buffer(3)]],
+    device float* tlas [[buffer(4)]], // 16 words a record, the matrix first
+    device float4* prev_pos [[buffer(5)]],
+    device GpuKilnPrev* prev_inst [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    GpuKilnMover m = mover[0];
+    uint i = gid.y * 1024u + gid.x;
+    if (gid.x >= 1024u || i >= m.n.x) return;
+    if (m.n.y == 0u) {
+        float3 d = kiln_step(steps[2u * i], steps[2u * i + 1u], m.s).xyz;
+        for (uint k = 0u; k < m.n.w; k++) {
+            uint v = i * m.n.w + k;
+            float4 p = verts[m.n.z + v].pos_u;
+            if (m.o.w != 0u) prev_pos[m.o.z + v] = p;
+            verts[m.n.z + v].pos_u = float4(p.xyz + d, p.w);
+        }
+        return;
+    }
+    uint at = m.n.z + i;
+    GpuInstance g = inst[at];
+    if (m.o.w != 0u) {
+        prev_inst[at].r0 = g.xform_r0;
+        prev_inst[at].r1 = g.xform_r1;
+        prev_inst[at].r2 = g.xform_r2;
+    }
+    float4 r0 = g.xform_r0 + kiln_step(steps[6u * i], steps[6u * i + 3u], m.s);
+    float4 r1 = g.xform_r1 + kiln_step(steps[6u * i + 1u], steps[6u * i + 4u], m.s);
+    float4 r2 = g.xform_r2 + kiln_step(steps[6u * i + 2u], steps[6u * i + 5u], m.s);
+    inst[at].xform_r0 = r0;
+    inst[at].xform_r1 = r1;
+    inst[at].xform_r2 = r2;
+    // rows of the transposed inverse
+    float3 a = cross(r1.xyz, r2.xyz), b = cross(r2.xyz, r0.xyz), c = cross(r0.xyz, r1.xyz);
+    float det = dot(r0.xyz, a);
+    float k = abs(det) > 1e-30f ? 1.0f / det : 0.0f;
+    inst[at].nrm_r0 = float4(a * k, g.nrm_r0.w);
+    inst[at].nrm_r1 = float4(b * k, g.nrm_r1.w);
+    inst[at].nrm_r2 = float4(c * k, g.nrm_r2.w);
+    uint t = (m.o.x + i) * 16u;
+    for (uint q = 0u; q < 4u; q++) {
+        if (m.o.y == 0u) {
+            tlas[t + q] = r0[q];
+            tlas[t + 4u + q] = r1[q];
+            tlas[t + 8u + q] = r2[q];
+        } else {
+            tlas[t + 3u * q] = r0[q];
+            tlas[t + 3u * q + 1u] = r1[q];
+            tlas[t + 3u * q + 2u] = r2[q];
+        }
+    }
+}
+
+// kiln patch k94: the instance and the acceleration structure record of every mesh copy, from 64 bytes each: a frame of
+// a million copies is written once and small by the CPU, and its matrices are inverted here.
+struct GpuKilnCopy {
+    float4 r0; // object-to-world rows
+    float4 r1;
+    float4 r2;
+    uint4 what; // prototype (all bits set = none), colour, look
+};
+
+kernel void kernel_kiln_copies(
+    device const uint4* params [[buffer(0)]], // copies, first instance, first record, 1 = Metal's record
+    device const GpuKilnCopy* copies [[buffer(1)]],
+    device const GpuInstance* looks [[buffer(2)]], // one a prototype
+    device const uint* recs [[buffer(3)]], // 16 words a prototype
+    device GpuInstance* inst [[buffer(4)]],
+    device uint* tlas [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint4 n = params[0];
+    uint i = gid.y * 1024u + gid.x;
+    if (gid.x >= 1024u || i >= n.x) return;
+    GpuKilnCopy c = copies[i];
+    bool none = c.what.x == 0xffffffffu;
+    uint p = none ? 0u : c.what.x;
+    uint at = n.y + i;
+    GpuInstance g = looks[p];
+    g.xform_r0 = c.r0;
+    g.xform_r1 = c.r1;
+    g.xform_r2 = c.r2;
+    // rows of the transposed inverse
+    float3 u = cross(c.r1.xyz, c.r2.xyz), v = cross(c.r2.xyz, c.r0.xyz), w = cross(c.r0.xyz, c.r1.xyz);
+    float det = dot(c.r0.xyz, u);
+    float k = abs(det) > 1e-30f ? 1.0f / det : 0.0f;
+    g.nrm_r0 = float4(u * k, g.nrm_r0.w);
+    g.nrm_r1 = float4(v * k, g.nrm_r1.w);
+    g.nrm_r2 = float4(w * k, g.nrm_r2.w);
+    g.meta = uint4(g.meta.x, g.meta.y, c.what.y, c.what.z);
+    inst[at] = g;
+    uint t = (n.z + i) * 16u, r = p * 16u;
+    uint a = recs[r + 12u], b = recs[r + 13u];
+    if (n.w == 0u) {
+        for (uint q = 0u; q < 4u; q++) {
+            tlas[t + q] = as_type<uint>(c.r0[q]);
+            tlas[t + 4u + q] = as_type<uint>(c.r1[q]);
+            tlas[t + 8u + q] = as_type<uint>(c.r2[q]);
+        }
+        a = (none ? 0u : a & 0xff000000u) | (at & 0xffffffu); // ray mask, instance number
+    } else {
+        for (uint q = 0u; q < 4u; q++) {
+            tlas[t + 3u * q] = as_type<uint>(c.r0[q]);
+            tlas[t + 3u * q + 1u] = as_type<uint>(c.r1[q]);
+            tlas[t + 3u * q + 2u] = as_type<uint>(c.r2[q]);
+        }
+        b = none ? 0u : b; // ray mask
+    }
+    tlas[t + 12u] = a;
+    tlas[t + 13u] = b;
+    tlas[t + 14u] = recs[r + 14u];
+    tlas[t + 15u] = recs[r + 15u];
+}
+
+// Pixel offset from the picture's centre of the point at `rel` from the camera.
+inline float2 kiln_mb_px(float3 rel, float3 fwd, float4 right_hw, float4 up_hh, thread const GpuFrameParams& fp, thread bool& ok) {
+    float w = float(fp.dims_spp_bounces.x), h = float(fp.dims_spp_bounces.y);
+    float z = dot(rel, fwd);
+    float2 ndc;
+    if (fp.opts.z >= 2u) { // kiln patch k93
+        ok = fp.opts.z == 2u && dot(rel, rel) > 1e-12f;
+        if (!ok) return float2(0.0f);
+        float3 d = float3(dot(rel, right_hw.xyz), dot(rel, up_hh.xyz), z);
+        float2 q = kiln_lens_point(fp.opts.w, fp.kiln_lens0, fp.kiln_lens1, d) - 0.5f;
+        return float2(q.x * w, -q.y * h);
+    }
+    if (fp.opts.z != 0u) {
+        float hw = as_type<float>(fp.opts.w) * 0.5f;
+        ok = true;
+        ndc = float2(dot(rel, right_hw.xyz) / hw, dot(rel, up_hh.xyz) / (hw * h / w));
+    } else {
+        ok = z > 1e-4f;
+        z = max(z, 1e-4f);
+        ndc = float2(dot(rel, right_hw.xyz) / (z * right_hw.w), dot(rel, up_hh.xyz) / (z * up_hh.w));
+    }
+    return float2(0.5f * ndc.x * w, -0.5f * ndc.y * h);
+}
+
+// vel = screen motion over the slice (px, at most 32 long), distance (1e30: background).
+kernel void kernel_kiln_mb_velocity(
+    instance_acceleration_structure accel [[buffer(0)]],
+    device const GpuVertex* verts [[buffer(1)]],
+    device const uint* tri_indices [[buffer(2)]],
+    device const uint* tri_mats [[buffer(3)]],
+    device const GpuInstance* instances [[buffer(4)]],
+    device const GpuMaterial* mats [[buffer(5)]],
+    device const GpuTexDesc* tex_descs [[buffer(6)]],
+    device const uchar* tex_pixels [[buffer(7)]],
+    device const GpuFrameParams* fp_ptr [[buffer(8)]],
+    device const GpuKilnPrev* prev_inst [[buffer(9)]],
+    device const float4* prev_pos [[buffer(10)]],
+    device float4* vel [[buffer(11)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    GpuFrameParams fp = *fp_ptr;
+    uint w = fp.dims_spp_bounces.x, h = fp.dims_spp_bounces.y;
+    if (gid.x >= w || gid.y >= h) return;
+    float3 ray_o;
+    float3 ray_d = kiln_primary_ray(gid, fp, float2(0.5f, 0.5f), tex_pixels, ray_o);
+    float cone_spread = ((fp.opts.x & 16u) != 0u && fp.opts.z != 1u) ? 2.0f * fp.cam_up_hh.w / float(h) : 0.0f;
+    float3 rel1 = ray_d;
+    float3 rel0 = ray_d;
+    float z = 1e30f;
+    HitInfo hit;
+    if (any(ray_d != 0.0f) && hw_closest(accel, (fp.opts.x & 2u) != 0u, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, fp.cam_pos_near.w, fp.cam_fwd_far.w, hit, false, MASK_ALL_VISIBLE, 0.5f, cone_spread, true)) {
+        GpuInstance inst = instances[hit.inst_id];
+        GpuKilnPrev prev = prev_inst[hit.inst_id];
+        uint vert_off = as_type<uint>(inst.nrm_r0.w);
+        uint base = (as_type<uint>(inst.nrm_r1.w) + hit.prim_id) * 3u;
+        uint i0 = vert_off + tri_indices[base];
+        uint i1 = vert_off + tri_indices[base + 1u];
+        uint i2 = vert_off + tri_indices[base + 2u];
+        float b0 = 1.0f - hit.u - hit.v;
+        float3 p1 = verts[i0].pos_u.xyz * b0 + verts[i1].pos_u.xyz * hit.u + verts[i2].pos_u.xyz * hit.v;
+        float3 p0 = p1;
+        if (prev.meta.x != 0u) {
+            uint o = prev.meta.y - prev.meta.z;
+            p0 = prev_pos[i0 + o].xyz * b0 + prev_pos[i1 + o].xyz * hit.u + prev_pos[i2 + o].xyz * hit.v;
+        }
+        if ((inst.meta.y & 16u) == 0u) { // not the merged world-space mesh
+            float4 q1 = float4(p1, 1.0f);
+            float4 q0 = float4(p0, 1.0f);
+            p1 = float3(dot(inst.xform_r0, q1), dot(inst.xform_r1, q1), dot(inst.xform_r2, q1));
+            p0 = float3(dot(prev.r0, q0), dot(prev.r1, q0), dot(prev.r2, q0));
+        }
+        rel1 = p1 - fp.cam_pos_near.xyz;
+        rel0 = p0 - fp.prev_pos_taa.xyz;
+        z = hit.t;
+    }
+    bool ok1 = false;
+    bool ok0 = false;
+    float2 a = kiln_mb_px(rel1, fp.cam_fwd_far.xyz, fp.cam_right_hw, fp.cam_up_hh, fp, ok1);
+    float2 b = kiln_mb_px(rel0, fp.prev_fwd_still.xyz, fp.prev_right_hw, fp.prev_up_hh, fp, ok0);
+    float2 v = (ok1 && ok0) ? (a - b) : float2(0.0f, 0.0f);
+    if (fp.opts.z == 2u && abs(v.x) > 0.5f * float(w)) v = float2(0.0f); // over the seam of a panorama
+    float l = length(v);
+    if (l > 32.0f) v *= 32.0f / l;
+    vel[gid.y * w + gid.x] = float4(v, z, 0.0f);
+}
+
+// params[0] = width, height. tiles = longest velocity in the 16 x 16 px tile, its length.
+kernel void kernel_kiln_mb_tile(
+    device const uint4* params [[buffer(0)]],
+    device const float4* vel [[buffer(1)]],
+    device float4* tiles [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = params[0].x, h = params[0].y;
+    uint tw = (w + 15u) / 16u, th = (h + 15u) / 16u;
+    if (gid.x >= tw || gid.y >= th) return;
+    float3 best = float3(0.0f, 0.0f, 0.0f);
+    for (uint y = gid.y * 16u; y < min(gid.y * 16u + 16u, h); ++y) {
+        for (uint x = gid.x * 16u; x < min(gid.x * 16u + 16u, w); ++x) {
+            float2 v = vel[y * w + x].xy;
+            float l = length(v);
+            if (l > best.z) best = float3(v, l);
+        }
+    }
+    tiles[gid.y * tw + gid.x] = float4(best, 0.0f);
+}
+
+// How much of a point moving by `v` during the slice passes over a pixel `d` px away from its middle position.
+inline float kiln_mb_cover(float2 d, float2 v) {
+    float l = length(v);
+    float2 n = l > 1e-4f ? v / l : float2(1.0f, 0.0f);
+    float along = abs(dot(d, n));
+    float across = length(d - n * dot(d, n));
+    return clamp(0.5f * l - along + 0.5f, 0.0f, 1.0f) * clamp(1.5f - across, 0.0f, 1.0f);
+}
+
+// params[0] = width, height, sample index, sample count. Adds the smeared sample to `acc`.
+kernel void kernel_kiln_mb_accum(
+    device const uint4* params [[buffer(0)]],
+    device const GpuPixelOut* pix [[buffer(1)]],
+    device const float4* vel [[buffer(2)]],
+    device const float4* tiles [[buffer(3)]],
+    device float4* acc [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = params[0].x, h = params[0].y;
+    if (gid.x >= w || gid.y >= h) return;
+    uint idx = gid.y * w + gid.x;
+    uint tw = (w + 15u) / 16u, th = (h + 15u) / 16u;
+    int2 tc = int2(gid / 16u);
+    float3 best = float3(0.0f, 0.0f, 0.0f);
+    for (int y = max(tc.y - 1, 0); y <= min(tc.y + 1, int(th) - 1); ++y) {
+        for (int x = max(tc.x - 1, 0); x <= min(tc.x + 1, int(tw) - 1); ++x) {
+            float3 t = tiles[uint(y) * tw + uint(x)].xyz;
+            if (t.z > best.z) best = t;
+        }
+    }
+    float4 c = pix[idx].beauty_alpha;
+    float4 res = c;
+    if (best.z > 0.6f) {
+        float4 vc = vel[idx];
+        float2 own = length(vc.xy) > 0.6f ? vc.xy : best.xy;
+        uint m = clamp(uint(ceil(best.z)) + 1u, 4u, 16u);
+        float jit = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y) + 0.137f * float(params[0].z & 31u)));
+        float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint i = 0u; i < m; ++i) {
+            // Half the taps along the strongest motion nearby, half along the pixel's own.
+            float2 dir = (i & 1u) != 0u ? own : best.xy;
+            float2 d = floor(dir * ((float(i) + jit) / float(m) - 0.5f) + 0.5f);
+            int2 q = int2(gid) + int2(d);
+            float4 s = c;
+            if (q.x >= 0 && q.y >= 0 && q.x < int(w) && q.y < int(h)) {
+                uint qi = uint(q.y) * w + uint(q.x);
+                float4 vq = vel[qi];
+                // Something at this depth or nearer covers the pixel while it passes; something farther shows while the
+                // pixel's own surface has moved away.
+                float front = clamp(1.0f - (vq.z - vc.z) / (0.02f * max(min(vq.z, vc.z), 1e-3f)), 0.0f, 1.0f);
+                float cover = mix(kiln_mb_cover(d, vc.xy), kiln_mb_cover(d, vq.xy), front);
+                s = mix(c, pix[qi].beauty_alpha, cover);
+            }
+            sum += s;
+        }
+        res = sum / float(m);
+    }
+    acc[idx] = params[0].z == 0u ? res : acc[idx] + res;
+}
+
+// params[0] = width, height, -, sample count: the mean beauty.
+kernel void kernel_kiln_mb_resolve(
+    device const uint4* params [[buffer(0)]],
+    device const float4* acc [[buffer(1)]],
+    device GpuPixelOut* pix [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = params[0].x, h = params[0].y;
+    if (gid.x >= w || gid.y >= h) return;
+    uint idx = gid.y * w + gid.x;
+    pix[idx].beauty_alpha = acc[idx] / float(params[0].w);
 }
 
 // kiln patch k43: Blender Line Art (Grease Pencil LINEART modifier) as a screen-space line pass, per final-quality
@@ -3836,7 +5005,8 @@ kernel void kernel_kiln_transparent(
     if (gid.x >= w || gid.y >= h) return;
     uint idx = gid.y * w + gid.x;
     float3 ray_o;
-    float3 ray_d = generate_primary_dir(gid, fp, float2(0.5f, 0.5f), ray_o);
+    float3 ray_d = kiln_primary_ray(gid, fp, float2(0.5f, 0.5f), tex_pixels, ray_o);
+    if (all(ray_d == 0.0f)) return; // kiln patch k93
 
     float4 base = out_buf[idx].beauty_alpha;
     float t_opaque = min(out_buf[idx].normal_depth.w, fp.cam_fwd_far.w) * 0.9999f;
@@ -3844,7 +5014,7 @@ kernel void kernel_kiln_transparent(
     bool has_mask = (fp.opts.x & 2u) != 0u;
     uint n_lights = min(fp.flags_seed.y, 16u);
     float3 accum = float3(0.0f);
-    float cone_spread = ((fp.opts.x & 16u) != 0u && fp.opts.z == 0u) ? 2.0f * fp.cam_up_hh.w / float(h) : 0.0f;
+    float cone_spread = ((fp.opts.x & 16u) != 0u && fp.opts.z != 1u) ? 2.0f * fp.cam_up_hh.w / float(h) : 0.0f;
     float sh_l2w = ((fp.opts.x & 32u) != 0u) ? 0.0f : 1.0f;
     // kiln patch k37: kernel_realtime's light jitter (same IGN, same shadow taps) for the blended layers.
     float frame_f = float(fp.flags_seed.w & 31u);
@@ -3856,7 +5026,9 @@ kernel void kernel_kiln_transparent(
     float2 l_ign = fract(l_px + frame_f * float2(0.7548777f, 0.5698403f));
     uint sh_spp = clamp(uint(fp.aperture_scale.y + 0.5f), 1u, 16u);
     bool iso = (fp.opts.x & 128u) != 0u;
-    if ((fp.opts.x & 64u) != 0u) {
+    bool deep = (fp.opts.x & 2048u) != 0u; // kiln patch k90: particles are sorted by depth, many layers deep
+    if (deep) sh_spp = 1u;
+    if ((fp.opts.x & 64u) != 0u && !deep) {
         // kiln patch k20: EEVEE draws BLENDED materials with Transparency Overlap (Blender's default) unsorted:
         // no depth write, objects back to front by origin depth, triangles in index order, each fragment "over"
         // the result. Peel up to 12 layers in front of the opaque hit, keep the 4 drawn last (ascending draw
@@ -3900,7 +5072,7 @@ kernel void kernel_kiln_transparent(
         return;
     }
     float trans = 1.0f;
-    for (uint layer = 0u; layer < 4u; ++layer) {
+    for (uint layer = 0u; layer < (deep ? 96u : 4u); ++layer) {
         if (t_min >= t_opaque) break;
         HitInfo hit;
         if (!hw_closest(accel, true, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, t_min, t_opaque, hit, false, MASK_ALL_VISIBLE, 1.004f, cone_spread, true)) break;
@@ -3908,7 +5080,11 @@ kernel void kernel_kiln_transparent(
         GpuMaterial m = mats[resolve_mat_idx(inst, hit.prim_id, tri_mats)];
         if ((as_type<uint>(m.tex_ids_b.w) & 2048u) == 0u) break;
         float a = kiln_tri_alpha(m, inst, hit.prim_id, float2(hit.u, hit.v), verts, tri_indices, tex_descs, tex_pixels);
-        if (a >= 0.995f) break;
+        if (a >= 0.995f && !deep) break;
+        if ((inst.meta.y & 256u) != 0u) { // kiln patch k90: soft where it meets a surface or the camera
+            float fw = 0.35f * kiln_card_width(inst, hit.prim_id, verts, tri_indices);
+            a *= smoothstep(0.0f, 1.0f, (t_opaque - hit.t) / max(fw, 1e-5f)) * smoothstep(0.0f, 1.0f, hit.t / max(fw, 1e-5f));
+        }
         float3 col = kiln_shade_blend(hit, ray_o, ray_d, cone_spread, n_lights, has_mask, sh_l2w, l_ign, sh_spp, iso, accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, lights, *env_hdr, env_pix, shader_ops);
         accum += col * (trans * a);
         trans *= 1.0f - a;
@@ -4044,10 +5220,26 @@ kernel void kernel_pathtrace(
     GpuFrameParams fp = *fp_ptr;
     uint w = fp.dims_spp_bounces.x, h = fp.dims_spp_bounces.y;
     gid.y += fp.flags_seed.w; // first scanline of this path-tracing dispatch
+    uint spp = max(fp.dims_spp_bounces.z, 1u);
+    // kiln patch k80: motion blur. The scene is posed at many times across the shutter and every pose traces a slice of
+    // the frame's samples into running means, so a blurred frame costs one frame's samples and one denoise. With more
+    // poses than samples (R > 1) a pose traces one pixel of every R-pixel tile, in an order hashed per tile and sample:
+    // each pixel then sees `spp` stratified times and neighbours see the ones between. (kiln patch k85: a still frame of
+    // many samples comes in slices the same way when the built-in denoiser follows.)
+    bool mb = fp.kiln_mb.w != 0u;
+    uint s_beg = mb ? fp.kiln_mb.x : 0u;
+    uint s_end = mb ? fp.kiln_mb.y : spp;
+    if (mb && (fp.kiln_mb.z & 0xFFFFu) > 1u) {
+        uint r = fp.kiln_mb.z & 0xFFFFu;
+        uint lr = 0u;
+        while ((1u << (lr + 1u)) <= r) lr += 1u;
+        uint tx = 1u << ((lr + 1u) / 2u), ty = 1u << (lr / 2u);
+        uint k = (fp.kiln_mb.z >> 16u) ^ (hash_u32(gid.x ^ (gid.y << 16u) ^ (fp.flags_seed.z + s_beg * 0x9e3779b9u)) & (r - 1u));
+        gid = uint2(gid.x * tx + (k % tx), gid.y * ty + k / tx);
+    }
     if (gid.x >= w || gid.y >= h) return;
     uint idx = gid.y * w + gid.x;
 
-    uint spp = max(fp.dims_spp_bounces.z, 1u);
     // kiln patch k50: bits 0-9 the total bounce limit; bits 10-16 / 17-23 / 24-30 Cycles' kernel diffuse / glossy /
     // transmission limits (setting + 1, 0 = none; `CyclesSampling::packed_bounces`).
     uint max_b = fp.dims_spp_bounces.w & 1023u;
@@ -4069,6 +5261,7 @@ kernel void kernel_pathtrace(
         }
     }
     uint rng = (gid.x * 1973u ^ gid.y * 9277u ^ (fp.flags_seed.z * 26699u + 911u)) | 1u;
+    if (s_beg > 0u) rng = hash_u32(rng + s_beg * 0x9e3779b9u) | 1u; // kiln patch k80
     uint pix_hash = hash_u32(gid.x ^ (gid.y << 16u) ^ fp.flags_seed.z);
 
     float3 sum_rad = float3(0.0f);
@@ -4082,12 +5275,13 @@ kernel void kernel_pathtrace(
     float3 prim_alb = float3(1.0f);
     float3 prim_diff_a = float3(1.0f);
     float3 prim_spec_a = float3(0.04f);
-    float3 prim_emit = float3(0.0f);
     float3 prim_pos = float3(0.0f);
     float3 prim_n = float3(0.0f);
     float prim_z = 1e30f;
     float prim_r = 1.0f;
     float prim_valid = 0.0f;
+    // kiln patch k85: samples whose first hit is the primary object. A pixel on an outline also sees what is behind it.
+    float prim_cnt = 0.0f;
     float refl_dist_acc = 0.0f;
     float refl_dist_cnt = 0.0f;
     uint prim_oid = 0u;
@@ -4106,7 +5300,7 @@ kernel void kernel_pathtrace(
     probe_cache.concavity = 0.0f;
     probe_cache.joint_prox = 0.0f;
 
-    for (uint s = 0u; s < spp; ++s) {
+    for (uint s = s_beg; s < s_end; ++s) {
         float2 u_pix = float2(0.5f);
         float2 u_lens = float2(0.0f);
         {
@@ -4116,13 +5310,15 @@ kernel void kernel_pathtrace(
             u_lens = zsobol_lens_sample(zs, fp.lens.x > 0.0f);
         }
         float3 ray_o;
-        float3 ray_d = generate_primary_dir(gid, fp, u_pix, ray_o);
+        float3 ray_d = kiln_primary_ray(gid, fp, u_pix, tex_pixels, ray_o);
+        bool no_ray = all(ray_d == 0.0f); // kiln patch k93: black outside the lens
+        if (no_ray) ray_d = fp.cam_fwd_far.xyz;
         if (fp.lens.x > 0.0f) {
             sample_lens(fp, u_lens, ray_o, ray_d);
         }
         float3 camera_origin = ray_o, camera_dir = ray_d;
         uint path_seed = rng, next_seed = rng;
-        uint pass_limit = 1u;
+        uint pass_limit = no_ray ? 0u : 1u;
         uint hero_band = 1u + ((s + pix_hash) % (n_bands - 1u));
         float3 sample_rad = 0.0f, sample_diff = 0.0f, sample_spec = 0.0f;
         float sample_alpha = 1.0f;
@@ -4144,18 +5340,24 @@ kernel void kernel_pathtrace(
             float3 thru = float3(1.0f);
             float last_pdf = 1.0f;
             bool last_delta = true;
+            float kiln_min_pdf = 1e30f; // kiln patch k75: Cycles' min_ray_pdf (smallest BSDF / phase pdf on the path)
             bool last_glossy = false; // kiln patch k48: the last bounce was glossy reflection / transmission
+            uint kiln_skips = 0u; // kiln patch k90: soft particles passed close to a surface
             uint n_d = 0u, n_g = 0u, n_t = 0u; // kiln patch k50: diffuse / glossy / transmission bounces so far
             bool term_next = false;            // kiln patch k50: past a per-type limit, emission only from here
+            bool sss_exit = false;             // kiln patch k83: the last event was a walk; `sss_hit` is where it came out
+            HitInfo sss_hit;
             bool first_is_spec = false;
+            bool on_prim = false; // k85
             float min_r = 0.0f;
             float s_alpha = 1.0f;
 
             for (uint bounce = 0u; bounce <= max_b; ++bounce) {
                 uint ray_mask = (bounce == 0u) ? MASK_ALL_VISIBLE : MASK_ALL_BOUNCE;
                 HitInfo hit;
-                bool mesh_hit = false;
-                for (uint cseg = 0u; cseg < 6u; ++cseg) {
+                bool mesh_hit = sss_exit;
+                if (sss_exit) hit = sss_hit;
+                for (uint cseg = sss_exit ? 6u : 0u; cseg < 6u; ++cseg) {
                     // kiln patch k07: stochastic BLEND coverage (converges to alpha blending over spp). Camera rays
                     // use a per-pixel golden-ratio sequence over the samples (stratified), later bounces a hash.
                     float bxi = (bounce == 0u)
@@ -4180,7 +5382,6 @@ kernel void kernel_pathtrace(
                         rad += em_c;
                         if (bounce == 0u && max(max(em_c.x, em_c.y), em_c.z) > 1e-4f) {
                             prim_bypass = 1u;
-                            if (pass == 0u && s == 0u) prim_emit += em_c;
                         } else if (bounce > 0u) {
                             if (first_is_spec) s_spec += em_c; else s_diff += em_c;
                         }
@@ -4193,7 +5394,7 @@ kernel void kernel_pathtrace(
                 bool area_hit = false;
                 float3 area_emission = float3(0.0f);
                 float area_pdf = 1.0f;
-                if (has_area_lights) {
+                if (has_area_lights && !sss_exit) {
                     area_hit = intersect_area_lights(lights, n_lights, ray_o, ray_d, t_min,
                                                      t_best, area_emission, area_pdf, tex_descs, tex_pixels, bounce == 0u);
                 }
@@ -4202,7 +5403,7 @@ kernel void kernel_pathtrace(
                 // - Bounce 0 (camera ray): variance-reduced transmittance split (deterministic T on surface +
                 //   truncated-CDF single-scattering NEE weighted by 1 - T on every sample, keeping MetalRR G-buffer 100% intact).
                 // - Bounce >= 1: full free-flight volumetric multi-scattering with Henyey-Greenstein phase sampling.
-                if (env_hdr->vol_sigma.w > 1e-6f) {
+                if (env_hdr->vol_sigma.w > 1e-6f && !sss_exit) {
                     float vol_max_d = env_hdr->vol_params.y;
                     float t_seg = min(t_best, vol_max_d);
                     float vol_d0 = env_hdr->vol_sigma.w;
@@ -4324,6 +5525,7 @@ kernel void kernel_pathtrace(
                             last_delta = false;
                             last_glossy = false;
                             last_pdf = max(vol_eval_hg(dot(old_d, ray_d), vol_g), 1e-5f);
+                            kiln_min_pdf = min(kiln_min_pdf, last_pdf); // kiln patch k75
                             float max_thru = max(max(thru.x, thru.y), thru.z);
                             if (bounce >= 2u || max_thru < 0.95f) {
                                 float p_surv = clamp(max_thru, 0.05f, 0.95f);
@@ -4364,14 +5566,54 @@ kernel void kernel_pathtrace(
                     break;
                 }
 
+#ifdef KILN_PARTICLES
+                // kiln patch k90: soft particles fade where they meet a surface: the closer it is behind, the more rays pass.
+                uint kiln_pm = instances[hit.inst_id].meta.y;
+                if ((kiln_pm & 256u) != 0u && kiln_skips < 16u) {
+                    float fw = 0.35f * kiln_card_width(instances[hit.inst_id], hit.prim_id, verts, tri_indices);
+                    float3 at = ray_o + ray_d * hit.t;
+                    HitInfo behind;
+                    if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, at, ray_d, 1e-4f, fw, behind)
+                        && (instances[behind.inst_id].meta.y & 256u) == 0u
+                        && rng_f32(rng) > smoothstep(0.0f, 1.0f, behind.t / max(fw, 1e-5f))) {
+                        ray_o = at;
+                        t_min = 1e-4f;
+                        kiln_skips += 1u;
+                        bounce -= 1u; // the loop adds it back
+                        continue;
+                    }
+                }
+#endif
                 if (pass == 0u && bounce == 0u) sample_hit_surf = true;
                 Surface sp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, bounce);
-                if (bounce <= 1u) {
+                // kiln patch k65: toon ramp texture of the hit material (det8.w = id + 1; 0 = none), as k14 in fast.
+                uint toon_bits = as_type<uint>(mats[resolve_mat_idx(instances[hit.inst_id], hit.prim_id, tri_mats)].det8.w);
+                int toon_tex = int(toon_bits & 0xFFFFu) - 1; // kiln patch k66: low 16 bits; rim in bits 16..23
+                bool from_sss = sss_exit;
+                if (sss_exit) { // kiln patch k83: a white diffuse at the exit point (subsurface_shader_data_setup)
+                    sss_exit = false;
+                    toon_tex = -1;
+                    sp.base_color = float3(1.0f);
+                    sp.metalness = 0.0f;
+                    sp.spec_w = 0.0f;
+                    sp.coat_w = 0.0f;
+                    sp.fuzz_w = 0.0f;
+                    sp.trans_w = 0.0f;
+                    sp.transl_w = 0.0f;
+                    sp.sss_w = 0.0f;
+                    sp.dispersion = 0.0f;
+                    sp.emission = float3(0.0f);
+                    sp.baked_ao = 1.0f;
+                    sp.micro_ao = 1.0f;
+                    sp.material_flags = 0u;
+                }
+                if (n_d > 0u) sp.sss_w = 0.0f;
+                if (bounce <= 1u && !from_sss) {
                     GpuInstance s_inst = instances[hit.inst_id];
                     GpuMaterial s_mat = mats[resolve_mat_idx(s_inst, hit.prim_id, tri_mats)];
                     float px_fp = 0.0f;
                     if (bounce == 0u) {
-                        px_fp = (fp.opts.z != 0u)
+                        px_fp = (fp.opts.z == 1u)
                             ? (as_type<float>(fp.opts.w) / max(float(w), 1.0f))
                             : ((2.0f * hit.t * fp.cam_up_hh.w) / max(float(h), 1.0f));
                     }
@@ -4380,6 +5622,31 @@ kernel void kernel_pathtrace(
                         accel, has_mask, verts, tri_indices, tri_mats, instances, mats,
                         tex_descs, tex_pixels, decals, num_decals
                     );
+                }
+                // kiln patch k75: Cycles' Bevel node (Kiln `mat bevel=`): camera rays, and paths whose bounces all had a
+                // BSDF pdf of at least 8 (Cycles skips it after blurry bounces: min_ray_pdf < 8). The node's normal input
+                // (a normal map) keeps its detail: N_map + (bevel - N), as svm_node_bevel.
+                if (bounce > 0u && !last_delta) kiln_min_pdf = min(kiln_min_pdf, last_pdf);
+                float kiln_bev = mats[resolve_mat_idx(instances[hit.inst_id], hit.prim_id, tri_mats)].det0.x;
+                if (kiln_bev < 0.0f && kiln_min_pdf >= 8.0f && !from_sss) {
+                    float3 n_sm;
+                    resolve_hit_oid_and_normal(hit, verts, tri_indices, tri_mats, instances, n_sm);
+                    if (!sp.front) n_sm = -n_sm;
+                    float3 bn = kiln_cycles_bevel(sp.pos, sp.geom_n, n_sm, !sp.front, sp.obj_id, -kiln_bev, rng,
+                        accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels);
+                    float3 nb = sp.n + (bn - n_sm);
+                    float nbl = length(nb);
+                    if (nbl > 1e-6f) {
+                        sp.n = nb / nbl;
+                        float3 t_o = sp.tangent - sp.n * dot(sp.tangent, sp.n);
+                        float tl_o = length(t_o);
+                        if (tl_o > 1e-4f) {
+                            sp.tangent = t_o / tl_o;
+                            sp.bitangent = normalize(cross(sp.n, sp.tangent));
+                        } else {
+                            make_onb(sp.n, sp.tangent, sp.bitangent);
+                        }
+                    }
                 }
                 if (!sp.front && sp.transmission_depth > 1e-4f && sp.trans_w > 0.01f) {
                     thru *= pow(clamp(sp.trans_col, 0.01f, 1.0f), float3(hit.t / sp.transmission_depth));
@@ -4393,6 +5660,15 @@ kernel void kernel_pathtrace(
                 float3 wo = normalize(-ray_d);
                 // kiln patch k58: Cycles' glass closure uses the corrected normal (Bump Map Correction, on by default).
                 if (sp.trans_w > 1e-4f) sp.n = kiln_valid_reflection_n(sp.geom_n, wo, sp.n);
+#ifdef KILN_PARTICLES
+                // kiln patch k90: soft particles send half of the light through (seen from the lit side, as a diffuse
+                // surface looks the same from everywhere).
+                if ((instances[hit.inst_id].meta.y & 256u) != 0u && rng_f32(rng) < 0.5f) {
+                    wo = wo - sp.n * (2.0f * dot(sp.n, wo));
+                    sp.n = -sp.n;
+                    sp.geom_n = -sp.geom_n;
+                }
+#endif
 
                 if (bounce == 1u && first_is_spec) {
                     refl_dist_acc += min(hit.t, 12.0f);
@@ -4401,21 +5677,58 @@ kernel void kernel_pathtrace(
 
                 // kiln patch k07: with alpha-tested/blended materials sample 0 can miss a stochastic BLEND surface;
                 // take the primary features from the first sample that hits one (they demodulate the RR inputs).
-                if (pass == 0u && bounce == 0u && prim_valid < 0.5f && (s == 0u || has_mask)) {
-                    prim_alb = sp.base_color;
+                if (pass == 0u && bounce == 0u && prim_valid < 0.5f && (s == s_beg || has_mask)) {
+                    prim_alb = (toon_tex >= 0) ? sp.emission : sp.base_color; // kiln patch k65: a toon surface's colour
                     prim_n = sp.n;
                     prim_z = hit.t;
                     prim_r = sp.roughness;
                     prim_pos = sp.pos;
-                    prim_emit += sp.emission;
                     prim_valid = 1.0f;
                     prim_oid = sp.obj_id;
                     float f0_d = pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f) * sp.spec_w;
-                    prim_diff_a = max(sp.base_color * ((1.0f - sp.metalness) * (1.0f - sp.trans_w)), float3(0.04f));
+                    prim_diff_a = max(mix(sp.base_color * ((1.0f - sp.metalness) * (1.0f - sp.trans_w)), sp.transl_col, sp.transl_w), float3(0.04f));
                     prim_spec_a = max(mix(float3(f0_d), sp.base_color, sp.metalness), float3(0.04f));
                     prim_bypass = (prim_bypass != 0u || sp.roughness < 0.05f || sp.trans_w > 0.5f || max(max(sp.emission.x, sp.emission.y), sp.emission.z) > 1e-4f) ? 1u : 0u;
                 }
+                if (bounce == 0u) on_prim = prim_valid > 0.5f && sp.obj_id == prim_oid; // k85
 
+                // kiln patch k65: toon shading in the path tracer, as k14 in fast: Blender's Diffuse BSDF (0.8) -> Shader to
+                // RGB -> Color Ramp -> Mix(MULTIPLY) -> Emission. Fac = luminance of a white 0.8 diffuse lit by every light (one
+                // light sample per path sample, shadow rays as fast's, so unlit ink is transparent: k42) plus the world's L1
+                // irradiance (EEVEE's world diffuse, k16). The surface emits ramp(Fac) x its colour and scatters nothing (an
+                // Emission shader); averaging ramp(Fac) over the samples softens band edges in penumbrae as EEVEE's
+                // per-TAA-sample soft shadows do. Before, pt kept the glTF shading: the flat toon colour, no bands.
+                if (toon_tex >= 0) {
+                    float3 toon_e = float3(0.0f);
+                    float3 toon_o = sp.pos + sp.geom_n * 2e-4f;
+                    for (uint li = 0u; li < min(n_lights, 16u); ++li) {
+                        float3 wi_t, lrad_t;
+                        float ldist_t, lpdf_t;
+                        bool d_t;
+                        if (!sample_gpu_light(lights[li], toon_o, rng_f32_2(rng), wi_t, ldist_t, lrad_t, lpdf_t, d_t, tex_descs, tex_pixels)) continue;
+                        float ndl_t = dot(sp.n, wi_t);
+                        if (ndl_t <= 1e-4f) continue;
+                        if (hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, toon_o, wi_t, 1e-4f, ldist_t - 1e-4f)) continue;
+                        toon_e += lrad_t * (ndl_t / max(lpdf_t, 1e-5f));
+                    }
+                    float3 l_diff = (0.8f * INV_PI) * (toon_e + eval_env_sh(sp.n, *env_hdr, 0.0f));
+                    float fac_t = dot(l_diff, float3(0.2126f, 0.7152f, 0.0722f));
+                    float3 tcol = kiln_toon_ramp(toon_tex, fac_t, tex_descs, tex_pixels) * sp.emission; // kiln patch k68
+                    // kiln patch k66: toon rim, as in fast.
+                    float rim_t = float((toon_bits >> 16) & 0xFFu) * (1.0f / 255.0f);
+                    if (rim_t > 0.0f && 1.0f - abs(dot(sp.n, normalize(-ray_d))) > 1.0f - rim_t) tcol += float3(0.5f);
+                    float3 em = thru * tcol;
+                    em = clamp_path(em, bounce, fp.path_clamp);
+                    rad += em;
+                    if (bounce > 0u) {
+                        if (first_is_spec) s_spec += em; else s_diff += em;
+                    }
+                    break;
+                }
+#ifdef KILN_PARTICLES
+                // kiln patch k90: point lights carry this glow already (kiln-phys lamps)
+                if ((kiln_pm & 512u) != 0u && bounce > 0u && !last_delta && !last_glossy) sp.emission = float3(0.0f);
+#endif
                 if (max(max(sp.emission.x, sp.emission.y), sp.emission.z) > 0.0f) {
                     float3 em = thru * sp.emission;
                     if (bounce > 0u && !last_delta && has_area_lights) {
@@ -4443,7 +5756,7 @@ kernel void kernel_pathtrace(
 
                 float3 sh_o = sp.pos + sp.geom_n * 2e-4f;
                 uint shadow_flags = (bounce >= 2u) ? (fp.opts.x & ~1u) : fp.opts.x;
-                bool nee_transmits = (sp.trans_w > 1e-4f) && (sp.metalness < 0.9999f) && (sp.roughness >= 0.04f);
+                bool nee_transmits = ((sp.trans_w > 1e-4f) && (sp.metalness < 0.9999f) && (sp.roughness >= 0.04f)) || sp.transl_w > 0.0f; // kiln patch k82
 
                 // Direct Analytical Light NEE: Zero-register 4-candidate light-index RIS at bounce 0 (>2 lights), Power-CDF otherwise
                 if (n_lights > 0u) {
@@ -4483,7 +5796,7 @@ kernel void kernel_pathtrace(
                                 sh_tests_f += 1.0f;
                                 bool below = dot(sp.geom_n, wi) < 0.0f;
                                 float3 sh_o_use = below ? (sp.pos - sp.geom_n * 2e-4f) : sh_o;
-                                uint sh_flags_use = below ? (shadow_flags & ~1u) : shadow_flags;
+                                uint sh_flags_use = (below && sp.transl_w == 0.0f) ? (shadow_flags & ~1u) : shadow_flags;
                                 float sh_max_t = max(ldist - (below ? 5e-4f : 1e-4f), 1e-4f);
                                 float3 tr = shadow_transmittance(accel, sh_flags_use, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi, sh_max_t);
                                 if (any(tr > 0.0f)) {
@@ -4526,7 +5839,7 @@ kernel void kernel_pathtrace(
                         if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
                             bool below = dot(sp.geom_n, wi_e) < 0.0f;
                             float3 sh_o_use = below ? (sp.pos - sp.geom_n * 2e-4f) : sh_o;
-                            uint sh_flags_use = below ? (shadow_flags & ~1u) : shadow_flags;
+                            uint sh_flags_use = (below && sp.transl_w == 0.0f) ? (shadow_flags & ~1u) : shadow_flags;
                             float3 tr = shadow_transmittance(accel, sh_flags_use, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi_e, 1e6f);
                             if (any(tr > 0.0f)) {
                                 if (env_hdr->vol_sigma.w > 1e-6f) {
@@ -4562,9 +5875,50 @@ kernel void kernel_pathtrace(
                 float p_spec = (1.0f - p_trans) * specular_pick_probability(sp);
 
                 float3 wi;
+                bool transl = u_lobe < sp.transl_w; // kiln patch k82
+                if (transl) u_lobe = 2.0f;
+                else if (sp.transl_w > 0.0f) u_lobe = min((u_lobe - sp.transl_w) / (1.0f - sp.transl_w), 0.9999999f);
                 last_glossy = (u_lobe < p_trans + p_spec); // kiln patch k48
-                uint lobe_kind = (u_lobe < p_trans) ? 2u : ((u_lobe < p_trans + p_spec) ? 1u : 0u); // kiln patch k50
-                if (u_lobe < p_trans) {
+                uint lobe_kind = (transl || u_lobe < p_trans) ? 2u : ((u_lobe < p_trans + p_spec) ? 1u : 0u); // kiln patch k50
+                if (transl) {
+                    if (bounce == 0u) first_is_spec = false;
+                    float r = sqrt(u_b.x);
+                    float phi = u_b.y * TAU;
+                    wi = normalize(t_b * (r * cos(phi)) + b_b * (r * sin(phi)) - sp.n * sqrt(max(1.0f - u_b.x, 0.0f)));
+                    float ndl = -dot(sp.n, wi);
+                    if (ndl <= 1e-5f || dot(sp.geom_n, wi) >= 0.0f) break;
+                    float pdf = max(eval_bsdf_pdf_pbr(sp, wo, wi), 1e-5f);
+                    thru *= eval_bsdf_pbr(sp, wo, wi) * (ndl / pdf);
+                    last_delta = false;
+                    last_pdf = pdf;
+                    min_r = max(min_r, min(sp.roughness, 0.35f));
+                    ray_o = sp.pos - sp.geom_n * 2e-4f;
+#ifdef KILN_RICH
+                } else if (sp.sss_w > 0.0f && u_lobe >= p_trans + p_spec &&
+                           u_lobe - (p_trans + p_spec) < sp.sss_w * (1.0f - p_trans - p_spec)) {
+                    // kiln patch k83: refract into the shape, walk, and go on from the exit point as the same bounce.
+                    if (bounce == 0u) first_is_spec = false;
+                    float cos_n = dot(sp.n, wo);
+                    if (cos_n <= 0.0f) break;
+                    float3 hl = kiln_ggx_vndf(float3(dot(wo, t_b), dot(wo, b_b), cos_n), max(sp.roughness * sp.roughness, 1e-4f), u_b);
+                    float3 hm = t_b * hl.x + b_b * hl.y + sp.n * hl.z;
+                    float eta_s = 1.0f / clamp(sp.ior, 1.01f, 3.8f);
+                    float cos_h = dot(hm, wo);
+                    float3 sd = normalize(hm * (eta_s * cos_h - sqrt(max(1.0f - eta_s * eta_s * (1.0f - cos_h * cos_h), 1e-7f))) - wo * eta_s);
+                    if (dot(sp.geom_n, sd) >= 0.0f) break;
+                    thru *= sp.base_color * kiln_sss_layer(sp, wo) / max(1.0f - p_trans - p_spec, 1e-5f);
+                    float3 s_p = sp.pos - sp.geom_n * 1e-5f;
+                    if (!kiln_sss_walk(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels,
+                                       hit.inst_id, sp.n, clamp(sp.base_color, 0.0f, 1.0f), sp.sss_radius, sp.sss_g, rng, s_p, sd, thru, sss_hit)) break;
+                    // As if the ray came from outside: the exit is a front face.
+                    sss_hit.t = 0.01f;
+                    ray_o = s_p + sd * 0.01f;
+                    ray_d = -sd;
+                    sss_exit = true;
+                    bounce -= 1u; // the walk is no bounce of its own (one per path: `n_d` ends it)
+                    continue;
+#endif
+                } else if (u_lobe < p_trans) {
                     if (bounce == 0u) first_is_spec = true;
                     bool thin_walled = (sp.material_flags & 4u) != 0u;
                     float eta_i = (sp.front || thin_walled) ? 1.0f : max(sp.ior, 1.01f);
@@ -4704,7 +6058,11 @@ kernel void kernel_pathtrace(
             rad = select(float3(0.0f), max(rad, float3(0.0f)), isfinite(rad));
             s_diff = select(float3(0.0f), max(s_diff, float3(0.0f)), isfinite(s_diff));
             s_spec = select(float3(0.0f), max(s_spec, float3(0.0f)), isfinite(s_spec));
+            // kiln patch k85: the two lobes hold the light of the primary object only; the rest (the world or another
+            // object behind an outline) stays in the emission term below, which the built-in denoiser does not filter.
+            if (!on_prim) { s_diff = float3(0.0f); s_spec = float3(0.0f); }
             if (pass == 0u) {
+                prim_cnt += on_prim ? 1.0f : 0.0f;
                 middle_rad = sample_rad = rad;
                 middle_diff = sample_diff = s_diff;
                 middle_spec = sample_spec = s_spec;
@@ -4748,19 +6106,90 @@ kernel void kernel_pathtrace(
     po.beauty_alpha = float4(max(sum_rad * inv_n, float3(0.0f)), clamp(alpha_acc * inv_n, 0.0f, 1.0f));
     po.albedo_rough = float4(prim_alb, prim_r);
     po.normal_depth = float4(prim_n, prim_z);
+    // kiln patch k80: running means over the poses. Albedo and normal are averaged as Cycles' denoising passes are, so the
+    // denoiser sees the blurred features; depth and object id come from the pose at the middle of the shutter. `meta.x`
+    // holds the squared luminance deviations until the last visit. The built-in denoiser's inputs stay radiance, with
+    // everything outside the diffuse and specular lobes in the emission term, and are demodulated by the mean albedo last.
+    if (mb) {
+        bool first = s_beg == 0u;
+        bool last = (fp.kiln_mb.w & 2u) != 0u;
+        float n0 = float(s_beg), n1 = float(s_end - s_beg);
+        // k85: a slice of a still frame may stop early; it still counts as a whole slice, with its larger variance
+        float early = n1 / float(max(samples_taken, 1u));
+        float s_m2 = w_m2 * early * early;
+        float a = n1 / (n0 + n1);
+        float v = (prim_valid > 0.5f) ? 1.0f : 0.0f;
+        float3 r_mean = max(sum_rad * inv_n, float3(0.0f));
+        float4 n_beauty = float4(r_mean, clamp(alpha_acc * inv_n, 0.0f, 1.0f));
+        float4 n_alb = float4(prim_alb, prim_r);
+        float3 n_nrm = prim_n;
+        float4 n_diff = float4(sum_diff * inv_n, 24.0f);
+        float4 n_spec = float4(sum_spec * inv_n, (refl_dist_cnt > 0.5f) ? (refl_dist_acc / refl_dist_cnt) : 2.0f);
+        float4 n_dalb = float4(prim_diff_a * (prim_cnt * inv_n), v);
+        float4 n_salb = float4(prim_spec_a * (prim_cnt * inv_n), prim_bypass != 0u ? 1.0f : 0.0f);
+        float3 n_emit = max(r_mean - n_diff.xyz - n_spec.xyz, float3(0.0f));
+        float m2 = s_m2;
+        float2 zid = float2(prim_z, as_type<float>(prim_oid));
+        float4 n_wpos = float4(prim_pos, prim_valid);
+        if (!first) {
+            GpuPixelOut old = out_buf[idx];
+            float d = w_mean - luma(old.beauty_alpha.xyz);
+            m2 = old.meta.x + s_m2 + d * d * n0 * n1 / (n0 + n1);
+            n_beauty = mix(old.beauty_alpha, n_beauty, a);
+            n_alb = mix(old.albedo_rough, n_alb, a);
+            n_nrm = mix(old.normal_depth.xyz, n_nrm, a);
+            n_diff = mix(float4(rr_diff_out[idx]), n_diff, a);
+            n_spec = mix(float4(rr_spec_out[idx]), n_spec, a);
+            n_dalb = mix(float4(rr_diff_alb[idx]), n_dalb, a);
+            n_salb = mix(float4(rr_spec_alb[idx]), n_salb, a);
+            n_emit = mix(float3(rr_emit_out[idx].rgb), n_emit, a);
+            if (s_beg > spp / 2u) {
+                zid = float2(old.normal_depth.w, old.meta.y);
+                n_wpos = rr_wpos[idx];
+            }
+        }
+        if (last) {
+            float n = n0 + n1;
+            m2 = (n > 1.5f) ? (m2 / (n * (n - 1.0f))) : 0.0f;
+            n_diff.xyz = clamp(n_diff.xyz / max(n_dalb.xyz, float3(1e-3f)), 0.0f, 24.0f);
+            n_spec.xyz = clamp(n_spec.xyz / max(n_salb.xyz, float3(1e-3f)), 0.0f, 24.0f);
+            n_dalb.w = n_dalb.w > 0.0f ? 1.0f : 0.0f;
+            n_salb.w = n_salb.w > 0.5f ? 1.0f : 0.0f;
+            n_wpos.w = n_dalb.w;
+        }
+        po.beauty_alpha = n_beauty;
+        po.albedo_rough = n_alb;
+        po.normal_depth = float4(n_nrm, zid.x);
+        po.meta = float4(m2, zid.y, as_type<float>(n_salb.w > 0.5f ? 1u : 0u), 0.0f);
+        out_buf[idx] = po;
+        rr_diff_out[idx] = half4(min(n_diff, float4(60000.0f)));
+        rr_spec_out[idx] = half4(min(n_spec, float4(60000.0f)));
+        rr_diff_alb[idx] = half4(n_dalb);
+        rr_spec_alb[idx] = half4(n_salb);
+        rr_wpos[idx] = n_wpos;
+        rr_emit_out[idx] = half4(half3(clamp(n_emit, 0.0f, 60000.0f)), half(0.0h));
+        return;
+    }
     float var = (samples_taken > 1u) ? (w_m2 / float(samples_taken * (samples_taken - 1u))) : 0.0f;
     po.meta = float4(var, as_type<float>(prim_oid), as_type<float>(prim_bypass), sh_tests_f > 0.0f ? (sh_hits_f / sh_tests_f) : 0.0f);
     out_buf[idx] = po;
 
-    float3 d_irr = (prim_valid > 0.5f) ? clamp((sum_diff * inv_n) / prim_diff_a, 0.0f, 24.0f) : float3(0.0f);
-    float3 s_irr = (prim_valid > 0.5f) ? clamp((sum_spec * inv_n) / prim_spec_a, 0.0f, 24.0f) : float3(0.0f);
+    // kiln patch k85: the irradiance of the primary object (per sample that hit it, so an outline pixel matches its
+    // neighbours inside), its albedos times its share of the pixel, and all other light as emission. Before, only the
+    // first sample's emission was kept: an outline pixel whose first sample hit the object lost the light of the
+    // background, one whose first sample missed kept it (dark dots along every outline).
+    float inv_c = 1.0f / max(prim_cnt, 1.0f);
+    float cover = prim_cnt * inv_n;
+    float3 d_irr = (prim_valid > 0.5f) ? clamp((sum_diff * inv_c) / prim_diff_a, 0.0f, 24.0f) : float3(0.0f);
+    float3 s_irr = (prim_valid > 0.5f) ? clamp((sum_spec * inv_c) / prim_spec_a, 0.0f, 24.0f) : float3(0.0f);
+    float3 other = max((sum_rad - sum_diff - sum_spec) * inv_n, float3(0.0f));
     float avg_rdist = (refl_dist_cnt > 0.5f) ? (refl_dist_acc / refl_dist_cnt) : 2.0f;
     rr_diff_out[idx] = half4(half3(d_irr), half(min(float(samples_taken), 24.0f)));
     rr_spec_out[idx] = half4(half3(s_irr), half(avg_rdist));
-    rr_diff_alb[idx] = half4(half3(prim_diff_a), half(prim_valid));
-    rr_spec_alb[idx] = half4(half3(prim_spec_a), half(prim_bypass != 0u ? 1.0f : 0.0f));
+    rr_diff_alb[idx] = half4(half3(prim_diff_a * cover), half(prim_valid));
+    rr_spec_alb[idx] = half4(half3(prim_spec_a * cover), half(prim_bypass != 0u ? 1.0f : 0.0f));
     rr_wpos[idx] = float4(prim_pos, prim_valid);
-    rr_emit_out[idx] = half4(half3(clamp(prim_emit, 0.0f, 32.0f)), half(0.0h));
+    rr_emit_out[idx] = half4(half3(clamp(other, 0.0f, 60000.0f)), half(0.0h));
 }
 
 // ── KERNEL 3: GPU-Native AgX / PBR Neutral / ACES Tonemap + Bilinear Upscale + CAS ──

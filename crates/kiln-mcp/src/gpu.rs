@@ -13,7 +13,23 @@ pub struct GpuRender {
     dir: PathBuf,
     last: Option<Scene>,
     rig: Option<RigState>,
+    part: Option<Part>,
+    /// The frames to bake in this sync; `None` = the whole timeline.
+    window: Option<(i32, i32)>,
 }
+
+/// A scene whose `verts` code is baked only for the frames asked for.
+struct Part {
+    scene: Scene,
+    dir: PathBuf,
+    /// Baked now; `None` = nothing yet.
+    has: Option<(i32, i32)>,
+    /// Times other frames were asked for.
+    asked: usize,
+}
+
+/// After so many looks at other frames the whole timeline is baked.
+const PARTS: usize = 8;
 
 /// A scene with rigs: kept before lowering, posed again for every frame it changes on.
 struct RigState {
@@ -44,6 +60,8 @@ impl GpuRender {
             dir: PathBuf::new(),
             last: None,
             rig: None,
+            part: None,
+            window: None,
         })
     }
 
@@ -52,7 +70,10 @@ impl GpuRender {
             // finals accumulate samples (SSR feedback, soft shadows, AA); previews stay at 1
             NativeMode::Fast if r.spp > 1 => RenderRequest::fast_final(r.w, r.h, r.spp),
             NativeMode::Fast => RenderRequest::fast(r.w, r.h),
-            NativeMode::Pt => RenderRequest::pt(r.w, r.h, r.spp),
+            NativeMode::Pt => RenderRequest {
+                denoise: r.denoise,
+                ..RenderRequest::pt(r.w, r.h, r.spp)
+            },
         }
     }
 
@@ -68,9 +89,11 @@ impl GpuRender {
                 }
             }
             _ => {
+                // a full load replaces the active shot in place and frees the old copy
+                // (kiln-render k74; P2 room r1/r2 rendered a stale first scene for ~50 calls)
                 let mut a = Assets::new(dir);
                 self.s
-                    .load_ir_with(scene, &mut a, &ir_opts())
+                    .reload_ir_with(scene, &mut a, &ir_opts())
                     .map_err(conv)?;
                 self.assets = Some(a);
                 self.dir = dir.to_path_buf();
@@ -91,6 +114,51 @@ impl GpuRender {
         r.at = frame;
         self.rig = Some(r);
         res
+    }
+
+    /// Keep a scene with `verts` code until a frame is asked for; false when it is baked at once.
+    fn later(&mut self, scene: &Scene, dir: &Path) -> bool {
+        let verts = |c: &kiln_ir::code::Code| c.kind == kiln_ir::code::CodeKind::Verts;
+        if !scene.code.iter().any(verts) || scene.has_phys() {
+            self.part = None;
+            return false;
+        }
+        if !matches!(&self.part, Some(p) if p.dir == dir && p.scene == *scene) {
+            self.part = Some(Part {
+                scene: scene.clone(),
+                dir: dir.to_path_buf(),
+                has: None,
+                asked: 0,
+            });
+        }
+        true
+    }
+
+    /// Bake and upload what `frames` need, when a part of the timeline is resident.
+    fn need(&mut self, frames: &[i32]) -> Result<(), BackendError> {
+        let Some(mut p) = self.part.take() else {
+            return Ok(());
+        };
+        let t = p.scene.timeline.clone();
+        let clamp = |f: i32| f.clamp(t.start, t.end.max(t.start));
+        let mut r = Ok(());
+        if let Some((a, b)) = crate::geolower::span(&p.scene, frames) {
+            let (a, b) = (clamp(a), clamp(b));
+            if !p.has.is_some_and(|h| h.0 <= a && b <= h.1) {
+                p.asked += 1;
+                let w = if p.asked > PARTS {
+                    (t.start, t.end)
+                } else {
+                    (a, b)
+                };
+                self.window = Some(w);
+                r = self.sync(&p.scene, &p.dir);
+                self.window = None;
+                p.has = r.is_ok().then_some(w);
+            }
+        }
+        self.part = Some(p);
+        r
     }
 
     /// Re-pose when the rigs move between frames.
@@ -115,14 +183,36 @@ impl RenderBackend for GpuRender {
     fn backend(&self) -> String {
         "kiln-render".into()
     }
-    fn engine(&self, _: NativeMode) -> String {
-        kiln_render::ENGINE.into()
+    /// pt results name the denoiser that ran (`jolteon-vulkan+oidn-cuda`, `+kiln`, `+off`).
+    fn engine(&self, mode: NativeMode) -> String {
+        match (mode, self.s.last_denoise().0) {
+            (NativeMode::Pt, d) if d != "none" => format!("{}+{d}", kiln_render::ENGINE),
+            _ => kiln_render::ENGINE.into(),
+        }
+    }
+    fn denoised(&self, req: &FrameReq) -> String {
+        if req.mode != NativeMode::Pt {
+            return String::new();
+        }
+        let ran = self.s.last_denoise().0;
+        let why = if ran == "kiln" {
+            self.s.oidn().err()
+        } else {
+            None
+        };
+        crate::backend::denoise_txt(req.denoise, ran, why.as_deref())
     }
     fn sync(&mut self, scene: &Scene, dir: &Path) -> Result<(), BackendError> {
+        // `verts` code is baked when a frame is asked for, for those frames
+        if self.window.is_none() && self.later(scene, dir) {
+            return Ok(());
+        }
+        let (scene, _) = crate::geolower::lowered_at(scene, dir, self.window);
+        let scene = &*scene;
         // geo graphs: evaluated here, instances arrive as objects sharing one mesh id
         let (low, _) = crate::geolower::lowered(scene, dir);
-        // comp graph: the subset fast/pt can apply (a first bloom glare, trailing exposure)
-        let (low, _) = crate::comp::lowered(&low);
+        // comp graph: kiln-render runs it; bloom + end exposure alone go to the renderer's own
+        let low = crate::comp::lowered(&low);
         if crate::riglower::has_rig(&low) {
             let pre = low.into_owned();
             let anim = kiln_oracle::Anim::load(&pre, &mut kiln_io::glb::Assets::new(dir));
@@ -141,6 +231,7 @@ impl RenderBackend for GpuRender {
         self.upload(&low, dir)
     }
     fn frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError> {
+        self.need(&[frame])?;
         self.at(frame)?;
         let f = self
             .s
@@ -160,6 +251,7 @@ impl RenderBackend for GpuRender {
         out: &Path,
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
+        self.need(frames)?;
         let opts = VideoOptions {
             fps: fps as f64,
             ..Default::default()

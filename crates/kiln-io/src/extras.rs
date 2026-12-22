@@ -327,6 +327,12 @@ pub(crate) fn apply(s: &mut Scene, ex: &Value, cx: &mut Cx) -> Result<(), Error>
             }
         }
     }
+    // A world from Blender's extras (no Kiln round-trip section) is all of Blender's world: it has no glossy-only
+    // `world reflect=` gradient, which the IR otherwise adds to a dark world with polished metal (`Scene::reflect`).
+    // Without this the baseline motion_graphics import grew a lit grey logo triangle that Blender renders dark.
+    if !top.contains_key("kiln") && top.contains_key("world") && s.world.reflect.is_none() {
+        s.world.reflect = Some(0.0);
+    }
     Ok(())
 }
 
@@ -421,6 +427,22 @@ fn world(s: &mut Scene, v: &Value, cx: &mut Cx) {
                 s.world.hdri = Some(p);
             }
             "rotation_euler_rad" => s.world.rot = fa::<3>(x).unwrap_or([0.0; 3]),
+            // explicit `world reflect=` from a Kiln export (Blender's world extras never carry it)
+            "reflect" => s.world.reflect = num(x),
+            // `world fog=` from a Kiln export (Blender's world extras never carry it)
+            "fog" => {
+                let d = kiln_ir::Fog::default();
+                s.world.fog = num(&x["density"])
+                    .filter(|v| *v > 0.0)
+                    .map(|density| kiln_ir::Fog {
+                        density,
+                        color: fa::<3>(&x["color"]).unwrap_or(d.color),
+                        anisotropy: num(&x["anisotropy"]).unwrap_or(d.anisotropy),
+                        bounds: fa::<3>(&x["bounds"][0])
+                            .zip(fa::<3>(&x["bounds"][1]))
+                            .map(|(a, b)| [a, b]),
+                    });
+            }
             "mapping" => cx.drop("extras.world.mapping"),
             _ => {
                 s.world.extras.insert(k.clone(), x.clone());
@@ -973,6 +995,14 @@ fn kiln(s: &mut Scene, v: &Value, cx: &mut Cx) -> Result<(), Error> {
                 if let Some(h) = e["sensor_height"].as_f64() {
                     c.sensor_height = h as f32;
                 }
+                let more = &e["lens"];
+                if let Ok(p) = serde_json::from_value(more["proj"].clone()) {
+                    c.proj = p;
+                }
+                c.shift = fa::<2>(&more["shift"]).unwrap_or(c.shift);
+                c.pano = serde_json::from_value(more["pano"].clone()).unwrap_or_default();
+                c.stereo = serde_json::from_value(more["stereo"].clone()).unwrap_or_default();
+                c.ray = more["ray"].as_str().map(str::to_string);
             }
             _ => {}
         }
@@ -985,6 +1015,21 @@ fn kiln(s: &mut Scene, v: &Value, cx: &mut Cx) -> Result<(), Error> {
         mat.vertex_color = e["vcol"].as_bool().unwrap_or(mat.vertex_color);
         if let Some(x) = e["clearcoat_normal_scale"].as_f64() {
             mat.clearcoat_normal_scale = x as f32;
+        }
+        if let Some(x) = e["rim"].as_f64() {
+            mat.rim = x as f32;
+        }
+        if let Some(x) = e["bevel"].as_f64() {
+            mat.bevel = x as f32;
+        }
+        if let Some(x) = e["subsurface"].as_f64() {
+            mat.subsurface = x as f32;
+        }
+        if let Ok(r) = serde_json::from_value(e["subsurface_radius"].clone()) {
+            mat.subsurface_radius = r;
+        }
+        if let Some(x) = e["subsurface_anisotropy"].as_f64() {
+            mat.subsurface_anisotropy = x as f32;
         }
     }
     for r in arr(&v["ramps"]) {
@@ -1232,6 +1277,16 @@ pub fn build(s: &Scene, base: &Path) -> Value {
         }
     };
     merge(world.as_object_mut().unwrap(), &w.extras);
+    if let Some(r) = w.reflect {
+        // round-trips an explicit `world reflect=` (None = the automatic rule, nothing written)
+        world["reflect"] = json!(f32v(r));
+    }
+    if let Some(fg) = &w.fog {
+        world["fog"] = json!({"density": f32v(fg.density), "color": fv(&fg.color), "anisotropy": f32v(fg.anisotropy)});
+        if let Some([lo, hi]) = &fg.bounds {
+            world["fog"]["bounds"] = json!([fv(lo), fv(hi)]);
+        }
+    }
 
     let wm = s.world_matrices();
     let (mut areas, mut puncts, mut outlines, mut hidden) = (vec![], vec![], vec![], vec![]);
@@ -1257,8 +1312,16 @@ pub fn build(s: &Scene, base: &Path) -> Value {
             ObjKind::Light(l) if !l.soft_falloff => {
                 e.insert("soft_falloff".into(), json!(false));
             }
-            ObjKind::Camera(c) if c.sensor_height != Camera::default().sensor_height => {
-                e.insert("sensor_height".into(), json!(c.sensor_height as f64));
+            ObjKind::Camera(c) => {
+                if c.sensor_height != Camera::default().sensor_height {
+                    e.insert("sensor_height".into(), json!(c.sensor_height as f64));
+                }
+                if c.shift != [0.0; 2] || c.pano.is_some() || c.stereo.is_some() || c.ray.is_some() {
+                    e.insert(
+                        "lens".into(),
+                        json!({"proj": c.proj, "shift": c.shift, "pano": c.pano, "stereo": c.stereo, "ray": c.ray}),
+                    );
+                }
             }
             _ => {}
         }
@@ -1412,6 +1475,21 @@ pub fn build(s: &Scene, base: &Path) -> Value {
                 "clearcoat_normal_scale".into(),
                 json!(m.clearcoat_normal_scale as f64),
             );
+        }
+        if m.rim != 0.0 {
+            e.insert("rim".into(), json!(m.rim as f64));
+        }
+        if m.bevel != 0.0 {
+            e.insert("bevel".into(), json!(m.bevel as f64));
+        }
+        if m.subsurface != 0.0 {
+            e.insert("subsurface".into(), json!(m.subsurface as f64));
+        }
+        if m.subsurface_radius != SKIN_RADIUS {
+            e.insert("subsurface_radius".into(), json!(m.subsurface_radius.map(f64::from)));
+        }
+        if m.subsurface_anisotropy != 0.0 {
+            e.insert("subsurface_anisotropy".into(), json!(m.subsurface_anisotropy as f64));
         }
         if !e.is_empty() {
             ir_mat.insert(m.name.clone(), Value::Object(e));

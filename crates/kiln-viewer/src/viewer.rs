@@ -658,7 +658,10 @@ impl Viewer {
                 } else {
                     (self.pt_done * 2).min(self.pt_spp)
                 };
-                RenderRequest::pt(w, h, spp)
+                RenderRequest {
+                    denoise: self.scene.render.denoise,
+                    ..RenderRequest::pt(w, h, spp)
+                }
             }
         };
         let f = self.session.render(&req)?;

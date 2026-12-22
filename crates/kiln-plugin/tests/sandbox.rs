@@ -560,3 +560,74 @@ fn host_is_send() {
     fn send<T: Send>() {}
     send::<kiln_plugin::Host>();
 }
+
+// ---- assets.write -----------------------------------------------------------------------------
+
+const WRITER: &str = "import kiln_plugin\ndef go(scene, args):\n    e = kiln_plugin.Edits(scene)\n    for p in args['paths']:\n        e.write(p, b'\\x00\\xffhi' * args['n'])\n    if args['bad']:\n        e.edits.append({'op': 'set', 'name': 'Nope', 'pos': [0, 0, 1]})\n    return e\n";
+const WRITER_ARGS: &str = "args = '{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"n\":{\"type\":\"integer\",\"default\":1},\"bad\":{\"type\":\"boolean\",\"default\":false}}}'";
+
+fn writer(tag: &str, caps: &[&str]) -> std::path::PathBuf {
+    let d = py(tag, WRITER, caps, "");
+    let m = d.join("p/kiln-plugin.toml");
+    let t = std::fs::read_to_string(&m).unwrap();
+    let t: Vec<&str> = t.lines().filter(|l| !l.starts_with("args")).collect();
+    std::fs::write(&m, t.join("\n") + "\n" + WRITER_ARGS + "\n").unwrap();
+    d
+}
+
+#[test]
+fn assets_write_makes_new_files_only_under_the_scene_folder() {
+    let caps = ["scene.read", "scene.edit", "assets.write"];
+    let d = writer("p-aw", &caps);
+    run1(&d, json!({"paths": ["tex/new/a.png", "b.csv"]}), None).unwrap();
+    assert_eq!(
+        std::fs::read(d.join("tex/new/a.png")).unwrap(),
+        b"\x00\xffhi"
+    );
+    assert!(d.join("b.csv").is_file());
+    // never over an existing file, and nothing of a failed call stays (all or nothing)
+    let e = run1(&d, json!({"paths": ["other/c.png", "b.csv"], "n": 2}), None).unwrap_err();
+    assert_eq!(codes(&e), ["E_CAP"], "{e:?}");
+    assert!(e[0].msg.contains("already exists"), "{e:?}");
+    assert!(!d.join("other").exists());
+    assert_eq!(std::fs::read(d.join("b.csv")).unwrap(), b"\x00\xffhi");
+    // rejected edits write nothing
+    run1(&d, json!({"paths": ["d.png"], "bad": true}), None).unwrap_err();
+    assert!(!d.join("d.png").exists());
+    for p in [
+        "../out.png",
+        "/tmp/kiln-out.png",
+        ".git/a.txt",
+        "plugins/q/a.json",
+        "run.py",
+        "x.kiln",
+    ] {
+        let e = run1(&d, json!({"paths": [p]}), None).unwrap_err();
+        assert_eq!(codes(&e), ["E_CAP"], "{p}: {e:?}");
+    }
+    assert!(!d.parent().unwrap().join("out.png").exists());
+    // 5 M x 4 bytes: over the per-call cap
+    let e = run1(&d, json!({"paths": ["big.bin"], "n": 5_000_000}), None).unwrap_err();
+    assert!(!e.is_empty() && !d.join("big.bin").exists(), "{e:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn assets_write_does_not_follow_symlinks() {
+    let d = writer("p-aw-ln", &["scene.edit", "assets.write"]);
+    let out = d.join("../p-aw-outside");
+    std::fs::create_dir_all(&out).unwrap();
+    let _ = std::fs::remove_file(d.join("ln"));
+    std::os::unix::fs::symlink(&out, d.join("ln")).unwrap();
+    let e = run1(&d, json!({"paths": ["ln/a.png"]}), None).unwrap_err();
+    assert_eq!(codes(&e), ["E_CAP"], "{e:?}");
+    assert!(!out.join("a.png").exists());
+}
+
+#[test]
+fn files_without_assets_write_are_rejected() {
+    let d = writer("p-aw-no", &["scene.edit"]);
+    let e = run1(&d, json!({"paths": ["a.png"]}), None).unwrap_err();
+    assert_eq!(codes(&e), ["E_CAP"], "{e:?}");
+    assert!(e[0].msg.contains("without assets.write") && !d.join("a.png").exists());
+}

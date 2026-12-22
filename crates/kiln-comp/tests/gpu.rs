@@ -1,11 +1,11 @@
 //! GPU tests. They run when `KILN_REQUIRE_GPU=1` (through timed.sh on the box) and are skipped otherwise.
 //! Blender parity (SSIM per node) lives in the harness under crates/kiln-comp/parity.
 
-use kiln_comp::{Comp, Glare, Graph};
+use kiln_comp::{Comp, FlareLight, Glare, Graph, Shot};
 
 fn gpu() -> Option<Comp> {
     if std::env::var("KILN_REQUIRE_GPU").as_deref() != Ok("1") {
-        eprintln!("skipped: set KILN_REQUIRE_GPU=1 to run GPU tests");
+        kiln_skip::skip("set KILN_REQUIRE_GPU=1 to run GPU tests");
         return None;
     }
     Some(Comp::new().expect("KILN_REQUIRE_GPU=1 but no GPU adapter"))
@@ -146,4 +146,83 @@ fn socket_types_convert_like_blender() {
     // Vector length of the colour (0.2, 0.5, 0.8).
     let len = run(&mut c, "comp v vector_math op=length");
     assert!((len - (0.04f32 + 0.25 + 0.64).sqrt()).abs() < 1e-6, "{len}");
+}
+
+fn shot(frame: f32) -> Shot {
+    Shot { frame, flares: vec![] }
+}
+
+/// Stops of grain on a grey frame at `frame`.
+fn grain(c: &mut Comp, text: &str, w: u32, h: u32, n: f32) -> Vec<f32> {
+    c.set_shot(shot(n));
+    let out = c.run(&Graph::parse(text).unwrap(), &frame(w, h, |_, _| [0.5, 0.5, 0.5, 1.0]), w, h).unwrap();
+    out.chunks(4).map(|p| (p[1] / 0.5).log2()).collect()
+}
+
+fn correlation(a: &[f32], b: &[f32]) -> f32 {
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let (ma, mb) = (mean(a), mean(b));
+    let sum = |f: &dyn Fn(f32, f32) -> f32| a.iter().zip(b).map(|(x, y)| f(x - ma, y - mb)).sum::<f32>();
+    sum(&|x, y| x * y) / (sum(&|x, _| x * x) * sum(&|_, y| y * y)).sqrt()
+}
+
+#[test]
+fn grain_is_seeded_per_frame_and_the_same_at_every_resolution() {
+    let Some(mut c) = gpu() else { return };
+    let line = "comp g grain amount=0.5 size=16";
+    let one = grain(&mut c, line, 320, 180, 5.0);
+    assert!(one.iter().all(|x| x.abs() <= 0.5001), "amount is the most it moves");
+    assert!(one.iter().any(|x| x.abs() > 0.1));
+    assert!((one.iter().sum::<f32>() / one.len() as f32).abs() < 0.03, "grain keeps the brightness");
+    assert_eq!(one, grain(&mut c, line, 320, 180, 5.0), "a frame rendered again is the same frame");
+    assert!(correlation(&one, &grain(&mut c, line, 320, 180, 6.0)).abs() < 0.2, "the next frame is new");
+    let other = grain(&mut c, "comp g grain amount=0.5 size=16 seed=7", 320, 180, 5.0);
+    assert!(correlation(&one, &other).abs() < 0.2, "a seed is a new pattern");
+    // Twice the size, averaged 2x2, is the same grain.
+    let big = grain(&mut c, line, 640, 360, 5.0);
+    let half: Vec<f32> = (0..180 * 320)
+        .map(|i| {
+            let (x, y) = (i % 320 * 2, i / 320 * 2);
+            (big[y * 640 + x] + big[y * 640 + x + 1] + big[(y + 1) * 640 + x] + big[(y + 1) * 640 + x + 1]) / 4.0
+        })
+        .collect();
+    let r = correlation(&one, &half);
+    assert!(r > 0.98, "{r}");
+}
+
+#[test]
+fn vignette_keeps_the_centre_and_darkens_every_corner_alike() {
+    let Some(mut c) = gpu() else { return };
+    let (w, h) = (192, 108);
+    let px = frame(w, h, |_, _| [0.5, 0.5, 0.5, 1.0]);
+    let out = c.run(&Graph::parse("comp v vignette amount=0.4").unwrap(), &px, w, h).unwrap();
+    let at = |x: u32, y: u32| out[((y * w + x) * 4) as usize];
+    assert_eq!(at(w / 2, h / 2), 0.5);
+    let k = at(0, 0);
+    assert!((0.3..0.4).contains(&k), "{k}");
+    for v in [at(w - 1, 0), at(0, h - 1), at(w - 1, h - 1)] {
+        assert!((v - k).abs() < 1e-4, "{v} {k}");
+    }
+    let off = c.run(&Graph::parse("comp v vignette amount=0").unwrap(), &px, w, h).unwrap();
+    assert_eq!(off, px);
+}
+
+#[test]
+fn flare_follows_its_light_and_goes_with_it() {
+    let Some(mut c) = gpu() else { return };
+    let (w, h) = (192, 108);
+    let px = frame(w, h, |_, _| [0.1, 0.1, 0.1, 1.0]);
+    let g = Graph::parse("comp f flare strength=0.5").unwrap();
+    let mut run = |at: [f32; 2], seen: f32| {
+        c.set_shot(Shot { frame: 0.0, flares: vec![("f".into(), FlareLight { at, seen, color: [1.0; 3] })] });
+        c.run(&g, &px, w, h).unwrap()
+    };
+    // y is up: a light at the top left is brightest there.
+    let out = run([0.25, 0.75], 1.0);
+    let best = (0..(w * h) as usize).max_by(|a, b| out[a * 4].total_cmp(&out[b * 4])).unwrap() as u32;
+    assert!((best % w).abs_diff(48) <= 2 && (best / w).abs_diff(27) <= 2, "{} {}", best % w, best / w);
+    let sum = |v: &[f32]| v.iter().zip(&px).map(|(a, b)| a - b).sum::<f32>();
+    let half = run([0.25, 0.75], 0.5);
+    assert!((sum(&half) / sum(&out) - 0.5).abs() < 0.01, "half hidden, half the flare");
+    assert_eq!(run([0.25, 0.75], 0.0), px, "a hidden light has no flare");
 }

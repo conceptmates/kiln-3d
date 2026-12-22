@@ -17,4 +17,5 @@ png = "0.18"
 mikktspace = "0.3"
 
 [dev-dependencies]
+kiln-skip = { path = "../kiln-skip" }
 kiln-lang = { path = "../kiln-lang" }

@@ -28,8 +28,10 @@
 pub mod cli;
 mod edit;
 mod error;
+pub mod files;
 mod install;
 mod manifest;
+pub mod particles;
 mod py;
 mod registry;
 pub mod schema;
@@ -65,6 +67,8 @@ pub struct Limits {
     pub max_memory_mb: u64,
     /// Output cap per call (bytes).
     pub out_bytes: usize,
+    /// Bytes of new files per call (`assets.write`; base64 output may be 4/3 of it larger).
+    pub write_bytes: u64,
     pub max_edits: usize,
     /// Python spawn + init budget.
     pub py_start_ms: u64,
@@ -79,6 +83,7 @@ impl Default for Limits {
             max_timeout_ms: 30_000,
             max_memory_mb: 2048,
             out_bytes: 4 << 20,
+            write_bytes: 16 << 20,
             max_edits: 10_000,
             py_start_ms: 5000,
         }
@@ -346,6 +351,7 @@ impl Host {
         let policy = Policy {
             can_edit: m.has(Capability::SceneEdit),
             can_render: m.has(Capability::RenderRequest),
+            can_write: m.has(Capability::AssetsWrite),
             visible: view["objects"]
                 .as_array()
                 .map(|a| {
@@ -380,7 +386,12 @@ impl Host {
                 let spec = wasm::CallSpec {
                     timeout_ms,
                     memory_mb,
-                    out_cap: self.cfg.limits.out_bytes,
+                    out_cap: self.cfg.limits.out_bytes
+                        + if m.has(Capability::AssetsWrite) {
+                            self.cfg.limits.write_bytes as usize / 3 * 4
+                        } else {
+                            0
+                        },
                     assets,
                     root: dir,
                 };
@@ -416,6 +427,16 @@ impl Host {
         Ok(proposal)
     }
 
+    /// Write a proposal's new files under `dir`; call [`files::Written::undo`] if the edits then
+    /// do not apply.
+    pub fn write_files(
+        &self,
+        dir: &Path,
+        p: &Proposal,
+    ) -> Result<files::Written, Vec<PluginError>> {
+        files::write(dir, &p.files, self.cfg.limits.write_bytes)
+    }
+
     /// [`propose`](Self::propose) then [`apply`] as one transaction.
     pub fn run(
         &mut self,
@@ -426,7 +447,8 @@ impl Host {
         sel: Option<&str>,
     ) -> Result<Outcome, Vec<PluginError>> {
         let p = self.propose(scene, dir, target, args, sel)?;
-        let changes = apply(scene, &p)?;
+        let w = self.write_files(dir, &p)?;
+        let changes = apply(scene, &p).inspect_err(|_| w.undo())?;
         Ok(Outcome {
             changes,
             edits: p.edits.len(),

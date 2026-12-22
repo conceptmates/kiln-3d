@@ -56,11 +56,11 @@ ok rev 4: xf Ball
 ! Ball hits Box(0.4)
 >>> edit {"check":"fast","kiln":"mesh rod cylinder r=0.05 depth=1 mat=red; obj Rod mesh=rod pos=-1,0,0.5"}
 ok rev 5: +mesh rod, +obj Rod
-fast f0 448x252 stub (stub) Nms luma mean=0.5 p5=0.05 p50=0.49 p95=0.95 clip=0.4% crush=1.2% png=.kiln/check_r5.png
-subject Box,Ball,Rod: c=41,52 off=-9,+2% fill=16% cut=- pitch=-10° horizon=20%
+fast f23 448x252 stub (stub) Nms luma mean=0.5 p5=0.05 p50=0.49 p95=0.95 clip=0.4% crush=1.2% png=.kiln/check_r5.png
+subject Box,Ball,Rod: c=41,53 off=-9,+3% fill=17% cut=- pitch=-10° horizon=20%
 Rod frame=1.1% c=26,49 vis=100% dist=4.18 luma=0.49 clip=0% on Floor
 >>> edit {"kiln":"obj Box colour=1"}
-[error] E_PARSE at 1:9: unknown key 'colour' for obj; hint: 'colour' is a world/mat/light/lineart key, not obj; valid: mesh skin morph armature parent bone pos rot scale hide tags outline ink outline_offset outline_flip outline_rim outline_mat_offset outline_baked shadow camera src pose_pos pose_rot pose_scale mat; x={json} keeps data, x={"bpy":{"":{"attr":v}}} sets Blender attributes
+[error] E_PARSE at 1:9: unknown key 'colour' for obj; hint: 'colour' is a world/mat/light/lineart/particles key, not obj; valid: mesh skin morph armature parent bone pos rot scale hide tags outline ink outline_offset outline_flip outline_rim outline_mat_offset outline_baked shadow camera src pose_pos pose_rot pose_scale mat; x={json} keeps data, x={"bpy":{"":{"attr":v}}} sets Blender attributes
 >>> edit {"kiln":"obj Nope pos+=1,0,0"}
 [error] E_EDIT at 1:10: 'pos+=1,0,0' on a new entity; hint: += changes an existing entity; check the name or use key=
 >>> edit {"kiln":"rm Rodd"}
@@ -87,7 +87,7 @@ track spin Box.rot linear 0:0,0,0 47:0,0,90
 >>> scene {"since":99}
 [error] E_ARG: since=99 is ahead of @rev 10; hint: use since=10 or less
 >>> render {"mode":"fast"}
-done fast stub (stub) 1f 1280x720 Nms -> renders/r10_fast_f0.png
+done fast stub (stub) 1f 1280x720 32spp Nms -> renders/r10_fast_f0.png
 >>> render {"frames":"0..3","mode":"pt","res":"50%"}
 job 1 pt stub (stub) 4f 640x360 spp=64 -> renders/r10_pt_f0-3.mp4; wait jobs=1
 ! pt drops: glass on 1 mat a bit darker than Cycles; mode=blender keeps it

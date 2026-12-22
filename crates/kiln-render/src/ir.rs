@@ -12,6 +12,7 @@ use crate::gltf_scene::{GltfOptions, GltfScene};
 use crate::source::{FrameDeltas, MaterialParams, SceneSnapshot, SceneSource};
 use kiln_io::glb::Assets;
 use kiln_ir::{Change, ChangeSet, Id, ObjKind, Scene};
+use crate::lens::Lens;
 use std::collections::HashMap;
 
 /// How to load a kiln-ir scene.
@@ -53,6 +54,11 @@ pub struct IrSource {
     objects_of: HashMap<Id, Vec<u32>>,
     /// IR material id -> Jolteon material index (matched by name).
     material_of: HashMap<Id, u32>,
+    /// The compositor graph, when the scene has `comp` lines (a lone `bloom` line is jolteon's own glare).
+    comp: Option<std::rc::Rc<kiln_comp::Graph>>,
+    /// Baked particle systems.
+    pub(crate) clouds: Vec<crate::particles::Bound>,
+    lens: Lens,
 }
 
 /// Edits a [`ChangeSet`] maps to without a re-upload.
@@ -70,6 +76,12 @@ fn is_cl(o: &kiln_ir::Object) -> bool {
 impl IrSource {
     /// Export `scene` (meshes resolved through `assets`) and load it.
     pub fn new(scene: &Scene, assets: &mut Assets, opts: &IrOptions) -> Result<Self> {
+        let comp = if scene.render.comp.is_empty() {
+            None
+        } else {
+            let g = kiln_lang::comp::graph(&scene.render).map_err(|e| load_err(format!("comp graph: {e}")))?;
+            Some(std::rc::Rc::new(g))
+        };
         let mut ex = kiln_io::export::export(scene, assets)
             .map_err(|e| load_err(format!("kiln-io export: {e}")))?;
         // `world reflect=` (explicit or the IR's automatic dark-world + polished-metal rule): kiln-bridge builds it
@@ -98,7 +110,22 @@ impl IrSource {
         if g.aspect.is_none() && scene.render.res[1] > 0 {
             g.aspect = Some(scene.render.res[0] as f32 / scene.render.res[1] as f32);
         }
-        let gltf = GltfScene::from_bytes(&scene.name, &ex.glb, &ex.extras, &g)?;
+        let clouds = std::mem::take(&mut ex.clouds);
+        let mut gltf = GltfScene::from_bytes(&scene.name, &ex.glb, &ex.extras, &g)?;
+        // objects that baking the physics adds come after the scene's own
+        let clouds = if clouds.is_empty() {
+            vec![]
+        } else {
+            let mut of: HashMap<Id, Vec<usize>> = HashMap::new();
+            for &(oi, ni) in gltf.object_nodes() {
+                if let Some(id) = ex.nodes.get(ni) {
+                    of.entry(*id).or_default().push(oi);
+                }
+            }
+            crate::particles::bind(gltf.snapshot_mut(), clouds, |id| {
+                of.get(&id).cloned().unwrap_or_default()
+            })
+        };
         // kiln-io writes one glTF node per IR object, in `scene.objects` order.
         let mut objects_of: HashMap<Id, Vec<u32>> = HashMap::new();
         for &(oi, ni) in gltf.object_nodes() {
@@ -116,13 +143,60 @@ impl IrSource {
                     .map(|i| (m.id, i as u32))
             })
             .collect();
-        Ok(Self {
+        let mut src = Self {
+            comp,
             gltf,
             prev: scene.clone(),
             opts: opts.clone(),
             objects_of,
             material_of,
-        })
+            clouds,
+            lens: Lens::new(scene, std::mem::take(&mut ex.camera_tracks)),
+        };
+        src.gltf.snapshot_mut().warnings.extend(kiln_ir::camera::idle_keys(scene));
+        // what the shot starts with, also the size of a ray table on the GPU
+        let mut d = FrameDeltas::default();
+        let tl = src.gltf.snapshot().timeline;
+        let t = tl.time_of(tl.start);
+        src.gltf.sample(t, &mut d);
+        if src.lens_at(t, t, &mut d) {
+            let s = &mut src.gltf.snapshot_mut().scene;
+            s.camera = d.camera.unwrap_or(s.camera);
+            s.kiln_rays = d.rays;
+        }
+        Ok(src)
+    }
+
+    /// The camera the IR asks for, over the glTF one. False when the glTF camera says it all.
+    fn lens_at(&mut self, centre: f64, t: f64, out: &mut FrameDeltas) -> bool {
+        let s = &self.prev;
+        let fps = self.gltf.snapshot().timeline.fps;
+        let r = s.render.res.map(|v| v.max(1) as f32);
+        let aspect = self.opts.gltf.aspect.unwrap_or(r[0] / r[1]);
+        let base = out.camera.unwrap_or(self.gltf.snapshot().scene.camera);
+        let node = |id: Id| s.objects.iter().position(|o| o.id == id).and_then(|ni| self.gltf.node_world(ni));
+        let Some((cam, rays)) = self.lens.camera(s, [centre, t].map(|t| (t * fps) as f32), aspect, base, node) else {
+            return false;
+        };
+        out.camera = Some(cam);
+        out.rays = rays;
+        true
+    }
+
+    /// The camera that is on at `time`.
+    pub(crate) fn camera_at(&self, time: f64) -> Option<Id> {
+        self.prev.active_camera((time * self.gltf.snapshot().timeline.fps).round() as i32)
+    }
+
+    /// The stereo pair of the camera at `time`.
+    pub(crate) fn stereo(&self, time: f64) -> Option<kiln_ir::camera::Stereo> {
+        let f = (time * self.gltf.snapshot().timeline.fps).round() as i32;
+        self.lens.stereo(&self.prev, f).copied()
+    }
+
+    /// Look through one eye of a stereo camera from now on (`None`: from between them).
+    pub(crate) fn set_eye(&mut self, right: Option<bool>) {
+        self.lens.eye = right.map(|right| crate::lens::Half { right });
     }
 
     /// The scene this source was built from (or last edited to).
@@ -151,6 +225,13 @@ impl IrSource {
                 "change set rev {}->{} does not follow rev {}",
                 cs.from, cs.to, self.prev.rev
             ));
+        }
+        // any edit can change the simulated motion and what code makes, which are baked at load
+        if scene.needs_bake() || self.prev.needs_bake() {
+            return Err("physics and code are baked again".into());
+        }
+        if scene.has_moves() || self.prev.has_moves() {
+            return Err("camera moves are keyed again".into());
         }
         let same_objects = scene.objects.len() == self.prev.objects.len()
             && scene
@@ -193,8 +274,21 @@ impl IrSource {
                     }
                     if a.visible != b.visible {
                         let objs = self.objects_of(id);
+                        if matches!(b.kind, ObjKind::Light(_)) {
+                            return Err(format!("light {} was shown or hidden", b.name));
+                        }
                         if objs.is_empty() && matches!(b.kind, ObjKind::Mesh(_)) {
                             return Err(format!("object {} is not in the uploaded scene", b.name));
+                        }
+                        let snap = self.gltf.snapshot();
+                        if objs
+                            .iter()
+                            .any(|&oi| !snap.scene.objects[oi as usize].visible)
+                        {
+                            return Err(format!(
+                                "object {} was hidden when the shot loaded",
+                                b.name
+                            ));
                         }
                         if objs
                             .iter()
@@ -267,8 +361,13 @@ impl IrSource {
     }
 
     /// Record `scene` as the current state after an in-place apply.
+    pub(crate) fn comp(&self) -> Option<std::rc::Rc<kiln_comp::Graph>> {
+        self.comp.clone()
+    }
+
     pub(crate) fn set_ir(&mut self, scene: &Scene) {
         self.prev = scene.clone();
+        self.lens = Lens::new(scene, vec![]);
     }
 }
 
@@ -278,6 +377,14 @@ impl SceneSource for IrSource {
     }
     fn sample(&mut self, t: f64, out: &mut FrameDeltas) {
         self.gltf.sample(t, out);
+        self.lens_at(t, t, out);
+    }
+    fn sample_shutter(&mut self, centre: f64, t: f64, out: &mut FrameDeltas) {
+        self.gltf.sample_shutter(centre, t, out);
+        self.lens_at(centre, t, out);
+    }
+    fn shutter(&self) -> f64 {
+        f64::from(self.prev.render.shutter)
     }
 }
 

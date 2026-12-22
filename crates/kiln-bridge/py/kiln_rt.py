@@ -6,7 +6,7 @@ State lives in S. Every call appends to S.log / S.warn; the server returns those
 Units: metres, radians, linear colour, Z-up. Transforms arrive as [pos, rot (Euler XYZ rad), scale].
 """
 import bpy, math, os, sys, time, types
-from mathutils import Euler, Matrix, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
 
 RX90 = Matrix.Rotation(math.pi / 2, 4, 'X')
 
@@ -21,12 +21,14 @@ class _S:
         self.objs = {}        # IR object name -> bpy object (the one that carries the data)
         self.drv = {}         # IR object name -> (driver bpy object, X left correction, K right correction)
         self.bones = {}       # IR joint name -> (armature object name, bone name)
+        self.bone_fix = {}    # IR joint name -> the glTF importer's corrections (see _track_bone)
         self.mats = {}        # IR material name -> bpy material name
         self.meshes = {}      # IR mesh name -> bpy mesh name
         self.claimed = set()  # bpy object names kept from asset imports
         self.clips = set()    # action names wanted
         self.rest = {}        # IR object name -> importer rest basis of its driver
         self.groups = {}      # IR mesh name -> (joint names, [(first vertex, joints)], [weights]) for vertex groups
+        self.flares = []      # lens flares of the compositor graph, keyed in end()
         self.log, self.warn = [], []
 
 
@@ -99,6 +101,8 @@ class _Hook:
             nodes[vid] = {'name': gltf.data.nodes[vid].name, 'obj': bo.name if bo else None, 'ref': bo,
                           'bone': getattr(vn, 'blender_bone_name', None), 'arma': arma,
                           'is_arma': bool(getattr(vn, 'is_arma', False))}
+            if nodes[vid]['bone']:   # the importer's joint -> pose bone corrections, for tracks on joints
+                nodes[vid]['fix'] = tuple(getattr(vn, k).copy() for k in ('editbone_trans', 'editbone_rot', 'rotation_after', 'rotation_before'))
 
 
 def _register_hook():
@@ -281,8 +285,10 @@ def end(cam):
         o = S.objs.get(cam)
         if o is not None:
             sc.camera = o
+            _eyes(sc, o.data)
         else:
             W('camera %s missing' % cam)
+    _flare_keys(sc)
     sc.frame_set(sc.frame_start)
     A('end: %d unused imported objects removed, %d objects' % (removed, len(sc.objects)))
 
@@ -352,6 +358,7 @@ def joint(name, file, node):
         W('joint %s: no bone for glTF node %s' % (name, node))
         return
     S.bones[name] = (info['arma'], info['bone'])
+    S.bone_fix[name] = info.get('fix')
 
 
 def empty(name, parent, L, vis):
@@ -419,6 +426,14 @@ def mesh_asset(mname, file, node):
     S.meshes[mname] = me.name
 
 
+def _colors(me, c):
+    """Linear colour per vertex as the attribute the Color Attribute node reads (`mat vcol=true`)."""
+    a = me.color_attributes.new(name='Color', type='FLOAT_COLOR', domain='POINT')
+    a.data.foreach_set('color', c.ravel())
+    me.color_attributes.render_color_index = 0
+    me.color_attributes.active_color_index = 0
+
+
 def mesh_bin(mname, path, nprims):
     """Build a mesh from Kiln's binary mesh file (written by the Rust side)."""
     import numpy as np
@@ -433,12 +448,13 @@ def mesh_bin(mname, path, nprims):
         a = np.frombuffer(raw, dtype=dt, count=n * w, offset=off)
         off += a.nbytes
         return a
-    P, N, UV, F, MI, J, WT = [], [], [], [], [], [], []
+    P, N, UV, F, MI, J, WT, C = [], [], [], [], [], [], [], []
     base = 0
     for i, p in enumerate(h['prims']):
         pos = arr(p['v'], '<f4', 3).reshape(-1, 3)
         nor = arr(p['v'], '<f4', 3).reshape(-1, 3) if p['n'] else None
         uv = arr(p['v'], '<f4', 2).reshape(-1, 2) if p['uv'] else None
+        C.append(arr(p['v'], '<f4', 4).reshape(-1, 4) if p.get('c') else np.ones((p['v'], 4), '<f4'))
         if p.get('w'):
             J.append((base, arr(p['v'], '<u2', 4).reshape(-1, 4)))
             WT.append(arr(p['v'], '<f4', 4).reshape(-1, 4))
@@ -449,6 +465,8 @@ def mesh_bin(mname, path, nprims):
         F.append(idx + base)
         MI.append(np.full(len(idx), i, np.int32))
         base += len(pos)
+    # shape keys (baked cloth): absolute positions, per primitive
+    K = [arr(p['t'] * p['v'], '<f4', 3).reshape(p['t'], -1, 3) for p in h['prims'] if p.get('t')]
     P = np.concatenate(P) if P else np.zeros((0, 3), '<f4')
     F = np.concatenate(F) if F else np.zeros((0, 3), '<u4')
     me = bpy.data.meshes.new(mname)
@@ -463,12 +481,21 @@ def mesh_bin(mname, path, nprims):
     UVc = np.concatenate(UV)[F.ravel()]
     UVc[:, 1] = 1.0 - UVc[:, 1]     # glTF v-down -> Blender v-up
     uvl.data.foreach_set('uv', UVc.ravel())
+    if any(p.get('c') for p in h['prims']):
+        _colors(me, np.concatenate(C))
     me.update()
     me.validate()
     Nc = np.concatenate(N)[F.ravel()]
     if np.any(Nc):
         me.polygons.foreach_set('use_smooth', np.ones(len(F), bool))
         me.normals_split_custom_set(Nc.tolist())
+    if K and sum(k.shape[1] for k in K) == len(me.vertices):
+        K = np.concatenate(K, axis=1)
+        o = bpy.data.objects.new('kiln_tmp', me)
+        o.shape_key_add(name='Basis', from_mix=False)
+        for i, co in enumerate(K):
+            o.shape_key_add(name='t%d' % i, from_mix=False).data.foreach_set('co', co.ravel())
+        bpy.data.objects.remove(o)
     S.meshes[mname] = me.name
     if J and h.get('groups'):
         S.groups[mname] = (h['groups'], J, WT)
@@ -481,6 +508,9 @@ def mesh_mats(mname, mats, gidx, tris):
     if me is None:
         return
     want = [bpy.data.materials.get(S.mats.get(m, '')) if m else None for m in mats]
+    import numpy as np
+    if not me.color_attributes and any(m and any(n.type == 'VERTEX_COLOR' for n in m.node_tree.nodes) for m in want):
+        _colors(me, np.ones((len(me.vertices), 4), '<f4'))   # a missing attribute is black in Blender, white in Kiln
     rec_slots = None
     if gidx is not None and len(me.materials) > 0:
         # importer slots = unique glTF material indices in primitive order
@@ -502,7 +532,6 @@ def mesh_mats(mname, mats, gidx, tris):
         for i, m in enumerate(rec_slots):
             me.materials[i] = m
         return
-    import numpy as np
     me.materials.clear()
     uniq = []
     for m in want:
@@ -723,6 +752,20 @@ def _cam_data(c, d):
     c.sensor_fit = d['fit']
     c.ortho_scale = d['ortho']
     c.clip_start, c.clip_end = d['clip']
+    c.shift_x, c.shift_y = d.get('shift', (0.0, 0.0))
+    for k, v in d.get('pano', {}).items():
+        setattr(c, k, v)
+    st = d.get('stereo')
+    if st:
+        c.stereo.convergence_mode = st['mode']
+        c.stereo.interocular_distance = st['ipd']
+        c.stereo.convergence_distance = st['converge']
+        c.stereo.pivot = st['pivot']
+        c.stereo.use_spherical_stereo = st['spherical']
+        c.stereo.use_pole_merge = st['poles'] is not None
+        if st['poles']:
+            c.stereo.pole_merge_angle_from, c.stereo.pole_merge_angle_to = st['poles']
+    c['kiln_layout'] = st['layout'] if st else ''
     dof = d.get('dof')
     c.dof.use_dof = dof is not None
     if dof:
@@ -750,6 +793,27 @@ def cam(name, d, src, parent, L, vis):
     return o
 
 
+def _eyes(sc, c):
+    """Both eyes of a stereo camera in one picture of the scene's size, or one of them."""
+    how = c.get('kiln_layout', '')
+    r = sc.render
+    if not how:
+        return
+    r.use_multiview = True
+    r.views_format = 'STEREO_3D'
+    for v in r.views:
+        v.use = how in ('sbs', 'tb') or v.name == how
+    im = r.image_settings
+    im.views_format = 'STEREO_3D' if how in ('sbs', 'tb') else 'INDIVIDUAL'
+    if how == 'sbs':
+        r.resolution_x //= 2
+        im.stereo_3d_format.display_mode = 'SIDEBYSIDE'
+        im.stereo_3d_format.use_sidebyside_crosseyed = False
+    elif how == 'tb':
+        r.resolution_y //= 2
+        im.stereo_3d_format.display_mode = 'TOPBOTTOM'
+
+
 def cam_set(name, d):
     o = S.objs.get(name)
     if o is not None and o.type == 'CAMERA':
@@ -773,7 +837,7 @@ def markers(cuts):
 
 _PATHS = {'pos': ('location', 3), 'rot': ('rotation_euler', 3), 'quat': ('rotation_quaternion', 4),
           'scale': ('scale', 3), 'focus': ('dof.focus_distance', 1), 'fstop': ('dof.aperture_fstop', 1),
-          'lens': ('lens', 1), 'power': ('energy', 1), 'color': ('color', 3), 'vis': ('hide_render', 1)}
+          'lens': ('lens', 1), 'shift': ('shift_', 2), 'power': ('energy', 1), 'color': ('color', 3), 'vis': ('hide_render', 1)}
 # an inline track replaces the file clip's channels of its group on that object (IR rule)
 _GROUP = {'pos': ('location',), 'rot': ('rotation_euler', 'rotation_quaternion'),
           'quat': ('rotation_euler', 'rotation_quaternion'), 'scale': ('scale',), 'vis': ('hide_render',)}
@@ -816,9 +880,74 @@ def _drop_fcurves(ad, paths):
     return n
 
 
+def _track_at(interp, times, values, w, fps, f):
+    """Value of an IR track at frame `f` (cubic = glTF CUBICSPLINE, tangents per second)."""
+    n, cub = len(times), interp == 'cubic'
+    at = lambda k, j=1: values[(k * 3 + j) * w:(k * 3 + j + 1) * w] if cub else values[k * w:(k + 1) * w]
+    if f <= times[0]:
+        return list(at(0))
+    if f >= times[-1]:
+        return list(at(n - 1))
+    k = max(i for i in range(n) if times[i] <= f)
+    if interp == 'step':
+        return list(at(k))
+    span = times[k + 1] - times[k]
+    u = (f - times[k]) / span
+    if not cub:
+        return [a + (b - a) * u for a, b in zip(at(k), at(k + 1))]
+    dt = span / fps
+    h = (2 * u**3 - 3 * u**2 + 1, (u**3 - 2 * u**2 + u) * dt, 3 * u**2 - 2 * u**3, (u**3 - u**2) * dt)
+    return [h[0] * a + h[1] * b + h[2] * c + h[3] * d for a, b, c, d in zip(at(k), at(k, 2), at(k + 1), at(k + 1, 0))]
+
+
+def _track_bone(target, prop, interp, times, values):
+    """IR track on a joint -> pose bone keys, one per frame: the bone's axes differ from the joint's, so the IR curve
+    cannot be copied key by key. The same corrections as the glTF importer's own clips (animation_node.py)."""
+    an, bn = S.bones[target]
+    fix, arma = S.bone_fix.get(target), bpy.data.objects.get(an)
+    pb = arma.pose.bones.get(bn) if arma else None
+    if pb is None or fix is None or prop not in ('pos', 'rot', 'quat', 'scale'):
+        W('track %s.%s: not possible on a bone' % (target, prop))
+        return
+    et, er, after, before = fix
+    path = {'pos': 'location', 'scale': 'scale'}.get(prop, 'rotation_quaternion')
+    full = pb.path_from_id(path)
+    if _drop_fcurves(arma.animation_data, (full,)):
+        A('track %s.%s replaces the clip keys of that channel' % (target, prop))
+    if path == 'rotation_quaternion':
+        pb.rotation_mode = 'QUATERNION'
+    fps = S.sc.render.fps / (S.sc.render.fps_base or 1.0)
+    frames = sorted(set(times) | {float(f) for f in range(math.ceil(times[0]), math.floor(times[-1]) + 1)})
+    w, last = _PATHS[prop][1], None
+    inv = er.inverted()
+    for f in frames:
+        v = _track_at(interp, times, values, w, fps, f)
+        if prop == 'pos':
+            v = inv @ (after @ Vector(v) - et)
+        elif prop == 'scale':
+            v = [sum(abs(c) * x for c, x in zip(row, v)) for row in before.inverted().to_matrix()]
+        else:
+            q = Quaternion(v).normalized() if prop == 'quat' else Euler(v, 'XYZ').to_quaternion()
+            v = inv @ after @ q @ before
+            if last is not None and last.dot(v) < 0.0:
+                v.negate()
+            last = v.copy()
+        setattr(pb, path, v)
+        pb.keyframe_insert(path, frame=f)
+    ad = arma.animation_data
+    for fc in _fcurves(ad):
+        if fc.data_path == full:
+            for kp in fc.keyframe_points:
+                kp.interpolation = 'CONSTANT' if interp == 'step' else 'LINEAR'
+    S.clips.add(ad.action.name)
+
+
 def track(target, prop, interp, times, values):
     """IR track -> keyframes (values already in Blender units/order). Cubic: (in, value, out) per key, value used."""
     o = S.objs.get(target)
+    if o is None and target in S.bones:
+        _track_bone(target, prop, interp, times, values)
+        return
     if o is None:
         W('track %s.%s: target missing' % (target, prop))
         return
@@ -843,6 +972,8 @@ def track(target, prop, interp, times, values):
         elif prop == 'rot':
             o.rotation_mode = 'XYZ'
         paths = [(path, i) for i in range(w)] if w > 1 else [(path, -1)]
+        if prop == 'shift':
+            paths = [('shift_x', -1), ('shift_y', -1)]
         d = S.drv.get(target)
         if prop in ('pos', 'rot', 'quat', 'scale') and d is not None and (d[2] is not None or d[1] != Matrix.Identity(4)):
             W('track %s.%s: object has an asset correction; keys set the raw basis' % (target, prop))
@@ -861,7 +992,36 @@ def track(target, prop, interp, times, values):
             if fc.data_path in want:
                 for kp in fc.keyframe_points:
                     kp.interpolation = _INTERP[interp]
+        if per == 3:
+            _cubic_handles(ad, paths, times, values, w)
         S.clips.add(ad.action.name)
+
+
+def _cubic_handles(ad, paths, times, values, w):
+    """IR cubic keys (glTF CUBICSPLINE: Hermite, in/out tangents per second) as FREE Bezier handles a third of
+    the way to the neighbouring keys: the F-curve is then the IR spline exactly (frame is linear in the Bezier
+    parameter), as kiln-io's glTF export and the native renderer play it (was: Blender's auto-clamped handles,
+    which agree only for zero tangents at extremes)."""
+    sc = bpy.context.scene
+    fps = sc.render.fps / (sc.render.fps_base or 1.0)
+    n = len(times)
+    fcs = {(fc.data_path, fc.array_index): fc for fc in _fcurves(ad)}
+    for c, (path, index) in enumerate(paths):
+        fc = fcs.get((path, max(index, 0)))
+        if fc is None:
+            continue
+        kps = {round(kp.co[0], 3): kp for kp in fc.keyframe_points}
+        for k, fr in enumerate(times):
+            kp = kps.get(round(fr, 3))
+            if kp is None:
+                continue
+            a, v, b = (values[(k * 3 + j) * w + c] for j in range(3))
+            dp = times[k] - times[k - 1] if k > 0 else (times[1] - times[0] if n > 1 else 1.0)
+            dn = times[k + 1] - times[k] if k + 1 < n else dp
+            kp.handle_left_type = 'FREE'
+            kp.handle_right_type = 'FREE'
+            kp.handle_left = (fr - dp / 3.0, v - a * dp / (3.0 * fps))
+            kp.handle_right = (fr + dn / 3.0, v + b * dn / (3.0 * fps))
 
 
 def _fcurves(ad):
@@ -1038,7 +1198,7 @@ def obj_cons(name, cons):
 
 # ---------------------------------------------------------------- world, render, compositor, line art
 
-def world(color, strength, hdri, rot, reflect=0.0):
+def world(color, strength, hdri, rot, reflect=0.0, fog=None):
     sc = S.sc
     wo = bpy.data.worlds.new('World')
     sc.world = wo
@@ -1086,8 +1246,40 @@ def world(color, strength, hdri, rot, reflect=0.0):
         nt.links.new(bg.outputs[0], mix.inputs[1])
         nt.links.new(sky.outputs[0], mix.inputs[2])
         nt.links.new(mix.outputs[0], out.inputs['Surface'])
-    A('world: %s strength %g%s' % (os.path.basename(hdri) if hdri else 'colour', strength,
-                                   ' reflect %g' % reflect if reflect > 0 and not hdri else ''))
+    if fog:
+        # Kiln `world fog=`: a uniform Principled Volume, in a cube for fog_min/fog_max (Blender's usual god-ray
+        # setup: a world volume would absorb all sun and sky light), else on the world's Volume output
+        if len(fog) >= 11:
+            lo, hi = fog[5:8], fog[8:11]
+            ob = S.sc.objects.get('KilnFog')
+            if ob is None:
+                me = bpy.data.meshes.new('KilnFog')
+                me.from_pydata([(x, y, z) for z in (0, 1) for y in (0, 1) for x in (0, 1)], [],
+                               [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)])
+                ob = bpy.data.objects.new('KilnFog', me)
+                S.sc.collection.objects.link(ob)
+                fm = bpy.data.materials.new('KilnFog')
+                fm.use_nodes = True
+                fm.node_tree.nodes.clear()
+                fo = fm.node_tree.nodes.new('ShaderNodeOutputMaterial')
+                fv = fm.node_tree.nodes.new('ShaderNodeVolumePrincipled')
+                fv.name = 'FOG'
+                fm.node_tree.links.new(fv.outputs['Volume'], fo.inputs['Volume'])
+                me.materials.append(fm)
+            ob.location = lo
+            ob.scale = tuple(h - l for l, h in zip(lo, hi))
+            vol = ob.data.materials[0].node_tree.nodes['FOG']
+        else:
+            out = next(n for n in nt.nodes if n.type == 'OUTPUT_WORLD')
+            vol = nt.nodes.new('ShaderNodeVolumePrincipled')
+            vol.name = 'FOG'
+            nt.links.new(vol.outputs['Volume'], out.inputs['Volume'])
+        vol.inputs['Density'].default_value = fog[0]
+        vol.inputs['Color'].default_value = (fog[1], fog[2], fog[3], 1.0)
+        vol.inputs['Anisotropy'].default_value = fog[4]
+    A('world: %s strength %g%s%s' % (os.path.basename(hdri) if hdri else 'colour', strength,
+                                     ' reflect %g' % reflect if reflect > 0 and not hdri else '',
+                                     ' fog %g' % fog[0] if fog else ''))
 
 
 def _enum_match(obj, k, v):
@@ -1139,6 +1331,12 @@ def render(d):
     for k, v in (d.get('view_extra') or {}).items():
         if k not in ('view_transform', 'look', 'exposure', 'gamma'):
             _setp(vs, k, v, 'view')
+    # `render shutter=`: Blender's own motion blur, centred on the frame (its default position)
+    shutter = d.get('shutter') or 0.0
+    r.use_motion_blur = shutter > 0.0
+    if shutter > 0.0:
+        r.motion_blur_shutter = shutter
+        r.motion_blur_position = 'CENTER'
     for k, v in (d.get('render_extra') or {}).items():
         if hasattr(r, k):
             _setp(r, k, v, 'render')
@@ -1231,7 +1429,73 @@ def comp_graph(spec):
     ng.links.new(last, out.inputs[0])
     sc.compositing_node_group = ng
     sc.render.use_compositing = True
+    S.flares = [dict(f, tree=ng, at_node=nodes[f['at_node']], light_node=nodes[f['light_node']]) for f in spec.get('flares', [])]
     A('comp: %d nodes' % len(nodes))
+
+
+def _flare_light(sc, f):
+    if f['light'] is not None:
+        o = S.objs.get(f['light'])
+        return o if o is not None and o.type == 'LIGHT' else None
+    return next((o for o in sc.objects if o.type == 'LIGHT' and o.data.type == 'SUN'), None)
+
+
+def _flare_now(sc, light):
+    """Where `light` is in the frame (fractions, y up), how much of it the camera sees, and its colour (kiln-render flare.rs)."""
+    from bpy_extras.object_utils import world_to_camera_view
+    dg = bpy.context.evaluated_depsgraph_get()
+    cam = sc.camera.evaluated_get(dg)
+    m = light.evaluated_get(dg).matrix_world
+    o = cam.matrix_world.translation
+    if light.data.type == 'SUN':
+        d, dist = (m.to_3x3() @ Vector((0, 0, 1))).normalized(), 1e9
+    else:
+        d = m.translation - o
+        dist = d.length
+        d.normalize()
+    x, y, z = world_to_camera_view(sc, cam, o + d)
+    c = [v / max(max(light.data.color), 1e-6) for v in light.data.color]
+    if z <= 1e-3 or cam.data.type != 'PERSP':
+        return 0.5, 0.5, 0.0, c
+    u = min(max((max(abs(2 * x - 1), abs(2 * y - 1)) - 1) / 0.15, 0), 1)
+    seen = 1 - u * u * (3 - 2 * u)
+    if seen > 0:
+        a = d.orthogonal().normalized()
+        b = d.cross(a)
+        k, n = math.tan(math.radians(0.75)), 12
+        free = 0
+        for i in range(n * n):
+            p, q = (2 * (i % n + 0.5) / n - 1) * k, (2 * (i // n + 0.5) / n - 1) * k
+            free += not sc.ray_cast(dg, o, (d + a * p + b * q).normalized(), distance=dist * 0.99)[0]
+        seen *= free / (n * n)
+    return x, y, seen, c
+
+
+def _flare_keys(sc):
+    """Key every lens flare's light on each frame: the compositor tree cannot read the scene."""
+    fl = S.flares
+    if not fl:
+        return
+    w, h = sc.render.resolution_x, sc.render.resolution_y
+    now = sc.frame_current
+    for f in fl:
+        light = _flare_light(sc, f)
+        if f['at'] is None and (light is None or sc.camera is None):
+            W('comp flare: no light%s' % ('' if f['light'] is None else ' %s' % f['light']))
+            continue
+        for fr in [now] if f['at'] is not None else range(sc.frame_start, sc.frame_end + 1):
+            if f['at'] is not None:
+                x, y, seen, c = f['at'][0], f['at'][1], 1.0, (1, 1, 1)
+            else:
+                sc.frame_set(fr)
+                x, y, seen, c = _flare_now(sc, light)
+            at = ((2 * x - 1) * w / max(w, h), (2 * y - 1) * h / max(w, h))
+            for node, vs in ((f['at_node'], at), (f['light_node'], [seen * g * v for g, v in zip(f['gain'], c)])):
+                for i, v in enumerate(vs):
+                    node.inputs[i].default_value = v
+                    if f['at'] is None:
+                        node.inputs[i].keyframe_insert('default_value', frame=fr)
+    sc.frame_set(now)
 
 
 _LA_POINTERS = {'target_layer', 'target_material', 'source_object', 'source_collection', 'source_camera', 'light_contour_object'}
@@ -1330,13 +1594,20 @@ def setup_engine(engine, spp, denoise=True):
     else:
         sc.render.engine = 'CYCLES'
         prefs = bpy.context.preferences.addons['cycles'].preferences
-        prefs.compute_device_type = 'OPTIX'
-        prefs.get_devices()
-        for d in prefs.devices:
-            d.use = (d.type == 'OPTIX')
-        info['devices'] = ['%s (%s)' % (d.name, d.type) for d in prefs.devices if d.use]
+        info['devices'] = []
+        for kind in ('OPTIX', 'METAL', 'HIP', 'ONEAPI'):
+            try:
+                prefs.compute_device_type = kind
+            except TypeError:  # not in this build of Blender (METAL is Mac only, the others are not on Mac)
+                continue
+            prefs.get_devices()
+            for d in prefs.devices:
+                d.use = (d.type == kind)
+            info['devices'] = ['%s (%s)' % (d.name, d.type) for d in prefs.devices if d.use]
+            if info['devices']:
+                break
         if not info['devices']:
-            raise RuntimeError('no OPTIX device: refusing CPU render')
+            raise RuntimeError('no GPU for Cycles (OptiX, Metal, HIP, oneAPI): refusing CPU render')
         c = sc.cycles
         c.device = 'GPU'
         c.samples = spp

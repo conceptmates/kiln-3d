@@ -8,8 +8,13 @@
 - [PARTS.md](PARTS.md): the standard parts catalog (`kiln parts`, MCP `edit add part=`): parameters, slots, conventions.
 - [PLUGINS.md](PLUGINS.md): writing WASM and Python plugins and scripts (`kiln plugin`, MCP `run code=plugin:`).
 - [COMP.md](COMP.md): the native GPU compositor (`comp` lines): nodes, keys, API, Blender parity.
+- [CODE.md](CODE.md): `code` blocks: Kiln's own language for making, moving and simulating anything in a scene.
 - [GEO.md](GEO.md): Geometry Nodes as `geo` lines: recipes (scatter, array, grid, tube), the node catalog, `.blend` import, parity with Blender.
+- [PHYSICS.md](PHYSICS.md): rigid bodies and cloth (`physics`, `body`, `cloth`, `joint` lines), `kiln sim`, where the bake happens, checks and limits.
+- [CAMERAS.md](CAMERAS.md): lenses and sensors, panoramas, stereo pairs, your own rays, and camera moves (`move` lines).
+- [PARTICLES.md](PARTICLES.md): particle systems (`particles`, `force`, `rule` lines), what they can look like, presets, and particles driven by your own code.
 - [RIG.md](RIG.md): rigging (`bone`, `pose`, `ik`, `con` lines): armatures, constraints, IK, shape keys, skinning, automatic weights, glTF skins to bones, metarigs, Blender parity.
+- [LOOKS.md](LOOKS.md): realistic and toon terms (AO, DOF, toon ramp, outline, ...): job, where in a scene, the `.kiln` line, status; the MCP look presets (`render look=realistic|cinematic|toon|none`).
 - [VIEWER.md](VIEWER.md): `kiln view`: the live window, headless stills and scripts, controls, the HUD.
 
 ## Plans and reports

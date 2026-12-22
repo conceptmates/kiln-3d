@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 fn session(tag: &str) -> Option<(BlenderSession, PathBuf)> {
     if find_blender(None).is_err() {
-        eprintln!("no Blender: skipped");
+        kiln_skip::skip("no Blender");
         return None;
     }
     let work = std::env::temp_dir().join(format!("kiln-look-{tag}-{}", std::process::id()));

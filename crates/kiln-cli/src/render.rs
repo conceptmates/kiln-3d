@@ -1,21 +1,30 @@
-//! `kiln render <scene.kiln> [--mode fast|pt|blender] [--engine cycles|eevee] [--frames 0..59]
-//! [--res WxH|N%] [-o out.png|out.mp4] [--stills 0,30,59]`: the same renders as the MCP `render`
+//! `kiln render <scene.kiln> [--mode fast|pt|blender] [--engine cycles|eevee|kiln-cycles] [--frames 0..59]
+//! [--res WxH|N%] [-o out.png|out.mp4] [--stills 0,30,59] [--denoise oidn|kiln|off]`: the same renders as the MCP `render`
 //! tool (kiln-mcp's backends: kiln-render for fast/pt, kiln-bridge + kiln-cycles for blender), one
 //! PNG per still or an MP4 for several frames. Waits for the result and prints its line(s);
 //! exit 1 when the render fails. `KILN_MCP_BACKEND=stub` gives the test backends.
+//!
+//! Engine names are explicit: Cycles in blender mode (`--engine cycles`, or a Cycles scene) is
+//! Blender's Cycles, always, even with `KILN_CYCLES` set; the standalone Cycles build
+//! (`KILN_CYCLES`, Cycles XML, not Blender) renders only with `--engine kiln-cycles`, and a job that
+//! did not run on it fails. A blender-mode render prints `engine: <renderer>` on stderr.
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// Usage line.
-pub const USAGE: &str = "usage: kiln render <scene.kiln> [--mode fast|pt|blender] [--engine cycles|eevee] [--frames 0..59|0,30] [--res WxH|N%] [-o out.png|out.mp4] [--stills 0,30]
-  default mode: fast (eevee scene) or pt (cycles) when they keep the whole scene, else blender; default out: renders/ next to the scene";
+pub const USAGE: &str = "usage: kiln render <scene.kiln> [--mode fast|pt|blender] [--engine cycles|eevee|kiln-cycles] [--frames 0..59|0,30] [--res WxH|N%] [-o out.png|out.mp4] [--stills 0,30] [--spp N] [--denoise oidn|kiln|off]
+  default mode: fast (eevee scene) or pt (cycles) when they keep the whole scene, else blender; default out: renders/ next to the scene
+  --engine: eevee / cycles = Blender EEVEE / Blender Cycles in blender mode (always Blender); kiln-cycles = the standalone Cycles build in KILN_CYCLES (Cycles XML, not Blender; implies --mode blender)
+  --spp: samples per pixel of this render (default: fast 32, pt/blender the scene's render spp)";
 
 /// Parsed `kiln render` arguments: the scene and the MCP `render` arguments.
 #[derive(Debug, PartialEq)]
 pub struct Args {
     pub scene: String,
     pub tool: Map<String, Value>,
+    /// `--engine kiln-cycles`: standalone Cycles only (the MCP tool gets `engine=kiln-cycles mode=blender`).
+    pub kiln_cycles: bool,
 }
 
 /// Parse `kiln render` arguments (`-o` resolves against `cwd`).
@@ -24,6 +33,7 @@ pub struct Args {
 pub fn parse(raw: &[String], cwd: &std::path::Path) -> Result<Args, String> {
     let mut scene = None;
     let mut tool = Map::new();
+    let mut kiln_cycles = false;
     let mut it = raw.iter();
     while let Some(x) = it.next() {
         let key = match x.as_str() {
@@ -33,6 +43,8 @@ pub fn parse(raw: &[String], cwd: &std::path::Path) -> Result<Args, String> {
             "--res" => "res",
             "-o" | "--out" => "out",
             "--stills" => "stills",
+            "--spp" | "--samples" => "spp",
+            "--denoise" => "denoise",
             f if f.starts_with('-') => return Err(format!("unknown flag {f}")),
             _ => {
                 if scene.replace(x.clone()).is_some() {
@@ -42,6 +54,31 @@ pub fn parse(raw: &[String], cwd: &std::path::Path) -> Result<Args, String> {
             }
         };
         let v = it.next().ok_or(format!("{x} needs a value"))?;
+        if key == "engine" {
+            let e = match v.as_str() {
+                "cycles" | "eevee" => v.as_str(),
+                "kiln-cycles" => {
+                    kiln_cycles = true;
+                    v.as_str()
+                }
+                _ => {
+                    return Err(format!(
+                        "--engine {v}: eevee, cycles (Blender Cycles) or kiln-cycles (standalone Cycles)"
+                    ))
+                }
+            };
+            tool.insert(key.into(), Value::String(e.into()));
+            continue;
+        }
+        if key == "spp" {
+            let n: u32 = v
+                .parse()
+                .ok()
+                .filter(|n| *n >= 1)
+                .ok_or(format!("--spp needs a whole number >= 1, got {v}"))?;
+            tool.insert(key.into(), Value::from(n));
+            continue;
+        }
         let v = if key == "out" {
             cwd.join(v).to_string_lossy().into_owned()
         } else {
@@ -50,8 +87,43 @@ pub fn parse(raw: &[String], cwd: &std::path::Path) -> Result<Args, String> {
         tool.insert(key.into(), Value::String(v));
     }
     let scene = scene.ok_or("render needs a scene file")?;
+    if kiln_cycles {
+        match tool.get("mode").and_then(Value::as_str) {
+            None => {
+                tool.insert("mode".into(), Value::String("blender".into()));
+            }
+            Some("blender") => {}
+            Some(m) => {
+                return Err(format!(
+                    "--engine kiln-cycles is a blender-mode engine (got --mode {m})"
+                ))
+            }
+        }
+    }
     tool.insert("wait".into(), Value::Bool(true));
-    Ok(Args { scene, tool })
+    Ok(Args {
+        scene,
+        tool,
+        kiln_cycles,
+    })
+}
+
+/// The renderer a finished blender-mode job reply names, from the backend label kiln-mcp puts in
+/// it (`cycles-standalone` / `blender-bridge`) and its `blender <engine>` words.
+fn renderer(t: &str) -> Option<&'static str> {
+    if t.contains("cycles-standalone") {
+        return Some("kiln-cycles (standalone Cycles, not Blender)");
+    }
+    if !t.contains("blender-bridge") {
+        return None;
+    }
+    Some(if t.contains("blender cycles") {
+        "Blender Cycles"
+    } else if t.contains("blender eevee") {
+        "Blender EEVEE"
+    } else {
+        "Blender"
+    })
 }
 
 /// Job states in a reply (`job N <state> ...` lines).
@@ -83,11 +155,25 @@ pub fn run(raw: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if a.kiln_cycles {
+        let standalone = std::env::var_os("KILN_CYCLES").map(PathBuf::from);
+        if !standalone.as_ref().is_some_and(|p| p.is_file()) {
+            eprintln!(
+                "kiln render: --engine kiln-cycles needs KILN_CYCLES=<standalone cycles binary> (got {})",
+                standalone.map_or("nothing".into(), |p| p.display().to_string())
+            );
+            return ExitCode::from(2);
+        }
+    }
     let mut srv = kiln_mcp::Server::new(kiln_mcp::Config::from_env());
     if let Err(e) = srv.open(&a.scene) {
         eprintln!("{}", kiln_mcp::out::errors(&e));
         return ExitCode::from(2);
     }
+    // loading prints the warnings about the scene; the errors were caught above
+    let _ = crate::load(&a.scene);
+    #[cfg(feature = "oidn")]
+    let default_denoiser = !a.tool.contains_key("denoise");
     let (mut t, err) = srv.call("render", &Value::Object(a.tool));
     if err {
         eprintln!("{t}");
@@ -103,6 +189,29 @@ pub fn run(raw: &[String]) -> ExitCode {
     }
     println!("{t}");
     if states(&t).any(|s| s == "failed") {
+        return ExitCode::FAILURE;
+    }
+    // Without the library `pt` falls back to Kiln's own denoiser: say so, the pictures differ.
+    #[cfg(feature = "oidn")]
+    if default_denoiser && t.contains(" pt jolteon") {
+        if let Err(e) = kiln_render::oidn_status() {
+            eprintln!("denoiser: Kiln's own, Open Image Denoise is not available ({e}); see kiln doctor");
+        }
+    }
+    let r = renderer(&t);
+    if let Some(r) = r {
+        eprintln!("engine: {r}");
+    }
+    if a.kiln_cycles != r.is_some_and(|r| r.starts_with("kiln-cycles")) {
+        eprintln!(
+            "kiln render: the job ran on {} but --engine {} was asked for",
+            r.unwrap_or("an unnamed renderer"),
+            if a.kiln_cycles {
+                "kiln-cycles"
+            } else {
+                "cycles"
+            }
+        );
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -135,6 +244,44 @@ mod tests {
         assert_eq!(a.tool["wait"], true);
         let a = parse(&s(&["a.kiln", "-o", "/abs/o.png"]), Path::new("/w")).unwrap();
         assert_eq!(a.tool["out"], "/abs/o.png");
+        let a = parse(&s(&["a.kiln", "--spp", "64"]), Path::new("/w")).unwrap();
+        assert_eq!(a.tool["spp"], 64);
+    }
+
+    #[test]
+    fn engine_names_are_explicit() {
+        let a = parse(&s(&["a.kiln", "--engine", "cycles"]), Path::new("/w")).unwrap();
+        assert_eq!(
+            (a.tool["engine"].as_str(), a.kiln_cycles),
+            (Some("cycles"), false)
+        );
+        assert!(a.tool.get("mode").is_none());
+        let k = parse(&s(&["a.kiln", "--engine", "kiln-cycles"]), Path::new("/w")).unwrap();
+        assert_eq!(k.tool["engine"], "kiln-cycles");
+        assert_eq!(k.tool["mode"], "blender");
+        assert!(k.kiln_cycles);
+        let k = parse(
+            &s(&["a.kiln", "--mode", "blender", "--engine", "kiln-cycles"]),
+            Path::new("/w"),
+        )
+        .unwrap();
+        assert!(k.kiln_cycles);
+        assert!(parse(
+            &s(&["a.kiln", "--engine", "kiln-cycles", "--mode", "pt"]),
+            Path::new(".")
+        )
+        .is_err());
+        assert!(parse(&s(&["a.kiln", "--engine", "blender"]), Path::new(".")).is_err());
+        let j = "job 1 done 1.9s kiln-cycles (standalone Cycles, not Blender) 1f 960x540 -> x.png; cycles-standalone spp=128; 1.81s/f";
+        assert_eq!(
+            renderer(j),
+            Some("kiln-cycles (standalone Cycles, not Blender)")
+        );
+        let j = "job 1 done 212s blender cycles (kiln-bridge) 1f -> x.png; blender-bridge spp=128; warm; 212s/f";
+        assert_eq!(renderer(j), Some("Blender Cycles"));
+        let j = "job 1 done 9s blender eevee (kiln-bridge) 1f -> x.png; blender-bridge spp=64; warm; 9s/f";
+        assert_eq!(renderer(j), Some("Blender EEVEE"));
+        assert_eq!(renderer("job 2 done 4.1s pt -> renders/x.png"), None);
     }
 
     #[test]
@@ -143,6 +290,8 @@ mod tests {
         assert!(parse(&s(&["a.kiln", "--bogus"]), Path::new(".")).is_err());
         assert!(parse(&s(&["a.kiln", "--mode"]), Path::new(".")).is_err());
         assert!(parse(&s(&["a.kiln", "b.kiln"]), Path::new(".")).is_err());
+        assert!(parse(&s(&["a.kiln", "--spp", "0"]), Path::new(".")).is_err());
+        assert!(parse(&s(&["a.kiln", "--spp", "x"]), Path::new(".")).is_err());
     }
 
     #[test]

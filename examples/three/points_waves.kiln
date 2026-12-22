@@ -1,0 +1,15 @@
+kiln 1
+scene points_waves
+timeline fps=60 frames=0..125
+render res=1280x720 view=Standard
+world color=0,0,0 strength=0
+mat Dot unlit=true base=1,1,1
+cam Eye pos=0,-10,3 rot=73.3,0,0 lens=13.2
+code Dots n=50 {
+  for x in 0..n { for y in 0..n { sphere(pos=[x - n/2, n/2 - y, 0], mat=Dot) } }
+}
+code Wave frame on=Dots n=50 {
+  a = sin((floor(i/n) + frame*0.1)*0.3); b = sin((i % n + frame*0.1)*0.5)
+  pos.z = (a + b)/2
+  scale = 0.061*(a + b + 2)
+}

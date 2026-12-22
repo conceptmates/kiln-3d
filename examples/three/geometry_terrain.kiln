@@ -1,0 +1,27 @@
+kiln 1
+scene geometry_terrain
+render res=1280x720 view=Standard
+world color=0.863,0.638,0.462
+mat Land vcol=true unlit=true
+code Ground size=7500 cells=700 {
+  fn high(x, y) {
+    p = [x, y, 0]*256/size; h = 0
+    for k in 0..4 { q = 5**k; h += abs(2*noise(p/q + 0.37*k) - 1)*q*1.75 }
+    return h*10
+  }
+  eye = [100, 800, high(100, 800) + 300]; fog = [0.863, 0.638, 0.462]
+  cam(Eye, pos=eye, rot=[90, 0, 90], lens=17.3)
+  m = grid(size, cells, cells); verts = []; colors = []; hs = []
+  for v in m.verts { hs.push(high(v.x, v.y)) }
+  w = cells + 1; last = hs.count - 1; k = 5.86*cells/size
+  // light and mist go into the colours, as in the original
+  for i, v in m.verts {
+    h = hs[i]
+    n = normalize([(hs[max(i - 1, 0)] - hs[min(i + 1, last)])*k, (hs[max(i - w, 0)] - hs[min(i + w, last)])*k, 2])
+    s = dot(n, normalize([1, -1, 1]))
+    c = [96 + s*128, 32 + s*96, s*96]/255*(0.5 + h*0.0007) + (white(v) - 0.5)*0.02
+    p = [v.x, v.y, h]; far = distance(p, eye)*0.0025
+    verts.push(p); colors.push(mix(fog, clamp(c, 0, 1)**2.2, exp(-far*far)))
+  }
+  obj(Land, mesh={verts=verts, faces=m.faces, colors=colors}, mat=Land)
+}

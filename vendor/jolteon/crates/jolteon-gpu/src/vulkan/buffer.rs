@@ -146,6 +146,14 @@ impl Device {
         self.allocate(len, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC, MemoryAccess::Device)
     }
 
+    /// kiln patch e02: a GPU-only buffer the compositor's device also reads and writes.
+    pub(crate) fn new_shared_buffer(&self, len: usize) -> Result<Buffer, String> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        self.allocate(len, usage, MemoryAccess::Device)
+    }
+
     pub(crate) fn new_readback_buffer(&self, len: usize) -> Result<Buffer, String> {
         self.allocate(
             len,
@@ -178,6 +186,8 @@ pub(crate) unsafe trait PixelData: Copy {}
 unsafe impl PixelData for u8 {}
 unsafe impl PixelData for u64 {}
 unsafe impl PixelData for crate::upload::GpuFrameParams {}
+unsafe impl PixelData for crate::upload::KilnPrevInstance {}
+unsafe impl PixelData for crate::upload::KilnCopy {}
 unsafe impl PixelData for crate::upload::GpuPostParams {}
 unsafe impl PixelData for crate::upload::GpuNeuralParams {}
 unsafe impl PixelData for crate::upload::GpuPixelOut {}
@@ -186,6 +196,8 @@ unsafe impl PixelData for f32 {}
 unsafe impl PixelData for u32 {}
 unsafe impl PixelData for [f32; 4] {}
 unsafe impl PixelData for crate::upload::GpuInstance {}
+unsafe impl PixelData for crate::upload::GpuVertex {} // kiln patch k90
+unsafe impl PixelData for vk::AccelerationStructureInstanceKHR {}
 unsafe impl PixelData for crate::upload::GpuLight {}
 unsafe impl PixelData for crate::upload::GpuMaterial {}
 unsafe impl PixelData for crate::upload::KilnDeformParams {}
@@ -199,6 +211,11 @@ impl Buffer {
     pub(crate) fn as_slice<T: PixelData>(&self, count: usize) -> &[T] {
         unsafe { std::slice::from_raw_parts(self.ptr(count), count) }
     }
+    /// kiln patch e02: the Vulkan handle.
+    pub(crate) fn kiln_raw(&self) -> vk::Buffer {
+        self.raw
+    }
+
     pub(crate) fn as_mut_slice<T: PixelData>(&mut self, count: usize) -> &mut [T] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr(count), count) }
     }

@@ -135,6 +135,7 @@ class Edits(object):
         self.edits = []
         self._log = ""
         self._render = []
+        self._files = []
         self._taken = set(o.name for o in scene.objects) if scene is not None else set()
 
     def free_name(self, base):
@@ -197,8 +198,21 @@ class Edits(object):
         """Ask the caller for a render (needs the render.request capability)."""
         self._render.append(req)
 
+    def write(self, path, data):
+        """New file under the scene folder, written by the host (needs assets.write). str or bytes."""
+        if isinstance(data, str):
+            self._files.append({"path": path, "text": data})
+        else:
+            import binascii
+
+            b = binascii.b2a_base64(bytes(data), newline=False).decode("ascii")
+            self._files.append({"path": path, "base64": b})
+        return path
+
     def result(self):
         r = {"edits": self.edits}
+        if self._files:
+            r["files"] = self._files
         if self._log:
             r["log"] = self._log
         if self._render:
@@ -338,6 +352,57 @@ def _call(p):
     return _normalize(fn(Scene(p.get("scene") or {}), p.get("args") or {}))
 
 
+class Particles:
+    """What `def op(p, args)` gets each step: rows per particle (p.pos[i] = [x, y, z], p.life[i], ...), p.n, p.id,
+    p.time, p.dt, p.seed, p.objects[name] (3x4 matrix, row by row), p.near[i] (distance, direction to the nearest
+    body). Change them in place; p.kill(i) removes one, p.emit(...) adds one. Module globals keep their values."""
+
+    def __init__(self, q):
+        self.n = len(q["id"])
+        self.id, self.time, self.dt, self.frame, self.seed = q["id"], q["time"], q["dt"], q["frame"], q["seed"]
+        self.objects, self.near = q["objects"], q["near"]
+        self._names = list(q["arrays"])
+        for k, v in q["arrays"].items():
+            setattr(self, k, v)
+
+    def kill(self, i):
+        self.life[i] = 0.0
+
+    def emit(self, pos, vel=(0, 0, 0), life=1.0, size=0.02, color=(1, 1, 1), glow=0.0, opacity=1.0, spin=0.0,
+             user=(0, 0, 0, 0)):
+        new = {"pos": list(pos), "vel": list(vel), "age": 0.0, "life": life, "spin": spin, "turn": 0.0, "size": size,
+               "color": list(color), "glow": glow, "opacity": opacity, "user": list(user)}
+        for k in self._names:
+            getattr(self, k).append(new[k])
+
+    def rand(self, i, channel=0):
+        """0..1, the same for a particle's whole life."""
+        h = (self.id[i] * 0x9E3779B1 ^ (channel + 1) * 0x85EBCA77 ^ self.seed * 0xC2B2AE3D) & 0xFFFFFFFF
+        h = ((h ^ h >> 15) * 0x2C1B3C6D) & 0xFFFFFFFF
+        h = ((h ^ h >> 12) * 0x297A2D39) & 0xFFFFFFFF
+        return ((h ^ h >> 15) & 0xFFFFFF) / float(1 << 24)
+
+
+def _op(p, name):
+    fn = getattr(_G["mod"], name, None)
+    return fn if callable(fn) else None
+
+
+def _particles(q):
+    fn = _op(q, q["op"])
+    p = Particles(q)
+    fn(p, q["args"])
+    return {"n": len(p.pos), "arrays": {k: getattr(p, k) for k in p._names}}
+
+
+def _particles_init(q):
+    if _op(q, q["op"]) is None:
+        raise PluginError("E_NOT_FOUND", "no function '%s' in %s" % (q["op"], os.path.basename(_G["entry"])),
+                          "def %s(p, args): ..." % q["op"])
+    fn = _op(q, q["op"] + "_init")
+    return (fn(q["args"]) if fn else None) or {}
+
+
 def _serve():
     import kiln_plugin  # noqa: F401  (registered below)
 
@@ -356,6 +421,10 @@ def _serve():
                 res = _init(params)
             elif method == "call":
                 res = _call(params)
+            elif method == "particles":
+                res = _particles(params)
+            elif method == "particles_init":
+                res = _particles_init(params)
             elif method == "ping":
                 res = "pong"
             else:

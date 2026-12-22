@@ -1,7 +1,8 @@
 //! Audio: sound strips decoded with ffmpeg to 48 kHz stereo f32, mixed here (volume keys,
 //! fades, pan, speed) and written as a float WAV for the muxer.
+use crate::motion::Links;
 use crate::{Error, Result};
-use kiln_ir::seq::{Sequence, Sound};
+use kiln_ir::seq::{Clock, Sequence, Sound};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -18,6 +19,8 @@ pub struct Mix {
     pub peak: f32,
     /// Samples clamped to ±1.
     pub clipped: usize,
+    /// Loudness and true peak, when `seq loudness=` or `peak=` asked for them.
+    pub loudness: Option<crate::master::Loudness>,
 }
 
 impl Mix {
@@ -133,14 +136,131 @@ pub fn pan_gains(p: f32) -> (f32, f32) {
     ((1.0 - p).min(1.0), (1.0 + p).min(1.0))
 }
 
-/// Mix decoded sounds over the timeline range `range` (inclusive) at `fps`.
-/// `sources[i]` is the decoded audio of `sounds[i]` (48 kHz stereo).
-pub fn mix(sounds: &[Sound], sources: &[Vec<f32>], range: [i32; 2], fps: f32) -> Mix {
+/// Which part of its file a sound plays when: the clip's clock, the rate of the scene it follows and its pitch in one.
+/// The mix and the checks both read it.
+pub struct Position<'a> {
+    clock: Clock<'a>,
+    /// Edit frames per source frame of the clock: a followed scene has its own frame rate.
+    scale: f64,
+    /// Position at every 1/32 frame from the sound's first frame, when its pitch moves it.
+    table: Vec<f64>,
+}
+
+/// Steps per frame of [`Position`]'s table: about 1 ms.
+const FINE: f64 = 32.0;
+
+impl<'a> Position<'a> {
+    pub fn new(q: &'a Sequence, s: &'a Sound, fps: f32, links: &Links) -> Position<'a> {
+        let scale = s
+            .follow
+            .as_ref()
+            .and_then(|n| links.scene_fps.get(n))
+            .map_or(1.0, |f| fps as f64 / f.max(1e-3) as f64);
+        let mut me = Position {
+            clock: q.sound_clock(s),
+            scale,
+            table: vec![],
+        };
+        if !s.keep_pitch && (s.pitch.is_some() || s.pitch_from.is_some()) {
+            let from = s.frames[0] as f64;
+            let mut x = me.at(from);
+            let mut table = vec![x];
+            for k in 0..(s.len() as f64 * FINE) as usize + 1 {
+                let (a, b) = (from + k as f64 / FINE, from + (k + 1) as f64 / FINE);
+                x += (me.at(b) - me.at(a)) * pitch(s, (a + b) * 0.5, links) as f64;
+                table.push(x);
+            }
+            me.table = table;
+            me.clock.from = from;
+        }
+        me
+    }
+
+    /// Place in the file, in edit frames, at a (fractional) timeline frame.
+    pub fn at(&self, tau: f64) -> f64 {
+        if self.table.is_empty() {
+            return self.clock.at(tau) * self.scale;
+        }
+        let x = ((tau - self.clock.from) * FINE).max(0.0);
+        let i = (x as usize).min(self.table.len() - 2);
+        self.table[i] + (self.table[i + 1] - self.table[i]) * (x - i as f64)
+    }
+
+    /// `true` if the file is just read at one speed.
+    fn is_plain(&self) -> bool {
+        self.table.is_empty() && self.scale == 1.0 && self.clock.is_plain()
+    }
+}
+
+/// Pitch factor of `s` at timeline frame `tau`.
+fn pitch(s: &Sound, tau: f64, links: &Links) -> f32 {
+    s.pitch.as_ref().map_or(1.0, |k| k.at(tau)) * driven(&s.pitch_from, tau, links).unwrap_or(1.0)
+}
+
+fn driven(d: &Option<kiln_ir::seq::Drive>, tau: f64, links: &Links) -> Option<f32> {
+    let d = d.as_ref()?;
+    Some(d.at(links.curve(d)?.at(tau)))
+}
+
+/// Low-pass cutoff of `s` at `tau`, Hz: the lower of `lowpass` and `lowpass_from`.
+fn cutoff(s: &Sound, tau: f64, links: &Links) -> Option<f32> {
+    let k = s.lowpass.as_ref().map(|k| k.at(tau));
+    match (k, driven(&s.lowpass_from, tau, links)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// 12 dB per octave low-pass whose cutoff may move at any time (a trapezoidal state variable filter); `hz` gives the
+/// cutoff at a stereo sample.
+fn lowpass(x: &mut [f32], hz: &dyn Fn(usize) -> f32) {
+    let mut z = [[0f64; 2]; 2];
+    let (mut g, mut open) = (0.0, false);
+    for (i, s) in x.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        if i % 32 == 0 {
+            let f = hz(i) as f64;
+            open = f >= 20_000.0;
+            g = (std::f64::consts::PI * f.clamp(10.0, 20_000.0) / RATE as f64).tan();
+        }
+        let k = std::f64::consts::SQRT_2;
+        let a = 1.0 / (1.0 + g * (g + k));
+        for (v, z) in s.iter_mut().zip(&mut z) {
+            let v3 = *v as f64 - z[1];
+            let v1 = a * (z[0] + g * v3);
+            let v2 = z[1] + g * v1;
+            z[0] = 2.0 * v1 - z[0];
+            z[1] = 2.0 * v2 - z[1];
+            // above hearing the filter runs on but is not heard
+            if !open {
+                *v = v2 as f32;
+            }
+        }
+    }
+}
+
+/// A file made to repeat without a click: its last 20 ms are faded over its first.
+fn seamless(src: &[f32]) -> Vec<f32> {
+    let n = src.len() / 2;
+    let x = 960.min(n / 4);
+    let mut out = src[..2 * (n - x)].to_vec();
+    for i in 0..x {
+        let t = (i as f32 + 0.5) / x as f32 * std::f32::consts::FRAC_PI_2;
+        for c in 0..2 {
+            out[2 * i + c] = src[2 * i + c] * t.sin() + src[2 * (n - x + i) + c] * t.cos();
+        }
+    }
+    out
+}
+
+/// Mix the sounds of `q` over the timeline range `range` (inclusive) at `fps`. `sources[i]` is the decoded audio of
+/// sound `i` (48 kHz stereo), `links` what the sounds take from the picture ([`crate::motion::links`]).
+pub fn mix(q: &Sequence, sources: &[Vec<f32>], range: [i32; 2], fps: f32, links: &Links) -> Mix {
     let frames = (range[1] - range[0] + 1).max(0) as usize;
     let n = samples_for(frames, fps);
     let mut out = vec![0f32; n * 2];
     let per_frame = RATE as f64 / fps as f64;
-    for (s, src) in sounds.iter().zip(sources) {
+    for (s, src) in q.sounds.iter().zip(sources) {
+        let place = Position::new(q, s, fps, links);
         // only the samples the strip covers
         let first = (((s.frames[0] - range[0]) as f64) * per_frame)
             .ceil()
@@ -148,22 +268,48 @@ pub fn mix(sounds: &[Sound], sources: &[Vec<f32>], range: [i32; 2], fps: f32) ->
         let last = ((((s.frames[1] + 1 - range[0]) as f64) * per_frame).ceil() as usize).min(n);
         let keyed = !matches!(s.vol, kiln_ir::seq::Keyed::Const(_))
             || !matches!(s.pan, kiln_ir::seq::Keyed::Const(_));
+        let tau_of = |i: f64| range[0] as f64 + i / per_frame;
+        let filter = s.lowpass.is_some() || s.lowpass_from.is_some();
+        // a clip that just runs at one speed is read sample by sample; the rest goes through `retime`
+        let warped = (s.keep_pitch || s.looped || filter || !place.is_plain()).then(|| {
+            let how = crate::retime::How {
+                keep_pitch: s.keep_pitch,
+                pitch: &|i| pitch(s, tau_of(i), links) as f64,
+                looped: s.looped,
+            };
+            let file = if s.looped { seamless(src) } else { vec![] };
+            let src = if s.looped { &file } else { src };
+            let at = |i: f64| place.at(tau_of(i)) * per_frame;
+            let mut w = crate::retime::render(src, &at, first, last, &how);
+            if filter {
+                lowpass(&mut w, &|i| {
+                    cutoff(s, tau_of((first + i) as f64), links).unwrap_or(f32::MAX)
+                });
+            }
+            w
+        });
         let (mut pl, mut pr) = pan_gains(s.pan.at(0.0));
         for i in first..last {
             let tau = range[0] as f64 + i as f64 / per_frame;
-            let g = gain(s, tau);
+            let g = gain(s, tau) * driven(&s.vol_from, tau, links).unwrap_or(1.0);
             if g == 0.0 {
                 continue;
             }
             if keyed {
                 (pl, pr) = pan_gains(s.pan.at(tau));
             }
-            let p = (s.trim as f64 + (tau - s.frames[0] as f64) * s.speed as f64) * per_frame;
-            let (l, r) = sample_at(src, p);
+            let (l, r) = match &warped {
+                Some(w) => (w[2 * (i - first)], w[2 * (i - first) + 1]),
+                None => sample_at(src, place.at(tau) * per_frame),
+            };
             out[2 * i] += l * g * pl;
             out[2 * i + 1] += r * g * pr;
         }
     }
+    let loudness = (q.loudness.is_some() || q.peak.is_some()).then(|| {
+        let ceiling = q.peak.map_or(-1.0, f64::from);
+        crate::master::finish(&mut out, q.loudness.map(f64::from), ceiling)
+    });
     let mut peak = 0f32;
     let mut clipped = 0;
     for v in &mut out {
@@ -177,6 +323,7 @@ pub fn mix(sounds: &[Sound], sources: &[Vec<f32>], range: [i32; 2], fps: f32) ->
         samples: out,
         peak,
         clipped,
+        loudness,
     }
 }
 
@@ -187,6 +334,7 @@ pub fn mix_files(
     q: &Sequence,
     range: [i32; 2],
     fps: f32,
+    links: &Links,
 ) -> Result<Mix> {
     let mut srcs = Vec::with_capacity(q.sounds.len());
     for s in &q.sounds {
@@ -200,7 +348,19 @@ pub fn mix_files(
         }
         srcs.push(decode(ffmpeg, &p)?);
     }
-    Ok(mix(&q.sounds, &srcs, range, fps))
+    // a loudness target is for the whole edit: a part of it must not come out at another level
+    let whole = match (q.loudness.or(q.peak), q.range()) {
+        (Some(_), Some(r)) => [r[0].min(range[0]), r[1].max(range[1])],
+        _ => range,
+    };
+    let mut m = mix(q, &srcs, whole, fps, links);
+    if whole != range {
+        let at = |f: i32| samples_for((f - whole[0]) as usize, fps);
+        let n = samples_for((range[1] - range[0] + 1).max(0) as usize, fps);
+        let from = at(range[0]).min(m.frames());
+        m.samples = m.samples[2 * from..2 * (from + n).min(m.frames())].to_vec();
+    }
+    Ok(m)
 }
 
 /// Write an IEEE-float stereo WAV.
@@ -232,6 +392,14 @@ mod tests {
     use super::*;
     use kiln_ir::seq::Keyed;
 
+    fn run(sounds: &[Sound], sources: &[Vec<f32>], range: [i32; 2], fps: f32) -> Mix {
+        let q = Sequence {
+            sounds: sounds.to_vec(),
+            ..Default::default()
+        };
+        mix(&q, sources, range, fps, &Links::default())
+    }
+
     /// Constant stereo source of `secs` seconds.
     fn dc(l: f32, r: f32, secs: f32) -> Vec<f32> {
         (0..(secs * RATE as f32) as usize)
@@ -247,7 +415,7 @@ mod tests {
     #[test]
     fn length_and_placement() {
         let s = Sound::new("a", "a.wav", [10, 19]);
-        let m = mix(&[s], &[dc(0.5, 0.25, 5.0)], [0, 29], 30.0);
+        let m = run(&[s], &[dc(0.5, 0.25, 5.0)], [0, 29], 30.0);
         assert_eq!(m.frames(), 48_000);
         assert_eq!(at(&m, 5.0, 30.0), (0.0, 0.0));
         assert_eq!(at(&m, 12.0, 30.0), (0.5, 0.25));
@@ -263,7 +431,7 @@ mod tests {
         s.vol = Keyed::Keys(vec![(0, 0.0), (50, 1.0)]);
         s.fade_out = 10;
         s.pan = Keyed::Const(0.5);
-        let m = mix(&[s], &[dc(1.0, 1.0, 5.0)], [0, 99], 25.0);
+        let m = run(&[s], &[dc(1.0, 1.0, 5.0)], [0, 99], 25.0);
         let (l, r) = at(&m, 25.0, 25.0);
         assert!((l - 0.25).abs() < 1e-3 && (r - 0.5).abs() < 1e-3, "{l} {r}");
         let (l, r) = at(&m, 95.0, 25.0);
@@ -274,7 +442,7 @@ mod tests {
     fn sum_clamps_and_reports() {
         let a = Sound::new("a", "a.wav", [0, 9]);
         let b = Sound::new("b", "b.wav", [0, 9]);
-        let m = mix(
+        let m = run(
             &[a, b],
             &[dc(0.7, 0.2, 1.0), dc(0.6, 0.2, 1.0)],
             [0, 9],
@@ -298,7 +466,7 @@ mod tests {
         let mut s = Sound::new("a", "a.wav", [0, 29]);
         s.trim = 30; // 1 s in at 30 fps
         s.speed = 2.0;
-        let m = mix(&[s], &[src], [0, 29], 30.0);
+        let m = run(&[s], &[src], [0, 29], 30.0);
         // timeline 0.5 s -> source 1 + 0.5*2 = 2 s (ramp value 0.2)
         let (l, _) = at(&m, 15.0, 30.0);
         assert!((l - 0.2).abs() < 1e-4, "{l}");
@@ -321,5 +489,55 @@ mod tests {
         assert_eq!(b.len(), 44 + 16);
         assert_eq!(u16::from_le_bytes([b[20], b[21]]), 3);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_followed_clip_keeps_its_place() {
+        use kiln_ir::seq::{Remap, Strip, StripKind};
+        // source: a click at every second (30 frames); the strip slows to half speed after one second
+        let mut src = vec![0f32; 48_000 * 2 * 5];
+        for k in 1..5 {
+            src[48_000 * 2 * k] = 1.0;
+        }
+        let mut q = Sequence::default();
+        let mut t = Strip::new(
+            "c",
+            StripKind::Movie {
+                file: "a.mp4".into(),
+            },
+            [1, 121],
+        );
+        t.remap = Some(Remap::Speed(vec![(31, 1.0), (32, 0.5)]));
+        q.strips.push(t);
+        let mut s = Sound::new("a", "a.mp4", [1, 121]);
+        s.follow = Some("c".into());
+        q.sounds.push(s);
+        let m = mix(&q, &[src.clone()], [1, 121], 30.0, &Links::default());
+        // the second click: 30 more source frames at half speed = 60 timeline frames, less the ramp's quarter
+        let at = |lo: usize| {
+            let k = (lo..lo + 20_000)
+                .max_by(|a, b| m.samples[2 * a].total_cmp(&m.samples[2 * b]))
+                .unwrap_or(0);
+            k as f64 / 1600.0
+        };
+        assert!((at(40_000) - 30.0).abs() < 0.01, "{}", at(40_000));
+        assert!((at(130_000) - 89.5).abs() < 0.01, "{}", at(130_000));
+        // a scene at 24 fps in a 30 fps edit: source frame 24 is one second
+        q.strips[0].remap = None;
+        q.strips[0].speed = 0.8;
+        let m = mix(
+            &q,
+            &[src],
+            [1, 121],
+            30.0,
+            &Links {
+                scene_fps: [("c".to_string(), 24.0)].into(),
+                ..Default::default()
+            },
+        );
+        let k = (20_000..60_000)
+            .max_by(|a, b| m.samples[2 * a].total_cmp(&m.samples[2 * b]))
+            .unwrap_or(0);
+        assert!((k as i64 - 48_000).abs() <= 1, "{k}");
     }
 }

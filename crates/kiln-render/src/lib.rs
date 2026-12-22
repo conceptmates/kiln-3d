@@ -30,10 +30,14 @@
 
 pub mod anim;
 mod error;
+mod flare;
 pub mod extras;
 mod frame;
 mod gltf_scene;
 mod ir;
+mod lens;
+pub mod motion;
+mod particles;
 mod session;
 mod source;
 mod video;
@@ -43,9 +47,16 @@ pub use frame::{encode_png, Frame, FrameTiming, Label, Mode, Passes, ENGINE, PAS
 pub use gltf_scene::{scene_files, GltfOptions, GltfScene};
 pub use ir::{ApplyReport, IrOptions, IrSource};
 pub use jolteon_ir::{Camera, Vec3};
+pub use kiln_ir::Denoise;
+
+/// Open Image Denoise status for `pt` renders, without a GPU session: `Ok("cuda 2.5.1 <library path>")` when
+/// `pt` would denoise with it, else why not (`oidn` feature off, library not found: set `KILN_OIDN`, no device).
+pub fn oidn_status() -> std::result::Result<String, String> {
+    jolteon_gpu::oidn_probe()
+}
 pub use kiln_io::glb::Assets;
 pub use session::{
-    is_software_device, Cut, MemoryStats, RenderRequest, SequenceReport, Session, ShotId, ShotInfo,
+    is_software_device, Cut, MemoryStats, MotionStats, RenderRequest, SequenceReport, Session, ShotId, ShotInfo,
     MAX_SIDE,
 };
 pub use source::{

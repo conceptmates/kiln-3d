@@ -16,6 +16,8 @@ pub const LOBE_ALPHA_BLEND: u32 = 1 << 11;
 pub const LOBE_DOUBLE_SIDED: u32 = 1 << 12;
 /// kiln-phase0 patch: glTF `doubleSided: false` -> back faces are culled for camera and bounce rays.
 pub const LOBE_CULL_BACK: u32 = 1 << 16;
+/// kiln patch c01: multiply the base colour by the mesh's vertex colours (`Mesh::colors`).
+pub const LOBE_VERTEX_COLOR: u32 = 1 << 17;
 
 /// Legacy Blender Glossy reflects a constant RGB tint at every angle.
 pub const LOBE_GLOSSY_TINT: u32 = 1 << 13;
@@ -143,7 +145,7 @@ pub const PATH_SPECTRAL_BANDS: [(f32, Vec3); 12] = [
 
 impl OpenPbrParams {
     pub fn recompute_flags(&mut self) {
-        let mut f = self.flags & (LOBE_THIN_WALLED | LOBE_UNLIT | LOBE_ALPHA_MASK | LOBE_ALPHA_BLEND | LOBE_DOUBLE_SIDED | LOBE_GLOSSY_TINT | LOBE_ASHIKHMIN_VELVET | LOBE_MIXED_GLOSSY | LOBE_CULL_BACK);
+        let mut f = self.flags & (LOBE_THIN_WALLED | LOBE_UNLIT | LOBE_ALPHA_MASK | LOBE_ALPHA_BLEND | LOBE_DOUBLE_SIDED | LOBE_GLOSSY_TINT | LOBE_ASHIKHMIN_VELVET | LOBE_MIXED_GLOSSY | LOBE_CULL_BACK | LOBE_VERTEX_COLOR);
         if self.base_metalness > 1e-4 { f |= LOBE_METAL; }
         if self.transmission_weight > 1e-4 || self.diffuse_transmission_weight > 1e-4 { f |= LOBE_TRANSMISSION; }
         if self.coat_weight > 1e-4 { f |= LOBE_COAT; }
@@ -256,6 +258,10 @@ pub enum WearSubstrate {
 pub struct SurfaceDetail {
     /// Raytraced bevel radius in meters (`0.0` = disabled; e.g. `0.00025` for `0.25 mm`).
     pub bevel_radius: f32,
+    /// kiln patch k75: Cycles' Bevel node radius in meters (Kiln `mat bevel=`; `0.0` = off). GPU path tracer only:
+    /// a port of Cycles' `svm_bevel` (8 samples), not the probe above. It takes `bevel_radius`'s GPU slot (sent
+    /// negative) and wins when both are set; the realtime step ignores it, as EEVEE ignores the Bevel node.
+    pub kiln_bevel_radius: f32,
     /// Procedural micro-relief finish mode.
     pub grain_kind: GrainKind,
     /// Spatial frequency of procedural micro-relief in cells per meter (e.g. `3200.0` ≈ `0.31 mm` pitch).
@@ -306,6 +312,7 @@ impl Default for SurfaceDetail {
     fn default() -> Self {
         Self {
             bevel_radius: 0.0,
+            kiln_bevel_radius: 0.0,
             grain_kind: GrainKind::None,
             grain_scale: 3200.0,
             bump_amplitude: 0.0,
@@ -888,6 +895,17 @@ pub struct MaterialTextures {
     /// diffuse lit by the scene's lights and world (Blender Diffuse BSDF -> Shader to RGB -> Color Ramp). The fast
     /// step shades the surface as ramp colour x emission.
     pub kiln_toon_ramp: Option<u32>,
+    /// kiln patch k66: toon rim width, 0..1 (0 = off): where Blender's Layer Weight facing (blend 0.5,
+    /// 1 - |N.V|) exceeds 1 - rim, the toon colour gets + 0.5 grey (kiln-cycles' toon graph, Mix Add).
+    pub kiln_toon_rim: f32,
+    /// kiln patch k82: translucency (`diffuse_transmission_weight`) weight texture (A) and colour texture (RGB).
+    pub kiln_transl_weight: Option<u32>,
+    pub kiln_transl_color: Option<u32>,
+    /// kiln patch k82: colour factor of the light that comes through; `None` = the surface's base colour.
+    pub kiln_transl_rgb: Option<[f32; 3]>,
+    /// kiln patch k83: subsurface scattering (Principled Subsurface, "Random Walk"): mean free path per channel in
+    /// metres, weight, anisotropy. Weight 0 = off.
+    pub kiln_sss: [f32; 5],
     pub mapping: TextureMapping,
     pub uv_transform: UvTransform,
 }

@@ -1,0 +1,20 @@
+kiln 1
+scene buffergeometry
+timeline fps=30 frames=0..60
+render res=1280x720 view=Standard
+world color=0.0015,0.0015,0.0015 strength=1
+mat Shard vcol=true rough=0.25 cull=false
+light Key sun strength=2.5 rot=54.7,0,45
+light Up sun strength=2.5 rot=180,0,0
+light Front sun strength=0.7 rot=90,0,0
+cam Eye pos=0,-27.5,0 rot=90,0,0 lens=42.2
+code Cloud seed=1 count=160000 {
+  verts = []; faces = []; colors = []
+  for i in 0..count {
+    c = rand([-4, -4, -4], [4, 4, 4]); tint = [c.x, c.z, -c.y]/8 + 0.5
+    for k in 0..3 { verts.push(c + rand([-0.06, -0.06, -0.06], [0.06, 0.06, 0.06])); colors.push(tint) }
+    faces.push([i*3, i*3 + 1, i*3 + 2])
+  }
+  obj(Shards, mesh={verts=verts, faces=faces, colors=colors, smooth=0}, mat=Shard)
+}
+code Turn frame { t = time + 5; Shards.rot = [degrees(t*0.25), -degrees(t*0.5), 0] }

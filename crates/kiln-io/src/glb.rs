@@ -519,6 +519,8 @@ pub fn relative(target: &str, base: &str) -> String {
 pub struct Assets {
     /// Directory that relative `AssetRef::file` paths are resolved against (the `.kiln` file's dir).
     pub base: PathBuf,
+    /// First and last frame the scene is lowered for; `None` = its whole timeline ([`crate::code::lowered`]).
+    pub frames: Option<(i32, i32)>,
     map: HashMap<PathBuf, Asset>,
 }
 
@@ -532,6 +534,7 @@ impl Assets {
     pub fn new(base: impl Into<PathBuf>) -> Assets {
         Assets {
             base: base.into(),
+            frames: None,
             map: HashMap::new(),
         }
     }

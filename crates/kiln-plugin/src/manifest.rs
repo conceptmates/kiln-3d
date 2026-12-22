@@ -58,16 +58,19 @@ pub enum Capability {
     AssetsRead,
     /// Return render requests (the caller decides whether to render).
     RenderRequest,
+    /// Return new files for the host to write under the scene folder ([`crate::files`]).
+    AssetsWrite,
     /// Network access (Python only; WASM has no network import in ABI 1).
     Net,
 }
 
 impl Capability {
     /// All capabilities with their manifest keywords.
-    pub const ALL: [(Capability, &'static str); 5] = [
+    pub const ALL: [(Capability, &'static str); 6] = [
         (Capability::SceneRead, "scene.read"),
         (Capability::SceneEdit, "scene.edit"),
         (Capability::AssetsRead, "assets.read"),
+        (Capability::AssetsWrite, "assets.write"),
         (Capability::RenderRequest, "render.request"),
         (Capability::Net, "net"),
     ];
@@ -102,6 +105,7 @@ impl Capability {
             Capability::SceneRead => "read",
             Capability::SceneEdit => "edit",
             Capability::AssetsRead => "assets",
+            Capability::AssetsWrite => "write",
             Capability::RenderRequest => "render",
             Capability::Net => "net",
         }

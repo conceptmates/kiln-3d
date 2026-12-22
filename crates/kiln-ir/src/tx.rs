@@ -238,7 +238,7 @@ fn diff_list<T: PartialEq>(
 /// ```
 pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     let mut out = vec![];
-    if a.name != b.name || a.extras != b.extras {
+    if a.name != b.name || a.extras != b.extras || a.code != b.code {
         out.push(Change::Scene);
     }
     if (a.timeline.fps, a.timeline.start, a.timeline.end)
@@ -249,7 +249,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     if a.render != b.render {
         out.push(Change::Render);
     }
-    if a.world != b.world {
+    if a.world != b.world || a.physics != b.physics {
         out.push(Change::World);
     }
     diff_list(
@@ -296,6 +296,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
                 || p.geo != n.geo
                 || p.rig != n.rig
                 || p.cons != n.cons
+                || p.phys != n.phys
                 || p.armature != n.armature
                 || p.parent_bone != n.parent_bone;
             match (&p.kind, &n.kind) {
@@ -533,6 +534,23 @@ impl Scene {
             if let Some(a) = o.armature {
                 r.push((o.id, a, "armature"));
             }
+            if let Some(p) = &o.phys {
+                r.extend(
+                    p.joints
+                        .iter()
+                        .filter_map(|j| Some((o.id, j.to?, "joint to"))),
+                );
+                if let Some(p) = &p.particles {
+                    r.extend(p.from.of().map(|t| (o.id, t, "particles from")));
+                    r.extend(p.inst.iter().map(|t| (o.id, *t, "particles inst")));
+                    r.extend(p.mat.map(|t| (o.id, t, "particles mat")));
+                    r.extend(
+                        p.forces
+                            .iter()
+                            .filter_map(|f| Some((o.id, f.to?, "force to"))),
+                    );
+                }
+            }
             r.extend(o.mats.iter().map(|&t| (o.id, t, "mat")));
             match &o.kind {
                 ObjKind::Mesh(mi) => {
@@ -547,6 +565,13 @@ impl Scene {
                 ObjKind::Camera(c) => {
                     if let Some(f) = c.dof.as_ref().and_then(|d| d.focus_obj) {
                         r.push((o.id, f, "focus_obj"));
+                    }
+                    for m in &c.moves {
+                        r.extend(m.of.map(|f| (o.id, f, "move of")));
+                        r.extend(m.via.iter().filter_map(|v| match v {
+                            crate::moves::Via::Obj(f) => Some((o.id, *f, "move via")),
+                            _ => None,
+                        }));
                     }
                 }
                 _ => {}
@@ -618,7 +643,7 @@ impl Scene {
         }
         let want = |field: &str| match field {
             "toon" => Kind::Ramp,
-            "mat" | "ink" => Kind::Material,
+            "mat" | "ink" | "particles mat" => Kind::Material,
             "mesh" => Kind::Mesh,
             "skin" => Kind::Skin,
             _ => Kind::Object,
@@ -1237,6 +1262,27 @@ mod tests {
         assert_eq!(h.changed_since(1, o), Some(true));
         assert_eq!(h.changed_since(2, o), Some(false));
         assert_eq!(h.diff(0, 2), None);
+    }
+
+    #[test]
+    fn a_particle_system_may_name_a_material() {
+        let (mut s, m, o) = scene();
+        let set = |id: Id| {
+            let p = crate::particles::Particles {
+                mat: Some(id),
+                ..Default::default()
+            };
+            Some(Box::new(crate::phys::Phys {
+                particles: Some(Box::new(p)),
+                ..Default::default()
+            }))
+        };
+        s.object_mut(o).unwrap().phys = set(m);
+        assert!(s.validate().is_empty(), "{:?}", s.validate());
+        s.object_mut(o).unwrap().phys = set(o);
+        assert!(s.validate()[0]
+            .msg
+            .contains("particles mat refers to a obj"));
     }
 
     #[test]

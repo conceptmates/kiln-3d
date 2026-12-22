@@ -92,6 +92,7 @@ pub fn kiln_outline_mesh(mesh: &Mesh, thickness: f32, offset: f32, ink: u32) -> 
     let has_n = mesh.normals.len() == nv;
     let has_uv = mesh.uvs.len() == nv;
     let has_t = mesh.tangents.len() == nv;
+    let has_c = mesh.colors.len() == nv;
     for i in 0..nv {
         if !used[i] {
             continue;
@@ -107,6 +108,9 @@ pub fn kiln_outline_mesh(mesh: &Mesh, thickness: f32, offset: f32, ink: u32) -> 
         }
         if has_t {
             out.tangents.push(mesh.tangents[i]);
+        }
+        if has_c {
+            out.colors.push(mesh.colors[i]);
         }
         if ofs_orig != 0.0 {
             out.positions[i] = mesh.positions[i] + n * ofs_orig;
@@ -928,6 +932,21 @@ fn load_gltf_core<'a>(
             if let Some(v) = ext.get("KHR_materials_transmission").and_then(|e| e.get("transmissionFactor")).and_then(|v| v.as_f32()) {
                 pbr.transmission_weight = v;
             }
+            // kiln patch k82: light through thin surfaces.
+            if let Some(dt) = ext.get("KHR_materials_diffuse_transmission") {
+                pbr.diffuse_transmission_weight = dt.get("diffuseTransmissionFactor").and_then(|v| v.as_f32()).unwrap_or(0.0).clamp(0.0, 1.0);
+                let index = |t: Option<&JVal>| t.and_then(|t| t.get("index")).and_then(|v| v.as_usize());
+                let rgb = dt.get("diffuseTransmissionColorFactor").and_then(|v| v.as_vec3()).unwrap_or([1.0; 3]);
+                let ctex = index(dt.get("diffuseTransmissionColorTexture"));
+                let btex = index(mj.get("pbrMetallicRoughness").and_then(|p| p.get("baseColorTexture")));
+                if ctex == btex && (0..3).all(|i| (rgb[i] - pbr.base_color[i]).abs() < 1e-5) {
+                    mtex.kiln_transl_rgb = None; // the base colour comes through
+                } else {
+                    mtex.kiln_transl_rgb = Some(rgb);
+                    mtex.kiln_transl_color = ctex.and_then(|ti| register_tex(scene, ti, true));
+                }
+                mtex.kiln_transl_weight = index(dt.get("diffuseTransmissionTexture")).and_then(|ti| register_tex(scene, ti, false));
+            }
             if let Some(d) = ext.get("KHR_materials_dispersion").and_then(|e| e.get("dispersion")).and_then(|v| v.as_f32()) {
                 pbr.transmission_dispersion = d.max(0.0);
             }
@@ -990,7 +1009,8 @@ fn load_gltf_core<'a>(
             pbr.transmission_color = color;
         }
         let mut mat = Material::from_pbr(if mname.is_empty() { format!("mat_{mi}") } else { mname }, pbr);
-        // kiln patch k14: toon ramp, `jolteon_toon` = {"ramp": [[pos, r, g, b], ...], "interp": "CONSTANT" | "LINEAR"}.
+        // kiln patch k14: toon ramp, `jolteon_toon` = {"ramp": [[pos, r, g, b], ...], "interp": "CONSTANT" | "LINEAR"}
+        // (k66: + optional "rim": width 0..1).
         if let Some(t) = extras.and_then(|e| e.get("jolteon_toon")) {
             let stops: Vec<[f32; 4]> = t
                 .get("ramp")
@@ -1004,9 +1024,25 @@ fn load_gltf_core<'a>(
                 .collect();
             if !stops.is_empty() {
                 let constant = t.get("interp").and_then(JVal::as_str).is_none_or(|s| s.eq_ignore_ascii_case("constant"));
-                let px = kiln_toon_ramp_rgba8(&stops, constant);
-                mtex.kiln_toon_ramp = Some(scene.add_texture(Texture2D::from_rgba8(format!("{}_toon_ramp", mat.name), 256, 1, px, false)));
+                // kiln patch k68: 256 texels per unit of Fac, up to the top stop (the shader reads the span off the width).
+                let (w, px) = kiln_toon_ramp_rgba8(&stops, constant);
+                mtex.kiln_toon_ramp = Some(scene.add_texture(Texture2D::from_rgba8(format!("{}_toon_ramp", mat.name), w, 1, px, false)));
+                mtex.kiln_toon_rim = t.get("rim").and_then(JVal::as_f32).unwrap_or(0.0).clamp(0.0, 1.0);
             }
+        }
+        // kiln patch k71/k75: render-time bevel radius in metres (Kiln `mat bevel=`, Blender's Bevel node), drawn
+        // by the GPU path tracer's port of Cycles' svm_bevel.
+        if let Some(r) = extras.and_then(|e| e.get("jolteon_bevel")).and_then(JVal::as_f32) {
+            mat.detail.kiln_bevel_radius = r.max(0.0);
+        }
+        // kiln patch c01: Kiln `mat vcol=true`.
+        if extras.and_then(|e| e.get("jolteon_vertex_color")).and_then(|v| v.as_bool()).unwrap_or(false) {
+            mat.pbr.flags |= jolteon_ir::LOBE_VERTEX_COLOR;
+        }
+        // kiln patch k83: subsurface scattering, [radius r, g, b in metres, weight, anisotropy].
+        if let Some(a) = extras.and_then(|e| e.get("jolteon_sss")).and_then(JVal::as_arr) {
+            let v = |i: usize| a.get(i).and_then(JVal::as_f32).unwrap_or(0.0);
+            mtex.kiln_sss = [v(0).max(0.0), v(1).max(0.0), v(2).max(0.0), v(3).clamp(0.0, 1.0), v(4).clamp(-0.99, 0.99)];
         }
         if let Some(src) = extras.and_then(|e| e.get("jolteon_shader")) {
             let src = src.as_str().ok_or_else(|| format!("material '{}': jolteon_shader must be text", mat.name))?;
@@ -1152,6 +1188,23 @@ fn load_gltf_core<'a>(
                     mesh.tangents.push([f32_le(tbs, p), f32_le(tbs, p + 4), f32_le(tbs, p + 8), f32_le(tbs, p + 12)]);
                 }
             }
+
+            // kiln patch c01: COLOR_0 (VEC3 / VEC4; float, or normalised u8 / u16); a primitive without it is white.
+            if let Some(ca) = attrs.get("COLOR_0").and_then(|v| v.as_usize()) {
+                let size = |k: &str| accessors.get(ca).and_then(|a| a.get(k));
+                let n = if size("type").and_then(|v| v.as_str()) == Some("VEC3") { 3 } else { 4 };
+                let b = match size("componentType").and_then(|v| v.as_usize()) { Some(5121) => 1, Some(5123) => 2, _ => 4 };
+                if let Some((ref cb, cc, cs, _)) = fetch_accessor_raw(ca, n * b) {
+                    mesh.colors.resize(base_v as usize, [1.0; 3]);
+                    let at = |o: usize| match b {
+                        1 => f32::from(cb[o]) / 255.0,
+                        2 => f32::from(u16::from_le_bytes([cb[o], cb[o + 1]])) / 65535.0,
+                        _ => f32_le(cb, o),
+                    };
+                    mesh.colors.extend((0..added_v.min(cc)).map(|v| [at(v * cs), at(v * cs + b), at(v * cs + 2 * b)]));
+                }
+            }
+            if !mesh.colors.is_empty() { mesh.colors.resize(mesh.positions.len(), [1.0; 3]); }
 
             let mat_idx = prim.get("material")
                 .and_then(|v| v.as_usize())
@@ -1413,6 +1466,12 @@ fn load_gltf_core<'a>(
                 }
                 if let Some(e) = world_vol.get("emission").and_then(JVal::as_vec3) {
                     scene.volume.emission = Vec3::from_array(e).max(Vec3::ZERO);
+                }
+                // kiln patch k72: "bounds": [[min], [max]] (Z-up world; Kiln `world fog_min= fog_max=`)
+                let corner = |i: usize| world_vol.get("bounds").and_then(JVal::as_arr)?.get(i)?.as_vec3();
+                if let (Some(lo), Some(hi)) = (corner(0), corner(1)) {
+                    let (lo, hi) = (Vec3::from_array(lo), Vec3::from_array(hi));
+                    scene.volume.bounds = Some((lo.min(hi), lo.max(hi)));
                 }
             }
         }
@@ -1951,12 +2010,17 @@ fn parse_usda_u32_array(block: &str, marker: &str) -> Vec<u32> {
 /// kiln patch k14: bake a colour ramp (stops `[pos, r, g, b]` in linear RGB, any order) into 256 linear RGBA8
 /// texels, texel `i` holding the ramp at `(i + 0.5) / 256`. `constant` follows Blender's CONSTANT interpolation
 /// (the last stop at or below the position; the first stop below it), else LINEAR (clamped at the ends).
-fn kiln_toon_ramp_rgba8(stops: &[[f32; 4]], constant: bool) -> Vec<u8> {
+/// kiln patch k14 (k68: wider than 256 texels when a stop lies past 1): the ramp as `(width, RGBA8 texels)`, one
+/// texel per 1/256 of Fac over 0..ceil(top stop) (at most 0..16). Toon presets put stops at light levels past 1 when
+/// the lights are strong; a 0..1 texture dropped those bands (kiln-cycles divides positions by the top stop instead).
+fn kiln_toon_ramp_rgba8(stops: &[[f32; 4]], constant: bool) -> (u32, Vec<u8>) {
     let mut s = stops.to_vec();
     s.sort_by(|a, b| a[0].total_cmp(&b[0]));
     let q = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let mut px = Vec::with_capacity(256 * 4);
-    for i in 0..256 {
+    let top = s.iter().map(|st| st[0]).fold(1.0f32, f32::max);
+    let w = 256 * (top.min(16.0).ceil() as u32).max(1);
+    let mut px = Vec::with_capacity(w as usize * 4);
+    for i in 0..w {
         let x = (i as f32 + 0.5) / 256.0;
         let hi = s.iter().position(|st| st[0] > x).unwrap_or(s.len());
         let c = if hi == 0 {
@@ -1971,7 +2035,7 @@ fn kiln_toon_ramp_rgba8(stops: &[[f32; 4]], constant: bool) -> Vec<u8> {
         };
         px.extend_from_slice(&[q(c[0]), q(c[1]), q(c[2]), 255]);
     }
-    px
+    (w, px)
 }
 
 fn remap_blender_equirect(mut tex: Texture2D) -> Texture2D {
@@ -2002,15 +2066,26 @@ mod kiln_toon_tests {
     #[test]
     fn toon_ramp_constant_and_linear() {
         let stops = [[0.7, 1.0, 1.0, 1.0], [0.0, 0.2, 0.2, 0.4], [0.35, 0.6, 0.6, 0.6]];
-        let c = kiln_toon_ramp_rgba8(&stops, true);
-        assert_eq!(c.len(), 256 * 4);
+        let (w, c) = kiln_toon_ramp_rgba8(&stops, true);
+        assert_eq!((w, c.len()), (256, 256 * 4));
         let at = |px: &[u8], x: f32| px[((x * 256.0) as usize).min(255) * 4];
         assert_eq!(at(&c, 0.1), 51);
         assert_eq!(at(&c, 0.5), 153);
         assert_eq!(at(&c, 0.9), 255);
         assert_eq!(c[2], 102);
-        let l = kiln_toon_ramp_rgba8(&stops, false);
+        let (_, l) = kiln_toon_ramp_rgba8(&stops, false);
         assert!(at(&l, 0.175) > 90 && at(&l, 0.175) < 115);
         assert_eq!(at(&l, 0.95), 255);
+    }
+
+    /// kiln patch k68: stops past 1 widen the ramp (256 texels per unit of Fac) instead of falling off its end.
+    #[test]
+    fn toon_ramp_keeps_stops_past_one() {
+        let stops = [[0.0, 0.1, 0.1, 0.1], [0.9, 0.5, 0.5, 0.5], [1.6, 1.0, 1.0, 1.0]];
+        let (w, c) = kiln_toon_ramp_rgba8(&stops, true);
+        assert_eq!((w, c.len()), (512, 512 * 4));
+        let at = |fac: f32| c[((fac * 256.0) as usize).min(w as usize - 1) * 4];
+        assert_eq!((at(0.5), at(1.2), at(1.7), at(1.99)), (26, 128, 255, 255));
+        assert_eq!(kiln_toon_ramp_rgba8(&[[40.0, 1.0, 1.0, 1.0]], true).0, 4096);
     }
 }

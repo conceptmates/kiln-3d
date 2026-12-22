@@ -30,7 +30,7 @@ fn near(a: [f32; 3], b: [f32; 3]) -> bool {
 #[test]
 fn listing_is_compact() {
     let d = examples_host().describe();
-    assert_eq!(d.lines().count(), 3, "{d}");
+    assert_eq!(d.lines().count(), 5, "{d}");
     assert!(
         d.contains("array sel count:int=2 offset:vec3=1,0,0 relative:bool=false |"),
         "{d}"
@@ -40,7 +40,7 @@ fn listing_is_compact() {
         "{d}"
     );
     assert!(d.contains("align_to_floor sel z:num=0 |"), "{d}");
-    assert!(d.len() < 600, "{} bytes", d.len());
+    assert!(d.len() < 1000, "{} bytes", d.len());
 }
 
 #[test]
@@ -200,7 +200,7 @@ fn smoke_dir() -> Option<PathBuf> {
 #[test]
 fn product_pbr_end_to_end() {
     let Some(src) = smoke_dir() else {
-        eprintln!("skipped: KILN_SMOKE_DIR (product_pbr.kiln + scene.glb) not set or incomplete");
+        kiln_skip::skip("KILN_SMOKE_DIR (product_pbr.kiln + scene.glb) not set or incomplete");
         return;
     };
     let d = dir("pbr");

@@ -1,0 +1,35 @@
+kiln 1
+scene shaders_ocean
+timeline fps=30 frames=0..60
+render res=1280x720 view=Standard exposure=-0.7
+mat Water base=0.001,0.006,0.007 rough=0.04
+mat Mirror base=0.28,0.24,0.25 metal=1 rough=0.05
+light Sun sun strength=1 angle=1 rot=-88,0,0 color=1,0.55,0.25
+cam Eye pos=30,-100,30 rot=79.2,0,16.7 lens=24.1
+code Sky w=1024 {
+  sun = [0, cos(radians(2)), sin(radians(2))]; px = []
+  for y in 0..w/2 { for x in 0..w {
+    el = pi*(0.5 - (y + 0.5)/(w/2)); az = tau*(0.5 - (x + 0.5)/w)
+    d = [cos(el)*cos(az), cos(el)*sin(az), sin(el)]; a = max(dot(d, sun), 0); h = max(d.z, 0)
+    c = mix([0.12, 0.025, 0.02], [0.03, 0.033, 0.045], smoothstep(0, 0.2, h)) + [1, 0.4, 0.15]*a**20*0.8 + [1, 0.78, 0.55]*a**60*smoothstep(-0.05, 0.25, h)*6
+    cloud = smoothstep(0.45, 0.7, fbm([d.x, d.y*2.5, 0]/(h + 0.12)*0.7, 5))*smoothstep(0.02, 0.15, h)
+    px.push(mix(c, c*0.3, cloud) + [40, 30, 20]*a**15000)
+  } }
+  world(hdri=image(Sky, w, px))
+}
+code Make cells=700 {
+  obj(Sea, mesh=grid(1200, cells, cells), mat=Water)
+  box(Cube, size=30, mat=Mirror)
+}
+code Swell verts on=Sea {
+  far = smoothstep(600, 60, length(pos - [0, -60, 0]))
+  for k, d in [[1, 0.3, 0.07], [-0.5, 1, 0.11], [0.8, -0.7, 0.19], [0.2, 1, 0.31], [-1, -0.4, 0.43]] {
+    pos.z += 0.035/d.z*sin(dot(pos.xy, normalize(d.xy))*d.z + time*sqrt(9.8*d.z) + k*1.7)
+  }
+  pos.z += far*0.9*(fbm(pos*0.09 + [time*0.5, 0, time*0.35], 5) - 0.5)
+}
+code Float frame {
+  t = time + 2
+  Cube.pos.z = 20*sin(t) + 5
+  Cube.rot = [degrees(t*0.5), degrees(t*0.51), 0]
+}

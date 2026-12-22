@@ -267,7 +267,11 @@ pub fn inject(
     let scene_idx = json.get("scene").and_then(Value::as_u64).unwrap_or(0) as usize;
     let mut e = Map::new();
     // EEVEE Raytracing (screen-traced reflections), emulated by the fast renderer (jolteon k39).
-    if ex.pointer("/render/eevee/use_raytracing").and_then(Value::as_bool) == Some(true) {
+    if ex
+        .pointer("/render/eevee/use_raytracing")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
         e.insert("jolteon_eevee_raytracing".into(), json!(true));
     }
     // Blender Cycles' path limits and sample clamps (scene.cycles: Blender's defaults unless the scene's
@@ -332,6 +336,15 @@ pub fn inject(
         }
     }
     let w = ex.get("world").cloned().unwrap_or(Value::Null);
+    // Kiln `world fog=` (kiln-io `extras.world.fog`): Blender's world Principled Volume = jolteon's uniform world
+    // medium (sigma_s = color x density, sigma_a = (1 - color) x density, HG g), fast and pt (k71).
+    if let Some(fog) = w.get("fog").filter(|v| f(&v["density"], 0.0) > 0.0) {
+        e.insert(
+            "jolteon_world_volume".into(),
+            json!({"density": f(&fog["density"], 0.0), "color": arr3(&fog["color"]).unwrap_or([1.0; 3]),
+                   "anisotropy": f(&fog["anisotropy"], 0.0), "bounds": fog["bounds"]}),
+        );
+    }
     match w.get("type").and_then(Value::as_str) {
         Some("hdri") => {
             let path = w.get("path").and_then(Value::as_str).unwrap_or("");
@@ -407,19 +420,26 @@ pub fn inject(
         .into_iter()
         .flatten()
     {
-        let (Some(name), Some(angle)) = (
-            pl.get("name").and_then(Value::as_str),
-            pl.get("angle_rad").and_then(Value::as_f64),
-        ) else {
+        let Some(name) = pl.get("name").and_then(Value::as_str) else {
             continue;
         };
-        if pl.get("type").and_then(Value::as_str) != Some("SUN") {
-            continue;
-        }
+        // Sun: angular diameter. Point / spot (kiln k69): Blender's `shadow_soft_size` = the sphere radius Cycles
+        // samples (soft shadows, highlight size); Jolteon otherwise used a fixed 0.05 m (the IR default is 0.25).
+        let (key, v) = match pl.get("type").and_then(Value::as_str) {
+            Some("SUN") => match pl.get("angle_rad").and_then(Value::as_f64) {
+                Some(a) => ("jolteon_sun_angle", a.to_degrees()),
+                None => continue,
+            },
+            Some("POINT" | "SPOT") => match pl.get("shadow_soft_size").and_then(Value::as_f64) {
+                Some(r) => ("jolteon_light_radius", r.max(0.0)),
+                None => continue,
+            },
+            _ => continue,
+        };
         if let Some(&(ni, _)) = names.iter().find(|(_, n)| n == name) {
             if let Some(node) = json["nodes"].get_mut(ni).and_then(Value::as_object_mut) {
                 let extras = node.entry("extras").or_insert_with(|| json!({}));
-                extras["jolteon_sun_angle"] = json!(angle.to_degrees());
+                extras[key] = json!(v);
             }
         }
     }
@@ -450,7 +470,12 @@ pub fn inject(
     }
     // Objects that cast no shadow or are hidden from the camera (`kiln_rays`, from kiln-render's IR source; Blender
     // `visible_shadow` / `visible_camera`): Jolteon's node visibility.
-    for r in ex.get("kiln_rays").and_then(Value::as_array).into_iter().flatten() {
+    for r in ex
+        .get("kiln_rays")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         let Some(name) = r.get("object").and_then(Value::as_str) else {
             continue;
         };
@@ -491,7 +516,8 @@ pub fn inject(
 
 /// Toon ramps and outline ink on the glTF materials (glTF only carries the toon materials' colour, as emission,
 /// and leaves the ink material empty): `toon_shading` (materials by name) and `kiln.ramps` (material name lists)
-/// -> `jolteon_toon` (k14) on each user; `outlines_inverted_hull[].ink_material` -> unlit black, as Blender's
+/// -> `jolteon_toon` (k14) on each user, with the material's `kiln.ir.mat.<name>.rim` (k66);
+/// `outlines_inverted_hull[].ink_material` -> unlit black, as Blender's
 /// ink is a black Emission. Ramp interpolations other than CONSTANT are baked as LINEAR.
 fn npr_materials(json: &mut Value, ex: &Value) {
     let mut toon: HashMap<String, Value> = HashMap::new();
@@ -558,8 +584,54 @@ fn npr_materials(json: &mut Value, ex: &Value) {
             continue;
         };
         if let Some(t) = toon.get(&name) {
+            let mut t = t.clone();
+            // the material's toon rim (k66), kept by kiln-io in kiln.ir.mat
+            let rim = ex
+                .get("kiln")
+                .and_then(|k| k.get("ir"))
+                .and_then(|i| i.get("mat"))
+                .and_then(|m| m.get(&name))
+                .and_then(|e| e.get("rim"))
+                .and_then(Value::as_f64)
+                .filter(|r| *r > 0.0);
+            if let Some(r) = rim {
+                t["rim"] = json!(r);
+            }
             let extras = o.entry("extras").or_insert_with(|| json!({}));
-            extras["jolteon_toon"] = t.clone();
+            extras["jolteon_toon"] = t;
+        }
+        // Kiln `mat vcol=true` (kept by kiln-io in kiln.ir.mat): base colour x the mesh's vertex colours (c01).
+        let ir_mat = |k: &str| {
+            let ir = ex.get("kiln")?.get("ir")?;
+            ir.get("mat")?.get(&name)?.get(k)
+        };
+        if ir_mat("vcol").and_then(Value::as_bool) == Some(true) {
+            let extras = o.entry("extras").or_insert_with(|| json!({}));
+            extras["jolteon_vertex_color"] = json!(true);
+        }
+        // Kiln `mat bevel=` (kept by kiln-io in kiln.ir.mat): Blender's Bevel node radius -> jolteon's port of Cycles'
+        // svm_bevel (k75; pt only, like Cycles; EEVEE and fast ignore it). jolteon's own probe bevel is not used:
+        // it moved pt away from Cycles (bevel_cubes .9973 -> .9855, p2-render8).
+        let bevel = ir_mat("bevel").and_then(Value::as_f64).filter(|r| *r > 0.0);
+        if let Some(r) = bevel {
+            let extras = o.entry("extras").or_insert_with(|| json!({}));
+            extras["jolteon_bevel"] = json!(r);
+        }
+        // Kiln `mat subsurface=` (k83): Blender's Principled Subsurface.
+        let mat_ir = ex
+            .get("kiln")
+            .and_then(|k| k.get("ir"))
+            .and_then(|i| i.get("mat"))
+            .and_then(|m| m.get(&name));
+        let num = |k: &str| mat_ir.and_then(|m| m.get(k)).and_then(Value::as_f64);
+        if let Some(w) = num("subsurface").filter(|w| *w > 0.0) {
+            let r = mat_ir
+                .and_then(|m| m.get("subsurface_radius"))
+                .and_then(|r| serde_json::from_value::<[f64; 3]>(r.clone()).ok())
+                .unwrap_or(kiln_ir::SKIN_RADIUS.map(f64::from));
+            let g = num("subsurface_anisotropy").unwrap_or(0.0);
+            let extras = o.entry("extras").or_insert_with(|| json!({}));
+            extras["jolteon_sss"] = json!([r[0], r[1], r[2], w, g]);
         }
         if inks.contains(&name.as_str()) {
             o.insert(
@@ -643,11 +715,13 @@ mod tests {
 
     #[test]
     fn inject_sets_scene_camera_and_sun_extras() {
-        let mut j = json!({"scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"name": "Sun"}], "cameras": [{"type": "perspective"}]});
+        let mut j = json!({"scene": 0, "scenes": [{"nodes": [0, 1, 2]}], "nodes": [{"name": "Sun"}, {"name": "Lamp"}, {"name": "Spot"}],
+            "cameras": [{"type": "perspective"}]});
         let ex = json!({
             "color_management": {"view_transform": "AgX", "exposure": 0.5},
             "world": {"type": "color", "color": [0.1, 0.2, 0.3], "strength": 2.0},
-            "punctual_lights_blender_units": [{"name": "Sun", "type": "SUN", "angle_rad": 0.1}],
+            "punctual_lights_blender_units": [{"name": "Sun", "type": "SUN", "angle_rad": 0.1},
+                {"name": "Lamp", "type": "POINT", "shadow_soft_size": 0.25}, {"name": "Spot", "type": "SPOT"}],
             "camera": {"lens_mm": 45.0, "dof": {"use_dof": true, "aperture_fstop": 2.8, "focus_distance": 3.0}},
             "compositor": {"nodes": [{"type": "CompositorNodeGlare", "inputs": {"Type": "Bloom", "Strength": 0.8}}]}
         });
@@ -672,6 +746,9 @@ mod tests {
                 .abs()
                 < 1e-3
         );
+        // k69: point / spot radius (Blender shadow_soft_size); none given, Jolteon's own default
+        assert_eq!(j["nodes"][1]["extras"]["jolteon_light_radius"], json!(0.25));
+        assert!(j["nodes"][2].get("extras").is_none());
         assert_eq!(
             j["cameras"][0]["extras"]["jolteon_camera"]["fstop"],
             json!(2.8)
@@ -710,6 +787,18 @@ mod tests {
         assert_eq!(
             j["materials"][1]["extras"]["jolteon_toon"]["interp"],
             json!("EASE")
+        );
+        // k66: a material's toon rim (kiln-io keeps it in kiln.ir.mat) rides along on its record only.
+        let mut j = json!({"materials": [{"name": "a"}, {"name": "b"}]});
+        let ex = json!({"kiln": {"ramps": [{"ramp": [{"pos": 0.0, "color": [0.5, 0.5, 0.5]}], "materials": ["a", "b"]}],
+                                 "ir": {"mat": {"b": {"rim": 0.25}}}}});
+        inject(&mut j, &ex, &ExtrasOptions::default(), &|_| None);
+        assert!(j["materials"][0]["extras"]["jolteon_toon"]
+            .get("rim")
+            .is_none());
+        assert_eq!(
+            j["materials"][1]["extras"]["jolteon_toon"]["rim"],
+            json!(0.25)
         );
     }
 

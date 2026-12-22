@@ -200,7 +200,7 @@ fn reads_answer_the_v8_bpy_questions() {
     assert!(t.contains("mat card base_tex"), "{t}");
 
     // help names every read; an unknown one lists them
-    let t = s.ok("inspect", json!({"what": "help"}));
+    let t = s.ok("inspect", json!({"what": "help", "sel": "all"}));
     for w in [
         "keys:",
         "rot (frames=",

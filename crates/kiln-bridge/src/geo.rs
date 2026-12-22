@@ -19,16 +19,21 @@ use std::process::Command;
 /// `s` with its geo graphs evaluated into plain IR (inline meshes; instances as child objects
 /// sharing the instanced mesh), plus per-graph stats.
 pub fn lowered<'a>(s: &'a Scene, dir: &Path) -> (Cow<'a, Scene>, Vec<kiln_geo::Stat>) {
-    if !kiln_geo::has_geo(s) {
+    if !kiln_geo::has_geo(s) && s.code.is_empty() {
         return (Cow::Borrowed(s), vec![]);
     }
     let mut assets = kiln_io::glb::Assets::new(dir);
+    // a mistake in a `code` block is reported by `kiln_io::phys::lowered`, which every caller runs next
+    let s = kiln_io::code::lowered(s, &mut assets).map_or(Cow::Borrowed(s), |r| r.0);
+    if !kiln_geo::has_geo(&s) {
+        return (s, vec![]);
+    }
     let mut load = |m: &kiln_ir::Mesh| match &m.src {
         MeshSrc::Ref(r) => kiln_io::load::mesh_data(&mut assets, r).ok(),
         MeshSrc::Prim(p) => Some(kiln_io::prim::build(p)),
         MeshSrc::Inline(d) => Some((**d).clone()),
     };
-    let (out, st) = kiln_geo::lower(s, &mut load);
+    let (out, st) = kiln_geo::lower(&s, &mut load);
     (Cow::Owned(out), st)
 }
 

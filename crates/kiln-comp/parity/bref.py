@@ -1,6 +1,7 @@
 # Blender side of the kiln-comp parity harness (run with Blender's Python, headless, read-only inputs).
 #   blender -b --factory-startup --python bref.py -- input <src.exr> <dir> <w> <h>
 #   blender -b --factory-startup --python bref.py -- ref <dir> <in.f32> <w> <h> <case> [...]
+#   blender -b --factory-startup --python bref.py -- spec <dir> <in.f32> <w> <h> <case> [...]
 #   blender -b --factory-startup --python bref.py -- cmp <dir> <w> <h> <case> [...]
 # Frames are raw little-endian float32 RGBA, rows top-down. Cases come from cases.py next to this file.
 import bpy
@@ -123,12 +124,18 @@ def build(scene, case, img):
         for k, s in links.items():
             if s == "render":
                 o = src.outputs["Image"]
-            elif isinstance(s, tuple):
+            elif isinstance(s, (tuple, list)):
                 o = sock(nodes[s[0]].outputs, s[1])
             else:
                 o = first_out(nodes[s])
             tree.links.new(o, sock(n.inputs, k))
         nodes.append(n)
+    for f in case.get("flares", []):  # a flare with at=: kiln_rt's _flare_keys for a fixed place
+        w, h = img.size
+        (x, y), m = f["at"], max(w, h)
+        for node, vs in ((f["at_node"], ((2 * x - 1) * w / m, (2 * y - 1) * h / m)), (f["light_node"], f["gain"])):
+            for i, v in enumerate(vs):
+                nodes[node].inputs[i].default_value = v
     last = sock(nodes[-1].outputs, case["out"]) if "out" in case else first_out(nodes[-1])
     tree.links.new(last, out.inputs[0])
     scene.compositing_node_group = tree
@@ -164,10 +171,18 @@ def reference(d, inp, w, h, names):
         assert (ow, oh) == (w, h), (ow, oh)
         save_f32(os.path.join(d, name + ".blender.f32"), a)
         bpy.data.node_groups.remove(tree)
-        with open(os.path.join(d, name + ".kiln"), "w") as f:
-            f.write(case["kiln"] + "\n")
+        if "kiln" in case:
+            with open(os.path.join(d, name + ".kiln"), "w") as f:
+                f.write(case["kiln"] + "\n")
     with open(os.path.join(d, "blender_times.json"), "w") as f:
         json.dump(times, f, indent=1)
+
+
+def load_specs(d, names):
+    # <case>.json: kiln-bridge's own node spec of <case>.kiln (`comp_spec <case>.kiln`).
+    for n in names:
+        with open(os.path.join(d, n + ".json")) as f:
+            ALL[n] = json.load(f)
 
 
 def box(x, k=7):
@@ -221,6 +236,9 @@ elif argv[0] == "raw":
 elif argv[0] == "ref":
     names = argv[5:] or list(CASES)
     reference(argv[1], argv[2], int(argv[3]), int(argv[4]), names)
+elif argv[0] == "spec":
+    load_specs(argv[1], argv[5:])
+    reference(argv[1], argv[2], int(argv[3]), int(argv[4]), argv[5:])
 elif argv[0] == "cmp":
     names = argv[4:] or list(CASES)
     compare(argv[1], names, int(argv[2]), int(argv[3]))

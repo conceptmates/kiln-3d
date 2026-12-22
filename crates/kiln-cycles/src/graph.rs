@@ -57,6 +57,10 @@ pub mod sk {
     pub const COAT_NORMAL: Sock = s("Coat Normal", "coat_normal");
     pub const EMIT: Sock = s("Emission Color", "emission_color");
     pub const EMIT_STR: Sock = s("Emission Strength", "emission_strength");
+    pub const SSS_W: Sock = s("Subsurface Weight", "subsurface_weight");
+    pub const SSS_RADIUS: Sock = s("Subsurface Radius", "subsurface_radius");
+    pub const SSS_SCALE: Sock = s("Subsurface Scale", "subsurface_scale");
+    pub const SSS_G: Sock = s("Subsurface Anisotropy", "subsurface_anisotropy");
     pub const BSDF: Sock = s("BSDF", "BSDF");
     pub const VECTOR: Sock = s("Vector", "vector");
     pub const COLOR: Sock = s("Color", "color");
@@ -77,6 +81,10 @@ pub mod sk {
     pub const MIX_OUT: Sock = si(2, "result");
     pub const STRENGTH: Sock = s("Strength", "strength");
     pub const NORMAL_OUT: Sock = s("Normal", "normal");
+    /// Bevel node output: Blender calls it "Normal", Cycles registers it as `bevel`
+    /// (`SOCKET_OUT_NORMAL(bevel, "Normal")`, scene/shader_nodes.cpp); Cycles XML matches that name.
+    pub const BEVEL_OUT: Sock = s("Normal", "bevel");
+    pub const RADIUS: Sock = s("Radius", "radius");
     pub const EMISSION: Sock = s("Emission", "emission");
     pub const SH1: Sock = si(1, "closure1");
     pub const SH2: Sock = si(2, "closure2");
@@ -87,6 +95,7 @@ pub mod sk {
     pub const S2R_IN: Sock = s("Shader", "closure");
     pub const BLEND: Sock = s("Blend", "blend");
     pub const FACING: Sock = s("Facing", "facing");
+    pub const TRANSL_NORMAL: Sock = s("Normal", "normal");
 }
 
 /// An image texture's source: an asset image (`file.glb#img:Name`), whether it holds data
@@ -133,6 +142,8 @@ pub enum Kind {
     Principled,
     Image(ImgRef),
     UvMap(u32),
+    /// `ShaderNodeVertexColor` on the mesh's render colour attribute.
+    VertexColor,
     Mapping,
     SepColor,
     /// Blender `operation` enum (`MULTIPLY`, `SUBTRACT`, `LESS_THAN`, ...).
@@ -146,12 +157,19 @@ pub enum Kind {
     NormalMap(u32),
     Emission,
     Transparent,
+    /// `ShaderNodeBsdfTranslucent` (`mat translucency=`).
+    Translucent,
     MixShader,
     LightPath,
     Diffuse,
     ShaderToRgb,
     Ramp(RampInterp, Vec<Stop>),
+    /// `ShaderNodeBevel` (render-time bevel; Cycles only, EEVEE passes the normal through).
+    Bevel,
 }
+
+/// Samples of the Bevel node (`mat bevel=`): Blender's default is 4; 8 keeps 1-spp noise down.
+pub const BEVEL_SAMPLES: i32 = 8;
 
 impl Kind {
     /// Blender node `bl_idname`.
@@ -165,6 +183,7 @@ impl Kind {
             Kind::Principled => "ShaderNodeBsdfPrincipled",
             Kind::Image(_) => "ShaderNodeTexImage",
             Kind::UvMap(_) => "ShaderNodeUVMap",
+            Kind::VertexColor => "ShaderNodeVertexColor",
             Kind::Mapping => "ShaderNodeMapping",
             Kind::SepColor => "ShaderNodeSeparateColor",
             Kind::Math(_) => "ShaderNodeMath",
@@ -173,11 +192,13 @@ impl Kind {
             Kind::NormalMap(_) => "ShaderNodeNormalMap",
             Kind::Emission => "ShaderNodeEmission",
             Kind::Transparent => "ShaderNodeBsdfTransparent",
+            Kind::Translucent => "ShaderNodeBsdfTranslucent",
             Kind::MixShader => "ShaderNodeMixShader",
             Kind::LightPath => "ShaderNodeLightPath",
             Kind::Diffuse => "ShaderNodeBsdfDiffuse",
             Kind::ShaderToRgb => "ShaderNodeShaderToRGB",
             Kind::Ramp(..) => "ShaderNodeValToRGB",
+            Kind::Bevel => "ShaderNodeBevel",
         }
     }
 
@@ -192,6 +213,7 @@ impl Kind {
             Kind::Principled => "principled_bsdf",
             Kind::Image(_) => "image_texture",
             Kind::UvMap(_) => "uvmap",
+            Kind::VertexColor => "attribute",
             Kind::Mapping => "mapping",
             Kind::SepColor => "separate_color",
             Kind::Math(_) => "math",
@@ -200,10 +222,12 @@ impl Kind {
             Kind::NormalMap(_) => "normal_map",
             Kind::Emission => "emission",
             Kind::Transparent => "transparent_bsdf",
+            Kind::Translucent => "translucent_bsdf",
             Kind::MixShader => "mix_closure",
             Kind::LightPath => "light_path",
             Kind::Diffuse => "diffuse_bsdf",
             Kind::Ramp(..) => "rgb_ramp",
+            Kind::Bevel => "bevel",
             Kind::ShaderToRgb => return None,
         })
     }
@@ -382,9 +406,22 @@ impl B<'_> {
         self.texture(&t, true, Some((nm, sk::COLOR)), None);
     }
 
-    /// `base_color()` (no vertex colour: no scene in Phase 0/1 has COLOR_0).
+    /// `mat vcol=true`: a multiply by the mesh's vertex colours in front of `pin`; the pin that takes the rest.
+    fn vertex_color(&mut self, pin: Pin) -> Pin {
+        if !self.m.vertex_color {
+            return pin;
+        }
+        let n = self.add(Kind::MixMul, vec![(sk::FAC, Val::F(1.0))]);
+        self.link(&n, sk::MIX_OUT, &pin);
+        let vc = self.add(Kind::VertexColor, vec![]);
+        self.link(&vc, sk::COLOR, &(n.clone(), sk::MIX_B));
+        (n, sk::MIX_A)
+    }
+
+    /// `base_color()`, times the vertex colours with `vcol=true`.
     fn base_color(&mut self, color: Pin, alpha: Option<Pin>) {
         let m = self.m;
+        let color = self.vertex_color(color);
         let cf = [m.base[0], m.base[1], m.base[2]];
         let af = m.base[3];
         let Some(t) = m.tex(TexSlot::Base).cloned() else {
@@ -516,7 +553,8 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
         let em = b.add(Kind::Emission, vec![(sk::STRENGTH, Val::F(1.0))]);
         b.link(&dif, sk::BSDF, &(s2r.clone(), sk::S2R_IN));
         b.link(&s2r, sk::COLOR, &(rmp.clone(), sk::RAMP_FAC));
-        b.link(&rmp, sk::COLOR, &(mul.clone(), sk::MIX_A));
+        let lit = b.vertex_color((mul.clone(), sk::MIX_A));
+        b.link(&rmp, sk::COLOR, &lit);
         if m.rim > 0.0 {
             // rim: silhouette band (facing ratio above 1 - rim) brightened
             let lw = b.add(Kind::LayerWeight, vec![(sk::BLEND, Val::F(0.5))]);
@@ -540,8 +578,10 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
         return b.g;
     }
     if is_ink(s, m.id) {
-        // ink: emission of the ink colour, opaque to the camera (it occludes like the builder's
-        // hull) but transparent to shadow rays, so the hull never shadows its own object
+        // ink: emission of the ink colour for camera rays (it occludes like the builder's hull),
+        // transparent to every other ray: the hull never shadows its own object, and bounce rays
+        // leaving the object pass through it to the world, as in EEVEE and Kiln's renderers
+        // (jolteon k61). Before, only shadow rays passed, so Cycles lit inked objects darker.
         let out = b.add(Kind::Output, vec![]);
         let em = b.add(
             Kind::Emission,
@@ -550,9 +590,9 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
         let lp = b.add(Kind::LightPath, vec![]);
         let tr = b.add(Kind::Transparent, vec![]);
         let mix = b.add(Kind::MixShader, vec![]);
-        b.link(&lp, sk::SHADOW_RAY, &(mix.clone(), sk::FAC));
-        b.link(&em, sk::EMISSION, &(mix.clone(), sk::SH1));
-        b.link(&tr, sk::BSDF, &(mix.clone(), sk::SH2));
+        b.link(&lp, sk::CAMERA_RAY, &(mix.clone(), sk::FAC));
+        b.link(&tr, sk::BSDF, &(mix.clone(), sk::SH1));
+        b.link(&em, sk::EMISSION, &(mix.clone(), sk::SH2));
         b.link(&mix, sk::SHADER, &(out, sk::SURFACE));
         b.g.viewport = Some([rgb[0], rgb[1], rgb[2], 1.0]);
         b.g.shadowless = true;
@@ -585,8 +625,36 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
     // pbrMetallicRoughness
     let p = b.add(Kind::Principled, vec![]);
     let out = b.add(Kind::Output, vec![]);
-    b.link(&p, sk::BSDF, &(out, sk::SURFACE));
     let pin = |k: Sock| (p.clone(), k);
+    let translucent = m.translucency > 0.0;
+    let mut alpha = pin(sk::ALPHA);
+    let transl = if translucent {
+        // `mat translucency=`: Mix Shader (factor = translucency) of the Principled and a Translucent BSDF; cut-outs go
+        // around both (Transparent mixed in by the alpha)
+        let t = b.add(Kind::Translucent, vec![]);
+        let mix = b.add(Kind::MixShader, vec![]);
+        b.link(&p, sk::BSDF, &(mix.clone(), sk::SH1));
+        b.link(&t, sk::BSDF, &(mix.clone(), sk::SH2));
+        if m.alpha == AlphaMode::Opaque {
+            b.link(&mix, sk::SHADER, &(out, sk::SURFACE));
+        } else {
+            let hole = b.add(Kind::Transparent, vec![]);
+            let cut = b.add(Kind::MixShader, vec![]);
+            b.link(&hole, sk::BSDF, &(cut.clone(), sk::SH1));
+            b.link(&mix, sk::SHADER, &(cut.clone(), sk::SH2));
+            b.link(&cut, sk::SHADER, &(out, sk::SURFACE));
+            alpha = (cut, sk::FAC);
+        }
+        b.scalar((mix, sk::FAC), m.translucency, TexSlot::Translucency, 4);
+        match m.translucency_color {
+            Some(c) => b.color((t.clone(), sk::COLOR), c, TexSlot::TranslucencyColor),
+            None => b.base_color((t.clone(), sk::COLOR), None),
+        }
+        Some(t)
+    } else {
+        b.link(&p, sk::BSDF, &(out, sk::SURFACE));
+        None
+    };
     // emission (grey factor folded into strength)
     let (mut ef, mut es) = (m.emit, m.emit_strength);
     if ef[0] == ef[1] && ef[1] == ef[2] {
@@ -595,7 +663,13 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
     }
     b.color(pin(sk::EMIT), ef, TexSlot::Emit);
     b.set(&pin(sk::EMIT_STR), Val::F(es));
-    b.base_color(pin(sk::BASE), Some(pin(sk::ALPHA)));
+    if m.subsurface > 0.0 {
+        b.set(&pin(sk::SSS_W), Val::F(m.subsurface));
+        b.set(&pin(sk::SSS_RADIUS), Val::V3(m.subsurface_radius));
+        b.set(&pin(sk::SSS_SCALE), Val::F(1.0));
+        b.set(&pin(sk::SSS_G), Val::F(m.subsurface_anisotropy));
+    }
+    b.base_color(pin(sk::BASE), Some(alpha));
     // metallic / roughness
     if let Some(t) = m.tex(TexSlot::Mr).cloned() {
         let mut mt = pin(sk::METAL);
@@ -618,7 +692,18 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
         b.set(&pin(sk::METAL), Val::F(m.metal));
         b.set(&pin(sk::ROUGH), Val::F(m.rough));
     }
-    b.normal_map(pin(sk::NORMAL), TexSlot::Normal, m.normal_scale);
+    // `mat bevel=`: Bevel node in front of the BSDF normal; a normal map feeds the Bevel node
+    let normal = if m.bevel > 0.0 {
+        let bv = b.add(Kind::Bevel, vec![(sk::RADIUS, Val::F(m.bevel))]);
+        b.link(&bv, sk::BEVEL_OUT, &pin(sk::NORMAL));
+        (bv, sk::NORMAL)
+    } else {
+        pin(sk::NORMAL)
+    };
+    b.normal_map(normal, TexSlot::Normal, m.normal_scale);
+    if let Some(t) = transl {
+        b.normal_map((t, sk::TRANSL_NORMAL), TexSlot::Normal, m.normal_scale);
+    }
     // clearcoat
     b.scalar(pin(sk::COAT), m.clearcoat, TexSlot::Clearcoat, 0);
     b.scalar(
@@ -715,6 +800,69 @@ mod tests {
     }
 
     #[test]
+    fn vertex_colours_multiply_the_base_colour() {
+        let s = Scene::new("s");
+        let mut m = Material::new(Id(1), "m");
+        m.base = [0.5, 0.4, 0.3, 1.0];
+        let before = material(&s, &m);
+        assert!(before.nodes.iter().all(|n| n.kind != Kind::VertexColor));
+        m.vertex_color = true;
+        for tx in [false, true] {
+            m.tex = if tx {
+                vec![tex(TexSlot::Base, 0, None)]
+            } else {
+                vec![]
+            };
+            let g = material(&s, &m);
+            let vc = g.nodes.iter().find(|n| n.kind == Kind::VertexColor);
+            let l = g.links.iter().find(|l| l.from == vc.unwrap().key).unwrap();
+            let mix = g.nodes.iter().find(|n| n.key == l.to).unwrap();
+            assert_eq!((&mix.kind, l.inp), (&Kind::MixMul, sk::MIX_B));
+            // the other side holds the base colour, or the texture times it
+            let set = mix.inputs.iter().any(|(k, _)| *k == sk::MIX_A);
+            let linked = g
+                .links
+                .iter()
+                .any(|l| l.to == mix.key && l.inp == sk::MIX_A);
+            assert_eq!((set, linked), (!tx, tx));
+            assert!(g
+                .links
+                .iter()
+                .any(|l| l.from == mix.key && l.to == "n0" && l.inp == sk::BASE));
+        }
+    }
+
+    #[test]
+    fn subsurface_sets_the_principled_sockets_with_scale_one() {
+        let mut m = Material::new(Id(1), "skin");
+        let has = |g: &Graph| g.nodes[0].inputs.iter().any(|(s, v)| *s == sk::SSS_RADIUS && *v == Val::V3(kiln_ir::SKIN_RADIUS));
+        assert!(!has(&material(&Scene::new("s"), &m)));
+        m.subsurface = 1.0;
+        let g = material(&Scene::new("s"), &m);
+        assert!(has(&g) && g.nodes[0].inputs.iter().any(|(s, v)| *s == sk::SSS_SCALE && *v == Val::F(1.0)));
+    }
+
+    #[test]
+    fn translucency_mixes_a_translucent_bsdf_inside_the_cut_out() {
+        let s = Scene::new("s");
+        let mut m = Material::new(Id(1), "leaf");
+        m.translucency = 0.5;
+        m.tex = vec![tex(TexSlot::Base, 0, None)];
+        let count = |g: &Graph, k: &str| g.nodes.iter().filter(|n| n.kind.bl() == k).count();
+        let g = material(&s, &m);
+        assert_eq!((count(&g, "ShaderNodeBsdfTranslucent"), count(&g, "ShaderNodeMixShader")), (1, 1));
+        // the base colour texture feeds both
+        assert_eq!(count(&g, "ShaderNodeTexImage"), 2);
+        m.alpha = AlphaMode::Mask;
+        let g = material(&s, &m);
+        assert_eq!((count(&g, "ShaderNodeBsdfTransparent"), count(&g, "ShaderNodeMixShader")), (1, 2));
+        // the alpha drives the outer mix, not the Principled
+        assert!(!g.links.iter().any(|l| l.to == "n0" && l.inp == sk::ALPHA));
+        m.translucency = 0.0;
+        assert_eq!(count(&material(&s, &m), "ShaderNodeMixShader"), 0);
+    }
+
+    #[test]
     fn unlit_toon_and_ink() {
         let mut s = Scene::new("s");
         let mut m = Material::new(Id(1), "u");
@@ -768,14 +916,22 @@ mod tests {
         s.objects.push(o);
         m.toon = None;
         assert!(is_ink(&s, Id(1)));
-        // ink: emission for every ray but shadow rays (transparent), so the hull casts no shadow
+        // ink: emission for camera rays only (transparent to shadow and bounce rays), so the hull
+        // casts no shadow and does not hide the world from its own object
         let g = material(&s, &m);
         assert_eq!(g.nodes.len(), 5);
         assert!(g.shadowless);
         let lp = g.nodes.iter().find(|n| n.kind == Kind::LightPath).unwrap();
+        let fac = g
+            .links
+            .iter()
+            .find(|l| l.from == lp.key)
+            .expect("light path drives the mix");
+        assert_eq!(fac.out, sk::CAMERA_RAY);
+        let em = g.nodes.iter().find(|n| n.kind == Kind::Emission).unwrap();
         assert!(g
             .links
             .iter()
-            .any(|l| l.from == lp.key && l.out == sk::SHADOW_RAY));
+            .any(|l| l.from == em.key && l.to == fac.to && l.inp == sk::SH2));
     }
 }

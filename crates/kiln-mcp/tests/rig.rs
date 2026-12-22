@@ -220,6 +220,7 @@ fn fix_block(t: &str) -> String {
 #[test]
 fn rig_checks_on_character() {
     let Ok(src) = std::env::var("KILN_RIG_PARITY") else {
+        kiln_skip::skip("KILN_RIG_PARITY not set");
         return;
     };
     let src = PathBuf::from(src);

@@ -50,7 +50,8 @@ bool hw_closest(RaytracingAccelerationStructure accel, bool has_alpha_mask,
         if (tri_passes_alpha_mask(query.CandidateInstanceIndex(), query.CandidatePrimitiveIndex(),
                                   query.CandidateTriangleBarycentrics(),
                                   verts, tri_indices, tri_mats, instances, mats, descs, pixels, blend_xi,
-                                  query.CandidateTriangleRayT() * cone_spread, direction)) {
+                                  query.CandidateTriangleRayT() * cone_spread, direction,
+                                  camera_ray ? -1.0f : query.CandidateTriangleRayT())) {
             query.CommitNonOpaqueTriangleHit();
         }
     }
@@ -99,7 +100,8 @@ bool hw_occluded(RaytracingAccelerationStructure accel, bool has_alpha_mask,
         }
         if (tri_passes_alpha_mask(query.CandidateInstanceIndex(), query.CandidatePrimitiveIndex(),
                                   query.CandidateTriangleBarycentrics(),
-                                  verts, tri_indices, tri_mats, instances, mats, descs, pixels, blend_xi)) {
+                                  verts, tri_indices, tri_mats, instances, mats, descs, pixels, blend_xi, 0.0f, float3(0.0f),
+                                  query.CandidateTriangleRayT())) {
             query.CommitNonOpaqueTriangleHit();
             break;
         }

@@ -46,7 +46,7 @@ fn vec_op(op: kiln_comp::VecOp) -> String {
 /// The output socket a node's consumers read.
 fn out_ident(op: &Op) -> &'static str {
     match op {
-        Op::Mix { .. } => "Result_Color",
+        Op::Mix { .. } | Op::Vignette { .. } | Op::Grain { .. } | Op::Flare { .. } | Op::Dirt { .. } => "Result_Color",
         Op::Mask { .. } => "Mask",
         Op::Math { .. } => "Value",
         Op::VectorMath { op, .. } if op.is_scalar() => "Value",
@@ -63,6 +63,8 @@ fn c4(c: [f32; 3]) -> Value {
 
 struct Spec<'a> {
     g: &'a Graph,
+    /// The Blender node that gives each graph node's output.
+    ends: &'a [usize],
     ins: Map<String, Value>,
     props: Map<String, Value>,
     links: Map<String, Value>,
@@ -79,7 +81,7 @@ impl Spec<'_> {
             Src::Node(n) => {
                 if let Some(i) = self.g.nodes.iter().position(|x| &x.name == n) {
                     let o = out_ident(&self.g.nodes[i].op);
-                    self.links.insert(sock.into(), json!([i, o]));
+                    self.links.insert(sock.into(), json!([self.ends[i], o]));
                 }
             }
             Src::Value(v) => {
@@ -126,14 +128,27 @@ fn curve(pts: &[[f32; 2]]) -> Value {
 /// ```
 pub fn spec(g: &Graph) -> Value {
     let mut nodes = vec![];
+    let mut flares = vec![];
+    let mut ends = vec![];
     for n in &g.nodes {
         let mut s = Spec {
             g,
+            ends: &ends,
             ins: Map::new(),
             props: Map::new(),
             links: Map::new(),
         };
         let t = match &n.op {
+            Op::Vignette { input, .. }
+            | Op::Grain { input, .. }
+            | Op::Flare { input, .. }
+            | Op::Dirt { input, .. } => {
+                s.src("Image", Kind::Color, input);
+                let image = s.links.remove("Image").unwrap_or(json!("render"));
+                lens_look(&n.op, image, &mut nodes, &mut flares);
+                ends.push(nodes.len() - 1);
+                continue;
+            }
             Op::Glare { input, glare: gl } => {
                 s.src("Image", Kind::Color, input);
                 let ty = match gl.kind {
@@ -448,7 +463,112 @@ pub fn spec(g: &Graph) -> Value {
             }
         };
         nodes.push(json!([t, s.ins, s.props, s.links]));
+        ends.push(nodes.len() - 1);
     }
     let out = g.nodes.last().map(|n| out_ident(&n.op)).unwrap_or("Image");
-    json!({"nodes": nodes, "out": out})
+    json!({"nodes": nodes, "out": out, "flares": flares})
+}
+
+/// The lens look nodes out of Blender's own nodes, the same formulas as kiln-comp's `look.wgsl`. The last node is a Mix.
+/// A flare's light goes to `flares`: kiln_rt keys its place and colour on every frame.
+fn lens_look(op: &Op, image: Value, nodes: &mut Vec<Value>, flares: &mut Vec<Value>) {
+    use kiln_comp::look::{GHOSTS, GLOW};
+    let mut add = |t: &str, ins: Value, props: Value, links: Value| {
+        nodes.push(json!([t, ins, props, links]));
+        nodes.len() - 1
+    };
+    const VM: &str = "ShaderNodeVectorMath";
+    const MA: &str = "ShaderNodeMath";
+    let mix = |blend: &str| json!({"data_type": "RGBA", "blend_type": blend});
+    let step = json!({"data_type": "FLOAT", "interpolation_type": "SMOOTHSTEP"});
+    // noise at `scale` cells per Uniform unit, `depth` (a link or a number) deep
+    macro_rules! noise {
+        ($uv:expr, $scale:expr, $depth:expr, $detail:expr, $rough:expr) => {{
+            let (mut ins, mut links) = (json!({}), json!({}));
+            if $depth.is_number() { ins["Z"] = $depth } else { links["Z"] = $depth }
+            let z = add("ShaderNodeCombineXYZ", ins, json!({}), links);
+            let v = add(VM, json!({"Vector_001": [$scale, $scale, 0.0]}), json!({"operation": "MULTIPLY_ADD"}),
+                json!({"Vector": [$uv, "Uniform"], "Vector_002": [z, "Vector"]}));
+            add("ShaderNodeTexNoise", json!({"Scale": 1.0, "Detail": $detail, "Roughness": $rough, "Lacunarity": 2.0}),
+                json!({"noise_dimensions": "3D"}), json!({"Vector": [v, "Vector"]}))
+        }};
+    }
+    let uv = add("CompositorNodeImageCoordinates", json!({}), json!({}), json!({"Image": image}));
+    let (blend, b) = match op {
+        Op::Vignette { vignette: v, .. } => {
+            let c = std::f32::consts::SQRT_2;
+            let p = add(VM, json!({"Vector_001": [2.0, 2.0, 0.0], "Vector_002": [-1.0, -1.0, 0.0]}),
+                json!({"operation": "MULTIPLY_ADD"}), json!({"Vector": [uv, "Normalized"]}));
+            let d = add(VM, json!({}), json!({"operation": "LENGTH"}), json!({"Vector": [p, "Vector"]}));
+            let r = add("ShaderNodeMapRange",
+                json!({"From Min": v.size * c, "From Max": (v.size + v.soft.max(1e-3)) * c, "To Min": 1.0, "To Max": 1.0 - v.amount}),
+                step, json!({"Value": [d, "Value"]}));
+            ("MULTIPLY", json!([r, "Result"]))
+        }
+        Op::Grain { grain: g, .. } => {
+            let t = add("CompositorNodeSceneTime", json!({}), json!({}), json!({}));
+            let z = add(MA, json!({"Value_001": 2.0, "Value_002": g.depth()}), json!({"operation": "MULTIPLY_ADD"}),
+                json!({"Value": [t, "Frame"]}));
+            let n = noise!(uv, g.scale(), json!([z, "Value"]), 1.0, 0.6);
+            let c = add("ShaderNodeMix", json!({"Factor_Float": g.color.clamp(0.0, 1.0)}), mix("MIX"),
+                json!({"A_Color": [n, "Fac"], "B_Color": [n, "Color"]}));
+            let e = add(VM, json!({"Vector_001": ([2.0 * g.amount; 3]), "Vector_002": ([-g.amount; 3])}),
+                json!({"operation": "MULTIPLY_ADD"}), json!({"Vector": [c, "Result_Color"]}));
+            let f = add(VM, json!({"Vector": ([2.0; 3])}), json!({"operation": "POWER"}), json!({"Vector_001": [e, "Vector"]}));
+            ("MULTIPLY", json!([f, "Vector"]))
+        }
+        Op::Flare { flare: f, .. } => {
+            let at = add("ShaderNodeCombineXYZ", json!({}), json!({}), json!({}));
+            let light = add("ShaderNodeCombineXYZ", json!({}), json!({}), json!({}));
+            let gain = f.tint.map(|t| t * f.strength);
+            flares.push(json!({"at_node": at, "light_node": light, "gain": gain, "light": f.light, "at": f.at}));
+            let mut acc = Value::Null;
+            for (i, (k, r, weight, tint)) in
+                std::iter::once((1.0, GLOW, 1.0, [1.0; 3])).chain(GHOSTS).enumerate()
+            {
+                let c = add(VM, json!({"Scale": k}), json!({"operation": "SCALE"}), json!({"Vector": [at, "Vector"]}));
+                let d = add(VM, json!({}), json!({"operation": "DISTANCE"}), json!({"Vector": [uv, "Uniform"], "Vector_001": [c, "Vector"]}));
+                let q = add(MA, json!({"Value_001": r * f.size}), json!({"operation": "DIVIDE"}), json!({"Value": [d, "Value"]}));
+                let q2 = add(MA, json!({"Value_001": 2.0}), json!({"operation": "POWER"}), json!({"Value": [q, "Value"]}));
+                let v = if i == 0 {
+                    let g = add(MA, json!({"Value_001": 1.0}), json!({"operation": "ADD"}), json!({"Value": [q2, "Value"]}));
+                    add(MA, json!({"Value_001": -2.0}), json!({"operation": "POWER"}), json!({"Value": [g, "Value"]}))
+                } else {
+                    let e = add("ShaderNodeMapRange", json!({"From Min": 0.8, "From Max": 1.0, "To Min": 1.0, "To Max": 0.0}),
+                        step.clone(), json!({"Value": [q, "Value"]}));
+                    let g = add(MA, json!({"Value_001": 0.6, "Value_002": 0.4}), json!({"operation": "MULTIPLY_ADD"}),
+                        json!({"Value": [q2, "Value"]}));
+                    add(MA, json!({}), json!({"operation": "MULTIPLY"}), json!({"Value": [g, "Value"], "Value_001": [e, "Result"]}))
+                };
+                let mut links = json!({"Vector_001": [v, "Value"]});
+                if !acc.is_null() {
+                    links["Vector_002"] = acc;
+                }
+                let a = add(VM, json!({"Vector": tint.map(|t| t * weight)}), json!({"operation": "MULTIPLY_ADD"}), links);
+                acc = json!([a, "Vector"]);
+            }
+            let c = add(VM, json!({}), json!({"operation": "MULTIPLY"}), json!({"Vector": acc, "Vector_001": [light, "Vector"]}));
+            ("ADD", json!([c, "Vector"]))
+        }
+        Op::Dirt { dirt: d, .. } => {
+            let g = d.glare();
+            let [s0, s1, z] = d.noise();
+            let glare = add("CompositorNodeGlare",
+                json!({"Type": "Bloom", "Quality": "High", "Highlights Threshold": g.threshold, "Highlights Smoothness": g.smoothness, "Strength": g.strength, "Size": g.size}),
+                json!({}), json!({"Image": image}));
+            let mut mark = |s: f32, detail: f32, rough: f32, from: f32, to: f32, k: f32| {
+                let n = noise!(uv, s, json!(z), detail, rough);
+                add("ShaderNodeMapRange", json!({"From Min": from, "From Max": to, "To Min": 0.0, "To Max": k}),
+                    step.clone(), json!({"Value": [n, "Fac"]}))
+            };
+            let a = mark(s0, 2.0, 0.6, 0.45, 0.7, 0.6);
+            let b = mark(s1, 0.0, 0.5, 0.64, 0.74, 1.2);
+            let c = add(MA, json!({}), json!({"operation": "ADD"}), json!({"Value": [a, "Result"], "Value_001": [b, "Result"]}));
+            let c = add(MA, json!({"Value_001": 0.1}), json!({"operation": "ADD"}), json!({"Value": [c, "Value"]}));
+            let m = add("ShaderNodeMix", json!({"Factor_Float": 1.0}), mix("MULTIPLY"), json!({"A_Color": [glare, "Glare"], "B_Color": [c, "Value"]}));
+            ("ADD", json!([m, "Result_Color"]))
+        }
+        _ => return,
+    };
+    add("ShaderNodeMix", json!({"Factor_Float": 1.0}), mix(blend), json!({"A_Color": image, "B_Color": b}));
 }

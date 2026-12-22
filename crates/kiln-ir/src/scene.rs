@@ -191,6 +191,9 @@ pub struct Object {
     /// is relative to the posed bone's tail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_bone: Option<String>,
+    /// Physics (`body` / `cloth` / `joint` lines), simulated by kiln-phys. `None` = not simulated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phys: Option<Box<crate::phys::Phys>>,
 }
 
 impl Object {
@@ -220,6 +223,7 @@ impl Object {
             cons: vec![],
             armature: None,
             parent_bone: None,
+            phys: None,
         }
     }
 }
@@ -477,6 +481,10 @@ impl Light {
 pub enum Proj {
     Persp,
     Ortho,
+    /// [`Camera::pano`].
+    Pano,
+    /// [`Camera::ray`].
+    Custom,
 }
 
 /// Sensor fit (Blender).
@@ -504,6 +512,24 @@ pub struct Camera {
     /// Near / far clip, m.
     pub clip: [f32; 2],
     pub dof: Option<Dof>,
+    /// Frame moved without turning the camera, in parts of the longer fitted side (Blender's shift).
+    #[serde(default, skip_serializing_if = "is_zero2")]
+    pub shift: [f32; 2],
+    /// Set exactly when `proj` is [`Proj::Pano`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pano: Option<crate::camera::Pano>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stereo: Option<crate::camera::Stereo>,
+    /// The ray of each pixel ([`crate::camera::RayCode`]), set exactly when `proj` is [`Proj::Custom`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray: Option<String>,
+    /// How it travels, applied in order ([`crate::moves`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<crate::moves::Move>,
+}
+
+fn is_zero2(v: &[f32; 2]) -> bool {
+    *v == [0.0; 2]
 }
 
 impl Default for Camera {
@@ -517,6 +543,11 @@ impl Default for Camera {
             ortho_scale: 6.0,
             clip: [0.1, 1000.0],
             dof: None,
+            shift: [0.0; 2],
+            pano: None,
+            stereo: None,
+            ray: None,
+            moves: vec![],
         }
     }
 }
@@ -784,11 +815,15 @@ pub enum TexSlot {
     Specular,
     SpecularColor,
     Aniso,
+    /// Translucency weight (alpha channel, glTF `diffuseTransmissionTexture`).
+    Translucency,
+    /// Translucency colour (glTF `diffuseTransmissionColorTexture`).
+    TranslucencyColor,
 }
 
 impl TexSlot {
     /// All slots in canonical order.
-    pub const ALL: [TexSlot; 12] = [
+    pub const ALL: [TexSlot; 14] = [
         TexSlot::Base,
         TexSlot::Mr,
         TexSlot::Normal,
@@ -801,6 +836,8 @@ impl TexSlot {
         TexSlot::Specular,
         TexSlot::SpecularColor,
         TexSlot::Aniso,
+        TexSlot::Translucency,
+        TexSlot::TranslucencyColor,
     ];
 
     /// `.kiln` key stem (`base` -> `base_tex`).
@@ -822,6 +859,8 @@ impl TexSlot {
             TexSlot::Specular => "specular",
             TexSlot::SpecularColor => "specular_color",
             TexSlot::Aniso => "aniso",
+            TexSlot::Translucency => "translucency",
+            TexSlot::TranslucencyColor => "translucency_color",
         }
     }
 }
@@ -942,6 +981,41 @@ pub struct Material {
     /// Clearcoat normal map strength (glTF `clearcoatNormalTexture.scale`).
     #[serde(default = "one")]
     pub clearcoat_normal_scale: f32,
+    /// Render-time bevel radius in metres (Blender's Bevel node on the shading normal: Cycles and Kiln `pt` round
+    /// the shading of hard edges, EEVEE and Kiln `fast` ignore it). 0 = off.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bevel: f32,
+    /// Light through a thin surface (leaf, paper, curtain, ear), 0..1: the factor of a Blender Mix Shader of this
+    /// material and a Translucent BSDF; glTF `KHR_materials_diffuse_transmission`. 0 = off.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub translucency: f32,
+    /// Colour of the light that comes through; `None` = the base colour with its texture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translucency_color: Option<[f32; 3]>,
+    /// Light that enters a thick shape and scatters inside it (skin, wax, milk, marble), 0..1: Blender's Principled
+    /// Subsurface Weight, method Random Walk. The mesh must be closed and true to size. 0 = off.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subsurface: f32,
+    /// Mean free path per colour channel in metres (Blender's Subsurface Radius x Scale). Default: human skin.
+    #[serde(default = "skin_radius", skip_serializing_if = "is_skin_radius")]
+    pub subsurface_radius: [f32; 3],
+    /// -1..1, > 0 scatters forward (Blender's Subsurface Anisotropy; skin about 0.8 with a shorter radius).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subsurface_anisotropy: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// Default of [`Material::subsurface_radius`]: human skin, red scatters widest (metres).
+pub const SKIN_RADIUS: [f32; 3] = [0.0028, 0.00105, 0.00034];
+
+fn skin_radius() -> [f32; 3] {
+    SKIN_RADIUS
+}
+fn is_skin_radius(v: &[f32; 3]) -> bool {
+    *v == SKIN_RADIUS
 }
 
 fn one() -> f32 {
@@ -984,6 +1058,12 @@ impl Material {
             vertex_color: false,
             rim: 0.0,
             clearcoat_normal_scale: 1.0,
+            bevel: 0.0,
+            translucency: 0.0,
+            translucency_color: None,
+            subsurface: 0.0,
+            subsurface_radius: SKIN_RADIUS,
+            subsurface_anisotropy: 0.0,
         }
     }
 
@@ -1073,6 +1153,8 @@ pub enum Prop {
     Focus,
     Fstop,
     Lens,
+    /// Camera shift, x and y.
+    Shift,
     /// Light power (W, or lux for sun).
     Power,
     /// Light colour.
@@ -1083,7 +1165,7 @@ pub enum Prop {
 
 impl Prop {
     /// All properties.
-    pub const ALL: [Prop; 11] = [
+    pub const ALL: [Prop; 12] = [
         Prop::Pos,
         Prop::Rot,
         Prop::Quat,
@@ -1092,6 +1174,7 @@ impl Prop {
         Prop::Focus,
         Prop::Fstop,
         Prop::Lens,
+        Prop::Shift,
         Prop::Power,
         Prop::Color,
         Prop::Vis,
@@ -1112,6 +1195,7 @@ impl Prop {
             Prop::Focus => "focus",
             Prop::Fstop => "fstop",
             Prop::Lens => "lens",
+            Prop::Shift => "shift",
             Prop::Power => "power",
             Prop::Color => "color",
             Prop::Vis => "vis",
@@ -1142,6 +1226,7 @@ impl Prop {
         match self {
             Prop::Pos | Prop::Rot | Prop::Scale | Prop::Color => Some(3),
             Prop::Quat => Some(4),
+            Prop::Shift => Some(2),
             Prop::Morph => None,
             _ => Some(1),
         }
@@ -1242,6 +1327,43 @@ pub enum Mode {
     Blender,
 }
 
+/// Denoiser for path-traced (`mode=pt`) renders: `render denoise=oidn|kiln|off`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Denoise {
+    /// Intel Open Image Denoise when the library is found (`KILN_OIDN`), else [`Denoise::Kiln`].
+    #[default]
+    Oidn,
+    /// Kiln's own denoiser (the renderer's built-in one).
+    Kiln,
+    /// No denoising.
+    Off,
+}
+
+impl Denoise {
+    /// All values in `.kiln` order.
+    pub const ALL: [Denoise; 3] = [Denoise::Oidn, Denoise::Kiln, Denoise::Off];
+
+    /// The `.kiln` / MCP name.
+    ///
+    /// ```
+    /// assert_eq!(kiln_ir::Denoise::default().as_str(), "oidn");
+    /// assert_eq!(kiln_ir::Denoise::parse("off"), Some(kiln_ir::Denoise::Off));
+    /// ```
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Denoise::Oidn => "oidn",
+            Denoise::Kiln => "kiln",
+            Denoise::Off => "off",
+        }
+    }
+
+    /// Parse a `.kiln` / MCP name.
+    pub fn parse(s: &str) -> Option<Denoise> {
+        Denoise::ALL.into_iter().find(|d| d.as_str() == s)
+    }
+}
+
 /// Blender engine used by `mode=blender`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1263,6 +1385,13 @@ pub struct Render {
     /// own default such as Cycles 128). The parser sets it only when `spp` equals the default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spp_set: bool,
+    /// Path-tracer denoiser (`mode=pt`; default OIDN when available).
+    #[serde(default, skip_serializing_if = "is_default_denoise")]
+    pub denoise: Denoise,
+    /// Motion blur: shutter time in frames, centred on the frame, as Blender's Motion Blur > Shutter (0.5 = a
+    /// 180 degree shutter; 0 = off).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub shutter: f32,
     pub transparent: bool,
     /// View transform (`AgX`, `Standard`, `Filmic`, ...).
     pub view: String,
@@ -1281,6 +1410,14 @@ pub struct Render {
     pub comp: Vec<String>,
 }
 
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_default_denoise(d: &Denoise) -> bool {
+    *d == Denoise::Oidn
+}
+
 impl Default for Render {
     fn default() -> Self {
         Render {
@@ -1290,6 +1427,8 @@ impl Default for Render {
             pct: 100,
             spp: 64,
             spp_set: false,
+            denoise: Denoise::Oidn,
+            shutter: 0.0,
             transparent: false,
             view: "AgX".into(),
             look: "None".into(),
@@ -1342,7 +1481,38 @@ pub struct World {
     /// [`Scene::reflect`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflect: Option<f32>,
+    /// Uniform fog (Blender Principled Volume): in a box when [`Fog::bounds`] is set (Blender: a volume cube; light
+    /// from outside reaches it through clear air), else filling the world (Blender: the world's Volume output, which
+    /// also absorbs all sun and sky light in Cycles). `None` = clear air.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fog: Option<Fog>,
     pub extras: Extras,
+}
+
+/// Uniform world fog, Blender's Principled Volume: scattering `color x density`, absorption `(1 - color) x
+/// density` per metre, Henyey-Greenstein phase. Forward scattering (`anisotropy` 0.5-0.8) gives sun shafts.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fog {
+    /// Extinction per metre (Principled Volume `Density`).
+    pub density: f32,
+    /// Scattering colour (single-scattering albedo).
+    pub color: [f32; 3],
+    /// Henyey-Greenstein `g`, -0.95..0.95 (0 = isotropic, Blender's default).
+    pub anisotropy: f32,
+    /// Fog box, world min and max corners (`None` = the whole world).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[[f32; 3]; 2]>,
+}
+
+impl Default for Fog {
+    fn default() -> Self {
+        Fog {
+            density: 0.0,
+            color: [1.0; 3],
+            anisotropy: 0.0,
+            bounds: None,
+        }
+    }
 }
 
 impl Default for World {
@@ -1353,6 +1523,7 @@ impl Default for World {
             hdri: None,
             rot: [0.0; 3],
             reflect: None,
+            fog: None,
             extras: Extras::new(),
         }
     }
@@ -1550,6 +1721,12 @@ pub struct Scene {
     /// Generated images (`tex` lines).
     #[serde(default)]
     pub textures: Vec<Texture>,
+    /// Physics world (`physics` line); `None` = the defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics: Option<crate::phys::Physics>,
+    /// `code` lines, run by kiln-code. What they make is not listed here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code: Vec<crate::code::Code>,
     pub extras: Extras,
 }
 
@@ -1668,6 +1845,8 @@ impl Scene {
             clips: vec![],
             lineart: vec![],
             textures: vec![],
+            physics: None,
+            code: vec![],
             extras: Extras::new(),
         }
     }
@@ -1855,6 +2034,26 @@ impl Scene {
         })
     }
 
+    /// Look through the camera `name` in every frame, whatever the shots say. False when there is none of that name.
+    ///
+    /// ```
+    /// let mut s = kiln_ir::Scene::new("s");
+    /// for n in ["A", "B"] {
+    ///     let mut o = kiln_ir::Object::new(kiln_ir::Id(0), n);
+    ///     o.kind = kiln_ir::ObjKind::Camera(Default::default());
+    ///     s.add_object(o);
+    /// }
+    /// assert!(s.look_through("B") && !s.look_through("C"));
+    /// assert_eq!(s.active_camera(7), Some(s.objects[1].id));
+    /// ```
+    pub fn look_through(&mut self, name: &str) -> bool {
+        let is = |o: &&Object| o.name == name && matches!(o.kind, ObjKind::Camera(_));
+        let Some(id) = self.objects.iter().find(is).map(|o| o.id) else { return false };
+        let (start, end) = (i32::MIN, i32::MAX);
+        self.timeline.shots = vec![Shot { id: Id(0), name: name.into(), start, end, camera: Some(id), ext: None, extras: Default::default() }];
+        true
+    }
+
     /// World matrices of all objects (rest pose, no animation).
     ///
     /// ```
@@ -1926,6 +2125,9 @@ impl Scene {
             o.id = f(o.id);
             opt(&mut o.parent, f);
             opt(&mut o.armature, f);
+            for i in o.phys.iter_mut().flat_map(|p| p.ids_mut()) {
+                *i = f(*i);
+            }
             o.mats.iter_mut().for_each(|i| *i = f(*i));
             match &mut o.kind {
                 ObjKind::Mesh(mi) => {
@@ -1938,6 +2140,14 @@ impl Scene {
                 ObjKind::Camera(c) => {
                     if let Some(d) = &mut c.dof {
                         opt(&mut d.focus_obj, f);
+                    }
+                    for m in &mut c.moves {
+                        opt(&mut m.of, f);
+                        for v in &mut m.via {
+                            if let crate::moves::Via::Obj(i) = v {
+                                *i = f(*i);
+                            }
+                        }
                     }
                 }
                 _ => {}

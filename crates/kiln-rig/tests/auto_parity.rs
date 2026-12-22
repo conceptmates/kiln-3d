@@ -128,6 +128,6 @@ fn gltf_skin_bones_match_blender_importer() {
     {
         skin_case(swat, 2e-4);
     } else {
-        eprintln!("{swat} absent (third-party model, not shipped): case skipped");
+        kiln_skip::skip(format!("{swat} absent (third-party model, not shipped)"));
     }
 }

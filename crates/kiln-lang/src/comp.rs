@@ -247,6 +247,7 @@ pub fn help() -> String {
   alpha_over bg= fg=1,1,1,1 fac=1 mode=over|disjoint|conjoint straight=false
   math b=0.5 c=0.5 op=add|subtract|multiply|divide|power|minimum|maximum|less_than|... (Blender's 41) clamp=false | vector_math b=0 c=0 scale=1 op=add|cross|dot|length|normalize|... (30)
   map_range type=float|vector interp=linear|stepped|smoothstep|smootherstep from_min=0 from_max=1 to_min=0 to_max=1 steps=4 clamp=true
+  lens look: vignette amount=0.35 size=0.3 soft=0.9 | grain amount=0.2 size=1.6 color=0.3 seed=0 | flare light=<name>|at=x,y strength=0.3 size=1 tint=1,1,1 | dirt threshold=1 strength=0.6 size=0.9 scale=1 seed=0 | halation, anamorphic: glare with other defaults
   native fast/pt renders apply a lone bloom glare and trailing exposure nodes; render mode=blender applies the whole graph"
         .into()
 }

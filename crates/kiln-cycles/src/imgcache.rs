@@ -80,7 +80,10 @@ pub fn fnv(b: &[u8]) -> u32 {
 
 /// Write a file via a temp name + rename (parallel renders never see half a file).
 pub fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+    // two threads may write the same file at once
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_extension(format!("tmp{}_{n}", std::process::id()));
     std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, p).map_err(|e| format!("{}: {e}", p.display()))
 }

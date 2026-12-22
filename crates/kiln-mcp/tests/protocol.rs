@@ -460,9 +460,7 @@ fn count_tokens(py: &Path, cache: &Path, texts: &[String]) -> Vec<usize> {
 #[test]
 fn token_budget() {
     let Some((py, cache)) = tokenizer() else {
-        eprintln!(
-            "token_budget skipped: KILN_TIKTOKEN_PY (a Python with tiktoken) not set or missing"
-        );
+        kiln_skip::skip("KILN_TIKTOKEN_PY (a Python with tiktoken) not set or missing");
         return;
     };
     let d = fixture("tokens");
@@ -548,15 +546,12 @@ fn token_budget() {
 #[test]
 fn product_pbr_goldens() {
     let Some(root) = std::env::var_os("KILN_SCENES").map(PathBuf::from) else {
-        eprintln!("product_pbr_goldens skipped: KILN_SCENES (test scenes root) not set");
+        kiln_skip::skip("KILN_SCENES (test scenes root) not set");
         return;
     };
     let src = root.join("baseline/scenes/product_pbr");
     if !src.join("scene.glb").exists() {
-        eprintln!(
-            "product_pbr_goldens skipped: {} missing (set KILN_SCENES)",
-            src.display()
-        );
+        kiln_skip::skip(format!("{} missing (set KILN_SCENES)", src.display()));
         return;
     }
     let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("product_pbr");
@@ -669,6 +664,20 @@ fn agent_test_v2_changes() {
         json!({"mode": "pt", "frames": "0..3", "stills": "9"}),
     );
     assert!(e && t.starts_with("E_ARG"), "{t}");
+    // pt denoiser: oidn | kiln | off (else E_ARG)
+    let (t, e) = s.call(
+        "render",
+        json!({"mode": "pt", "frames": "2", "denoise": "optix"}),
+    );
+    assert!(
+        e && t.starts_with("E_ARG") && t.contains("oidn, kiln or off"),
+        "{t}"
+    );
+    let (t, e) = s.call(
+        "render",
+        json!({"mode": "pt", "frames": "2", "denoise": "off", "wait": true}),
+    );
+    assert!(!e && t.contains("done"), "{t}");
     let (t, e) = s.call(
         "render",
         json!({"mode": "pt", "frames": "2", "stills": "2"}),
@@ -763,6 +772,15 @@ route: native fast (eevee scene, nothing dropped)"
             ),
         "{t}"
     );
+    // an explicit `render mode=pt` wins over the eevee engine guess (P2 room: `kiln render`
+    // without --mode made fast harness stills of two pt scenes); an engine arg still routes
+    s.call("edit", json!({"kiln": "render mode=pt"}));
+    let (t, _) = s.call("render", json!({"frames": "0"}));
+    assert!(
+        t.contains("\nroute: native pt (scene render mode=pt)"),
+        "{t}"
+    );
+    s.call("edit", json!({"kiln": "render mode=blender"}));
     // (d) no Blender: said once at open, pt is the default, run refuses
     let d2 = fixture("v2_noblender");
     let mut s2 = Srv::start(&d2, &[("KILN_MCP_STUB_BLENDER", "0")]);
@@ -783,10 +801,13 @@ route: native fast (eevee scene, nothing dropped)"
     );
     let (t, e) = s2.call("run", json!({"code": "print(1)"}));
     assert!(e && t.starts_with("E_NO_BLENDER"), "{t}");
+    // the standalone Cycles build needs no Blender, and is never swapped for Kiln pt
+    let (t, e) = s2.call("render", json!({"engine": "kiln-cycles", "wait": true}));
+    assert!(!e && t.contains("kiln-cycles (standalone Cycles"), "{t}");
     // a final asked of Blender goes to Kiln pt with the same review (p2: native finals)
     let (t, e) = s2.call("render", json!({"mode": "blender"}));
     assert!(
-        !e && t.starts_with("job 1 pt ") && t.contains("no Blender here"),
+        !e && t.starts_with("job 2 pt ") && t.contains("no Blender here"),
         "{t}"
     );
 }
@@ -836,7 +857,7 @@ fn plugins_run_like_edit() {
     );
     eprintln!("CHECK:\n{t}");
     assert!(
-        !e && t.starts_with("ok rev 2: ") && t.contains("\nfast f0 "),
+        !e && t.starts_with("ok rev 2: ") && t.contains("\nfast f23 "),
         "{t}"
     );
     assert!(t.contains("\nBall.001 "), "{t}");
@@ -923,7 +944,13 @@ fn plugins_run_like_edit() {
 fn inspect_help() {
     let d = fixture("help");
     let mut s = Srv::start(&d, &[]);
+    // the index: topics and the keys of the common statements, short
     let (t, e) = s.call("inspect", json!({"what": "help"}));
+    assert!(
+        !e && t.len() < 3500 && t.contains("\nmat: base ") && t.contains("\nworld: "),
+        "{t}"
+    );
+    let (t, e) = s.call("inspect", json!({"what": "help", "sel": "all"}));
     assert!(
         !e && t.contains("\ncontacts: ") && t.contains("\ncolor: "),
         "{t}"
@@ -1055,6 +1082,190 @@ fn open_new_scene() {
     assert!(!e && t.contains("renders/"), "{t}");
 }
 
+/// A new scene is best quality and asks once; a file that exists keeps its route and is not asked.
+#[test]
+fn new_scenes_are_pt_and_ask_once() {
+    let d = fixture("quality_new");
+    let mut s = Srv::start(&d, &[]);
+    let (t, e) = s.call("scene", json!({"open": "shot.kiln"}));
+    assert!(
+        !e && t.contains("\nquality: best (pt, set) or fast ("),
+        "{t}"
+    );
+    assert!(
+        t.contains("`render mode=fast`; nobody to ask: go on with best"),
+        "{t}"
+    );
+    assert!(t.contains("\nrender mode=pt res=1280x720"), "{t}");
+    s.call("edit", json!({"kiln": "mat Red base=0.6,0.1,0.1\nmesh b cube\nobj Box mesh=b mat=Red pos=0,0,0.5"}));
+    let (t, e) = s.call("render", json!({"wait": true}));
+    assert!(!e && t.contains(" done ") && t.contains(" pt stub"), "{t}");
+    assert!(
+        t.contains("\nroute: native pt (scene render mode=pt)"),
+        "{t}"
+    );
+    // opened again: the file has its line, nobody is asked twice
+    let mut s = Srv::start(&d, &[]);
+    let (t, _) = s.call("scene", json!({"open": "shot.kiln"}));
+    assert!(
+        t.contains("\nrender mode=pt") && !t.contains("quality:"),
+        "{t}"
+    );
+    // the user wants it quick: one line in the scene
+    s.call("edit", json!({"kiln": "render mode=fast"}));
+    let (t, _) = s.call("render", json!({}));
+    assert!(
+        t.starts_with("done fast ") && t.contains("(scene render mode=fast)"),
+        "{t}"
+    );
+    let (t, _) = s.call("render", json!({"mode": "pt", "wait": true}));
+    assert!(t.contains(" pt stub"), "the call wins: {t}");
+
+    std::fs::write(
+        d.join("old.kiln"),
+        "kiln 1\nscene old\nmesh b cube\nobj Box mesh=b\ncam Cam pos=0,-4,1 rot=80,0,0\n",
+    )
+    .unwrap();
+    let (t, _) = s.call("scene", json!({"open": "old.kiln"}));
+    assert!(!t.contains("quality:") && !t.contains("mode=pt"), "{t}");
+    let (t, _) = s.call("render", json!({}));
+    assert!(
+        t.starts_with("done fast ") && t.contains("route: native fast (eevee scene"),
+        "{t}"
+    );
+}
+
+/// Toon, ink and flat looks, checks and small stills stay quick in a pt scene; `mode=` wins.
+#[test]
+fn quick_work_stays_fast_in_a_pt_scene() {
+    let d = fixture("quality_quick");
+    let mut s = Srv::start(&d, &[("KILN_LOOKS", "1")]);
+    s.call("scene", json!({"open": "shot.kiln"}));
+    let (t, e) = s.call(
+        "edit",
+        json!({"kiln": "mat Red base=0.6,0.1,0.1\nmesh b cube\nobj Box mesh=b mat=Red pos=0,0,0.5", "check": "fast"}),
+    );
+    assert!(!e && t.contains("fast"), "{t}");
+    // a look at work in progress: half size or less
+    let (t, _) = s.call("render", json!({"res": "50%"}));
+    assert!(
+        t.starts_with("done fast ")
+            && t.contains("route: native fast (small still; full size renders pt)"),
+        "{t}"
+    );
+    for a in [
+        json!({"res": "80%", "wait": true}),
+        json!({"res": "50%", "spp": 32, "wait": true}),
+        json!({"res": "50%", "mode": "pt", "wait": true}),
+        json!({"res": "50%", "frames": "1..4", "wait": true}),
+    ] {
+        let (t, _) = s.call("render", a.clone());
+        assert!(t.contains(" pt stub"), "{a}: {t}");
+    }
+    let (t, _) = s.call("edit", json!({"kiln": "render look=toon"}));
+    assert!(t.contains("quality: finals render fast (toon look)"), "{t}");
+    let (t, _) = s.call("render", json!({}));
+    assert!(
+        t.starts_with("done fast ")
+            && t.contains("route: native fast (toon look; mode=pt forces pt)"),
+        "{t}"
+    );
+    let (t, _) = s.call("render", json!({"mode": "pt", "wait": true}));
+    assert!(t.contains(" pt stub"), "{t}");
+    // unlit cards only: motion graphics
+    s.call("scene", json!({"open": "motion.kiln"}));
+    s.call("edit", json!({"kiln": "mat Card base=1,0.2,0.1 unlit=on\nmesh p plane\nobj A mesh=p mat=Card pos=0,0,1"}));
+    let (t, _) = s.call("render", json!({}));
+    assert!(t.contains("route: native fast (flat look; "), "{t}");
+}
+
+/// `render look=realistic|cinematic` means pt, unless the scene or the edit chose a route.
+#[test]
+fn realistic_looks_mean_pt() {
+    let d = fixture("quality_look");
+    let mut s = Srv::start(&d, &[("KILN_LOOKS", "1")]);
+    let head = "kiln 1\nscene s\nmesh b cube\nobj Box mesh=b\ncam Cam pos=0,-4,1 rot=80,0,0\n";
+    let cases = [
+        ("", "render look=realistic", "pt"),
+        ("", "render look=cinematic", "pt"),
+        ("", "render look=realistic mode=fast", "fast"),
+        ("render mode=fast\n", "render look=realistic", "fast"),
+        ("", "render look=toon", "blender"),
+        ("", "render look=none", "blender"),
+    ];
+    for (i, (own, edit, want)) in cases.iter().enumerate() {
+        let f = format!("s{i}.kiln");
+        std::fs::write(d.join(&f), format!("{head}{own}")).unwrap();
+        s.call("scene", json!({"open": f}));
+        let (t, e) = s.call("edit", json!({"kiln": edit}));
+        assert!(!e, "{own}{edit}: {t}");
+        let t = std::fs::read_to_string(d.join(&f)).unwrap();
+        assert!(
+            t.contains(&format!("\nrender mode={want} ")),
+            "{own}{edit}: {t}"
+        );
+    }
+}
+
+/// A pt film tells its time first, does not block past the limit, and a fast render of the same
+/// frames stops it.
+#[test]
+fn a_pt_film_tells_its_time_first() {
+    let d = fixture("quality_film");
+    let mut s = Srv::start(&d, &[("KILN_MCP_STUB_MS", "60")]);
+    s.call("scene", json!({"open": "shot.kiln"}));
+    s.call(
+        "edit",
+        json!({"kiln": "mesh b cube\nobj Box mesh=b pos=0,0,0.5"}),
+    );
+    // short: the time comes with the job, the film finishes
+    let (t, e) = s.call("render", json!({"frames": "1..12", "res": "64x36"}));
+    assert!(!e && t.starts_with("job 1 pt stub"), "{t}");
+    assert!(
+        t.contains("\npt, 12 frames, about 1 s; fast about 1 s."),
+        "{t}"
+    );
+    let (t, _) = s.call("wait", json!({}));
+    assert!(t.contains("job 1 done"), "{t}");
+    // other frames leave a film alone, the same ones with mode=fast take its place
+    s.call("render", json!({"frames": "1..40", "res": "64x36"}));
+    let (t, _) = s.call(
+        "render",
+        json!({"frames": "1..4", "res": "64x36", "mode": "fast"}),
+    );
+    assert!(t.starts_with("done fast ") && !t.contains("stopped"), "{t}");
+    s.call("render", json!({"frames": "1..41", "res": "64x36"}));
+    let (t, _) = s.call(
+        "render",
+        json!({"frames": "1..41", "res": "64x36", "mode": "fast"}),
+    );
+    assert!(
+        t.starts_with("done fast ") && t.contains("\nstopped job 3, the pt film of these frames"),
+        "{t}"
+    );
+    let (t, _) = s.call("wait", json!({"jobs": "2,3"}));
+    assert!(
+        t.contains("job 2 done") && t.contains("job 3 failed") && t.contains("E_STOPPED"),
+        "{t}"
+    );
+    assert!(!d.join("renders/r1_pt_f1-41.mp4").exists());
+    // 12000 frames of 60 ms: 12 minutes, more than wait=true waits
+    let (t, _) = s.call(
+        "render",
+        json!({"frames": "1..12000", "res": "64x36", "wait": true}),
+    );
+    assert!(t.starts_with("job 4 running "), "{t}");
+    assert!(
+        t.contains("\npt, 12000 frames, about 1") && t.contains(" min; fast about 1"),
+        "{t}"
+    );
+    let (t, _) = s.call("wait", json!({"jobs": "4", "timeout": 0}));
+    assert!(
+        t.contains("job 4 running") && t.contains("; left: pt, "),
+        "{t}"
+    );
+}
+
 /// Another process holds the GPU lock: inline checks give up after `KILN_MCP_LOCK_WAIT` with
 /// `E_BUSY` (the edit is committed, geometry lines still come), queued renders wait for it.
 #[test]
@@ -1153,6 +1364,56 @@ fn key_statement() {
     assert!(e && t.contains("needs frame=N"), "{t}");
     let (t, e) = s.call("edit", json!({"kiln": "keyz Box"}));
     assert!(e && t.contains(" key ") && t.contains(" add "), "{t}");
+}
+
+/// `scene sel=<name>` shows every line that is about the object, not only its own.
+#[test]
+fn scene_sel_shows_the_lines_about_an_object() {
+    let d = fixture("about");
+    let mut s = Srv::start(&d, &[]);
+    s.call("scene", json!({"open": "fixture.kiln"}));
+    let src =
+        "mesh sheet plane size=2\nobj Flag mesh=sheet pos=0,0,4\nobj Sea mesh=sheet pos=0,0,-1\n\
+        body Box active mass=2\ncloth Flag silk\n\
+        particles Rain pos=0,0,5 from=box area=1,1,0.2 rate=20 life=1\n\
+        force Rain turbulence strength=0.5\nrule Rain opacity = 1-age\n\
+        code Waves verts on=Sea { pos.z += 0.1*sin(pos.x*3) }\n\
+        code Row { sphere(Dot, r=0.2, pos=[3, 0, 1]) }";
+    let (t, e) = s.call("edit", json!({"kiln": src}));
+    assert!(!e, "{t}");
+    let mut sel = |n: &str| {
+        let (t, e) = s.call("scene", json!({"sel": n}));
+        assert!(!e, "{n}: {t}");
+        t
+    };
+    let rain = sel("Rain");
+    for want in [
+        "particles Rain ",
+        "force Rain turbulence",
+        "rule Rain opacity",
+    ] {
+        assert!(rain.contains(want), "{want}: {rain}");
+    }
+    assert!(!rain.contains("body ") && !rain.contains("code "), "{rain}");
+    assert!(sel("Box").contains("\nbody Box active mass=2"));
+    assert!(sel("Flag").contains("\ncloth Flag silk"));
+    // the block that bends it; a block by name; the block that makes it
+    let sea = sel("Sea");
+    assert!(
+        sea.contains("\nobj Sea ") && sea.contains("\ncode Waves verts on=Sea"),
+        "{sea}"
+    );
+    assert!(!sea.contains("code Row"), "{sea}");
+    assert!(sel("Row").contains("sel Row: 1 lines\ncode Row "));
+    let dot = sel("Dot");
+    assert!(dot.contains("sel Dot: 1 lines\ncode Row "), "{dot}");
+    let both = sel("Dot,Box");
+    assert!(
+        both.contains("code Row ") && both.contains("obj Box "),
+        "{both}"
+    );
+    let (t, e) = s.call("scene", json!({"sel": "Nope"}));
+    assert!(!e && t.contains("sel Nope: 0 lines"), "{t}");
 }
 
 /// `scene sel=render` (or `type=render,world`) shows the one-per-scene lines.
@@ -1364,4 +1625,179 @@ fn fix_block_once_and_applies() {
     // `rm` of a clip takes its tracks (v7 product r1: E_PARSE on a dangling track)
     let (t4, e4) = s.call("edit", json!({"kiln": "rm coin"}));
     assert!(!e4, "{t4}");
+}
+
+#[test]
+fn look_presets() {
+    let d = fixture("look_presets");
+    let mut s = Srv::start(&d, &[("KILN_LOOKS", "1")]);
+    let (t, e) = s.call("scene", json!({"open": "fixture.kiln"}));
+    assert!(
+        !e && t.contains("\nlook: realistic preset on new things (default)"),
+        "{t}"
+    );
+    // new things get the realistic steps; the agent's own keys stay
+    let (t, e) = s.call(
+        "edit",
+        json!({"kiln": "light Sun2 sun strength=3\nlight Warm sun temp=3000\nmat Pond base=0.1,0.3,0.4\nmat Stone base=0.5,0.5,0.5\nmat Fern base_tex=\"fern.png\""}),
+    );
+    assert!(!e, "{t}");
+    let k = std::fs::read_to_string(d.join("fixture.kiln")).unwrap();
+    assert!(
+        k.contains("light Sun2 sun") && k.contains("temp=5000"),
+        "{k}"
+    );
+    assert!(
+        k.contains("temp=3000") && !k.contains("temp=3000 temp"),
+        "{k}"
+    );
+    assert!(
+        k.contains("ior=1.333") && k.contains("transmission=0.985"),
+        "{k}"
+    );
+    assert!(k.contains("jolteon_shader"), "{k}");
+    assert!(k.contains("alpha=mask"), "{k}");
+    // the realistic preset on what exists: cool sky fill, f/5.6 focused on the meshes
+    let (t, e) = s.call("edit", json!({"kiln": "render look=realistic"}));
+    assert!(
+        !e && t.contains("\nlook: realistic preset on new things:"),
+        "{t}"
+    );
+    let k = std::fs::read_to_string(d.join("fixture.kiln")).unwrap();
+    assert!(
+        k.lines()
+            .any(|l| l.starts_with("cam Cam") && l.contains("fstop=5.6 focus=")),
+        "{k}"
+    );
+    assert!(
+        k.lines()
+            .any(|l| l.starts_with("world color=") && !l.starts_with("world color=0.0508,0.0508")),
+        "{k}"
+    );
+    // switch to toon: stored, applied to what exists, hint in the reply
+    let (t, e) = s.call("edit", json!({"kiln": "render look=toon"}));
+    assert!(
+        !e && t.contains("\nlook: toon preset on new things:"),
+        "{t}"
+    );
+    let k = std::fs::read_to_string(d.join("fixture.kiln")).unwrap();
+    assert!(k.contains("extra look \"toon\""), "{k}");
+    assert!(
+        k.contains("view=Standard") && k.contains("ramp looktoon linear 0:0.44,0.398,0.493"),
+        "{k}"
+    );
+    assert!(
+        k.contains("ink=lookink") && k.contains("mat lookink base="),
+        "{k}"
+    );
+    // the floor slab gets no outline; rim stays off until the native renderer draws it
+    assert!(
+        k.lines()
+            .any(|l| l.starts_with("obj Floor") && !l.contains("outline")),
+        "{k}"
+    );
+    assert_eq!(k.contains("rim=0.2"), kiln_mcp::look::rim_native(), "{k}");
+    // new mats join the ramp; look=none stops the presets
+    let (_, e) = s.call("edit", json!({"kiln": "mat Cloth base=0.9,0.2,0.1"}));
+    assert!(!e);
+    let k = std::fs::read_to_string(d.join("fixture.kiln")).unwrap();
+    assert!(
+        k.contains("mat Cloth base=0.9,0.2,0.1")
+            && k.lines()
+                .any(|l| l.starts_with("mat Cloth") && l.contains("toon=looktoon")),
+        "{k}"
+    );
+    let (t, _) = s.call(
+        "edit",
+        json!({"kiln": "render look=none\nmat Plain base=1,1,1"}),
+    );
+    assert!(t.contains("look: no preset"), "{t}");
+    let k = std::fs::read_to_string(d.join("fixture.kiln")).unwrap();
+    assert!(
+        k.lines()
+            .any(|l| l.starts_with("mat Plain") && !l.contains("toon=")),
+        "{k}"
+    );
+    // off by default in the stub (tests), so other tests see their own lines only
+    let mut s2 = Srv::start(&d, &[]);
+    let (t, _) = s2.call("scene", json!({"open": "fixture.kiln"}));
+    assert!(!t.contains("\nlook: "), "{t}");
+}
+
+#[test]
+fn open_blend_without_blender() {
+    let d = fixture("open_blend");
+    std::fs::write(d.join("shot.blend"), b"BLENDER-v300").unwrap();
+    let mut s = Srv::start(&d, &[("KILN_MCP_STUB_BLENDER", "0")]);
+    let (t, e) = s.call("scene", json!({"open": "shot.blend"}));
+    assert!(
+        e && t.contains("E_NO_BLENDER") && t.contains("open the .glb"),
+        "{t}"
+    );
+    // an earlier import is opened as is (it may hold edits)
+    std::fs::copy(d.join("fixture.kiln"), d.join("shot.kiln")).unwrap();
+    let (t, e) = s.call("scene", json!({"open": "shot.blend"}));
+    assert!(
+        !e && t.contains("(from shot.blend, imported before: rm shot.kiln to import again)"),
+        "{t}"
+    );
+}
+
+#[test]
+fn aim_and_check_frame() {
+    let d = fixture("aim_check");
+    let mut s = Srv::start(&d, &[]);
+    s.call("scene", json!({"open": "fixture.kiln"}));
+    // aim= points a light at an object: the rot= that does it, no error round trip
+    let (t, e) = s.call("edit", json!({"kiln": "light Key aim=Box"}));
+    assert!(!e, "{t}");
+    let k = std::fs::read_to_string(d.join("fixture.kiln")).unwrap();
+    assert!(
+        k.lines()
+            .any(|l| l.starts_with("light Key") && l.contains("rot=")),
+        "{k}"
+    );
+    let (t, e) = s.call("edit", json!({"kiln": "cam Cam target=Nope"}));
+    assert!(
+        e && (t.contains("aim=Nope") || t.contains("target=Nope")),
+        "{t}"
+    );
+    // an animated scene is checked mid-timeline; frames= picks the frame
+    let (t, e) = s.call(
+        "edit",
+        json!({"kiln": "obj Box pos=0,0,0.26", "check": "fast"}),
+    );
+    assert!(!e && t.contains("\nfast f23 "), "{t}");
+    let (t, _) = s.call(
+        "edit",
+        json!({"kiln": "obj Box pos=0,0,0.25", "check": "fast", "frames": "40"}),
+    );
+    assert!(t.contains("\nfast f40 "), "{t}");
+}
+
+/// `engine=cycles` is Blender Cycles whether `KILN_CYCLES` is set or not; the standalone build runs
+/// only as `engine=kiln-cycles`, and the job line and file name say which one rendered.
+#[test]
+fn cycles_engines_are_named() {
+    let d = fixture("cycles_engines");
+    let exe = std::env::current_exe().unwrap();
+    let mut s = Srv::start(&d, &[("KILN_CYCLES", exe.to_str().unwrap())]);
+    s.call("scene", json!({"open": "fixture.kiln"}));
+    let (t, e) = s.call(
+        "render",
+        json!({"mode": "blender", "engine": "cycles", "wait": true}),
+    );
+    assert!(!e && t.contains("blender cycles (stub)"), "{t}");
+    assert!(!t.contains("standalone"), "{t}");
+    let (t, e) = s.call("render", json!({"engine": "kiln-cycles", "wait": true}));
+    assert!(
+        !e && t.contains("kiln-cycles (standalone Cycles, not Blender)")
+            && t.contains("_kiln-cycles_"),
+        "{t}"
+    );
+    assert!(!t.contains("blender cycles"), "{t}");
+    let (t, e) = s.call("render", json!({"engine": "kiln-cycles", "mode": "pt"}));
+    assert!(e && t.contains("blender-mode engine"), "{t}");
+    let (t, e) = s.call("render", json!({"engine": "luxcore"}));
+    assert!(e && t.contains("kiln-cycles (standalone Cycles)"), "{t}");
 }

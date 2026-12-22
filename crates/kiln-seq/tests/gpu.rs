@@ -10,7 +10,7 @@ use std::process::Command;
 fn required() -> bool {
     let r = std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1");
     if !r {
-        eprintln!("skipped: set KILN_REQUIRE_GPU=1 (and run through timed.sh)");
+        kiln_skip::skip("set KILN_REQUIRE_GPU=1 (and run through timed.sh)");
     }
     r
 }
@@ -327,13 +327,13 @@ fn finishing_graph_runs_on_the_composited_frame() {
         "comp c curves c=0:0,0.5:0,1:1\ncomp b blur size=4,4 type=gauss\ncomp g mix in=render b=b fac=0.4 blend=screen",
     )
     .unwrap();
-    g.set_post(glow).unwrap();
+    g.set_post(glow, false).unwrap();
     let f = g.compose_now(bg, &[grey]).unwrap();
     // the curve maps 0.5 to 0: screen with black leaves the frame as it was
     let p = yuv_pixel(&f, 64, 32, 30, 16);
     assert!(close(p, [127.5; 3]), "{p:?}");
     let inv = kiln_comp::Graph::parse("comp inv mix in=render b=1 fac=1 blend=difference").unwrap();
-    g.set_post(inv).unwrap();
+    g.set_post(inv, false).unwrap();
     let f = g
         .compose_now(bg, &[solid([0.25, 0.25, 0.25, 1.0], Blend::Over)])
         .unwrap();
@@ -342,5 +342,224 @@ fn finishing_graph_runs_on_the_composited_frame() {
     // graphs that do not validate (here: a node name used twice) are refused up front
     let mut bad = kiln_comp::Graph::parse("comp x mix in=render").unwrap();
     bad.nodes.push(bad.nodes[0].clone());
-    assert!(g.set_post(bad).is_err());
+    assert!(g.set_post(bad, false).is_err());
+}
+
+/// `kiln seq render frames/ out.mp4 --finish shot.kiln`: grain, vignette and a flare on finished frames.
+#[test]
+fn finish_on_a_frame_folder() {
+    if !required() {
+        return;
+    }
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("finish");
+    let frames = dir.join("frames");
+    std::fs::create_dir_all(&frames).unwrap();
+    for i in 1..=4 {
+        image::RgbImage::from_pixel(320, 180, image::Rgb([120, 120, 120]))
+            .save(frames.join(format!("f_{i:04}.png")))
+            .unwrap();
+    }
+    // The sun is 3 degrees up, straight ahead; from frame 2 (the third image) a wall stands in front of it.
+    let scene = "kiln 1\nscene shot\ntimeline fps=30 frames=0..3\nmat m base=0.5,0.5,0.5\nmesh c cube mat=m\n\
+        cam Cam lens=35 pos=0,-4,1.2 rot=80,0,0\nlight Sun sun strength=2 rot=-87,0,0\n\
+        obj Wall mesh=c pos=50,2,4 scale=8,0.2,8\nclip go\ntrack go Wall.pos step 0:50,2,4 2:0,2,4\n";
+    let doc = kiln_seq::frames_doc(&frames).unwrap();
+    let run = |comp: &str| {
+        let file = dir.join("shot.kiln");
+        std::fs::write(&file, format!("{scene}{comp}\n")).unwrap();
+        let a: Vec<String> = ["f", "o.mp4", "--finish", &file.to_string_lossy()]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (_, _, o) = kiln_seq::cli::parse_render(&a).unwrap();
+        kiln_seq::stills(&doc, std::path::Path::new("."), &[1, 2, 3, 4], &o).unwrap()
+    };
+    let same = |a: &kiln_seq::Still, b: &kiln_seq::Still, by: u8| {
+        a.rgb.iter().zip(&b.rgb).all(|(x, y)| x.abs_diff(*y) <= by)
+    };
+    let plain = run("comp n exposure ev=0");
+    assert_eq!((plain[0].w, plain[0].h), (320, 180));
+    assert!(
+        plain[0].rgb.iter().all(|v| v.abs_diff(120) <= 1),
+        "decode and encode cancel"
+    );
+    // One stop down is half the light: 120 -> 0.1878 -> 0.0939 -> 87.
+    assert!(run("comp n exposure ev=-1")[0]
+        .rgb
+        .iter()
+        .all(|v| v.abs_diff(87) <= 1));
+    let grain = run("comp g grain amount=0.5 size=8");
+    assert!(
+        !same(&grain[0], &grain[1], 2),
+        "every frame has its own grain"
+    );
+    assert_eq!(
+        grain,
+        run("comp g grain amount=0.5 size=8"),
+        "and the same one again"
+    );
+    let flare = run("comp f flare light=Sun strength=0.8");
+    for i in 0..4 {
+        assert_eq!(
+            same(&flare[i], &plain[i], 1),
+            i >= 2,
+            "frame {i}: the wall hides the flare from the third image on"
+        );
+    }
+}
+
+/// Mean of the picture's green channel.
+fn mean(s: &kiln_seq::Still) -> f64 {
+    let n = s.rgb.len() / 3;
+    s.rgb.chunks(3).map(|p| p[1] as f64).sum::<f64>() / n as f64
+}
+
+fn seq_stills(
+    d: &Path,
+    text: &str,
+    frames: &[i32],
+    opts: &kiln_seq::Options,
+) -> Vec<kiln_seq::Still> {
+    let doc = kiln_lang::seq::parse_doc(text).unwrap();
+    kiln_seq::stills(&doc, d, frames, opts).expect("stills")
+}
+
+/// A movie whose frame `k` is told by its brightness, played backwards, with keys and past its end.
+#[test]
+fn movie_time_shows_the_right_frames() {
+    if !required() {
+        return;
+    }
+    let d = dir("movie_time");
+    let lum = |k: i32| 20.0 + 2.0 * k as f64;
+    ffmpeg_gen(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=128x72:r=30:d=3.334,format=gray,geq=lum='20+2*N':cb=128:cr=128",
+        "-frames:v",
+        "100",
+        "-pix_fmt",
+        "yuv420p",
+        "-color_range",
+        "pc",
+        "-c:v",
+        "libx264",
+        "-qp",
+        "4",
+        "-g",
+        "30",
+        d.join("m.mp4").to_str().unwrap(),
+    ]);
+    let run = |time: &str, frames: &[i32]| -> Vec<f64> {
+        let t = format!("kiln 1\nseq fps=30 res=128x72\nstrip a movie=m.mp4 {time}\n");
+        seq_stills(&d, &t, frames, &Default::default())
+            .iter()
+            .map(mean)
+            .collect()
+    };
+    // plain playback gives the brightness of every frame as this pipeline shows it
+    let all: Vec<i32> = (1..=100).collect();
+    let fwd = run("frames=1..100", &all);
+    assert!(
+        fwd.windows(2).all(|w| w[1] > w[0] + 1.0),
+        "every frame differs"
+    );
+    assert!((fwd[99] - fwd[0]) > 0.8 * (lum(99) - lum(0)));
+    let same = |got: &[f64], want: &dyn Fn(usize) -> usize, what: &str| {
+        for (i, g) in got.iter().enumerate() {
+            let w = fwd[want(i)];
+            assert!((g - w).abs() < 0.6, "{what} at {i}: {g} instead of {w}");
+        }
+    };
+    same(
+        &run("frames=1..100 reverse=1", &all),
+        &|i| 99 - i,
+        "reverse",
+    );
+    // one straight jump into the middle, then back
+    same(
+        &run("frames=1..100 reverse=1", &[40, 41, 42, 43]),
+        &|i| 60 - i,
+        "reverse from the middle",
+    );
+    same(
+        &run("frames=1..100 time=1:0,31:30,61:30,91:0", &all),
+        &|i| [i, 30, 90usize.saturating_sub(i)][usize::from(i > 30) + usize::from(i > 60)],
+        "time keys",
+    );
+    // beyond the end the last frame holds, also when the clip starts there
+    same(
+        &run("frames=1..20 trim=95", &all[..20]),
+        &|i| (95 + i).min(99),
+        "past the end",
+    );
+    same(
+        &run("frames=1..20 trim=150", &all[..3]),
+        &|_| 99,
+        "all past the end",
+    );
+    same(
+        &run("frames=1..120 reverse=1", &all),
+        &|i| (119 - i).min(99),
+        "reverse from past the end",
+    );
+}
+
+/// A bar that moves 31 px per frame: the blur's length follows the speed of the strip.
+#[test]
+fn motion_blur_follows_the_slowed_time() {
+    if !required() {
+        return;
+    }
+    let d = dir("ramp");
+    let scene = "kiln 1
+scene main
+timeline fps=30 frames=0..60
+render mode=fast res=640x360 shutter=0.5
+mat glow base=0,0,0 emit=1,1,1 rough=1
+mesh bar cube size=1 mat=glow
+obj Bar mesh=bar pos=0,0,0 scale=0.05,0.05,3
+cam Cam lens=35 pos=0,-4,0 rot=90,0,0
+clip slide
+track slide Bar.pos linear 0:-6,0,0 60:6,0,0
+";
+    std::fs::write(d.join("s.kiln"), scene).unwrap();
+    let opts = kiln_seq::Options {
+        spp: 32,
+        ..Default::default()
+    };
+    // width of what is brighter than the background in the middle row
+    let width = |s: &kiln_seq::Still| {
+        let y = (s.h / 2 * s.w) as usize;
+        let row: Vec<u8> = (0..s.w as usize).map(|x| s.rgb[3 * (y + x) + 1]).collect();
+        let bg = row.iter().copied().min().unwrap_or(0);
+        row.iter().filter(|v| **v > bg + 5).count() as f64
+    };
+    let run = |time: &str, f: i32| {
+        let t =
+            format!("kiln 1\nseq fps=30 res=640x360\nstrip a scene=s.kiln frames=0..60 {time}\n");
+        seq_stills(&d, &t, &[f], &opts).remove(0)
+    };
+    // all of these show source frame 30
+    let still = width(&run("time=30", 10));
+    let w: Vec<f64> = [
+        "speed=1",
+        "speed=2",
+        "speed=0:4",
+        "speed=0.5",
+        "trim=15 speed=0:0.25",
+        "reverse=1",
+    ]
+    .iter()
+    .zip([30, 15, 7, 60, 60, 30])
+    .map(|(t, f)| width(&run(t, f)) - still)
+    .collect();
+    eprintln!("bar {still} px; blur at speed 1, 2, 4, 0.5, 0.25, -1: {w:?}");
+    // speed 1: 12 m in 60 frames = 31 px per frame, half of it open
+    let one = w[0];
+    assert!((one - 15.5).abs() < 3.0, "{one}");
+    for (got, k) in w.iter().zip([1.0, 2.0, 4.0, 0.5, 0.25, 1.0]) {
+        assert!((got - 15.5 * k).abs() <= 3.0, "speed {k}: {got} px");
+    }
 }

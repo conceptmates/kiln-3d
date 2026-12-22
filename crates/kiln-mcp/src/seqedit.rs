@@ -42,6 +42,9 @@ fn kind_of(kvs: &[(String, String)], pos: &[String]) -> Option<String> {
 /// assert_eq!(merge("sound m file=m.wav frames=1..90 fade=10", "sound m fade_out=30").unwrap(), "sound m file=m.wav frames=1..90 fade_in=10 fade_out=30");
 /// ```
 pub fn merge(old: &str, edit: &str) -> Result<String, String> {
+    if text::is_code(old) {
+        return Ok(kiln_lang::code::merge(old, edit));
+    }
     let o = text::tokens(old);
     let e = text::tokens(edit);
     let kw = |t: &[text::Tok]| t.first().map(|x| x.text.to_lowercase());

@@ -480,7 +480,7 @@ fn generate_camera_ray(
             let origin = cam.pos + r * (ndc_x * hw) + u * (ndc_y * hh);
             Ray::new(origin, f, cam.z_near, cam.z_far)
         }
-        CameraProjection::Perspective => {
+        CameraProjection::Perspective | CameraProjection::Lens(_) | CameraProjection::Rays { .. } => {
             let mut dir = (f + r * (ndc_x * half_w) + u * (ndc_y * half_h)).normalize();
             let mut origin = cam.pos;
             let aperture_r = cam.aperture_radius();

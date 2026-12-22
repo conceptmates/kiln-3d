@@ -1,0 +1,21 @@
+name = "logo"
+version = "0.1.0"
+kind = "wasm"
+entry = "logo.wasm"
+description = "Particles that fly in, assemble a word, hold it and burst apart"
+capabilities = []
+
+[[op]]
+name = "logo"
+desc = "a word assembled from particles: particles P code=logo gravity=0 args={\"text\":\"KILN\"}"
+args = '''{"type":"object","properties":{
+  "text":{"type":"string","default":"KILN"},
+  "count":{"type":"integer","minimum":1,"maximum":200000,"default":20000},
+  "height":{"type":"number","minimum":0.01,"default":1.0},
+  "depth":{"type":"number","minimum":0,"default":0.12},
+  "at":{"type":"string","default":"","description":"object the word stands at, facing its -Y; empty = the world origin"},
+  "gather":{"type":"number","minimum":0.05,"default":2.0,"description":"seconds until the word stands"},
+  "hold":{"type":"number","minimum":0,"default":1.5},
+  "burst":{"type":"number","minimum":0,"default":4.0,"description":"speed it flies apart with, m/s"},
+  "size":{"type":"number","minimum":0.0001,"default":0.018},
+  "glow":{"type":"number","minimum":0,"default":2.0}}}'''

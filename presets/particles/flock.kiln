@@ -1,0 +1,19 @@
+kiln 1
+# A flock (boids): each bird matches its neighbours, stays with them and keeps its distance; an unseen lure leads.
+scene flock
+timeline fps=30 frames=0..149
+render res=1280x720
+world color=#f3c9a0 strength=0.9
+mat Bird base=#20242c rough=0.6
+mat Hill base=#4a4a55 rough=1
+mesh bird cone r1=0.5 depth=1.5 verts=4
+mesh hill sphere r=1 seg=64 rings=32
+obj Hill mesh=hill mat=Hill pos=2,26,-9 scale=40,16,10
+obj Bird mesh=bird mat=Bird scale=0.34,0.07,0.22 pos=0,0,-90
+light Sun sun strength=3 color=#ffd0a0 angle=2 rot=70,0,150
+particles Birds pos=-3,0,6 from=sphere area=3 burst=0:700 warm=3 life=100 vel=4,0,0 gravity=0 wind=0 max_speed=5 draw=inst inst=Bird align=vel size=0.7..1
+force Birds flock speed=4 radius=1.4 strength=2.4
+force Birds orbit at=0,4,6 speed=4 radius=5 strength=0.5
+force Birds attract at=0,4,6 strength=0.8
+force Birds turbulence strength=1.6 scale=4 speed=0.4
+cam Cam pos=0,-15,3 rot=99,0,0 lens=30

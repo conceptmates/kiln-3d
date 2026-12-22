@@ -79,6 +79,11 @@ pub(super) struct Resident {
     /// Ray mask of each instance as uploaded (hidden instances get mask 0).
     masks: Vec<u32>,
     tlas_scratch: MetalBuffer,
+    /// kiln patch k90: the last `pool` instances are written in place, `pool_live` of them are drawn.
+    pool: usize,
+    pool_live: usize,
+    /// kiln patch k90: BLASes built anew instead of refit.
+    rebuilt: Vec<bool>,
     dirty: bool,
 }
 
@@ -107,6 +112,9 @@ impl Drop for Retained {
         }
     }
 }
+
+/// kiln patch k90: a TLAS instance record of the mesh-copy pool.
+pub(crate) type PoolRecord = MetalInstanceDescriptor;
 
 fn instance_columns(m: &Mat4) -> [[f32; 3]; 4] {
     let c = m.cols;
@@ -301,7 +309,8 @@ impl MetalDevice {
                 if m.allow_update {
                     keep.0.push(msg0_id(accel_desc, sel("retain")));
                     refit_offsets.push(refit_total);
-                    refit_total += align256(sizes.refit_scratch_buffer_size);
+                    // kiln patch k90: enough to build it anew too
+                    refit_total += align256(sizes.refit_scratch_buffer_size.max(sizes.build_scratch_buffer_size));
                 } else {
                     keep.0.push(ptr::null_mut());
                     refit_offsets.push(0);
@@ -391,6 +400,9 @@ impl MetalDevice {
                 inst_count: metal_insts.len(),
                 masks: instances.iter().map(|i| i.mask).collect(),
                 tlas_scratch,
+                pool: 0,
+                pool_live: 0,
+                rebuilt: vec![false; meshes.len()],
                 dirty: false,
             });
             Ok(accel)
@@ -423,6 +435,55 @@ impl MetalAccelerationStructure {
     pub(crate) fn set_instance_visible(&mut self, idx: usize, visible: bool) -> Result<(), String> {
         let mask = if visible { *self.resident_mut()?.masks.get(idx).ok_or("TLAS instance index out of range")? } else { 0 };
         self.instance_mut(idx)?.mask = mask;
+        Ok(())
+    }
+
+    /// kiln patch k90: the last `n` instances become a pool, written by `kernel_kiln_copies`.
+    pub(crate) fn make_pool(&mut self, n: usize) -> Result<(), String> {
+        let r = self.resident_mut()?;
+        r.inst_count = r.inst_count.checked_sub(n).ok_or("pool larger than the TLAS")?;
+        (r.pool, r.pool_live, r.dirty) = (n, 0, true);
+        Ok(())
+    }
+
+    /// kiln patch k90: the records of `protos` (as uploaded, visible); the first `live` slots of the pool are drawn.
+    pub(crate) fn pool_protos(&mut self, protos: &[usize], live: usize) -> Result<Vec<PoolRecord>, String> {
+        let r = self.resident_mut()?;
+        if live > r.pool {
+            return Err(format!("{live} mesh copies do not fit {} slots", r.pool));
+        }
+        let fixed = r.inst_count;
+        let mut recs = Vec::with_capacity(protos.len());
+        for &t in protos {
+            let mut rec = *r.inst_buf.as_mut_slice::<PoolRecord>(fixed).get(t).ok_or("TLAS instance index out of range")?;
+            rec.mask = r.masks[t];
+            recs.push(rec);
+        }
+        (r.pool_live, r.dirty) = (live, true);
+        Ok(recs)
+    }
+
+    /// kiln patch k91: the instance records, for a kernel that moves the pool, and the first of its slots.
+    pub(crate) fn pool_records(&mut self) -> Result<(&MetalBuffer, usize), String> {
+        let r = self.resident_mut()?;
+        r.dirty = true;
+        Ok((&r.inst_buf, r.inst_count))
+    }
+
+    /// kiln patch k90: build BLAS `b` anew from its first `tris` triangles whenever it is updated.
+    pub(crate) fn set_blas_triangles(&mut self, b: u32, tris: u32) -> Result<(), String> {
+        let r = self.resident_mut()?;
+        let d = *r.blas_descs.get(b as usize).ok_or("BLAS index out of range")?;
+        if d.is_null() {
+            return Err(format!("BLAS {b} was not built with refit usage"));
+        }
+        // SAFETY: a retained primitive descriptor with one triangle geometry.
+        unsafe {
+            let set_usize: extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc_msgSend as *const c_void);
+            let geo = msg0_id(msg0_id(d, sel("geometryDescriptors")), sel("firstObject"));
+            set_usize(geo, sel("setTriangleCount:"), tris as usize);
+        }
+        r.rebuilt[b as usize] = true;
         Ok(())
     }
 
@@ -470,9 +531,22 @@ impl MetalCommandQueue {
                 let scratch = r.refit_scratch.as_ref().ok_or("no BLAS was built with refit usage")?;
                 let refit_fn: extern "C" fn(Id, Sel, Id, Id, Id, Id, usize) =
                     std::mem::transmute(objc_msgSend as *const c_void);
+                let build_fn: extern "C" fn(Id, Sel, Id, Id, Id, usize) =
+                    std::mem::transmute(objc_msgSend as *const c_void);
                 let enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
                 for &b in refit {
                     let b = b as usize;
+                    if r.rebuilt[b] {
+                        build_fn(
+                            enc,
+                            sel("buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),
+                            blases[b],
+                            r.blas_descs[b],
+                            scratch.raw,
+                            r.refit_offsets[b],
+                        );
+                        continue;
+                    }
                     refit_fn(
                         enc,
                         sel("refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:"),
@@ -484,6 +558,10 @@ impl MetalCommandQueue {
                     );
                 }
                 msg0_void(enc, sel("endEncoding"));
+            }
+            if r.pool > 0 {
+                let set_usize: extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc_msgSend as *const c_void);
+                set_usize(r.tlas_desc, sel("setInstanceCount:"), r.inst_count + r.pool_live);
             }
             let build_fn: extern "C" fn(Id, Sel, Id, Id, Id, usize) =
                 std::mem::transmute(objc_msgSend as *const c_void);

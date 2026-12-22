@@ -53,7 +53,8 @@ pub fn catalog() -> &'static [PartDef] {
 ///
 /// ```
 /// assert_eq!(kiln_parts::find("lamp").unwrap().name, "desk_lamp");
-/// assert_eq!(kiln_parts::find("sofa").unwrap_err().code, "unknown_part");
+/// assert_eq!(kiln_parts::find("couch").unwrap().name, "sofa");
+/// assert_eq!(kiln_parts::find("ottoman").unwrap_err().code, "unknown_part");
 /// ```
 pub fn find(name: &str) -> Result<&'static PartDef, PartError> {
     let n = name.trim().to_ascii_lowercase().replace('-', "_");
@@ -92,6 +93,15 @@ const ALIASES: &[(&str, &str)] = &[
     ("billboard", "sign"),
     ("bookshelf", "shelf"),
     ("giftbox", "box_lid"),
+    ("couch", "sofa"),
+    ("settee", "sofa"),
+    ("plant", "potted_plant"),
+    ("houseplant", "potted_plant"),
+    ("standing_lamp", "floor_lamp"),
+    ("book", "books"),
+    ("drapes", "curtain"),
+    ("curtains", "curtain"),
+    ("television", "tv"),
 ];
 
 // ------------------------------------------------------------------ colours (display sRGB)
@@ -1182,6 +1192,285 @@ macro_rules! part {
 
 use Kind::{Part as P, Primitive as Pr};
 
+// ------------------------------------------------------------------ room (P2 room test: the
+// living-room pieces agents built from 10-40 cubes and cylinders each, one edit per piece)
+
+/// Small deterministic generator for part variation (`seed=`).
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as f64) / ((1u64 << 31) as f64)
+    }
+}
+
+const S_SOFA: &[Slot] = &[
+    Slot::new("frame", [0.42, 0.45, 0.48], 0.9),
+    Slot::new("cushions", [0.5, 0.53, 0.56], 0.95),
+    Slot::new("legs", WALNUT, 0.6),
+];
+const P_SOFA: &[ParamSpec] = &[
+    len("w", 2.0, 0.6, 4.0, "width (X)"),
+    len("d", 0.9, 0.5, 1.6, "depth (Y)"),
+    len("h", 0.85, 0.5, 1.4, "back height"),
+    len("seat", 0.45, 0.25, 0.7, "seat height (cushion top)"),
+    len("arm", 0.16, 0.0, 0.4, "arm width (0: no arms)"),
+    int("n", 3, 1, 5, "seat cushions (and back cushions)"),
+    len("leg", 0.1, 0.02, 0.3, "leg height"),
+];
+const P_ARMCHAIR: &[ParamSpec] = &[
+    len("w", 0.9, 0.6, 4.0, "width (X)"),
+    len("d", 0.85, 0.5, 1.6, "depth (Y)"),
+    len("h", 0.85, 0.5, 1.4, "back height"),
+    len("seat", 0.45, 0.25, 0.7, "seat height (cushion top)"),
+    len("arm", 0.15, 0.0, 0.4, "arm width (0: no arms)"),
+    int("n", 1, 1, 5, "seat cushions (and back cushions)"),
+    len("leg", 0.1, 0.02, 0.3, "leg height"),
+];
+fn sofa(p: &Params, b: &mut B) -> R {
+    let (w, d, h, seat, arm, leg) = (
+        p.f("w"),
+        p.f("d"),
+        p.f("h"),
+        p.f("seat"),
+        p.f("arm"),
+        p.f("leg"),
+    );
+    let n = p.u("n").max(1);
+    let ct = (seat - leg) * 0.4;
+    let base_h = seat - leg - ct;
+    let back_t = (d * 0.2).min(0.22);
+    let inner = w - 2.0 * arm;
+    if base_h < 0.04 || h < seat + 0.15 || inner < 0.3 {
+        return Err("sofa: seat too low for the legs, back too low, or arms too wide".into());
+    }
+    let r = 0.03;
+    b.add(0, place(rbox(w, d, base_h, r, 3)?, 0.0, 0.0, leg));
+    b.add(
+        0,
+        place(
+            rbox(w, back_t, h - leg - base_h, r, 3)?,
+            0.0,
+            d * 0.5 - back_t * 0.5,
+            leg + base_h,
+        ),
+    );
+    let arm_h = seat + (h - seat) * 0.35 - leg - base_h;
+    if arm > 0.0 {
+        for s in [-1.0, 1.0] {
+            b.add(
+                0,
+                place(
+                    rbox(arm, d - back_t, arm_h, r.min(arm * 0.4), 3)?,
+                    s * (w * 0.5 - arm * 0.5),
+                    -back_t * 0.5,
+                    leg + base_h,
+                ),
+            );
+        }
+    }
+    let cw = inner / n as f64;
+    let cd = d - back_t;
+    let (bh, bt) = ((h - seat) * 0.85, back_t * 0.9);
+    for i in 0..n {
+        let x = -inner * 0.5 + cw * (i as f64 + 0.5);
+        let c = bevel_all(pr::make_box(cw - 0.012, cd - 0.012, ct, 1), ct * 0.3, 2);
+        b.add_sep(1, place(c, x, -back_t * 0.5, leg + base_h + 0.001));
+        let c = bevel_all(pr::make_box(cw - 0.02, bt, bh, 1), bt * 0.3, 2);
+        b.add_sep(1, place(rot(c, -8.0, 0.0, 0.0), x, d * 0.5 - back_t - bt * 0.5, seat + 0.002));
+    }
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let (lx, ly) = (w * 0.5 - 0.06, d * 0.5 - 0.06);
+        b.add_sep(2, cone(0.018, 0.025, leg + 0.002, 16, sx * lx, sy * ly, 0.0));
+    }
+    Ok(())
+}
+
+const S_PLANT: &[Slot] = &[
+    Slot::new("pot", [0.78, 0.45, 0.32], 0.8),
+    Slot::new("soil", [0.16, 0.11, 0.08], 1.0),
+    Slot::new("leaves", [0.18, 0.42, 0.16], 0.55),
+    Slot::new("stems", [0.3, 0.38, 0.18], 0.7),
+];
+const P_PLANT: &[ParamSpec] = &[
+    len("h", 1.0, 0.2, 3.0, "total height"),
+    len("pot", 0.16, 0.04, 0.6, "pot top radius"),
+    len("pot_h", 0.3, 0.05, 1.0, "pot height"),
+    int("n", 24, 3, 120, "leaves"),
+    len("leaf", 0.22, 0.03, 1.0, "leaf length"),
+    num("spread", 1.0, 0.3, 2.5, "crown width factor"),
+    int("seed", 1, 0, 9999, "variation"),
+];
+fn potted_plant(p: &Params, b: &mut B) -> R {
+    let (h, pr_, ph, ll, spread) = (
+        p.f("h"),
+        p.f("pot"),
+        p.f("pot_h"),
+        p.f("leaf"),
+        p.f("spread"),
+    );
+    let n = p.u("n");
+    if h < ph + 0.1 {
+        return Err("potted_plant: h must be at least pot_h + 0.1".into());
+    }
+    let mut g = Lcg(p.u("seed") as u64 * 7919 + 17);
+    b.add(0, cone(pr_ * 0.72, pr_, ph, 40, 0.0, 0.0, 0.0));
+    b.add_sep(1, cyl(pr_ * 0.93, 0.012, 40, 0.0, 0.0, ph - 0.008));
+    let crown = h - ph;
+    for i in 0..n {
+        let f = (i as f64 + 0.5) / n as f64;
+        let phi = i as f64 * 137.508 + g.next() * 20.0;
+        let rr = crown * 0.32 * spread * (0.35 + 0.65 * f.sqrt()) * (0.8 + 0.4 * g.next());
+        let z = ph + (crown - ll * 0.3) * (0.25 + 0.75 * (1.0 - f).powf(0.7)) * (0.9 + 0.1 * g.next());
+        let a = phi.to_radians();
+        let end = [rr * a.cos(), rr * a.sin(), z];
+        let base = [end[0] * 0.15, end[1] * 0.15, ph + 0.004];
+        let mid = [end[0] * 0.55, end[1] * 0.55, base[2] + (z - base[2]) * 0.8];
+        b.add_sep(3, tube(&[base, mid, end], (0.0035 * ll / 0.22).max(0.0015), 6)?);
+        let mut leaf = pr::make_sphere(1.0, 12, 6, 1);
+        leaf.scale(Vec3::new(ll * 0.5, ll * 0.2, (ll * 0.02).max(0.002)));
+        let leaf = mv(leaf, ll * 0.5, 0.0, 0.0);
+        let droop = 15.0 + 35.0 * f + 10.0 * g.next();
+        let leaf = rot(leaf, 0.0, droop, phi);
+        b.add_sep(2, mv(leaf, end[0], end[1], end[2]));
+    }
+    Ok(())
+}
+
+const S_FLOOR_LAMP: &[Slot] = &[
+    Slot::new("base", GRAPHITE, 0.4).metal(1.0),
+    Slot::new("pole", [0.72, 0.58, 0.36], 0.3).metal(1.0),
+    Slot::new("shade", [0.93, 0.88, 0.78], 0.9),
+    Slot::new("bulb", [1.0, 0.86, 0.66], 0.5).emit(8.0),
+];
+const P_FLOOR_LAMP: &[ParamSpec] = &[
+    len("h", 1.6, 0.8, 2.4, "height to the shade top"),
+    len("shade", 0.22, 0.08, 0.5, "shade bottom radius"),
+    len("shade_h", 0.3, 0.08, 0.6, "shade height"),
+    len("base", 0.15, 0.06, 0.4, "base radius"),
+];
+/// Open drum shade (bottom radius `rb`, top `rt`, height `sh`, bottom at z) and a bulb inside.
+fn shade_and_bulb(b: &mut B, rb: f64, rt: f64, sh: f64, z: f64, shade: usize, bulb: usize) -> R {
+    let t = (rb * 0.02).max(0.002);
+    let s = revolve(&[(rb, 0.0), (rt, sh), (rt - t, sh), (rb - t, 0.0)], 48)?;
+    b.add_sep(shade, mv(s, 0.0, 0.0, z));
+    let br = (rt * 0.3).min(0.04);
+    b.add_sep(bulb, place(pr::make_sphere(br, 24, 12, 1), 0.0, 0.0, z + sh * 0.35));
+    Ok(())
+}
+fn floor_lamp(p: &Params, b: &mut B) -> R {
+    let (h, rb, sh, br) = (p.f("h"), p.f("shade"), p.f("shade_h"), p.f("base"));
+    if h < sh + 0.3 {
+        return Err("floor_lamp: h must be at least shade_h + 0.3".into());
+    }
+    b.add(0, cyl(br, 0.025, 48, 0.0, 0.0, 0.0));
+    let z = h - sh;
+    b.add_sep(1, cyl(0.012, z + sh * 0.35 - 0.024, 16, 0.0, 0.0, 0.024));
+    shade_and_bulb(b, rb, rb * 0.75, sh, z, 2, 3)
+}
+
+const S_TABLE_LAMP: &[Slot] = &[
+    Slot::new("base", [0.62, 0.7, 0.64], 0.35),
+    Slot::new("shade", [0.93, 0.88, 0.78], 0.9),
+    Slot::new("bulb", [1.0, 0.86, 0.66], 0.5).emit(8.0),
+];
+const P_TABLE_LAMP: &[ParamSpec] = &[
+    len("h", 0.55, 0.2, 1.2, "height to the shade top"),
+    len("base", 0.08, 0.03, 0.3, "base radius"),
+    len("shade", 0.17, 0.05, 0.4, "shade bottom radius"),
+];
+fn table_lamp(p: &Params, b: &mut B) -> R {
+    let (h, br, rb) = (p.f("h"), p.f("base"), p.f("shade"));
+    let sh = (h * 0.4).min(rb * 1.6);
+    let bz = h - sh - 0.02;
+    let body = revolve(
+        &[
+            (0.0, 0.0),
+            (br * 0.7, 0.0),
+            (br, bz * 0.35),
+            (br * 0.85, bz * 0.75),
+            (br * 0.25, bz * 0.92),
+            (br * 0.18, bz),
+            (0.0, bz),
+        ],
+        40,
+    )?;
+    b.add(0, body);
+    b.add_sep(0, cyl(0.008, sh * 0.35 + 0.024, 12, 0.0, 0.0, bz - 0.004));
+    shade_and_bulb(b, rb, rb * 0.7, sh, h - sh, 1, 2)
+}
+
+const S_BOOKS: &[Slot] = &[
+    Slot::new("a", [0.55, 0.13, 0.1], 0.7),
+    Slot::new("b", [0.12, 0.2, 0.38], 0.7),
+    Slot::new("c", [0.85, 0.78, 0.6], 0.75),
+    Slot::new("d", [0.2, 0.34, 0.22], 0.7),
+];
+const P_BOOKS: &[ParamSpec] = &[
+    len("w", 0.5, 0.05, 3.0, "row length (X)"),
+    len("h", 0.24, 0.08, 0.5, "tallest book"),
+    len("d", 0.17, 0.05, 0.4, "depth (Y)"),
+    int("seed", 1, 0, 9999, "variation"),
+];
+fn books(p: &Params, b: &mut B) -> R {
+    let (w, h, d) = (p.f("w"), p.f("h"), p.f("d"));
+    let mut g = Lcg(p.u("seed") as u64 * 104729 + 3);
+    let mut x = -w * 0.5;
+    while x < w * 0.5 - 0.012 {
+        let t = (0.018 + 0.03 * g.next()).min(w * 0.5 - x);
+        let bh = h * (0.72 + 0.28 * g.next());
+        let bd = d * (0.82 + 0.18 * g.next());
+        let slot = (g.next() * 4.0) as usize % 4;
+        b.add_sep(slot, cuboid(t - 0.001, bd, bh, x + t * 0.5, (d - bd) * 0.5, 0.0));
+        x += t;
+    }
+    Ok(())
+}
+
+const S_CURTAIN: &[Slot] = &[Slot::new("fabric", [0.9, 0.86, 0.78], 0.95)];
+const P_CURTAIN: &[ParamSpec] = &[
+    len("w", 1.2, 0.2, 6.0, "width (X)"),
+    len("h", 2.4, 0.3, 5.0, "height"),
+    int("n", 8, 2, 40, "folds"),
+    len("depth", 0.07, 0.01, 0.3, "fold depth (Y)"),
+];
+fn curtain(p: &Params, b: &mut B) -> R {
+    let (w, h, depth) = (p.f("w"), p.f("h"), p.f("depth"));
+    let n = p.u("n").max(2);
+    let fw = w / n as f64;
+    for i in 0..n {
+        let mut c = pr::make_cylinder(1.0, h, 24, 1);
+        c.scale(Vec3::new(fw * 0.62, depth * 0.5, 1.0));
+        b.add_sep(0, place(c, -w * 0.5 + fw * (i as f64 + 0.5), 0.0, 0.0));
+    }
+    Ok(())
+}
+
+const S_TV: &[Slot] = &[
+    Slot::new("body", GRAPHITE, 0.4),
+    Slot::new("screen", BLACK_GLASS, 0.08),
+    Slot::new("stand", GRAPHITE, 0.35).metal(1.0),
+];
+const P_TV: &[ParamSpec] = &[
+    len("w", 1.25, 0.3, 3.0, "width (X), 16:9"),
+    flag("stand", true, "table stand (false: wall-mount, bottom at 0)"),
+];
+fn tv(p: &Params, b: &mut B) -> R {
+    let w = p.f("w");
+    let hh = w * 9.0 / 16.0;
+    let z = if p.b("stand") { 0.07 } else { 0.0 };
+    b.add(0, cuboid(w, 0.04, hh, 0.0, 0.0, z));
+    b.add_sep(1, cuboid(w - 0.02, 0.002, hh - 0.02, 0.0, -0.0205, z + 0.01));
+    if p.b("stand") {
+        b.add_sep(2, cuboid(w * 0.35, 0.22, 0.015, 0.0, 0.0, 0.0));
+        b.add_sep(2, cuboid(0.06, 0.03, z + 0.1, 0.0, 0.02, 0.014));
+    }
+    Ok(())
+}
+
 static CATALOG: &[PartDef] = &[
     part!(
         "plane",
@@ -1410,4 +1699,12 @@ static CATALOG: &[PartDef] = &[
         true,
         sign
     ),
+    part!("sofa", P, "sofa, seat + back cushions, arms", P_SOFA, S_SOFA, 35.0, false, sofa),
+    part!("armchair", P, "armchair (one-seat sofa)", P_ARMCHAIR, S_SOFA, 35.0, false, sofa),
+    part!("potted_plant", P, "pot, soil, leaves on stems", P_PLANT, S_PLANT, 60.0, false, potted_plant),
+    part!("floor_lamp", P, "pole lamp, drum shade, lit bulb", P_FLOOR_LAMP, S_FLOOR_LAMP, 35.0, false, floor_lamp),
+    part!("table_lamp", P, "vase base, drum shade, lit bulb", P_TABLE_LAMP, S_TABLE_LAMP, 35.0, false, table_lamp),
+    part!("books", P, "row of standing books, 4 colours", P_BOOKS, S_BOOKS, 35.0, false, books),
+    part!("curtain", P, "pleated curtain panel", P_CURTAIN, S_CURTAIN, 60.0, false, curtain),
+    part!("tv", P, "flat TV, stand or wall", P_TV, S_TV, 35.0, false, tv),
 ];

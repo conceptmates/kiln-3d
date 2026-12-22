@@ -163,7 +163,7 @@ fn check_text(s: &Scene, g: &kiln_lang::Grammar, name: &str) -> (String, f64, f6
 #[test]
 fn real_scenes_roundtrip() {
     let Ok(root) = std::env::var("KILN_SCENES") else {
-        eprintln!("KILN_SCENES not set: skipping real-scene round trips");
+        kiln_skip::skip("KILN_SCENES not set");
         return;
     };
     let root = PathBuf::from(root);
@@ -183,10 +183,7 @@ fn real_scenes_roundtrip() {
     let mut sk: Vec<PathBuf> = match std::fs::read_dir(root.join("sketchfab/scenes")) {
         Ok(rd) => rd.map(|e| e.unwrap().path()).collect(),
         Err(_) => {
-            eprintln!(
-                "no {}: third-party scenes skipped",
-                root.join("sketchfab/scenes").display()
-            );
+            kiln_skip::skip(format!("only the third-party scenes, no {}", root.join("sketchfab/scenes").display()));
             vec![]
         }
     };

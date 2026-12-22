@@ -128,6 +128,7 @@ pub fn all() -> Vec<Check> {
     vec![
         build(),
         gpu(),
+        oidn(),
         blender(),
         cycles(),
         ffmpeg(),
@@ -142,6 +143,9 @@ pub fn features() -> Vec<&'static str> {
     let mut f = vec![];
     if cfg!(feature = "render") {
         f.push("render");
+    }
+    if cfg!(feature = "oidn") {
+        f.push("oidn");
     }
     if cfg!(feature = "bridge") {
         f.push("bridge");
@@ -158,6 +162,9 @@ pub fn features() -> Vec<&'static str> {
     f
 }
 
+/// kiln-cli's default features (Cargo.toml).
+const DEFAULT_FEATURES: [&str; 6] = ["render", "oidn", "bridge", "viewer", "plugins", "seq"];
+
 fn build() -> Check {
     let f = features();
     let detail = format!(
@@ -171,13 +178,16 @@ fn build() -> Check {
             f.join(" ")
         }
     );
-    if f.len() == 4 {
+    if DEFAULT_FEATURES.iter().all(|d| f.contains(d)) {
         Check::ok("kiln", detail)
     } else {
         Check::warn(
             "kiln",
             detail,
-            "cargo install --path crates/kiln-cli (default features: render bridge viewer plugins)",
+            format!(
+                "cargo install --path crates/kiln-cli (default features: {})",
+                DEFAULT_FEATURES.join(" ")
+            ),
         )
     }
 }
@@ -208,6 +218,28 @@ fn gpu() -> Check {
         "gpu",
         "native renderer not built into this kiln (fast/pt off)",
         "build with --features render",
+    )
+}
+
+/// Open Image Denoise for `pt` renders (library from `KILN_OIDN`, loaded at run time).
+#[cfg(feature = "oidn")]
+fn oidn() -> Check {
+    match kiln_render::oidn_status() {
+        Ok(s) => Check::ok("oidn", format!("Open Image Denoise {s}")),
+        Err(e) => Check::warn(
+            "oidn",
+            format!("pt uses Kiln's own denoiser: {e}"),
+            "download Open Image Denoise 2.x (github.com/RenderKit/oidn releases) and set KILN_OIDN to its folder",
+        ),
+    }
+}
+
+#[cfg(not(feature = "oidn"))]
+fn oidn() -> Check {
+    Check::warn(
+        "oidn",
+        "built without the oidn feature: pt uses Kiln's own denoiser",
+        "build with --features oidn",
     )
 }
 
@@ -283,7 +315,7 @@ fn cycles() -> Check {
             } else {
                 format!("standalone Cycles not at {}", cfg.binary.display())
             },
-            "set KILN_CYCLES=/path/to/cycles; until then Cycles renders go through Blender",
+            "set KILN_CYCLES=/path/to/cycles; only --engine kiln-cycles needs it (cycles is Blender Cycles)",
         );
     }
     if !cfg.ocio.is_file() {
@@ -603,6 +635,7 @@ mod tests {
         assert!(b
             .detail
             .starts_with(&format!("kiln {} (", env!("CARGO_PKG_VERSION"))));
-        assert_eq!(b.status == Status::Ok, features().len() == 4);
+        let all = DEFAULT_FEATURES.iter().all(|d| features().contains(d));
+        assert_eq!(b.status == Status::Ok, all);
     }
 }

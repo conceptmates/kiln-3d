@@ -15,6 +15,10 @@ pub struct CamView {
     pub ortho: bool,
     /// Half frame extent: tangent at depth 1 (perspective) or metres (orthographic).
     pub half: [f64; 2],
+    /// Frame moved sideways and up, in parts of its width and height.
+    pub shift: [f64; 2],
+    /// A panorama and its sensor (mm): depths are distances then.
+    pub pano: Option<(kiln_ir::camera::Pano, [f32; 2])>,
     pub clip: [f32; 2],
     /// Output resolution (render res x pct).
     pub res: [u32; 2],
@@ -65,6 +69,17 @@ impl CamView {
         } else {
             [big * aspect, big]
         };
+        let s2 = c.shift.map(f64::from);
+        let shift = if c.pano.is_some() {
+            s2
+        } else if horizontal {
+            [s2[0], s2[1] * aspect]
+        } else {
+            [s2[0] / aspect, s2[1]]
+        };
+        let mm = if c.fit == SensorFit::Vertical { c.sensor_height } else { c.sensor };
+        let a = aspect as f32;
+        let pano = c.pano.map(|p| (p, if horizontal { [mm, mm / a] } else { [mm * a, mm] }));
         let m = world.get(&id).copied().unwrap_or(kiln_ir::math::IDENTITY);
         let focus = c.dof.as_ref().map(|d| {
             anim.value(id, Prop::Focus, f).unwrap_or(match d.focus_obj {
@@ -85,6 +100,8 @@ impl CamView {
             m,
             ortho,
             half,
+            shift,
+            pano,
             clip: c.clip,
             res,
             lens,
@@ -105,6 +122,11 @@ impl CamView {
     /// behind the camera.
     pub fn project(&self, p: V3) -> Option<(f64, f64, f64)> {
         let c = xform(&self.inv, p);
+        if let Some((p, mm)) = &self.pano {
+            let c = c.map(f64::from);
+            let [u, v] = p.point(c, *mm)?;
+            return Some((u - self.shift[0], 1.0 - v + self.shift[1], (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()));
+        }
         let d = -(c[2] as f64);
         if d <= 1e-6 {
             return None;
@@ -117,11 +139,17 @@ impl CamView {
                 c[1] as f64 / d / self.half[1],
             )
         };
-        Some(((x + 1.0) * 0.5, (1.0 - y) * 0.5, d))
+        Some(((x + 1.0) * 0.5 - self.shift[0], (1.0 - y) * 0.5 + self.shift[1], d))
     }
 
     /// Primary ray through `(u, v)`: origin and (non-unit) direction, world space.
     pub fn ray(&self, u: f64, v: f64) -> (V3, V3) {
+        let (u, v) = (u + self.shift[0], v - self.shift[1]);
+        if let Some((p, mm)) = &self.pano {
+            // no direction where the lens shows nothing
+            let d = p.ray(u, 1.0 - v, *mm).unwrap_or_default();
+            return (self.pos(), xdir(&self.m, d.map(|x| x as f32)));
+        }
         let x = (u * 2.0 - 1.0) * self.half[0];
         let y = (1.0 - v * 2.0) * self.half[1];
         if self.ortho {
@@ -138,6 +166,32 @@ impl CamView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_undoes_ray() {
+        for cam in [
+            "lens=50 shift=0.2,-0.1",
+            "lens=50 fit=vertical shift=0.2,-0.1",
+            "ortho=4 shift=0.2,-0.1",
+            "pano=equirect",
+            "pano=fisheye fov=170",
+            "pano=equisolid lens=8",
+            "pano=poly",
+            "pano=mirror",
+            "pano=cylinder",
+            "pano=face shift=0.1,0",
+        ] {
+            let s = kiln_lang::parse(&format!("kiln 1\nscene s\nrender res=640x360\ncam C {cam} pos=1,-5,2 rot=70,10,20\n")).unwrap();
+            let a = Anim::default();
+            let c = CamView::active(&s, &a, &a.pose(&s, 0.0), 0).unwrap();
+            for (u, v) in [(0.5, 0.5), (0.4, 0.7), (0.55, 0.3)] {
+                let (o, d) = c.ray(u, v);
+                let p = std::array::from_fn(|i| o[i] + 3.0 * d[i]);
+                let q = c.project(p).unwrap_or_else(|| panic!("{cam}"));
+                assert!((q.0 - u).abs() + (q.1 - v).abs() < 1e-4, "{cam} {u},{v}: {q:?}");
+            }
+        }
+    }
 
     /// A Vertical fit spans the frame height with `sensor_height` (Blender `BKE_camera_sensor_size`), as kiln-io's
     /// export and the renderers frame it; the oracle used the 36 mm width (a 9:16 short framed 1.5x too wide).

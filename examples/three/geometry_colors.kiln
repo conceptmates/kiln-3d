@@ -1,0 +1,37 @@
+kiln 1
+scene geometry_colors
+render res=1280x720 view=Standard
+world color=1,1,1 strength=0.05
+mat Paint vcol=true rough=1 specular=0
+mat Ink base=0,0,0 rough=1
+light Front sun strength=3.4 rot=90,0,0
+cam Eye pos=0,-18,0 rot=90,0,0 lens=57.4
+code Balls r=2 {
+  p = (1 + sqrt(5))/2
+  v = [[-1, p, 0], [1, p, 0], [-1, -p, 0], [1, -p, 0], [0, -1, p], [0, 1, p], [0, -1, -p], [0, 1, -p], [p, 0, -1], [p, 0, 1], [-p, 0, -1], [-p, 0, 1]]
+  f = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+    [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]]
+  fn tint(k, h) { return (k == 0 ? hsv(h, 1, 1) : k == 1 ? mix([0.5, 0.5, 0.5], [1, 0, 0], h) : [1, max(0.8 - h, 0), 0])**2.2 }
+  px = []
+  for y in 0..64 { for x in 0..64 { px.push(mix([0.65, 0.65, 0.65], [1, 1, 1], smoothstep(0, 1, length([x - 31.5, y - 31.5])/32))) } }
+  image(Soft, 64, px)
+  mat(Blot, base=[1, 1, 1], base_tex=Soft, unlit=true); mat(Paper, base=[1, 1, 1], unlit=true)
+  for k in 0..3 {
+    verts = []; faces = []; colors = []; wires = tube([[0, 0, 0], [0, 0, 0.01]], r=0.001)
+    for t in f {
+      a = normalize(v[t.x])*r; b = normalize(v[t.y])*r; c = normalize(v[t.z])*r
+      ab = normalize(a + b)*r; bc = normalize(b + c)*r; ca = normalize(c + a)*r
+      for q in [a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca] {
+        verts.push(q); colors.push(tint(k, (q.z/r + 1)/2))
+        if verts.count % 3 == 0 {
+          n = verts.count; faces.push([n - 3, n - 2, n - 1])
+          wires = join(wires, tube([verts[-3], verts[-2], verts[-1]], r=0.012, n=6, closed=true))
+        }
+      }
+    }
+    ball = obj(mesh={verts=verts, faces=faces, colors=colors, smooth=0}, pos=[(k == 0 ? -1 : k == 1 ? 1 : 0)*4, 0, 0], rot=[k == 0 ? -107 : 0, 0, 0], mat=Paint)
+    obj(mesh=wires, mat=Ink, parent=ball)
+    plane(size=3, pos=[(k == 0 ? -1 : k == 1 ? 1 : 0)*4, 0, -2.5], mat=Blot)
+  }
+  plane(size=200, pos=[0, 40, 0], rot=[90, 0, 0], mat=Paper)
+}

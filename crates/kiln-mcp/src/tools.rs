@@ -24,23 +24,119 @@ pub const NAMES: [&str; 6] = ["scene", "edit", "inspect", "render", "wait", "run
 /// prompt cache).
 pub const TOOLS_JSON: &str = concat!(
     r#"{"tools":["#,
-    r#"{"name":"scene","description":"Read the scene as .kiln text, one entity per line, stamped @rev N. open=<file.kiln|.glb> opens a project first (a glb is imported, a new .kiln name starts a scene). since=N: only lines changed after rev N. sel: names, globs, type=/tag=/mat=, `children of X`. Long output ends with `more: cursor=N`.","inputSchema":{"type":"object","properties":{"open":{"type":"string"},"sel":{"type":"string"},"since":{"type":"integer"},"cursor":{"type":"integer"}}}},"#,
-    r#"{"name":"edit","description":"Apply .kiln lines (newline or ; separated) as one transaction. A line naming an existing entity changes only the keys given (`obj Bottle pos=0,0,1 shadow=off`); a new name adds one. `pos+=dx,dy,dz` (also rot in degrees, scale). `rm Name`; `import \"file.glb\" at=x,y,z`; `add part=<name> k=v at=x,y,z` (inspect what=parts); `undo [N]` alone; `key Obj frame=N pos= rot= scale= vis=off interp=cubic` sets keyframes (also lens, power, color). Returns `ok rev N: changes` plus a `!` line per new problem (floating, sunk, intersecting, cut off). check=fast: preview exposure, framing, support; image: plus its JPEG; blender: Blender render at 50% (frames=0,30,59: one sheet).","inputSchema":{"type":"object","properties":{"kiln":{"type":"string"},"check":{"type":"string","enum":["fast","image","blender"]},"frames":{"type":"string"}},"required":["kiln"]}},"#,
-    r#"{"name":"inspect","description":"One line per object. what, comma-separated: bbox, contacts (support, gaps, hits), frame (framing, cut edges, occluder), exposure (luma, clip/crush), anim, color (rendered vs material colour), render (engine, samples, view), all, parts (catalog), help (fields, keys, x=). Default bbox,contacts,frame for visible meshes. frames=0,30,59: world pos/rot per frame. sel: selector. frame: timeline frame. image=true also returns a small fast-render JPEG.","inputSchema":{"type":"object","properties":{"sel":{"type":"string"},"what":{"type":"string"},"frame":{"type":"integer"},"frames":{"type":"string"},"image":{"type":"boolean"},"cursor":{"type":"integer"}}}},"#,
-    r#"{"name":"render","description":"Render to files under renders/. mode: fast (EEVEE-like), pt (Cycles-like), blender. Default: fast/pt per the scene engine if they keep everything, else blender. frames: `12`, `0..59` or `0,30,59` (default first). A range gives an MP4, one or listed frames PNGs (out .png forces PNGs). res: WxH or N%. pt and blender return a job id for wait (wait=true: the result). inline=true adds a JPEG (several frames: one sheet). stills=0,30,59 with an MP4 also writes those PNGs.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["fast","pt","blender"]},"engine":{"type":"string","enum":["cycles","eevee"]},"frames":{"type":"string"},"res":{"type":"string"},"out":{"type":"string"},"inline":{"type":"boolean"},"stills":{"type":"string"},"wait":{"type":"boolean"}}}},"#,
-    r#"{"name":"wait","description":"Block until jobs finish or timeout seconds pass (default 600), then one line per job (files, progress or error). jobs: ids like `2,3` (default all unfinished).","inputSchema":{"type":"object","properties":{"jobs":{"type":"string"},"timeout":{"type":"integer"}}}},"#,
-    r#"{"name":"run","description":"code: a bpy snippet run in warm headless Blender with the scene loaded, in its own namespace; print() what you need (2 KB cap); changes last until the next render, which reloads the .kiln (keep them: edit). Or code=`plugin:<name>[.<op>] {json args}`: a plugin from scene open's list (args.sel = selector), one transaction, replied like edit.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"check":{"type":"string","enum":["fast","image"]}},"required":["code"]}}"#,
+    r#"{"name":"scene","description":"Read the scene as .kiln text, one entity per line, stamped @rev N. open=<file.kiln|.glb|.blend> opens a project first (a new .kiln name starts a scene). since=N: only lines changed after rev N. sel: names, globs, type=/tag=/mat=.","inputSchema":{"type":"object","properties":{"open":{"type":"string"},"sel":{"type":"string"},"since":{"type":"integer"},"cursor":{"type":"integer"}}}},"#,
+    r#"{"name":"edit","description":"Apply .kiln lines (newline or ; separated) as one transaction. A line naming an existing entity changes only the keys given (`obj Bottle pos=0,0,1 shadow=off`); a new name adds one. `pos+=dx,dy,dz` (also rot in degrees, scale). `rm Name`; `import \"file.glb\" at=x,y,z`; `add part=<name> k=v at=x,y,z` (inspect what=parts); `add asset=polyhaven:<id> at=x,y`, `mat M tex=polyhaven:<id>`, `world hdri=polyhaven:<id>`: CC0 models, textures, skies (inspect what=assets); `undo [N]` alone; `key Obj frame=N pos= rot= scale= vis=off interp=cubic` sets keyframes (also lens, power, color). Replies `ok rev N: changes` and `!` lines for new problems. check=fast: preview exposure, framing, support (frames=: which); image: plus its JPEG; blender: Blender render at 50% (frames=0,30,59: one sheet).","inputSchema":{"type":"object","properties":{"kiln":{"type":"string"},"check":{"type":"string","enum":["fast","image","blender"]},"frames":{"type":"string"}},"required":["kiln"]}},"#,
+    r#"{"name":"inspect","description":"One line per object. what, comma-separated: bbox, contacts (support, gaps, hits), frame (framing, cut edges, occluder), exposure (luma, clip/crush), anim, color (rendered vs material colour), render (engine, samples, view), all, parts, assets (catalogs; sel=words), help. Default bbox,contacts,frame for visible meshes. frames=0,30,59: world pos/rot per frame. sel: selector. frame: timeline frame. image=true adds a small JPEG.","inputSchema":{"type":"object","properties":{"sel":{"type":"string"},"what":{"type":"string"},"frame":{"type":"integer"},"frames":{"type":"string"},"image":{"type":"boolean"},"cursor":{"type":"integer"}}}},"#,
+    r#"{"name":"render","description":"Render into renders/. mode: fast (EEVEE-like), pt (Cycles-like), blender. Default: scene mode, else fast/pt if they keep all, or blender. frames: `12`, `0..59` or `0,30` (default first). A range gives MP4, else PNGs. res: WxH or N%. pt/blender: a job id for wait (wait=true: the result). inline=true adds one JPEG. stills=0,30: PNGs beside an MP4 (pt: 256+ spp). finish=a.kiln: its comp lines on an edit.","inputSchema":{"type":"object","properties":{"mode":{"enum":["fast","pt","blender"]},"engine":{"enum":["cycles","eevee"]},"denoise":{"enum":["oidn","kiln","off"]},"frames":{"type":"string"},"res":{"type":"string"},"out":{"type":"string"},"inline":{"type":"boolean"},"stills":{"type":"string"},"finish":{"type":"string"},"wait":{"type":"boolean"}}}},"#,
+    r#"{"name":"wait","description":"Block until jobs finish or timeout s pass (default 600), then one line per job. jobs: ids like `2,3` (default all unfinished).","inputSchema":{"type":"object","properties":{"jobs":{"type":"string"},"timeout":{"type":"integer"}}}},"#,
+    r#"{"name":"run","description":"code: a bpy snippet run in warm headless Blender with the scene loaded, print() what you need (2 KB cap); changes last until the next render (keep them: edit). Or code=`plugin:<name>[.<op>] {json args}`: a plugin from scene open's list (args.sel = selector), one transaction, replied like edit.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"check":{"type":"string","enum":["fast","image"]}},"required":["code"]}}"#,
     r#"]}"#
 );
 
 /// Server instructions (sent once at `initialize`).
-pub const INSTRUCTIONS: &str = "Kiln builds 3D scenes and videos as text. Loop: scene open=<file> (read once) -> edit .kiln lines (check=blender to see the look) -> inspect for numbers -> render mode=blender for finals -> wait. Z up, metres, degrees. Colour numbers are linear, #rrggbb is sRGB; view AgX (default) turns bright saturated colour pastel, render view=Standard keeps it vivid. After context compaction read PROJECT.kiln.md next to the scene, then scene since=<rev>. Video edits (shots, titles, images, music): strip/sound lines, inspect what=seq.";
+pub const INSTRUCTIONS: &str = "Kiln builds 3D scenes and videos as text. Loop: scene open=<file> (read once) -> edit .kiln lines (check=blender to see the look) -> inspect for numbers -> render for finals (no mode = the scene's) -> wait. New scenes render pt (best quality): ask the user once at the start whether best or fast (10-40x quicker) is needed; nobody to ask: go on with best; already said: do that. Z up, metres, degrees. Colour numbers are linear, #rrggbb is sRGB; view AgX (default) turns bright saturated colour pastel, render view=Standard keeps it vivid. After context compaction read PROJECT.kiln.md next to the scene, then scene since=<rev>. Video edits (shots, titles, images, music): strip/sound lines, inspect what=seq.";
 
 /// Samples per pixel of a `render mode=fast` final (`RenderRequest::fast_final`). The render worker
 /// measured fast vs EEVEE at 32: toon .985, motion .993, character .988 (1 sample: .954-.989).
 pub const FAST_FINAL_SPP: u32 = 32;
 
-/// `inspect what=help`: what each check reports (kept out of `tools/list`).
+/// How long the first reply of a pt film waits for the frames its time is measured on.
+const FIRST_FRAMES: Duration = Duration::from_secs(90);
+
+/// Seconds `render wait=true` blocks.
+const BLOCK_S: u64 = 600;
+
+/// `inspect what=help`: a short index plus the keys of the common statements (P2 room rm6
+/// read 9.7 KB of help at call 1, carried every turn after, and still probed `X foo=1` three
+/// times for key lists); `sel=<topic>[,..]` gives the full text of those topics.
+///
+/// ```
+/// let t = kiln_mcp::tools::help(None);
+/// assert!(t.len() < 3500 && t.contains("\nmat: ") && t.contains("\nlight: "), "{t}");
+/// assert!(kiln_mcp::tools::help(Some("bbox,seq")).starts_with("bbox: "));
+/// assert!(kiln_mcp::tools::help(Some("all")).len() > 5000);
+/// ```
+pub fn help(sel: Option<&str>) -> String {
+    let blocks = [
+        ("seq", crate::seqcheck::SEQ_HELP.to_string()),
+        ("geo", kiln_lang::geo::help()),
+        ("comp", kiln_lang::comp::help()),
+        ("code", kiln_code::CARD.trim_end().to_string()),
+    ];
+    let topic = |l: &str| l.split([':', ' ', '(']).next().unwrap_or("").to_string();
+    match sel.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("all" | "full" | "*") => format!(
+            "{INSPECT_HELP}\n{}",
+            blocks
+                .iter()
+                .map(|b| b.1.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        Some(q) => {
+            let mut out = vec![];
+            for w in q.split(',').map(str::trim) {
+                if let Some(b) = blocks.iter().find(|b| b.0 == w) {
+                    out.push(b.1.clone());
+                } else if let Some(k) = statement_keys(w) {
+                    out.push(format!("{w}: {k}"));
+                } else {
+                    out.extend(
+                        INSPECT_HELP
+                            .lines()
+                            .filter(|l| topic(l) == w)
+                            .map(str::to_string),
+                    );
+                }
+            }
+            if out.is_empty() {
+                return format!("no help topic '{q}'\n{}", help(None));
+            }
+            out.join("\n")
+        }
+        None => {
+            let mut names: Vec<String> = INSPECT_HELP
+                .lines()
+                .skip(1)
+                .map(topic)
+                .filter(|t| !t.is_empty())
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            names.retain(|n| {
+                n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && seen.insert(n.clone())
+            });
+            let mut t = format!(
+                "{}\nwhat= topics: {} seq geo comp code (inspect what=help sel=<topic>,.. for each one's fields; sel=all: everything)\nKeys per statement (edit lines; unknown keys are errors):",
+                INSPECT_HELP.lines().next().unwrap_or(""),
+                names.join(" ")
+            );
+            for kw in ["obj", "mat", "light", "cam", "world", "render"] {
+                if let Some(k) = statement_keys(kw) {
+                    t += &format!("\n{kw}: {k}");
+                }
+            }
+            t
+        }
+    }
+}
+
+/// The valid keys of a statement (`mat`, `light`, ...), as kiln-lang lists them in errors.
+pub fn statement_keys(kw: &str) -> Option<String> {
+    let probe = match kw {
+        "world" | "render" | "timeline" | "scene" => format!("{kw} zz_probe=1"),
+        "light" => "light K point zz_probe=1".to_string(),
+        _ => format!("{kw} K zz_probe=1"),
+    };
+    let es = kiln_lang::seq::parse_doc(&probe).err()?;
+    let e = es.iter().find(|e| e.msg.contains("zz_probe"))?;
+    let h = e.hint.split("valid: ").nth(1)?;
+    // keys the renderer worker is still adding (not offered to agents yet)
+    let soon = |k: &&str| !(*k == "bevel" || *k == "fog" || k.starts_with("fog_"));
+    let h = h.split("; x=").next().unwrap_or(h).trim();
+    Some(h.split(' ').filter(soon).collect::<Vec<_>>().join(" "))
+}
+
+/// The full `inspect what=help sel=all` text: what each check reports (kept out of `tools/list`).
 pub const INSPECT_HELP: &str = "inspect: one line per object; metres, % of frame.
 bbox: bb=min..max size=x,y,z (world).
 contacts: on X (support), hangs on X (+y) (touching a wall/ceiling, nothing below), floats G above X / sunk D into X, nothing below; hits = intersecting objects.
@@ -97,6 +193,11 @@ pub struct Config {
     pub blender: Result<(), String>,
     /// Paths in tool arguments resolve against this.
     pub cwd: PathBuf,
+    /// Look presets on new things (`look::preset_stmts`): on for the built-in backends, off for
+    /// the stubs (tests); `KILN_LOOKS=0|1` overrides.
+    pub looks: bool,
+    /// The CC0 asset library (`crate::assets`): cache and fetcher.
+    pub assets: crate::assets::Lib,
 }
 
 impl Config {
@@ -112,6 +213,8 @@ impl Config {
             bridge_name: "stub".into(),
             blender: Ok(()),
             cwd,
+            looks: false,
+            assets: crate::assets::Lib::from_env(),
         }
     }
 
@@ -167,6 +270,8 @@ impl Config {
             bridge_name: bridge_name.into(),
             blender,
             cwd,
+            looks: true,
+            assets: crate::assets::Lib::from_env(),
         }
     }
 
@@ -174,6 +279,14 @@ impl Config {
     /// `KILN_MCP_STUB_BLENDER=0` to act as if Blender were missing) or the built-ins.
     pub fn from_env() -> Config {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut c = Config::env_backends(cwd);
+        if let Ok(v) = std::env::var("KILN_LOOKS") {
+            c.looks = v != "0";
+        }
+        c
+    }
+
+    fn env_backends(cwd: PathBuf) -> Config {
         match std::env::var("KILN_MCP_BACKEND").as_deref() {
             Ok("stub") => {
                 let ms = std::env::var("KILN_MCP_STUB_MS")
@@ -202,6 +315,8 @@ pub struct Server {
     bridge_name: String,
     blender: Result<(), String>,
     cwd: PathBuf,
+    looks: bool,
+    assets: Arc<crate::assets::Lib>,
     /// Inline JPEGs for the current tool result (`render inline=true`), taken by the transport.
     images: Vec<Vec<u8>>,
     /// Plugins of the open project (`run code=plugin:...`).
@@ -379,6 +494,8 @@ impl Server {
             bridge_name: c.bridge_name,
             blender: c.blender,
             cwd: c.cwd,
+            looks: c.looks,
+            assets: Arc::new(c.assets),
             images: vec![],
             plugins: None,
             last_engine: None,
@@ -429,6 +546,11 @@ impl Server {
     /// Open a project (as `scene open=`).
     pub fn open(&mut self, path: &str) -> Result<String, Vec<ToolError>> {
         let p = self.cwd.join(path);
+        if p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("blend"))
+        {
+            return self.open_blend(&p);
+        }
         let kiln = match p.extension().and_then(|e| e.to_str()) {
             Some("glb") | Some("gltf") => p.with_extension("kiln"),
             _ => p.clone(),
@@ -439,7 +561,9 @@ impl Server {
                 return Ok(String::new());
             }
         }
-        let (pr, mut note) = Project::open(&p).map_err(|e| vec![e])?;
+        let (mut pr, mut note) = Project::open(&p).map_err(|e| vec![e])?;
+        pr.looks = self.looks;
+        pr.assets = self.assets.clone();
         self.digest.reset();
         note += &crate::look::open_lines(&pr.scene, &pr.dir, self.blender.is_ok());
         for l in crate::look::toon_lines(&pr.scene)
@@ -461,6 +585,11 @@ impl Server {
             note += &l;
         }
         note += &crate::look::glow_note(&pr.scene);
+        note += &crate::texinfo::shape_lines(&pr.scene, &pr.dir);
+        if self.looks {
+            note += "\n";
+            note += &crate::look::look_hint(&pr.scene);
+        }
         if let Err(why) = &self.blender {
             note += &format!(
                 "\n! no Blender ({why}): mode=blender and bpy run are off; finals use mode=pt"
@@ -475,6 +604,71 @@ impl Server {
         self.plugins = Some(pl);
         self.proj = Some(pr);
         Ok(note)
+    }
+
+    /// `scene open=<file.blend>`: Blender exports it, kiln-io imports it as `<file>.kiln` next to
+    /// it, which is then opened. An existing `<file>.kiln` is opened as is (it may hold edits).
+    fn open_blend(&mut self, p: &Path) -> Result<String, Vec<ToolError>> {
+        let kiln = p.with_extension("kiln");
+        let name = |p: &Path| {
+            p.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        if kiln.is_file() {
+            let note = self.open(&kiln.to_string_lossy())?;
+            let (head, rest) = note.split_at(note.find('\n').unwrap_or(note.len()));
+            // the .blend saved after the import: this reopens the old import (mcp5 follow-up)
+            let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            let newer = match (mtime(p), mtime(&kiln)) {
+                (Some(b), Some(k)) => b.duration_since(k).ok().filter(|d| d.as_secs() >= 1),
+                _ => None,
+            };
+            let warn = newer
+                .map(|d| {
+                    format!(
+                        "\n! {} is {} newer than {}: this is the earlier import; rm {} and open again to import the new one",
+                        name(p),
+                        age(d.as_secs()),
+                        name(&kiln),
+                        name(&kiln)
+                    )
+                })
+                .unwrap_or_default();
+            return Ok(format!(
+                "{head} (from {}, imported before: rm {} to import again){warn}{rest}",
+                name(p),
+                name(&kiln)
+            ));
+        }
+        if !p.is_file() {
+            return Err(e1(
+                "E_ARG",
+                format!("no file {}", p.display()),
+                "open=<file.blend> needs an existing .blend",
+            ));
+        }
+        if let Err(why) = &self.blender {
+            return Err(e1(
+                "E_NO_BLENDER",
+                format!("importing a .blend needs Blender ({why})"),
+                "export glTF from Blender and open the .glb, or install Blender",
+            ));
+        }
+        #[cfg(feature = "bridge")]
+        {
+            let sum = crate::blend::import(p, &kiln).map_err(|e| vec![ToolError::from(e)])?;
+            let note = self.open(&kiln.to_string_lossy())?;
+            let (head, rest) = note.split_at(note.find('\n').unwrap_or(note.len()));
+            let (s1, s2) = sum.split_at(sum.find('\n').unwrap_or(sum.len()));
+            Ok(format!("{head}{s1}{s2}{rest}"))
+        }
+        #[cfg(not(feature = "bridge"))]
+        Err(e1(
+            "E_NO_BLENDER",
+            "importing a .blend needs the bridge feature",
+            "export glTF from Blender and open the .glb",
+        ))
     }
 
     fn job_lines(&self) -> Vec<String> {
@@ -510,6 +704,8 @@ impl Server {
                 Some(old) => {
                     let lines = project::changed_lines(&old, &txt);
                     let head = format!("@rev {rev} since {since}: {} lines", lines.len());
+                    let lines: Vec<String> =
+                        lines.iter().map(|l| kiln_lang::code::unfold(l)).collect();
                     return Ok(format!("{head}\n{}", out::page(&lines, cursor, SCENE_CAP)));
                 }
                 None => head += &format!(" (rev {since} not kept: full text)"),
@@ -517,12 +713,11 @@ impl Server {
         }
         let mut lines = project::body(&txt);
         if let Some(sel) = s(m, "sel")? {
-            let keys = sel_keys(&pr.scene, &sel)?;
-            lines.retain(|l| {
-                crate::text::key(&crate::text::tokens(l)).is_some_and(|k| keys.contains(&k))
-            });
+            let want = sel_keys(&pr.scene, &sel)?;
+            lines.retain(|l| want.has(l));
             head += &format!(" sel {}: {} lines", sel, lines.len());
         }
+        let lines: Vec<String> = lines.iter().map(|l| kiln_lang::code::unfold(l)).collect();
         Ok(format!(
             "{head}{bang}\n{}",
             out::page(&lines, cursor, SCENE_CAP)
@@ -539,6 +734,11 @@ impl Server {
             frames(f).map_err(|e| vec![e])?;
         }
         let (check, jpeg) = if look { (false, false) } else { check_arg(m)? };
+        let look_frames = if look {
+            look_frames
+        } else {
+            look_frames.filter(|_| check)
+        };
         let jobs = self.job_lines();
         let pr = self.proj.as_mut().ok_or_else(no_project)?;
         let (mut text, touched) = match pr.edit(&src)? {
@@ -546,6 +746,16 @@ impl Server {
             Some(c) => {
                 pr.save(&jobs).map_err(|e| vec![e])?;
                 let mut t = format!("ok rev {}: {}", c.rev, c.summary);
+                // the preset this edit switched to
+                if pr.looks
+                    && src.contains("look=")
+                    && crate::look::preset_stmts(&crate::text::statements(&src), &pr.scene)
+                        .1
+                        .is_some()
+                {
+                    t += "\n";
+                    t += &crate::look::look_hint(&pr.scene);
+                }
                 // toon bands against the lights, when ramps, lights or mats changed
                 if ["ramp", "light", "world", "mat "]
                     .iter()
@@ -590,13 +800,6 @@ impl Server {
                         st.into_iter().filter(|x| hosts.contains(&x.obj)).collect();
                     t += &crate::geolower::stat_lines(&st);
                 }
-                // comp nodes fast/pt can't run, when this edit touched the graph
-                if src
-                    .lines()
-                    .any(|l| matches!(l.split_whitespace().next(), Some("comp" | "bloom")))
-                {
-                    t += &crate::comp::skip_line(&crate::comp::lowered(&pr.scene).1);
-                }
                 for n in &c.notes {
                     t += "\n";
                     t += n;
@@ -605,10 +808,32 @@ impl Server {
                 if !c.parts.is_empty() {
                     let scene = pr.scene.clone();
                     let geo = pr.geo(&scene, scene.timeline.start);
-                    for n in &c.parts {
-                        let bb = geo.insts.iter().find(|i| &i.name == n);
-                        if let Some(i) = bb {
-                            t += &format!("\n{n} {}", report::bbox(&i.bb));
+                    let bbs: Vec<(&String, &kiln_oracle::Aabb)> = c
+                        .parts
+                        .iter()
+                        .filter_map(|n| geo.insts.iter().find(|i| &i.name == n).map(|i| (n, &i.bb)))
+                        .collect();
+                    // a big batch: one line of top heights (P2 room: 30-60 bbox lines a batch
+                    // repeated the agent's own numbers and stayed in context for every turn)
+                    if bbs.len() > 6 {
+                        let tops: Vec<String> = bbs
+                            .iter()
+                            .take(16)
+                            .map(|(n, b)| format!("{n} {}", report::num(b.max[2] as f64, 3)))
+                            .collect();
+                        let more = bbs.len().saturating_sub(16);
+                        t += &format!(
+                            "\ntop z: {}{} (inspect what=bbox sel=.. for boxes)",
+                            tops.join(", "),
+                            if more > 0 {
+                                format!(" +{more}")
+                            } else {
+                                String::new()
+                            }
+                        );
+                    } else {
+                        for (n, bb) in bbs {
+                            t += &format!("\n{n} {}", report::bbox(bb));
                         }
                     }
                 }
@@ -616,12 +841,15 @@ impl Server {
             }
         };
         if check {
+            // the check frame: the middle of frames= when given, else the middle of the timeline
+            // of an animated scene (f0 is often the before state: P2 motion titles at scale 0.01)
+            let cf = self.check_frame(look_frames.as_deref());
             text += "\n";
-            text += &self.fast_check(&touched, jpeg);
+            text += &self.fast_check_at(&touched, jpeg, cf);
 
             if let Some(pr) = self.proj.as_mut() {
                 let sc = pr.scene.clone();
-                let r = crate::review::build(pr, &sc, sc.timeline.start, false, &[]);
+                let r = crate::review::build(pr, &sc, cf.unwrap_or(sc.timeline.start), false, &[]);
                 text += &crate::review::text(None, &r);
             }
         }
@@ -656,9 +884,10 @@ impl Server {
 
     fn blender_check(&mut self, fr: Option<String>) -> String {
         if self.blender.is_err() {
+            let cf = self.check_frame(fr.as_deref());
             return format!(
                 "check=blender: no Blender here; {}",
-                self.fast_check(&[], true)
+                self.fast_check_at(&[], true, cf)
             );
         }
         let Some(pr) = self.proj.as_ref() else {
@@ -689,15 +918,15 @@ impl Server {
     }
 
     /// `inspect what=comp`: the graph, one line per node, with review items measured on a fast
-    /// frame (with and without the native bloom) when fast renders apply part of it.
+    /// frame (with and without its bloom).
     fn comp_check(&mut self) -> R {
         let pr = self.proj.as_ref().ok_or_else(no_project)?;
         let scene = pr.scene.clone();
         let dir = pr.dir.clone();
-        let (low, nat) = crate::comp::lowered(&scene);
-        let low = low.into_owned();
         let mut m = None;
-        if !nat.applied.is_empty() && self.render_name != "none" {
+        if (scene.render.bloom.is_some() || !scene.render.comp.is_empty())
+            && self.render_name != "none"
+        {
             let (w, h) = thumb(&scene);
             let f0 = scene.timeline.start;
             let mut shot = |s: Scene| {
@@ -706,21 +935,15 @@ impl Server {
                     w,
                     h,
                     spp: 1,
+                    denoise: Default::default(),
                 };
                 native_inline(&mut self.render, &Arc::new(s), &dir, vec![f0], req, None)
                     .ok()
                     .and_then(|d| d.image)
                     .map(|i| oracle::exposure(&i, None))
             };
-            if let Some(with) = shot(low.clone()) {
-                let without_bloom = match low.render.bloom {
-                    Some(_) => {
-                        let mut s = low.clone();
-                        s.render.bloom = None;
-                        shot(s)
-                    }
-                    None => None,
-                };
+            if let Some(with) = shot(scene.clone()) {
+                let without_bloom = crate::comp::without_bloom(&scene).and_then(&mut shot);
                 m = Some(crate::comp::Measured {
                     with,
                     without_bloom,
@@ -730,14 +953,25 @@ impl Server {
         Ok(crate::comp::inspect(&scene, m.as_ref()))
     }
 
+    /// Frame of an `edit check=fast`: the middle of `frames` when given, else the middle of the
+    /// timeline when the scene is animated, else `None` (the first frame).
+    fn check_frame(&self, frames_arg: Option<&str>) -> Option<i32> {
+        if let Some(f) = frames_arg.and_then(|f| frames(f).ok()) {
+            return f.get(f.len() / 2).copied();
+        }
+        let sc = &self.proj.as_ref()?.scene;
+        (!sc.clips.is_empty() && sc.timeline.end > sc.timeline.start)
+            .then(|| (sc.timeline.start + sc.timeline.end) / 2)
+    }
+
     /// Fast frame (exposure) + framing/support lines of `ids` (all visible meshes when empty,
-    /// at most 8).
-    fn fast_check(&mut self, ids: &[Id], jpeg: bool) -> String {
+    /// at most 8) at `frame` (default the first).
+    fn fast_check_at(&mut self, ids: &[Id], jpeg: bool, frame: Option<i32>) -> String {
         let Some(pr) = self.proj.as_mut() else {
             return String::new();
         };
         let scene = Arc::new(pr.scene.clone());
-        let f0 = scene.timeline.start;
+        let f0 = frame.unwrap_or(scene.timeline.start);
         let (w, h) = thumb(&scene);
         let png = pr
             .dir
@@ -745,6 +979,7 @@ impl Server {
             .join(format!("check_r{}.png", scene.rev));
         let dir = pr.dir.clone();
         let mut lines = vec![];
+        let mut dark = false;
         let img = match native_inline(
             &mut self.render,
             &scene,
@@ -755,6 +990,7 @@ impl Server {
                 w,
                 h,
                 spp: 1,
+                denoise: Default::default(),
             },
             Some(png),
         ) {
@@ -776,6 +1012,7 @@ impl Server {
                 }
                 lines.push(l);
                 if let Some(w) = e.as_ref().and_then(oracle::frame_warning) {
+                    dark = w.contains("dark") || w.contains("black");
                     lines.push(format!("! {w}"));
                 }
                 d.image
@@ -787,6 +1024,20 @@ impl Server {
         };
         let geo = pr.geo(&scene, f0);
         let cam = pr.camera(&scene, &geo, f0);
+        // a dark frame: where each light lands and what shades it (P2 room r1 hid walls one by
+        // one for 10 calls to find the closed ceiling shading its sun; this line had the answer)
+        if let (true, Some(c)) = (dark, &cam) {
+            let lights = scene
+                .objects
+                .iter()
+                .filter(|o| matches!(o.kind, ObjKind::Light(_)) && o.visible);
+            for o in lights.take(4) {
+                if let Some(r) = oracle::lands(&scene, &geo, c, o.id, 32) {
+                    let t = oracle::lands_text(&r, &|i| geo.insts[i].name.clone());
+                    lines.push(format!("light {} {t}", o.name));
+                }
+            }
+        }
         // framing `!` lines: no agent acted on them in 8 v7 runs; inspect what=frame keeps them
         if let Some(sj) = cam.as_ref().and_then(|c| oracle::subject(&geo, c)) {
             let t = oracle::subject_lines(&sj);
@@ -857,14 +1108,7 @@ impl Server {
                 "color" | "colour" | "colors" => want[5] = true,
                 // all = the cheap checks; color renders a frame in the final renderer
                 "all" => want[..5].fill(true),
-                "help" => {
-                    return Ok(format!(
-                        "{INSPECT_HELP}\n{}\n{}\n{}",
-                        crate::seqcheck::SEQ_HELP,
-                        kiln_lang::geo::help(),
-                        kiln_lang::comp::help()
-                    ))
-                }
+                "help" => return Ok(help(s(m, "sel")?.as_deref())),
                 // the video edit: strips per channel, sounds, mix peak, items with fixes
                 "seq" | "edit" | "video" | "strips" | "strip" | "sound" | "sounds" | "timeline" => {
                     let pr = self.proj.as_mut().ok_or_else(no_project)?;
@@ -920,7 +1164,17 @@ impl Server {
                 }
                 "render" | "settings" | "view" | "samples" => {
                     let pr = self.proj.as_ref().ok_or_else(no_project)?;
-                    early.push(crate::look::render_info(&pr.scene));
+                    early.push(format!(
+                        "{}\nfinal in one call: render mode=pt frames={}..{} out=out.mp4 stills=<hero frame> (the video plus that frame as a {}-sample PNG in frames/)",
+                        crate::look::render_info(&pr.scene),
+                        pr.scene.timeline.start,
+                        pr.scene.timeline.end,
+                        crate::jobs::STILL_SPP
+                    ));
+                }
+                "assets" | "asset" | "polyhaven" | "library" => {
+                    let q = s(m, "sel")?.unwrap_or_default();
+                    early.push(out::clip(&self.assets.search(&q), CAP));
                 }
                 "parts" | "part" | "catalog" => {
                     let q = s(m, "sel")?.unwrap_or_default();
@@ -1092,6 +1346,7 @@ impl Server {
                     w,
                     h,
                     spp: 1,
+                    denoise: Default::default(),
                 },
                 png,
             ) {
@@ -1349,12 +1604,32 @@ impl Server {
         Ok(format!("{early}{head}\n{}{tail}", lines.join("\n")))
     }
 
-    /// `render` with no mode: native (fast for an EEVEE scene, pt for a Cycles one) when that keeps
+    /// A render call for separate pictures at half the scene's size or less, with no samples
+    /// asked for: a look at work in progress, not a final.
+    fn small_still(&self, m: &Map<String, Value>) -> Result<bool, Vec<ToolError>> {
+        let (Some(pr), Some(res)) = (self.proj.as_ref(), s(m, "res")?) else {
+            return Ok(false);
+        };
+        let clip = match s(m, "frames")? {
+            Some(f) => {
+                let f = frames(&f).map_err(|e| vec![e])?;
+                f.len() > 1 && f.windows(2).all(|w| w[1] == w[0] + 1)
+            }
+            None => false,
+        };
+        let png = s(m, "out")?.is_some_and(|o| o.to_lowercase().ends_with(".png"));
+        let [w, _] = resolution(&pr.scene, Some(&res)).map_err(|e| vec![e])?;
+        let [full, _] = resolution(&pr.scene, None).map_err(|e| vec![e])?;
+        Ok((!clip || png) && !m.contains_key("spp") && w * 2 <= full)
+    }
+
+    /// `render` with no mode: the scene's own native mode, else native (fast for an EEVEE scene, pt for a Cycles one) when that keeps
     /// the whole scene (`look::drops` empty) or there is no Blender, else Blender with the scene's
     /// engine. `route` gets the reply line that says which and why.
     fn auto_mode(
         &self,
         engine: Option<kiln_ir::Engine>,
+        small: bool,
         route: &mut String,
     ) -> (String, Option<kiln_ir::Engine>) {
         let blender = self.blender.is_ok();
@@ -1363,6 +1638,28 @@ impl Server {
             let m = if blender || !native { "blender" } else { "pt" };
             return (m.into(), engine);
         };
+        // the scene's native mode wins over the engine guess (P2 room: both agents set `render
+        // mode=pt` on an eevee scene and a no-mode render went fast). New scenes say pt
+        // themselves, so what pt has no use for (toon, ink, flat) and small looks at work in
+        // progress stay quick; `mode=pt` on the call forces it
+        let t = match pr.scene.render.mode {
+            kiln_ir::Mode::Fast => "fast",
+            kiln_ir::Mode::Pt => "pt",
+            kiln_ir::Mode::Blender => "",
+        };
+        if native && t == "pt" && engine.is_none() {
+            let why = crate::look::fast_look(&pr.scene)
+                .map(|w| format!("{w}; mode=pt forces pt"))
+                .or(small.then(|| "small still; full size renders pt".to_string()));
+            if let Some(why) = why {
+                *route = format!("\nroute: native fast ({why})");
+                return ("fast".into(), None);
+            }
+        }
+        if native && !t.is_empty() && engine.is_none() {
+            *route = format!("\nroute: native {t} (scene render mode={t})");
+            return (t.into(), None);
+        }
         let eng = engine.unwrap_or(pr.scene.render.engine);
         let target = match eng {
             kiln_ir::Engine::Eevee => Some("fast"),
@@ -1402,29 +1699,65 @@ impl Server {
         let m = args(
             a,
             &[
-                "mode", "engine", "frames", "res", "out", "inline", "stills", "wait",
+                "mode", "engine", "frames", "res", "out", "inline", "stills", "wait", "spp",
+                "denoise", "finish",
             ],
         )?;
+        // spp (kiln render --spp): samples of this render, every mode; fast finals default to
+        // FAST_FINAL_SPP, pt / blender to the scene's render spp
+        let spp = match m.get("spp") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|n| (1..=1 << 16).contains(n))
+                    .ok_or_else(|| e1("E_ARG", format!("spp={v}"), "spp: a whole number >= 1"))?
+                    as u32,
+            ),
+        };
         let inline = boolean(m, "inline")?;
         let block = boolean(m, "wait")?;
+        // kiln-cycles (standalone Cycles, not Blender) only when asked for by name; not in the
+        // tool schema, which has no room left under its token cap
+        let standalone = s(m, "engine")?.as_deref() == Some("kiln-cycles");
         let engine = match s(m, "engine")?.as_deref() {
             None => None,
-            Some("cycles") => Some(kiln_ir::Engine::Cycles),
+            Some("cycles" | "kiln-cycles") => Some(kiln_ir::Engine::Cycles),
             Some("eevee") => Some(kiln_ir::Engine::Eevee),
             Some(x) => {
                 return Err(e1(
                     "E_ARG",
                     format!("engine={x}"),
-                    "engine: cycles or eevee",
+                    "engine: cycles or eevee (Blender's), or kiln-cycles (standalone Cycles)",
                 ))
             }
+        };
+        let denoise = match s(m, "denoise")?.as_deref() {
+            None => None,
+            Some(x) => Some(kiln_ir::Denoise::parse(x).ok_or_else(|| {
+                e1(
+                    "E_ARG",
+                    format!("denoise={x}"),
+                    "denoise: oidn, kiln or off",
+                )
+            })?),
         };
         let mut route = String::new();
         // no mode = a final on the route auto_mode picks: it carries the review either way
         let auto = s(m, "mode")?.is_none();
         let (mode, engine) = match s(m, "mode")? {
+            Some(x) if standalone && x != "blender" => {
+                return Err(e1(
+                    "E_ARG",
+                    format!("engine=kiln-cycles with mode={x}"),
+                    "kiln-cycles is a blender-mode engine: leave mode out",
+                ))
+            }
+            None if standalone => ("blender".to_string(), engine),
             Some(x) => (x, engine),
-            None => self.auto_mode(engine, &mut route),
+            None => {
+                let small = self.small_still(m)?;
+                self.auto_mode(engine, small, &mut route)
+            }
         };
         if !["fast", "pt", "blender"].contains(&mode.as_str()) {
             return Err(e1(
@@ -1436,7 +1769,7 @@ impl Server {
         // no Blender (built without `bridge`, or none installed): the final is Kiln pt with the
         // same review a Blender render carries
         let native_final = self.blender.is_err() && self.render_name != "none";
-        let mode = if mode == "blender" && native_final {
+        let mode = if mode == "blender" && native_final && !standalone {
             route = "\nno Blender here: rendered with Kiln pt instead, same review".into();
             "pt".to_string()
         } else {
@@ -1453,8 +1786,21 @@ impl Server {
             let mode = if auto { "pt" } else { mode.as_str() };
             return self.render_seq(m, mode, inline, block);
         }
+        if m.contains_key("finish") {
+            return Err(e1(
+                "E_ARG",
+                "finish= is for a video edit",
+                "a scene runs its own comp lines; for finished frames: edit `strip f images=frames frames=1..N`, then render finish=shot.kiln",
+            ));
+        }
         let pr = self.proj.as_mut().ok_or_else(no_project)?;
-        let scene = Arc::new(pr.scene.clone());
+        let mut sc = pr.scene.clone();
+        if let Some(n) = spp {
+            sc.render.spp = n;
+            sc.render.spp_set = true;
+        }
+        let scene = Arc::new(sc);
+        let fast_spp = spp.unwrap_or(FAST_FINAL_SPP);
         let engine = engine.unwrap_or_else(|| crate::look::default_engine(&scene));
         let fr = match s(m, "frames")? {
             Some(f) => frames(&f).map_err(|e| vec![e])?,
@@ -1485,7 +1831,14 @@ impl Server {
             _ => "f".into(),
         };
         let eng_tag = if mode == "blender" {
-            format!("_{}", format!("{engine:?}").to_lowercase())
+            format!(
+                "_{}",
+                if standalone {
+                    "kiln-cycles".into()
+                } else {
+                    format!("{engine:?}").to_lowercase()
+                }
+            )
         } else {
             String::new()
         };
@@ -1523,6 +1876,18 @@ impl Server {
         let dir = pr.dir.clone();
         let n = fr.len();
         let size = format!("{}x{}", res[0], res[1]);
+        // a pt film says how long it takes, and a fast render of the same frames replaces it
+        let film = (
+            pr.path.clone(),
+            fr.first().copied().unwrap_or(0),
+            fr.last().copied().unwrap_or(0),
+        );
+        let mut stopped = String::new();
+        if mode == "fast" && !still {
+            for id in self.jobs.replace(&film) {
+                stopped += &format!("\nstopped job {id}, the pt film of these frames");
+            }
+        }
         let drop_mode = match (mode.as_str(), engine) {
             ("blender", kiln_ir::Engine::Eevee) => "eevee",
             ("blender", _) => "cycles",
@@ -1531,13 +1896,7 @@ impl Server {
         let dl = crate::look::drops_line(&scene, &dir, drop_mode, self.blender.is_ok())
             .map(|l| format!("\n{l}"))
             .unwrap_or_default()
-            + &route
-            // comp nodes the native renderers can't run yet
-            + &if mode == "blender" {
-                String::new()
-            } else {
-                crate::comp::skip_line(&crate::comp::lowered(&scene).1)
-            };
+            + &route;
         // the review (colours as rendered, motion, look) on the middle still or frame: every
         // Blender render, and pt/fast when they are the final route
         let rf = if still {
@@ -1564,7 +1923,8 @@ impl Server {
                         mode: NativeMode::Fast,
                         w: res[0],
                         h: res[1],
-                        spp: FAST_FINAL_SPP,
+                        spp: fast_spp,
+                        denoise: Default::default(),
                     },
                     out,
                     !still,
@@ -1587,7 +1947,7 @@ impl Server {
                     .map(|rv| crate::jobs::review_tail(&scene, &d.files, &frs, !still, &stills, rv))
                     .unwrap_or_default();
                 Ok(format!(
-                    "done fast {} ({}) {n}f {size} {}ms {}{note}{tail}{dl}",
+                    "done fast {} ({}) {n}f {size} {fast_spp}spp {}ms {}{note}{stopped}{tail}{dl}",
                     d.engine,
                     d.backend,
                     report::num(d.ms, 0),
@@ -1607,7 +1967,12 @@ impl Server {
                     self.render_engine, self.render_name
                 );
                 let id = self.jobs.add(what.clone(), n);
+                let timed = !still && n >= crate::jobs::FILM_MIN;
+                if timed {
+                    self.jobs.film(id, film);
+                }
                 let spp = scene.render.spp.max(1);
+                let denoise = denoise.unwrap_or(scene.render.denoise);
                 native_job_or_inline(
                     &mut self.render,
                     &scene,
@@ -1618,6 +1983,7 @@ impl Server {
                         w: res[0],
                         h: res[1],
                         spp,
+                        denoise,
                     },
                     out.clone(),
                     !still,
@@ -1627,16 +1993,38 @@ impl Server {
                     review,
                 )
                 .map_err(|e| vec![ToolError::from(e)])?;
+                // the time a film takes, before it is spent: measured on its first frames
+                let first = timed
+                    .then(|| self.jobs.first_frames(id, FIRST_FRAMES))
+                    .flatten()
+                    .filter(|j| !j.finished());
+                let est = first.as_ref().map(|j| {
+                    match j.film.as_ref().and_then(|f| f.line(n)) {
+                        Some(l) => format!("\n{l}. Too long for the user? the same frames with mode=fast stop this film"),
+                        None => format!("\npt, {n} frames, not started yet: `wait jobs={id} timeout=60` tells how long"),
+                    }
+                });
+                // a film longer than `wait=true` waits: say so now instead of in 10 minutes
+                let long = first
+                    .as_ref()
+                    .and_then(|j| j.film.as_ref()?.frame)
+                    .is_some_and(|(s, _)| s * n as f64 > BLOCK_S as f64);
+                if let (true, true, Some(est)) = (block, long, &est) {
+                    let j = self.jobs.get(&[id]).first().map(|j| j.line());
+                    return Ok(j.unwrap_or_default() + est + &dl);
+                }
                 if block {
                     return Ok(self.block_on(id) + &dl);
                 }
+                let dl = est.unwrap_or_default() + &dl;
                 Ok(format!(
                     "job {id} {what} spp={spp} -> {}; wait jobs={id}{dl}",
                     rel(&dir, &out)
                 ))
             }
             _ => {
-                if let Err(why) = &self.blender {
+                let built = self.bridge_name != "none";
+                if let (Err(why), false) = (&self.blender, standalone && built) {
                     return Err(e1(
                         "E_NO_BLENDER",
                         format!("no Blender here ({why})"),
@@ -1644,8 +2032,12 @@ impl Server {
                     ));
                 }
                 self.last_engine = Some(engine);
-                let eng = format!("{engine:?}").to_lowercase();
-                let what = format!("blender {eng} ({}) {n}f {size}", self.bridge_name);
+                let what = if standalone {
+                    format!("kiln-cycles (standalone Cycles, not Blender) {n}f {size}")
+                } else {
+                    let eng = format!("{engine:?}").to_lowercase();
+                    format!("blender {eng} ({}) {n}f {size}", self.bridge_name)
+                };
                 let id = self.jobs.add(what.clone(), n);
                 // every Blender render is reviewed; the final video keeps the ! lines (agent
                 // test v6: review came only with the final)
@@ -1655,6 +2047,7 @@ impl Server {
                     dir: dir.clone(),
                     req: BlenderReq {
                         engine,
+                        standalone,
                         frames: fr,
                         res,
                         spp: scene.render.spp,
@@ -1678,7 +2071,7 @@ impl Server {
 
     /// `render wait=true`: wait (up to 600 s) for job `id`, then answer like `wait jobs=id`.
     fn block_on(&mut self, id: u32) -> String {
-        let js = self.jobs.wait(&[id], Duration::from_secs(600));
+        let js = self.jobs.wait(&[id], Duration::from_secs(BLOCK_S));
         let done: Vec<u32> = js.iter().filter(|j| j.finished()).map(|j| j.id).collect();
         self.images = self.jobs.take_images(&done);
         if let Some(pr) = &self.proj {
@@ -1801,7 +2194,12 @@ impl Server {
         } else {
             format!(" ({})", ap.log)
         };
-        let (mut text, touched) = match pr.commit_scene(ap.scene)? {
+        let committed = pr.commit_scene(ap.scene);
+        #[cfg(feature = "plugins")]
+        if committed.is_err() {
+            ap.written.undo();
+        }
+        let (mut text, touched) = match committed? {
             None => (format!("unchanged @rev {}{log}", pr.scene.rev), vec![]),
             Some(c) => {
                 pr.save(&jobs).map_err(|e| vec![e])?;
@@ -1813,13 +2211,17 @@ impl Server {
                 (t, c.touched)
             }
         };
+        if !ap.files.is_empty() {
+            text += &format!("\nwrote {}", out::clip(&ap.files.join(" "), 300));
+        }
         if !ap.render.is_empty() {
             let req = serde_json::to_string(&ap.render).unwrap_or_default();
             text += &format!("\nplugin render request: {}", out::clip(&req, 300));
         }
         if check {
             text += "\n";
-            text += &self.fast_check(&touched, jpeg);
+            let cf = self.check_frame(None);
+            text += &self.fast_check_at(&touched, jpeg, cf);
         }
         Ok(text)
     }
@@ -1906,6 +2308,7 @@ fn color_image(
             dir: dir.to_path_buf(),
             req: BlenderReq {
                 engine,
+                standalone: false,
                 frames: vec![frame],
                 res: [w, h],
                 spp,
@@ -1936,7 +2339,13 @@ fn color_image(
         scene,
         dir,
         vec![frame],
-        FrameReq { mode, w, h, spp },
+        FrameReq {
+            mode,
+            w,
+            h,
+            spp,
+            denoise: scene.render.denoise,
+        },
         None,
     )?;
     let img = d
@@ -1969,6 +2378,16 @@ fn inline_reply<T>(
 }
 
 /// One fast frame kept in memory (and saved to `png` if given), waited for.
+/// `90 s`, `5 min`, `3 h`, `2 d`.
+fn age(s: u64) -> String {
+    match s {
+        0..=119 => format!("{s} s"),
+        120..=7199 => format!("{} min", s / 60),
+        7200..=172_799 => format!("{} h", s / 3600),
+        _ => format!("{} d", s / 86400),
+    }
+}
+
 fn native_inline(
     render: &mut Lazy<NativeWork>,
     scene: &Arc<Scene>,
@@ -1996,12 +2415,55 @@ fn native_inline(
     inline_reply(&rx)
 }
 
-/// Line keys for a selector: the selected entities plus what they use (mesh, materials, ramps,
-/// skin) and their tracks.
-fn sel_keys(
-    s: &Scene,
-    sel: &str,
-) -> Result<std::collections::HashSet<crate::text::Key>, Vec<ToolError>> {
+/// The scene lines a selector asks for.
+#[derive(Default)]
+struct SelLines {
+    keys: std::collections::HashSet<crate::text::Key>,
+    /// Names of the selected objects: lines like `body Box ..` are about them.
+    objs: Vec<String>,
+}
+
+impl SelLines {
+    /// Statements that are about the object they name first, next to its own line.
+    const ABOUT: [&'static str; 8] = [
+        "particles",
+        "force",
+        "rule",
+        "body",
+        "cloth",
+        "joint",
+        "geo",
+        "con",
+    ];
+
+    fn has(&self, line: &str) -> bool {
+        let t = crate::text::tokens(line);
+        if crate::text::key(&t).is_some_and(|k| self.keys.contains(&k)) {
+            return true;
+        }
+        let about =
+            |w: &crate::text::Tok| Self::ABOUT.contains(&crate::text::keyword(&w.text).as_str());
+        t.first().is_some_and(about)
+            && t.get(1).is_some_and(|n| {
+                let n = crate::text::unquote(&n.text);
+                self.objs.contains(&n)
+            })
+    }
+}
+
+/// The `code` block that `n` names, or that makes something called `n`.
+fn code_named<'a>(s: &'a Scene, n: &str) -> Option<&'a kiln_ir::Code> {
+    s.code.iter().find(|c| c.name == n).or_else(|| {
+        if kiln_ir::select(s, n).is_ok_and(|v| !v.is_empty()) {
+            return None; // an entity of its own
+        }
+        s.code.iter().find(|c| c.makes(n))
+    })
+}
+
+/// Lines for a selector: the selected entities, what they use (mesh, materials, ramps, skin), their tracks, their
+/// physics, particle and geo lines, and the `code` blocks that bend, make or are called what it names.
+fn sel_keys(s: &Scene, sel: &str) -> Result<SelLines, Vec<ToolError>> {
     use crate::text::Key;
     // `render`, `world`, `type=render,world`: the one-per-scene lines
     let singles: Vec<String> = sel
@@ -2012,11 +2474,36 @@ fn sel_keys(
         .iter()
         .all(|p| crate::text::SINGLES.contains(&p.as_str()))
     {
-        return Ok(singles.into_iter().map(Key::Single).collect());
+        return Ok(SelLines {
+            keys: singles.into_iter().map(Key::Single).collect(),
+            objs: vec![],
+        });
     }
-    let ids = kiln_ir::select(s, sel).map_err(|i| e1("E_SEL", i.msg, i.hint))?;
     let mut keys = std::collections::HashSet::new();
     let mut objs = vec![];
+    // names of `code` blocks and of what they make are not entities of the scene
+    let mut rest = vec![];
+    for p in sel.split(',') {
+        let c = code_named(s, p.trim());
+        if let Some(c) = c {
+            keys.insert(Key::Ent("code", c.name.clone()));
+        }
+        if c.is_none() || kiln_ir::select(s, p.trim()).is_ok_and(|v| !v.is_empty()) {
+            rest.push(p);
+        }
+    }
+    let ids = if rest.is_empty() {
+        vec![]
+    } else {
+        kiln_ir::select(s, &rest.join(",")).map_err(|i| e1("E_SEL", i.msg, i.hint))?
+    };
+    for c in s.code.iter().filter(|c| !c.on.is_empty()) {
+        let on =
+            |p: &String| kiln_ir::select(s, p).is_ok_and(|v| v.iter().any(|i| ids.contains(i)));
+        if c.on.iter().any(on) {
+            keys.insert(Key::Ent("code", c.name.clone()));
+        }
+    }
     let add_mat = |keys: &mut std::collections::HashSet<Key>, id: Id| {
         if let Some(m) = s.material(id) {
             keys.insert(Key::Ent("mat", m.name.clone()));
@@ -2066,5 +2553,5 @@ fn sel_keys(
             }
         }
     }
-    Ok(keys)
+    Ok(SelLines { keys, objs })
 }

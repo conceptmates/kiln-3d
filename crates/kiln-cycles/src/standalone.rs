@@ -39,10 +39,10 @@ pub struct Frame {
 ///
 /// ```
 /// let s = kiln_ir::Scene::new("s");
-/// let _ = kiln_cycles::standalone::unsupported(&s, std::path::Path::new("."));
+/// let _ = kiln_cycles::standalone::unsupported(&s);
 /// ```
-pub fn unsupported(s: &Scene, base: &Path) -> Vec<String> {
-    xml::unsupported(&s.lower_mat_overrides(), base)
+pub fn unsupported(s: &Scene) -> Vec<String> {
+    xml::unsupported(&s.lower_mat_overrides())
 }
 
 fn ms(t: Instant) -> f64 {
@@ -67,7 +67,7 @@ pub fn render(
             cfg.binary.display()
         ));
     }
-    let un = unsupported(s, base);
+    let un = unsupported(s);
     if !un.is_empty() {
         return Err(format!(
             "standalone Cycles cannot render: {}",

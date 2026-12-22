@@ -33,3 +33,37 @@ cam Cam lens=35 pos=0,-6,1.5 rot=80,0,0
         assert!(f.xml.contains(needle), "missing {needle}");
     }
 }
+
+/// `mat bevel=` reaches standalone Cycles: the Bevel node's output is linked by its Cycles socket
+/// name (`bevel`; `normal` was "Unknown output socket" there, so Cycles dropped the node and
+/// rendered no bevel), and a normal map still feeds the Bevel node.
+#[test]
+fn bevel_links_by_its_cycles_socket_name() {
+    let s = kiln_lang::parse(
+        r#"kiln 1
+scene t
+render mode=blender res=64x36
+mat red base=0.8,0.1,0.1 rough=0.4 bevel=0.02
+mesh Box cube size=1 mat=red
+obj A mesh=Box
+cam Cam pos=0,-6,1.5 rot=80,0,0
+"#,
+    )
+    .unwrap();
+    let tmp = std::env::temp_dir().join("kiln-cycles-xml-bevel");
+    let mut ex = Exporter::new(&s, Path::new("."), &tmp, &tmp).unwrap();
+    let x = ex.frame(1).unwrap().xml;
+    let node = x
+        .lines()
+        .find(|l| l.contains("<bevel "))
+        .and_then(|l| l.split("name=\"").nth(1))
+        .and_then(|l| l.split('"').next())
+        .expect("bevel node")
+        .to_string();
+    assert!(x.contains("radius=\"0.02\""), "{x}");
+    assert!(
+        x.contains(&format!("<connect from=\"{node} bevel\" to=")),
+        "bevel output not linked by its Cycles name:\n{x}"
+    );
+    assert!(!x.contains(&format!("from=\"{node} normal\"")));
+}

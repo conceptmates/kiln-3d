@@ -1,0 +1,266 @@
+// Kiln code library: shapes as {verts, faces, uvs}, faces a flat list of triangles. Give one to obj(mesh=...) or mesh(...).
+
+// triangles between rows of points; nu points per row, nv rows
+fn _rows(f, nu, nv, wrap_u, wrap_v) {
+    for v in 0..(wrap_v ? nv : nv - 1) {
+        for u in 0..(wrap_u ? nu : nu - 1) {
+            a = v*nu + u
+            b = v*nu + (u + 1) % nu
+            c = ((v + 1) % nv)*nu + (u + 1) % nu
+            d = ((v + 1) % nv)*nu + u
+            f.push(a); f.push(b); f.push(c)
+            f.push(a); f.push(c); f.push(d)
+        }
+    }
+}
+
+// f(u, v) -> point, u and v from 0 to 1
+fn surface(f, nu=64, nv=64) {
+    verts = []; faces = []; uvs = []
+    for j in 0..=nv {
+        for i in 0..=nu {
+            verts.push(f(i/nu, j/nv))
+            uvs.push([i/nu, j/nv])
+        }
+    }
+    _rows(faces, nu + 1, nv + 1, false, false)
+    return {verts=verts, faces=faces, uvs=uvs}
+}
+
+// flat sheet of nx by ny cells around the origin
+fn grid(size=1, nx=32, ny=32) {
+    verts = []; faces = []; uvs = []
+    for j in 0..=ny {
+        for i in 0..=nx {
+            verts.push([(i/nx - 0.5)*size, (j/ny - 0.5)*size, 0])
+            uvs.push([i/nx, j/ny])
+        }
+    }
+    _rows(faces, nx + 1, ny + 1, false, false)
+    return {verts=verts, faces=faces, uvs=uvs}
+}
+
+// turn points [radius, height] around z
+fn lathe(points, n=64) {
+    verts = []; faces = []; uvs = []
+    m = count(points)
+    // faces look outwards also when the points go down
+    v = 0
+    for i in 1..m { v += (points[i].x + points[i - 1].x)*(points[i].y - points[i - 1].y) }
+    if v < 0 { points = _turned(points) }
+    for j, p in points {
+        for i in 0..=n {
+            a = tau*i/n
+            verts.push([p.x*cos(a), p.x*sin(a), p.y])
+            uvs.push([i/n, j/max(m - 1, 1)])
+        }
+    }
+    _rows(faces, n + 1, m, false, false)
+    return {verts=verts, faces=faces, uvs=uvs}
+}
+
+fn _turned(p) {
+    q = []
+    for i in 0..count(p) { q.push(p[-1 - i]) }
+    return q
+}
+
+fn _area(p) {
+    s = 0
+    n = count(p)
+    for i in 0..n {
+        a = p[i]; b = p[(i + 1) % n]
+        s += a.x*b.y - b.x*a.y
+    }
+    return s/2
+}
+
+fn _in(p, a, b, c) {
+    u = (b.x - a.x)*(p.y - a.y) - (b.y - a.y)*(p.x - a.x)
+    v = (c.x - b.x)*(p.y - b.y) - (c.y - b.y)*(p.x - b.x)
+    w = (a.x - c.x)*(p.y - c.y) - (a.y - c.y)*(p.x - c.x)
+    return u >= 0 && v >= 0 && w >= 0
+}
+
+// triangles of a flat outline [x, y], as point numbers
+fn fill(outline) {
+    n = count(outline)
+    left = []
+    out = []
+    if _area(outline) > 0 { for i in 0..n { left.push(i) } }
+    else { for i in 0..n { left.push(n - 1 - i) } }
+    i = 0
+    tries = 0
+    while count(left) > 3 && tries < count(left) {
+        m = count(left)
+        ia = left[(i + m - 1) % m]; ib = left[i % m]; ic = left[(i + 1) % m]
+        a = outline[ia]; b = outline[ib]; c = outline[ic]
+        ear = (b.x - a.x)*(c.y - a.y) - (b.y - a.y)*(c.x - a.x) > 0
+        if ear {
+            for k in left {
+                if k != ia && k != ib && k != ic && _in(outline[k], a, b, c) {
+                    ear = false
+                    break
+                }
+            }
+        }
+        if ear {
+            out.push(ia); out.push(ib); out.push(ic)
+            for k in (i % m)..(m - 1) { left[k] = left[k + 1] }
+            left.cut(m - 1)
+            i = i % max(m - 1, 1)
+            tries = 0
+        } else {
+            i = (i + 1) % m
+            tries += 1
+        }
+    }
+    if count(left) == 3 { out.push(left[0]); out.push(left[1]); out.push(left[2]) }
+    return out
+}
+
+// a flat outline [x, y] made h high
+fn extrude(outline, h=1) {
+    verts = []; faces = []; uvs = []
+    n = count(outline)
+    if _area(outline) < 0 { outline = _turned(outline) }
+    for p in outline { verts.push([p.x, p.y, 0]); uvs.push([p.x, p.y]) }
+    for p in outline { verts.push([p.x, p.y, h]); uvs.push([p.x, p.y]) }
+    t = fill(outline)
+    for k in 0..count(t)/3 {
+        faces.push(t[3*k]); faces.push(t[3*k + 2]); faces.push(t[3*k + 1])
+        faces.push(t[3*k] + n); faces.push(t[3*k + 1] + n); faces.push(t[3*k + 2] + n)
+    }
+    for i in 0..n {
+        j = (i + 1) % n
+        faces.push(i); faces.push(j); faces.push(j + n)
+        faces.push(i); faces.push(j + n); faces.push(i + n)
+    }
+    return {verts=verts, faces=faces, uvs=uvs}
+}
+
+// an outline [x, y] moved along a path; size(t) scales it from t=0 to t=1
+fn _one(t) { return 1 }
+// direction of a path at point j
+fn _along(path, j, closed) {
+    m = count(path)
+    a = closed ? path[(j + m - 1) % m] : path[max(j - 1, 0)]
+    b = closed ? path[(j + 1) % m] : path[min(j + 1, m - 1)]
+    return normalize(b - a)
+}
+fn sweep(outline, path, size=_one, closed=false) {
+    verts = []; faces = []; uvs = []
+    n = count(outline)
+    m = count(path)
+    if _area(outline) < 0 { outline = _turned(outline) }
+    up = [0, 0, 1]
+    t = _along(path, 0, closed)
+    if abs(t.z) > 0.9 { up = [0, 1, 0] }
+    side = normalize(cross(up, t))
+    twist = 0
+    if closed {
+        // carried once around, the sides come back turned: spread that turn over the path
+        first = normalize(side - t*dot(side, t))
+        w = first
+        for j in 1..=m {
+            d = _along(path, j % m, true)
+            w = normalize(w - d*dot(w, d))
+        }
+        twist = atan2(dot(cross(w, first), t), dot(w, first))/m
+    }
+    for j, p in path {
+        t = _along(path, j, closed)
+        side = normalize(side - t*dot(side, t))
+        if j > 0 && twist != 0 { side = side*cos(twist) + cross(t, side)*sin(twist) }
+        top = cross(t, side)
+        s = size(m > 1 ? j/(m - 1) : 0)
+        for i, q in outline {
+            verts.push(p + (side*q.x + top*q.y)*s)
+            uvs.push([i/n, j/max(m - 1, 1)])
+        }
+    }
+    _rows(faces, n, m, true, closed)
+    if !closed {
+        cap = fill(outline)
+        last = (m - 1)*n
+        for k in 0..count(cap)/3 {
+            i = cap[3*k]
+            j = cap[3*k + 1]
+            l = cap[3*k + 2]
+            faces.push(i); faces.push(l); faces.push(j)
+            faces.push(i + last); faces.push(j + last); faces.push(l + last)
+        }
+    }
+    return {verts=verts, faces=faces, uvs=uvs}
+}
+
+// round tube along points
+fn tube(path, r=0.05, n=16, size=_one, closed=false) {
+    return sweep(circle(r, n), path, size, closed)
+}
+
+fn circle(r=1, n=64) {
+    p = []
+    for i in 0..n { p.push([r*cos(tau*i/n), r*sin(tau*i/n), 0]) }
+    return p
+}
+
+// smooth curve through points, n steps between two of them
+fn curve(points, n=12, closed=false) {
+    out = []
+    m = count(points)
+    for i in 0..(closed ? m : m - 1) {
+        a = closed ? points[(i + m - 1) % m] : points[max(i - 1, 0)]
+        b = points[i]
+        c = points[(i + 1) % m]
+        d = closed ? points[(i + 2) % m] : points[min(i + 2, m - 1)]
+        for k in 0..n {
+            t = k/n
+            out.push(0.5*(2*b + (c - a)*t + (2*a - 5*b + 4*c - d)*t*t + (3*b - a - 3*c + d)*t*t*t))
+        }
+    }
+    if !closed { out.push(points[m - 1]) }
+    return out
+}
+
+fn bezier(a, b, c, d, n=24) {
+    out = []
+    for i in 0..=n {
+        t = i/n
+        s = 1 - t
+        out.push(a*s*s*s + 3*b*s*s*t + 3*c*s*t*t + d*t*t*t)
+    }
+    return out
+}
+
+// turn v by degrees around x, then y, then z, as rot= does
+fn turn(v, rot) {
+    a = radians(rot)
+    v = [v.x, v.y*cos(a.x) - v.z*sin(a.x), v.y*sin(a.x) + v.z*cos(a.x)]
+    v = [v.x*cos(a.y) + v.z*sin(a.y), v.y, v.z*cos(a.y) - v.x*sin(a.y)]
+    return [v.x*cos(a.z) - v.y*sin(a.z), v.x*sin(a.z) + v.y*cos(a.z), v.z]
+}
+
+fn moved(shape, pos=[0, 0, 0], rot=[0, 0, 0], scale=1) {
+    v = []
+    for p in shape.verts { v.push(turn(p*scale, rot) + pos) }
+    return {verts=v, faces=shape.faces, uvs=shape.uvs}
+}
+
+fn join(a, b) {
+    verts = []; faces = []; uvs = []
+    n = count(a.verts)
+    for p in a.verts { verts.push(p) }
+    for p in b.verts { verts.push(p) }
+    for i in a.faces { faces.push(i) }
+    for i in b.faces { faces.push(i + n) }
+    for p in a.uvs { uvs.push(p) }
+    for p in b.uvs { uvs.push(p) }
+    return {verts=verts, faces=faces, uvs=uvs}
+}
+
+// hue, saturation and value from 0 to 1
+fn hsv(h, s, v) {
+    p = clamp(abs(fract(vec3(h) + [0, 2/3, 1/3])*6 - 3) - 1, 0, 1)
+    return mix(vec3(1), p, s)*v
+}

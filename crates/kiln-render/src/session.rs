@@ -2,20 +2,25 @@
 //! (instance transforms, joint matrices, morph weights, camera, lights, material parameters) and the GPU
 //! deforms, refits and renders in place.
 
+use kiln_ir::camera::Layout;
 use crate::error::{gpu_err, input_err, ErrorKind, RenderError, Result};
 use crate::frame::{Frame, FrameTiming, Label, Mode, Passes, ENGINE};
 use crate::ir::{ApplyReport, IrOptions, IrSource};
+use crate::motion;
 use crate::source::{FrameDeltas, SceneSource, Timeline};
 use crate::video::{Mp4Writer, VideoOptions, VideoReport};
 use jolteon_cpu::env::BakedEnv;
 use jolteon_gpu::upload::{pack_lights, pack_materials};
 use jolteon_gpu::{
-    render_realtime_step_gpu, render_scene_gpu_uploaded, render_scene_gpu_uploaded_glare, GpuContext,
-    GpuRealtimeSession, ResidentScene,
+    kiln_motion_split, render_realtime_motion_gpu, render_realtime_step_gpu, render_scene_gpu_motion,
+    render_scene_gpu_uploaded, render_scene_gpu_uploaded_glare, GlareHook, GpuContext, GpuRealtimeSession,
+    GpuUploadedScene, KilnMotion, ResidentScene,
 };
-use jolteon_ir::{Camera, Light, RenderConfig, RenderEngineKind, Scene, ToneMapper};
+use jolteon_ir::{Camera, DenoiseMode, Light, RenderConfig, RenderEngineKind, Scene, ToneMapper};
 use kiln_io::glb::Assets;
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 
 /// Largest accepted image side.
@@ -65,6 +70,8 @@ pub struct RenderRequest {
     /// Opt-in: go through the one-shot path with CPU post-processing and the render audit. Slow; never used
     /// for playback.
     pub audit: bool,
+    /// `pt` denoiser (default: OIDN when the `oidn` feature and the library are there, else Kiln's own).
+    pub denoise: kiln_ir::Denoise,
 }
 
 impl RenderRequest {
@@ -83,6 +90,7 @@ impl RenderRequest {
             tonemap: None,
             exposure_ev: None,
             audit: false,
+            denoise: kiln_ir::Denoise::Oidn,
         }
     }
 
@@ -140,6 +148,12 @@ impl RenderRequest {
     /// assert_eq!((c.width, c.height, c.exposure_ev), (320, 180, 0.5));
     /// assert_eq!(c.engine, jolteon_ir::RenderEngineKind::Realtime);
     /// assert_eq!(c.rt_sharpen, 0.0);
+    /// let mut pt = kiln_render::RenderRequest::pt(64, 64, 8);
+    /// assert!(pt.config(&scene).oidn);
+    /// pt.denoise = kiln_ir::Denoise::Kiln;
+    /// assert!(!pt.config(&scene).oidn);
+    /// pt.denoise = kiln_ir::Denoise::Off;
+    /// assert_eq!(pt.config(&scene).denoise, jolteon_ir::DenoiseMode::Off);
     /// ```
     pub fn config(&self, scene: &Scene) -> RenderConfig {
         RenderConfig {
@@ -165,6 +179,13 @@ impl RenderRequest {
             // Blender EEVEE does not sharpen; Jolteon's realtime default is CAS at 0.35.
             rt_sharpen: 0.0,
             strict: false,
+            // pt only: fast mode keeps its own shadow denoise whatever the request says.
+            denoise: if self.mode == Mode::Pt && self.denoise == kiln_ir::Denoise::Off {
+                DenoiseMode::Off
+            } else {
+                DenoiseMode::Atrous5x5
+            },
+            oidn: self.mode == Mode::Pt && self.denoise == kiln_ir::Denoise::Oidn,
             ..RenderConfig::default()
         }
     }
@@ -226,10 +247,22 @@ impl Src {
             Src::Ir(s) => s.as_ref(),
         }
     }
+    fn comp(&self) -> Option<Rc<kiln_comp::Graph>> {
+        match self {
+            Src::Dyn(_) => None,
+            Src::Ir(s) => s.comp(),
+        }
+    }
     fn get_mut(&mut self) -> &mut dyn SceneSource {
         match self {
             Src::Dyn(s) => s.as_mut(),
             Src::Ir(s) => s.as_mut(),
+        }
+    }
+    fn clouds(&self) -> &[crate::particles::Bound] {
+        match self {
+            Src::Dyn(_) => &[],
+            Src::Ir(s) => &s.clouds,
         }
     }
 }
@@ -245,9 +278,219 @@ struct Shot {
     /// k36: index and power of the EEVEE world sun appended at upload (k19), and whether it is lit on the GPU.
     world_sun: Option<(usize, f32)>,
     world_sun_on: bool,
+    /// Time, camera and picture height the particles on the GPU were written for.
+    particles_at: Option<crate::particles::Seen>,
+    /// The time the particles were last written for.
+    particles_time: Option<f64>,
+    /// A motion-blurred frame left the GPU at some moment of its shutter: re-pose before a render without blur.
+    off_pose: bool,
+}
+
+/// How the last render was motion-blurred ([`Session::last_motion`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MotionStats {
+    /// Poses across the shutter.
+    pub poses: u32,
+    /// Largest screen motion within the shutter, px.
+    pub motion_px: f32,
+    /// Pose updates: animation, GPU deformation, BLAS refits, TLAS builds (ms). Part of [`FrameTiming::update_ms`].
+    pub pose_ms: f64,
+    /// Path tracing over all poses (ms; `pt` only). Part of [`FrameTiming::render_ms`].
+    pub trace_ms: f64,
+}
+
+/// One blurred frame's poses.
+struct MotionPlan {
+    centre: f64,
+    /// Seconds the shutter is open.
+    len: f64,
+    times: Vec<f64>,
+    px: f32,
+}
+
+/// [`KilnMotion`] over a shot: samples the source at the pose times and applies the deltas on the GPU.
+struct ShotMotion<'a> {
+    shot: &'a mut Shot,
+    plan: &'a MotionPlan,
+    /// A caller's camera stays put while the scene moves.
+    camera: Option<Camera>,
+    deltas: FrameDeltas,
+}
+
+impl KilnMotion for ShotMotion<'_> {
+    fn poses(&self) -> u32 {
+        self.plan.times.len() as u32
+    }
+    fn pose(&mut self, ctx: &GpuContext, i: i32) -> std::result::Result<(), String> {
+        // Pose -1 (one step before the shutter opens) only gives the first pose its motion.
+        let t = match self.plan.times[..] {
+            [] => self.plan.centre,
+            [a, b, ..] if i < 0 => a + (b - a) * f64::from(i),
+            ref v => v[(i.max(0) as usize).min(v.len() - 1)],
+        };
+        // -1 = the shutter opens, 1 = it closes
+        let s = (t - self.plan.centre) / (self.plan.len * 0.5).max(1e-12);
+        self.shot.resident.move_particles(ctx, s as f32)?;
+        self.deltas.clear();
+        self.shot.source.get_mut().sample_shutter(self.plan.centre, t, &mut self.deltas);
+        self.shot.apply(ctx, &self.deltas).map_err(|e| e.to_string())?;
+        if let Some(c) = self.camera {
+            self.shot.scene.camera = c;
+        }
+        Ok(())
+    }
+    fn remember(&mut self, ctx: &GpuContext) -> std::result::Result<(), String> {
+        self.shot.resident.remember_pose(ctx)
+    }
+    fn view(&self) -> (&GpuUploadedScene, &Scene) {
+        (self.shot.resident.gpu(), &self.shot.scene)
+    }
 }
 
 impl Shot {
+    /// Poses for a frame of `req` blurred over `shutter` frames; `None` when it needs no blur (shutter closed, a
+    /// one-sample preview, an audit, or nothing moves).
+    fn plan_motion(&mut self, req: &RenderRequest, shutter: f64, camera: Option<&Camera>) -> Result<Option<MotionPlan>> {
+        if shutter.is_nan() || shutter <= 0.0 || req.audit || (req.mode == Mode::Fast && req.spp < 2) {
+            return Ok(None);
+        }
+        let tl = self.info.timeline;
+        let centre = self.time.unwrap_or_else(|| tl.time_of(tl.start));
+        let len = shutter / tl.fps.max(1e-6);
+        let mut d: [FrameDeltas; 3] = Default::default();
+        for (d, t) in d.iter_mut().zip([centre - len * 0.5, centre, centre + len * 0.5]) {
+            self.source.get_mut().sample_shutter(centre, t, d);
+        }
+        let [a, b, c] = &d;
+        let own_camera = camera.is_none();
+        let paths = crate::particles::paths(self.source.clouds(), centre, len, 4096)?;
+        if paths.is_empty() && !motion::differs(a, b, own_camera) && !motion::differs(b, c, own_camera) {
+            return Ok(None);
+        }
+        let cam = camera.copied().unwrap_or(self.scene.camera);
+        let spec = &self.source.get().snapshot().deform;
+        let px = motion::screen_motion(&self.scene, spec, &cam, !own_camera, [a, b, c], &paths, req.width, req.height);
+        let n = match req.mode {
+            Mode::Fast => req.spp,
+            Mode::Pt => kiln_motion_split(req.spp, motion::poses_for(px)).0,
+        };
+        Ok(Some(MotionPlan { centre, len, times: motion::pose_times(centre, len, n), px }))
+    }
+
+    /// Write the particles for this moment and camera, unless the GPU has them. True when time moved on.
+    /// With a `shutter` (seconds) they can also move within it, so they are written anew every time.
+    fn draw_particles(&mut self, ctx: &GpuContext, height: u32, shutter: Option<f64>) -> Result<bool> {
+        if self.source.clouds().is_empty() {
+            return Ok(false);
+        }
+        let tl = self.info.timeline;
+        let time = self.time.unwrap_or_else(|| tl.time_of(tl.start));
+        let cam = self.scene.camera;
+        let now = crate::particles::seen(time, &cam, height);
+        if shutter.is_none() && self.particles_at == Some(now) {
+            return Ok(false);
+        }
+        let last = self.particles_time.replace(time);
+        crate::particles::update(
+            ctx,
+            self.source.clouds(),
+            &mut self.resident,
+            &self.scene,
+            time,
+            shutter,
+            &cam,
+            height,
+        )?;
+        let t = Instant::now();
+        self.resident.commit(ctx).map_err(gpu_err)?;
+        crate::particles::split("build", t);
+        // moved within a shutter they are not where `now` says
+        self.particles_at = shutter.is_none().then_some(now);
+        Ok(last != Some(time))
+    }
+
+    /// Apply absolute animated state: incremental GPU updates only.
+    fn apply(&mut self, ctx: &GpuContext, d: &FrameDeltas) -> Result<()> {
+        for &(oi, m) in &d.transforms {
+            let o = oi as usize;
+            self.resident.set_object_transform(o, &m).map_err(gpu_err)?;
+            if let Some(obj) = self.scene.objects.get_mut(o) {
+                obj.transform = m;
+                obj.inv_transform = m.inverse();
+            }
+        }
+        for &(oi, v) in &d.visibility {
+            let o = oi as usize;
+            self.resident.set_object_visible(o, v).map_err(gpu_err)?;
+            if let Some(obj) = self.scene.objects.get_mut(o) {
+                obj.visible = v;
+            }
+        }
+        if !d.joint_rows.is_empty() {
+            self.resident
+                .write_joint_matrices(&d.joint_rows)
+                .map_err(gpu_err)?;
+        }
+        if !d.morph_weights.is_empty() {
+            self.resident
+                .write_morph_weights(&d.morph_weights)
+                .map_err(gpu_err)?;
+        }
+        if let Some(c) = &d.camera {
+            self.scene.camera = *c;
+        }
+        if let Some(t) = d.rays.as_ref().filter(|t| self.scene.kiln_rays.as_ref().is_none_or(|n| !std::sync::Arc::ptr_eq(n, t))) {
+            self.resident.write_kiln_rays(t).map_err(gpu_err)?;
+            self.scene.kiln_rays = Some(t.clone());
+        }
+        if !d.lights.is_empty() {
+            for (li, s) in &d.lights {
+                let l = self
+                    .scene
+                    .lights
+                    .get_mut(*li as usize)
+                    .ok_or_else(|| input_err(format!("light {li} out of range")))?;
+                l.pos = s.pos;
+                l.dir = s.dir;
+                l.up = s.up;
+                l.color = s.color;
+                l.power = s.power;
+            }
+            self.resident
+                .write_lights(&pack_lights(&self.scene).0)
+                .map_err(gpu_err)?;
+        }
+        if !d.materials.is_empty() {
+            for (mi, p) in &d.materials {
+                let m = self
+                    .scene
+                    .materials
+                    .get_mut(*mi as usize)
+                    .ok_or_else(|| input_err(format!("material {mi} out of range")))?;
+                if let Some(v) = p.base_color {
+                    m.pbr.base_color = v;
+                }
+                if let Some(v) = p.metalness {
+                    m.pbr.base_metalness = v;
+                }
+                if let Some(v) = p.roughness {
+                    m.pbr.specular_roughness = v;
+                }
+                if let Some(v) = p.emission_color {
+                    m.pbr.emission_color = v;
+                }
+                if let Some(v) = p.emission_strength {
+                    m.pbr.emission_luminance = v;
+                }
+            }
+            self.resident
+                .write_materials(&pack_materials(&self.scene).0)
+                .map_err(gpu_err)?;
+        }
+        self.resident.commit(ctx).map_err(gpu_err)?;
+        Ok(())
+    }
+
     /// k36: the world sun is EEVEE's (World > Sun). `pt` integrates the full HDRI itself (NEE CDF and escaped rays,
     /// as Cycles does), so with the sun lit the bright region would count twice (hero: +10-25% radiance, hard
     /// shadow). Zeroing its power keeps light indices and buffer sizes; the CDF gives it ~no picks.
@@ -269,7 +512,13 @@ impl Shot {
 pub struct Session {
     // Field order = drop order: GPU objects before the context.
     rt: Option<GpuRealtimeSession>,
-    shots: Vec<Shot>,
+    /// The small view that measures how much of a lens flare's light is hidden.
+    flare_probe: Option<GpuRealtimeSession>,
+    /// The frame size of `rt`. jolteon starts over at a new size and forgets what was set on the session, so a new
+    /// size opens a new session here, before its settings.
+    rt_size: (u32, u32),
+    /// `None` = unloaded ([`Session::unload`]); ids are never reused.
+    shots: Vec<Option<Shot>>,
     ctx: GpuContext,
     active: Option<usize>,
     scratch: FrameDeltas,
@@ -282,7 +531,47 @@ pub struct Session {
     /// kiln-comp for the path tracer's Glare Bloom, on its own wgpu device (jolteon drives Vulkan / Metal
     /// directly, there is no wgpu device to share), made at the first `bloom`; `Err` when that failed (pt then
     /// keeps jolteon's CPU glare).
-    comp: Option<std::result::Result<kiln_comp::Comp, String>>,
+    comp: Option<std::result::Result<SharedComp, String>>,
+    /// kiln-comp for fast mode's graph, made at the first graph.
+    fast_comp: Option<std::result::Result<FastComp, String>>,
+    /// Compositor time of the last render, ms.
+    comp_ms: Option<f64>,
+    shutter: Option<f64>,
+    last_motion: Option<MotionStats>,
+}
+
+type SharedComp = Rc<RefCell<kiln_comp::Comp>>;
+
+/// kiln-comp for fast mode: on jolteon's frame buffer, so the frame stays on the card, else (a GPU with one compute
+/// queue) on a device of its own with copies through host memory.
+#[derive(Clone)]
+enum FastComp {
+    Card(Rc<kiln_comp::CardComp>),
+    Host(SharedComp),
+}
+
+impl FastComp {
+    fn open(ctx: &GpuContext) -> std::result::Result<Self, String> {
+        // KILN_COMP_HOST=1: the copy path on purpose (tests, or a driver that cannot share)
+        let host = std::env::var_os("KILN_COMP_HOST").is_some_and(|v| v == "1");
+        if !host {
+            if let Some(c) = kiln_comp::CardComp::open(ctx).map_err(|e| e.to_string())? {
+                return Ok(Self::Card(Rc::new(c)));
+            }
+        }
+        eprintln!("kiln-render: comp graph: frames are copied through host memory (slower): KILN_COMP_HOST=1 or a GPU with one compute queue");
+        let c = kiln_comp::Comp::new().map_err(|e| e.to_string())?;
+        Ok(Self::Host(Rc::new(RefCell::new(c))))
+    }
+}
+
+/// Run `graph` on linear RGBA pixels in place.
+fn run_graph(c: &SharedComp, g: &kiln_comp::Graph, shot: &kiln_comp::Shot, px: &mut [[f32; 4]], w: u32, h: u32) -> std::result::Result<(), String> {
+    let mut c = c.borrow_mut();
+    c.set_shot(shot.clone());
+    let out = c.run(g, px.as_flattened(), w, h).map_err(|e| e.to_string())?;
+    px.as_flattened_mut().copy_from_slice(&out);
+    Ok(())
 }
 
 /// jolteon's Glare Bloom (`scene.glare`, the `bloom` line) on kiln-comp: Blender's Glare node, Bloom, quality High.
@@ -304,16 +593,32 @@ fn comp_glare(
     for v in rgb.iter() {
         rgba.extend_from_slice(&[v.x, v.y, v.z, 1.0]);
     }
-    c.glare_rgba(&mut rgba, w, h, &glare).map_err(|e| e.to_string())?;
+    c.glare_rgba(&mut rgba, w, h, &glare)
+        .map_err(|e| e.to_string())?;
     for (v, p) in rgb.iter_mut().zip(rgba.as_chunks::<4>().0) {
         *v = jolteon_ir::Vec3::new(p[0], p[1], p[2]);
     }
     Ok(())
 }
 
+/// Two pictures of `w` x `h` next to each other or, when `to` is no wider, below each other. An odd last column or
+/// row stays empty.
+fn side_by_side<T: Copy + Default>(a: &[T], b: &[T], [w, h]: [usize; 2], to: [usize; 2]) -> Vec<T> {
+    let mut out = vec![T::default(); to[0] * to[1]];
+    let wide = to[0] >= 2 * w;
+    for (k, p) in [a, b].into_iter().enumerate() {
+        let (x, y) = if wide { (k * w, 0) } else { (0, k * h) };
+        for r in 0..h {
+            out[(y + r) * to[0] + x..][..w].copy_from_slice(&p[r * w..][..w]);
+        }
+    }
+    out
+}
+
 /// Camera-space Z per unit of ray distance through the centre of pixel (x, y) of a `w` x `h` image (1 for an
 /// orthographic camera), as jolteon's primary rays.
 fn z_per_t(cam: &Camera, w: u32, h: u32, x: u32, y: u32) -> f32 {
+    // a panorama's depth is the distance, as Cycles'
     if !matches!(cam.projection, jolteon_ir::CameraProjection::Perspective) {
         return 1.0;
     }
@@ -343,6 +648,8 @@ impl Session {
         }
         Ok(Self {
             rt: None,
+            flare_probe: None,
+            rt_size: (0, 0),
             shots: Vec::new(),
             ctx,
             active: None,
@@ -354,6 +661,10 @@ impl Session {
             passes_on: false,
             passes: None,
             comp: None,
+            fast_comp: None,
+            comp_ms: None,
+            shutter: None,
+            last_motion: None,
         })
     }
 
@@ -382,13 +693,38 @@ impl Session {
         self.passes.as_ref()
     }
 
+    /// ms the last render spent in its compositor graph (`None`: the scene has no `comp` lines).
+    pub fn last_comp_ms(&self) -> Option<f64> {
+        self.comp_ms
+    }
+
+    /// Fast mode's compositor works on the renderer's own device, without copies through host memory. `false` before the
+    /// first graph and on a GPU with one compute queue.
+    pub fn comp_on_card(&self) -> bool {
+        self.fast_comp.as_ref().is_some_and(|c| matches!(c, Ok(FastComp::Card(_))))
+    }
+
     /// GPU name.
     pub fn device_name(&self) -> &str {
         &self.device
     }
 
-    /// Load a kiln-ir scene (meshes resolved through `assets`) and keep it resident. The first loaded shot
-    /// becomes active. Edit it later with [`Session::apply`].
+    /// The denoiser of the last `pt` render (`"oidn-cuda"`, `"oidn-metal"`, `"oidn-cpu"`, `"kiln"`, `"off"`;
+    /// `"none"` before any) and its time in ms (0 for Kiln's GPU denoiser, which runs with the path tracer).
+    pub fn last_denoise(&self) -> (&'static str, f64) {
+        self.ctx.last_denoise()
+    }
+
+    /// The OIDN device `pt` renders use (`Ok("cuda")`), or why they use Kiln's own denoiser.
+    pub fn oidn(&self) -> std::result::Result<&'static str, String> {
+        self.ctx.oidn_error()?;
+        Ok(self.ctx.oidn_device().unwrap_or("none"))
+    }
+
+    /// Load a kiln-ir scene (meshes resolved through `assets`) and keep it resident. The new shot becomes active
+    /// (renders and [`Session::apply`] act on it). Shots loaded before stay resident: switch back with
+    /// [`Session::activate`], free them with [`Session::unload`], or replace the active shot in place with
+    /// [`Session::reload_ir_with`] (a full reload that frees the old copy).
     pub fn load(&mut self, scene: &kiln_ir::Scene, assets: &mut Assets) -> Result<ShotId> {
         self.load_ir_with(scene, assets, &IrOptions::default())
     }
@@ -405,20 +741,87 @@ impl Session {
         Ok(self.push_shot(shot))
     }
 
-    /// Upload any [`SceneSource`] once and keep it resident (the glTF driver and tests use this). The first
-    /// loaded shot becomes active.
+    /// Upload any [`SceneSource`] once and keep it resident (the glTF driver and tests use this). The new shot
+    /// becomes active.
     pub fn load_source(&mut self, source: Box<dyn SceneSource>) -> Result<ShotId> {
         let shot = self.upload(Src::Dyn(source))?;
         Ok(self.push_shot(shot))
     }
 
-    fn push_shot(&mut self, shot: Shot) -> ShotId {
-        self.shots.push(shot);
-        let id = self.shots.len() - 1;
-        if self.active.is_none() {
-            self.active = Some(id);
+    /// Replace the active shot with `scene`: a full reload. The old copy's GPU buffers are freed before the new
+    /// scene is uploaded (peak memory = one copy) and the new scene keeps the shot's [`ShotId`]. It renders as
+    /// `scene` loaded into a fresh session (timeline start, no temporal history). With no active shot this is
+    /// [`Session::load_ir_with`]. An export error (e.g. a missing mesh file) leaves the old shot in place; a GPU
+    /// upload error leaves no shot active.
+    ///
+    /// ```no_run
+    /// # fn f(s: &mut kiln_render::Session, a: &kiln_ir::Scene, b: &kiln_ir::Scene) -> kiln_render::Result<()> {
+    /// let mut assets = kiln_render::Assets::new(".");
+    /// let opts = kiln_render::IrOptions::default();
+    /// let id = s.load_ir_with(a, &mut assets, &opts)?;
+    /// assert_eq!(s.reload_ir_with(b, &mut assets, &opts)?, id); // `b` is drawn, `a`'s copy is freed
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn reload_ir_with(
+        &mut self,
+        scene: &kiln_ir::Scene,
+        assets: &mut Assets,
+        opts: &IrOptions,
+    ) -> Result<ShotId> {
+        let Some(i) = self.active else {
+            return self.load_ir_with(scene, assets, opts);
+        };
+        let src = IrSource::new(scene, assets, opts)?;
+        self.shots[i] = None;
+        self.active = None;
+        self.reset_history();
+        let shot = self.upload(Src::Ir(Box::new(src)))?;
+        self.shots[i] = Some(shot);
+        self.active = Some(i);
+        Ok(ShotId(i))
+    }
+
+    /// Free a shot's GPU copy. Its [`ShotId`] is invalid from then on (ids are never reused). Unloading the
+    /// active shot leaves no shot active until the next load or [`Session::activate`].
+    pub fn unload(&mut self, id: ShotId) -> Result<()> {
+        let i = self.shot_index(id)?;
+        self.shots[i] = None;
+        if self.active == Some(i) {
+            self.active = None;
+            self.reset_history();
         }
-        ShotId(id)
+        Ok(())
+    }
+
+    fn push_shot(&mut self, shot: Shot) -> ShotId {
+        self.shots.push(Some(shot));
+        let i = self.shots.len() - 1;
+        // kiln patch k74: the newest shot is the one drawn (was: the first one loaded, so a caller that only
+        // loads, like kiln-mcp's full reloads, kept rendering its first scene).
+        self.set_active(i);
+        ShotId(i)
+    }
+
+    fn set_active(&mut self, i: usize) {
+        if self.active != Some(i) {
+            self.active = Some(i);
+            self.reset_history();
+        }
+    }
+
+    fn shot(&self, i: usize) -> Result<&Shot> {
+        self.shots
+            .get(i)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| input_err("no shot loaded"))
+    }
+
+    fn shot_mut(&mut self, i: usize) -> Result<&mut Shot> {
+        self.shots
+            .get_mut(i)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| input_err("no shot loaded"))
     }
 
     fn upload(&self, source: Src) -> Result<Shot> {
@@ -440,16 +843,21 @@ impl Session {
                 0.526,
             ));
         }
-        let mut resident = ResidentScene::upload(
+        let clouds = source.clouds();
+        let mut deform = snap.deform_mask();
+        crate::particles::quads(clouds).for_each(|o| deform[o] = true);
+        let mut resident = ResidentScene::upload_with_pool(
             &self.ctx,
             &scene,
             &env,
             false,
             0,
             &snap.dynamic,
-            &snap.deform_mask(),
+            &deform,
+            crate::particles::pool(clouds),
         )
         .map_err(|e| RenderError::new(ErrorKind::Gpu, format!("upload '{}': {e}", snap.name)))?;
+        crate::particles::prepare(clouds, &mut resident, &mut scene).map_err(gpu_err)?;
         if !snap.deform.is_empty() {
             resident
                 .attach_deform(&self.ctx, &snap.deform.as_input())
@@ -474,6 +882,9 @@ impl Session {
             info,
             world_sun,
             world_sun_on: true,
+            particles_at: None,
+            particles_time: None,
+            off_pose: false,
         })
     }
 
@@ -487,7 +898,7 @@ impl Session {
         assets: &mut Assets,
     ) -> Result<ApplyReport> {
         let i = self.active_index()?;
-        let Src::Ir(src) = &mut self.shots[i].source else {
+        let Src::Ir(src) = &mut self.shot_mut(i)?.source else {
             return Err(input_err(
                 "the active shot was not loaded from kiln-ir (use apply_deltas)",
             ));
@@ -500,7 +911,7 @@ impl Session {
                 src.set_ir(scene);
                 self.apply_deltas(&e.deltas)?;
                 if !e.locals.is_empty() {
-                    let t = match self.shots[i].time {
+                    let t = match self.shot(i)?.time {
                         Some(t) => t,
                         None => self.timeline()?.time_of(self.timeline()?.start),
                     };
@@ -516,8 +927,8 @@ impl Session {
                 let opts = src.options().clone();
                 let fresh = IrSource::new(scene, assets, &opts)?;
                 let shot = self.upload(Src::Ir(Box::new(fresh)))?;
-                let time = self.shots[i].time;
-                self.shots[i] = shot;
+                let time = self.shot(i)?.time;
+                self.shots[i] = Some(shot);
                 self.reset_history();
                 if let Some(t) = time {
                     self.set_time(t)?;
@@ -532,15 +943,36 @@ impl Session {
     }
 
     fn shot_index(&self, id: ShotId) -> Result<usize> {
-        if id.0 < self.shots.len() {
-            Ok(id.0)
-        } else {
-            Err(input_err(format!(
+        match self.shots.get(id.0) {
+            Some(Some(_)) => Ok(id.0),
+            Some(None) => Err(input_err(format!("shot {} was unloaded", id.0))),
+            None => Err(input_err(format!(
                 "unknown shot {} ({} loaded)",
                 id.0,
-                self.shots.len()
-            )))
+                self.shots.iter().flatten().count()
+            ))),
         }
+    }
+
+    /// What `graph` needs to know about the active shot at its current time to run on a finished `width`x`height` frame
+    /// of it: the frame number, and where the light of each lens flare is and how much of it the scene hides.
+    ///
+    /// ```no_run
+    /// # fn main() -> kiln_render::Result<()> {
+    /// let scene = kiln_lang::parse("kiln 1\nscene s\ncam C pos=0,-4,1 rot=90,0,0\nlight Sun sun strength=3 rot=-80,0,0\n").unwrap();
+    /// let graph = kiln_comp::Graph::parse("comp f flare light=Sun").unwrap();
+    /// let mut s = kiln_render::Session::new()?;
+    /// s.load(&scene, &mut kiln_render::Assets::new("."))?;
+    /// s.set_frame(12)?;
+    /// println!("{:?}", s.comp_shot(&graph, 1920, 1080)?.flares);
+    /// # Ok(()) }
+    /// ```
+    pub fn comp_shot(&mut self, graph: &kiln_comp::Graph, width: u32, height: u32) -> Result<kiln_comp::Shot> {
+        let i = self.active_index()?;
+        let Self { shots, ctx, flare_probe, .. } = self;
+        let sh = shots[i].as_mut().ok_or_else(|| input_err("the shot is unloaded"))?;
+        let frame = sh.time.map_or(sh.info.timeline.start as f64, |t| (t * sh.info.timeline.fps).round());
+        crate::flare::shot(graph, frame as f32, (width, height), ctx, &mut sh.scene, &sh.resident, flare_probe)
     }
 
     fn active_index(&self) -> Result<usize> {
@@ -549,7 +981,7 @@ impl Session {
 
     /// Facts about a shot.
     pub fn shot_info(&self, id: ShotId) -> Result<&ShotInfo> {
-        Ok(&self.shots[self.shot_index(id)?].info)
+        Ok(&self.shot(self.shot_index(id)?)?.info)
     }
 
     /// The active shot's own camera at its current frame. It follows the timeline; a camera override
@@ -563,7 +995,7 @@ impl Session {
     /// # }
     /// ```
     pub fn scene_camera(&self) -> Result<&Camera> {
-        Ok(&self.shots[self.active_index()?].scene.camera)
+        Ok(&self.shot(self.active_index()?)?.scene.camera)
     }
 
     /// Render from `camera` instead of the scene camera (`None`: the scene camera again), e.g. a viewer's free
@@ -601,6 +1033,27 @@ impl Session {
         self.pt_seed = seed;
     }
 
+    /// Motion blur shutter in frames for the next renders (`Some(0.0)` = off); `None`: the scene's own
+    /// `render shutter=` (the default). Blurred are `pt` frames and `fast` frames of at least 2 samples, whenever
+    /// something moves while the shutter is open: the shutter is centred on the frame, 0.5 = 180 degrees.
+    ///
+    /// ```no_run
+    /// # fn f(s: &mut kiln_render::Session) -> kiln_render::Result<()> {
+    /// s.set_shutter(Some(0.5));
+    /// let frame = s.render_frame(12, &kiln_render::RenderRequest::pt(1920, 1080, 32))?;
+    /// println!("{:?} {:?}", frame.timing, s.last_motion());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_shutter(&mut self, frames: Option<f64>) {
+        self.shutter = frames;
+    }
+
+    /// How the last render was motion-blurred; `None` when it was not.
+    pub fn last_motion(&self) -> Option<MotionStats> {
+        self.last_motion
+    }
+
     /// The active shot.
     pub fn active(&self) -> Option<ShotId> {
         self.active.map(ShotId)
@@ -609,10 +1062,7 @@ impl Session {
     /// Make `id` the shot that `apply` / `render` act on. Switching shots drops temporal history.
     pub fn activate(&mut self, id: ShotId) -> Result<()> {
         let i = self.shot_index(id)?;
-        if self.active != Some(i) {
-            self.active = Some(i);
-            self.reset_history();
-        }
+        self.set_active(i);
         Ok(())
     }
 
@@ -625,7 +1075,7 @@ impl Session {
 
     /// Timeline of the active shot.
     pub fn timeline(&self) -> Result<Timeline> {
-        Ok(self.shots[self.active_index()?].info.timeline)
+        Ok(self.shot(self.active_index()?)?.info.timeline)
     }
 
     /// Move the active shot to source frame `frame` (sample its source, apply the deltas). Returns update ms.
@@ -640,8 +1090,19 @@ impl Session {
         let i = self.active_index()?;
         let mut d = std::mem::take(&mut self.scratch);
         d.clear();
-        self.shots[i].source.get_mut().sample(t, &mut d);
-        self.shots[i].time = Some(t);
+        let sh = self.shot_mut(i)?;
+        let cut = match (&sh.source, sh.time) {
+            (Src::Ir(s), Some(last)) => s.camera_at(last) != s.camera_at(t),
+            _ => false,
+        };
+        sh.source.get_mut().sample(t, &mut d);
+        sh.time = Some(t);
+        if cut {
+            // the other camera's pictures are no history for this one
+            self.reset_history();
+        }
+        let sh = self.shot_mut(i)?;
+        sh.off_pose = false;
         let before = self.pending_update_ms;
         let r = self.apply_deltas(&d);
         self.scratch = d;
@@ -655,80 +1116,10 @@ impl Session {
     pub fn apply_deltas(&mut self, d: &FrameDeltas) -> Result<()> {
         let t0 = Instant::now();
         let i = self.active_index()?;
-        let shot = &mut self.shots[i];
-        for &(oi, m) in &d.transforms {
-            let o = oi as usize;
-            shot.resident.set_object_transform(o, &m).map_err(gpu_err)?;
-            if let Some(obj) = shot.scene.objects.get_mut(o) {
-                obj.transform = m;
-                obj.inv_transform = m.inverse();
-            }
-        }
-        for &(oi, v) in &d.visibility {
-            let o = oi as usize;
-            shot.resident.set_object_visible(o, v).map_err(gpu_err)?;
-            if let Some(obj) = shot.scene.objects.get_mut(o) {
-                obj.visible = v;
-            }
-        }
-        if !d.joint_rows.is_empty() {
-            shot.resident
-                .write_joint_matrices(&d.joint_rows)
-                .map_err(gpu_err)?;
-        }
-        if !d.morph_weights.is_empty() {
-            shot.resident
-                .write_morph_weights(&d.morph_weights)
-                .map_err(gpu_err)?;
-        }
-        if let Some(c) = &d.camera {
-            shot.scene.camera = *c;
-        }
-        if !d.lights.is_empty() {
-            for (li, s) in &d.lights {
-                let l = shot
-                    .scene
-                    .lights
-                    .get_mut(*li as usize)
-                    .ok_or_else(|| input_err(format!("light {li} out of range")))?;
-                l.pos = s.pos;
-                l.dir = s.dir;
-                l.up = s.up;
-                l.color = s.color;
-                l.power = s.power;
-            }
-            shot.resident
-                .write_lights(&pack_lights(&shot.scene).0)
-                .map_err(gpu_err)?;
-        }
-        if !d.materials.is_empty() {
-            for (mi, p) in &d.materials {
-                let m = shot
-                    .scene
-                    .materials
-                    .get_mut(*mi as usize)
-                    .ok_or_else(|| input_err(format!("material {mi} out of range")))?;
-                if let Some(v) = p.base_color {
-                    m.pbr.base_color = v;
-                }
-                if let Some(v) = p.metalness {
-                    m.pbr.base_metalness = v;
-                }
-                if let Some(v) = p.roughness {
-                    m.pbr.specular_roughness = v;
-                }
-                if let Some(v) = p.emission_color {
-                    m.pbr.emission_color = v;
-                }
-                if let Some(v) = p.emission_strength {
-                    m.pbr.emission_luminance = v;
-                }
-            }
-            shot.resident
-                .write_materials(&pack_materials(&shot.scene).0)
-                .map_err(gpu_err)?;
-        }
-        shot.resident.commit(&self.ctx).map_err(gpu_err)?;
+        let shot = self.shots[i]
+            .as_mut()
+            .ok_or_else(|| input_err("no shot loaded"))?;
+        shot.apply(&self.ctx, d)?;
         if d.changes_scene() {
             if let Some(rt) = self.rt.as_mut() {
                 rt.mark_scene_changed();
@@ -759,13 +1150,89 @@ impl Session {
             self.rt = Some(
                 GpuRealtimeSession::new(&self.ctx, req.width, req.height, 0).map_err(gpu_err)?,
             );
+            self.rt_size = (req.width, req.height);
         }
         Ok(ms(t0))
     }
 
-    /// Render the active shot in its current state.
+    /// Render the active shot in its current state. A stereo camera draws both eyes, each in its part of the picture.
     pub fn render(&mut self, req: &RenderRequest) -> Result<Frame> {
         req.validate()?;
+        let i = self.active_index()?;
+        let pair = match self.shots[i].as_ref() {
+            Some(Shot { source: Src::Ir(s), info, time, .. }) if self.camera_override.is_none() => {
+                s.stereo(time.unwrap_or_else(|| info.timeline.time_of(info.timeline.start)))
+            }
+            _ => None,
+        };
+        match pair {
+            Some(p) => self.render_pair(req, i, p.layout),
+            None => self.render_one(req),
+        }
+    }
+
+    fn render_pair(&mut self, req: &RenderRequest, i: usize, layout: Layout) -> Result<Frame> {
+        let mut part = *req;
+        let eyes: &[bool] = match layout {
+            Layout::Sbs => {
+                part.width = (req.width / 2).max(1);
+                &[false, true]
+            }
+            Layout::Tb => {
+                part.height = (req.height / 2).max(1);
+                &[false, true]
+            }
+            Layout::Left => &[false],
+            Layout::Right => &[true],
+        };
+        let look = |s: &mut Self, eye: Option<bool>| {
+            if let Some(Shot { source: Src::Ir(src), info, time, scene, .. }) = s.shots[i].as_mut() {
+                src.set_eye(eye);
+                let t = time.unwrap_or_else(|| info.timeline.time_of(info.timeline.start));
+                let mut d = FrameDeltas::default();
+                src.sample(t, &mut d);
+                scene.camera = d.camera.unwrap_or(scene.camera);
+            }
+            // the other eye's picture is no history for this one
+            s.reset_history();
+        };
+        let mut done = vec![];
+        for &right in eyes {
+            look(self, Some(right));
+            let f = self.render_one(&part);
+            let p = self.passes.take();
+            match f {
+                Ok(f) => done.push((f, p)),
+                Err(e) => {
+                    look(self, None);
+                    return Err(e);
+                }
+            }
+        }
+        look(self, None);
+        let mut done = done.into_iter();
+        let Some((mut f, mut p)) = done.next() else {
+            return Err(input_err("a stereo camera without eyes"));
+        };
+        for (g, q) in done {
+            f.timing.update_ms += g.timing.update_ms;
+            f.timing.render_ms += g.timing.render_ms;
+            f.timing.readback_ms += g.timing.readback_ms;
+            let (w, h) = (f.width as usize, f.height as usize);
+            let to = [req.width as usize, req.height as usize];
+            f.rgba = side_by_side(&f.rgba, &g.rgba, [w * 4, h], [to[0] * 4, to[1]]);
+            if let (Some(p), Some(q)) = (p.as_mut(), q.as_ref()) {
+                p.normal = side_by_side(&p.normal, &q.normal, [w, h], to);
+                p.depth = side_by_side(&p.depth, &q.depth, [w, h], to);
+                (p.width, p.height) = (req.width, req.height);
+            }
+            (f.width, f.height) = (req.width, req.height);
+        }
+        self.passes = p;
+        Ok(f)
+    }
+
+    fn render_one(&mut self, req: &RenderRequest) -> Result<Frame> {
         let i = self.active_index()?;
         let update_ms = std::mem::take(&mut self.pending_update_ms);
         let label = self.label(req);
@@ -778,26 +1245,102 @@ impl Session {
             passes_on,
             passes,
             comp,
+            fast_comp,
+            comp_ms,
+            flare_probe,
+            shutter,
+            rt_size,
+            last_motion,
             ..
         } = self;
         *passes = None;
+        *comp_ms = None;
+        *last_motion = None;
         let passes_on = *passes_on;
-        shots[i].set_world_sun(req.mode != Mode::Pt)?;
-        let mut cfg = req.config(&shots[i].scene);
+        let sh = shots[i]
+            .as_mut()
+            .ok_or_else(|| input_err("no shot loaded"))?;
+        sh.set_world_sun(req.mode != Mode::Pt)?;
+        // The scene's compositor graph (it holds the bloom too), on the linear image before exposure and the view
+        // transform, as Blender's compositor. A graph that cannot run fails the render.
+        let graph = match sh.source.comp() {
+            Some(g) => {
+                let err = |e: &String| gpu_err(format!("compositor: {e}"));
+                Some(if req.mode == Mode::Fast && !req.audit {
+                    let c = fast_comp.get_or_insert_with(|| FastComp::open(ctx));
+                    (c.as_ref().map_err(err)?.clone(), g)
+                } else {
+                    let c = comp.get_or_insert_with(|| {
+                        kiln_comp::Comp::new().map(|c| Rc::new(RefCell::new(c))).map_err(|e| e.to_string())
+                    });
+                    (FastComp::Host(c.as_ref().map_err(err)?.clone()), g)
+                })
+            }
+            None => None,
+        };
+        let mut cfg = req.config(&sh.scene);
         if req.mode == Mode::Pt {
             cfg.seed = *pt_seed;
         }
         // A camera override stands in for the scene camera during this render only.
-        let scene_cam =
-            (*camera_override).map(|c| std::mem::replace(&mut shots[i].scene.camera, c));
-        let shot = &shots[i];
+        let own_cam = sh.scene.camera;
         let t0 = Instant::now();
+        let frames = shutter.unwrap_or_else(|| sh.source.get().shutter());
+        let plan = sh.plan_motion(req, frames, camera_override.as_ref())?;
+        if plan.is_none() && sh.off_pose {
+            let still = MotionPlan { centre: sh.time.unwrap_or_default(), len: 0.0, times: Vec::new(), px: 0.0 };
+            ShotMotion { shot: sh, plan: &still, camera: None, deltas: FrameDeltas::default() }
+                .pose(ctx, 0)
+                .map_err(gpu_err)?;
+            sh.off_pose = false;
+        }
+        let update_ms = update_ms + ms(t0);
+        if let Some(c) = *camera_override {
+            sh.scene.camera = c;
+        }
+        let view_cam = sh.scene.camera;
+        sh.off_pose |= plan.is_some();
+        let particles = !sh.source.clouds().is_empty();
+        match sh.draw_particles(ctx, req.height, plan.as_ref().map(|p| p.len)) {
+            Ok(true) => rt.iter_mut().for_each(|rt| rt.mark_scene_changed()),
+            Ok(false) => {}
+            Err(e) => {
+                sh.scene.camera = own_cam;
+                return Err(e);
+            }
+        }
+        // jolteon calls its pt glare hook only for a scene with a glare: a stand-in during this render, never drawn.
+        let scene_glare = sh.scene.glare;
+        if graph.is_some() && scene_glare.is_none() {
+            sh.scene.glare = Some(jolteon_ir::GlareBloom {
+                threshold: 1.0,
+                smoothness: 0.1,
+                maximum: 0.0,
+                strength: 0.0,
+                saturation: 1.0,
+                tint: [1.0; 3],
+                size: 0.5,
+            });
+        }
+        let t0 = Instant::now();
+        let comp_shot = match &graph {
+            Some((_, g)) => {
+                let frame = sh.time.map_or(sh.info.timeline.start as f64, |t| (t * sh.info.timeline.fps).round());
+                crate::flare::shot(g, frame as f32, (req.width, req.height), ctx, &mut sh.scene, &sh.resident, flare_probe)
+            }
+            None => Ok(kiln_comp::Shot::default()),
+        };
         let result = (|| -> Result<_> {
+            let comp_shot = comp_shot?;
             Ok(if req.mode == Mode::Fast && !req.audit {
+                if *rt_size != (req.width, req.height) {
+                    *rt = None;
+                }
                 if rt.is_none() {
                     *rt = Some(
                         GpuRealtimeSession::new(ctx, req.width, req.height, 0).map_err(gpu_err)?,
                     );
+                    *rt_size = (req.width, req.height);
                 }
                 let rt = rt.as_mut().ok_or_else(|| gpu_err("realtime session"))?;
                 rt.set_kiln_samples(req.spp.max(1));
@@ -810,15 +1353,17 @@ impl Session {
                 rt.set_kiln_world_sh_l1(true);
                 // EEVEE draws blended materials unsorted (Transparency Overlap, Blender's default; NOTES k20).
                 rt.set_kiln_blend_overlap(true);
+                // particles are drawn sorted, many layers deep
+                rt.set_kiln_particles(particles);
                 // EEVEE has no anisotropic specular (product bottle: SSIM 0.962 -> 0.970).
                 rt.set_kiln_isotropic(true);
                 // EEVEE renders local lights' shadow maps from the light centre: a surface through that centre
                 // (a light against or half inside a wall) casts no shadow from it (product SSIM 0.948 -> 0.963; NOTES k52).
                 rt.set_kiln_centre_shadows(true);
                 // EEVEE's Raytracing (screen-traced reflections) when the source scene has it on.
-                rt.set_kiln_ssr(shot.scene.eevee_raytracing);
+                rt.set_kiln_ssr(sh.scene.eevee_raytracing);
                 // Blender Line Art as the fast renderer's line pass (the first Line Art object).
-                rt.set_kiln_lineart(shot.scene.kiln_lineart.first().copied());
+                rt.set_kiln_lineart(sh.scene.kiln_lineart.first().copied());
                 // EEVEE reconstructs with a 1.5 px Gaussian film filter (Blender's default `filter_size`).
                 rt.set_kiln_film_filter(1.5);
                 // ... and gathers neighbouring pixels with it even at one sample: the preview gets the matching
@@ -826,9 +1371,40 @@ impl Session {
                 // every scene up; NOTES k34).
                 rt.set_kiln_preview_filter(0.6);
                 rt.set_kiln_passes(passes_on);
-                let rgba =
-                    render_realtime_step_gpu(ctx, shot.resident.gpu(), &shot.scene, &cfg, rt)
-                        .map_err(gpu_err)?;
+                match graph.clone() {
+                    Some((FastComp::Card(c), g)) => rt.set_kiln_card_hook(Some(Box::new(move |f| {
+                        c.run(&g, &comp_shot, &f).map_err(|e| e.to_string())
+                    }))),
+                    Some((FastComp::Host(c), g)) => rt.set_kiln_linear_hook(Some(Box::new(move |f| {
+                        run_graph(&c, &g, &comp_shot, f.rgba, f.width, f.height)
+                    }))),
+                    None => rt.set_kiln_linear_hook(None),
+                }
+                let (rgba, pose_ms) = match &plan {
+                    Some(p) => {
+                        let mut m = ShotMotion {
+                            shot: sh,
+                            plan: p,
+                            camera: *camera_override,
+                            deltas: FrameDeltas::default(),
+                        };
+                        let r = render_realtime_motion_gpu(ctx, &mut m, &cfg, rt);
+                        rt.mark_scene_changed();
+                        r.map_err(gpu_err)?
+                    }
+                    None => (
+                        render_realtime_step_gpu(ctx, sh.resident.gpu(), &sh.scene, &cfg, rt)
+                            .map_err(gpu_err)?,
+                        0.0,
+                    ),
+                };
+                *last_motion = plan.as_ref().map(|p| MotionStats {
+                    poses: p.times.len() as u32,
+                    motion_px: p.px,
+                    pose_ms,
+                    trace_ms: 0.0,
+                });
+                *comp_ms = rt.kiln_linear_ms();
                 if let Some((sw, sh, px)) = rt.take_kiln_passes() {
                     *passes = Some(Passes::from_nz(sw, sh, &px, req.width, req.height));
                 }
@@ -837,33 +1413,82 @@ impl Session {
                 (
                     rgba,
                     FrameTiming {
-                        update_ms,
-                        render_ms: total - readback_ms,
+                        update_ms: update_ms + pose_ms,
+                        render_ms: total - readback_ms - pose_ms,
                         readback_ms,
                     },
                     None,
                 )
             } else {
                 // Blender's Glare Bloom on kiln-comp's GPU glare (jolteon's CPU port: ~135 ms at 1080p).
-                let gpu = shot.resident.gpu();
-                let kc = shot.scene.glare.is_some().then(|| {
-                    comp.get_or_insert_with(|| kiln_comp::Comp::new().map_err(|e| e.to_string()))
+                let kc = (sh.scene.glare.is_some() && graph.is_none()).then(|| {
+                    comp.get_or_insert_with(|| {
+                        kiln_comp::Comp::new().map(|c| Rc::new(RefCell::new(c))).map_err(|e| e.to_string())
+                    })
                 });
-                let out = match kc {
-                    Some(Ok(c)) => {
-                        let mut glare = |rgb: &mut [jolteon_ir::Vec3], w: u32, h: u32, g: &jolteon_ir::GlareBloom| {
-                            comp_glare(c, rgb, w, h, g)
+                let mut graph_err = None;
+                let (mut comp_hook, mut graph_hook);
+                let glare: Option<GlareHook<'_>> = match (kc, &graph) {
+                    (_, Some((FastComp::Host(c), g))) => {
+                        graph_hook = |rgb: &mut [jolteon_ir::Vec3], w: u32, h: u32, _: &jolteon_ir::GlareBloom| {
+                            let t = Instant::now();
+                            let mut px: Vec<[f32; 4]> = rgb.iter().map(|v| [v.x, v.y, v.z, 1.0]).collect();
+                            if let Err(e) = run_graph(c, g, &comp_shot, &mut px, w, h) {
+                                graph_err = Some(e);
+                            }
+                            for (v, p) in rgb.iter_mut().zip(&px) {
+                                *v = jolteon_ir::Vec3::new(p[0], p[1], p[2]);
+                            }
+                            *comp_ms = Some(ms(t));
+                            Ok(())
                         };
-                        render_scene_gpu_uploaded_glare(ctx, gpu, &shot.scene, &cfg, &mut glare)
+                        Some(&mut graph_hook)
                     }
-                    _ => render_scene_gpu_uploaded(ctx, gpu, &shot.scene, &cfg),
+                    (Some(Ok(c)), _) => {
+                        comp_hook = |rgb: &mut [jolteon_ir::Vec3], w: u32, h: u32, g: &jolteon_ir::GlareBloom| {
+                            comp_glare(&mut c.borrow_mut(), rgb, w, h, g)
+                        };
+                        Some(&mut comp_hook)
+                    }
+                    _ => None,
+                };
+                let mut pose_ms = 0.0;
+                let out = if let Some(p) = &plan {
+                    let mut m = ShotMotion {
+                        shot: sh,
+                        plan: p,
+                        camera: *camera_override,
+                        deltas: FrameDeltas::default(),
+                    };
+                    let (out, (pose, trace)) =
+                        render_scene_gpu_motion(ctx, &mut m, &cfg, glare).map_err(gpu_err)?;
+                    pose_ms = pose;
+                    *last_motion = Some(MotionStats {
+                        poses: p.times.len() as u32,
+                        motion_px: p.px,
+                        pose_ms: pose,
+                        trace_ms: trace,
+                    });
+                    if let Some(rt) = rt.as_mut() {
+                        rt.mark_scene_changed();
+                    }
+                    out
+                } else {
+                    let gpu = sh.resident.gpu();
+                    match glare {
+                        Some(g) => render_scene_gpu_uploaded_glare(ctx, gpu, &sh.scene, &cfg, g),
+                        None => render_scene_gpu_uploaded(ctx, gpu, &sh.scene, &cfg),
+                    }
+                    .map_err(gpu_err)?
+                };
+                if let Some(e) = graph_err {
+                    return Err(gpu_err(format!("compositor: {e}")));
                 }
-                .map_err(gpu_err)?;
                 if passes_on {
                     // Cycles' passes: the first hit's normal and camera Z (the buffers hold the ray distance).
                     let b = &out.buffers;
                     let (w, h) = (b.width, b.height);
-                    let cam = &shot.scene.camera;
+                    let cam = &view_cam;
                     let px: Vec<[f32; 4]> = (0..(w as usize) * (h as usize))
                         .map(|i| {
                             let (x, y) = ((i % w as usize) as u32, (i / w as usize) as u32);
@@ -875,16 +1500,15 @@ impl Session {
                     *passes = Some(Passes::from_nz(w, h, &px, req.width, req.height));
                 }
                 let timing = FrameTiming {
-                    update_ms,
-                    render_ms: ms(t0),
+                    update_ms: update_ms + pose_ms,
+                    render_ms: ms(t0) - pose_ms,
                     readback_ms: 0.0,
                 };
                 (out.rgba8, timing, req.audit.then_some(out.summary))
             })
         })();
-        if let Some(c) = scene_cam {
-            shots[i].scene.camera = c;
-        }
+        sh.scene.camera = own_cam;
+        sh.scene.glare = scene_glare;
         let (rgba, timing, audit) = result?;
         if rgba.len() != (req.width as usize) * (req.height as usize) * 4 {
             return Err(gpu_err(format!(

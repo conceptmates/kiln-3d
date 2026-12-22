@@ -7,6 +7,7 @@ use crate::BridgeError;
 use kiln_cycles::graph::{self, Bl, Graph, Kind as GK, Val};
 use kiln_cycles::imgcache::{fnv, write_atomic, ImageCache};
 use kiln_io::glb::{self, Assets, Frag};
+use kiln_ir::camera::{Eyes, Layout, Pano, Stereo};
 use kiln_ir::math::{mat4_mul, Mat4};
 use kiln_ir::{
     AlphaMode, AreaShape, AssetRef, Camera, Change, ChangeSet, Filter, Ibm, Id, Interp, Kind,
@@ -173,13 +174,69 @@ pub fn cam_d(s: &Scene, c: &Camera) -> Value {
         json!({"fstop": f(d.fstop), "focus": f(d.focus), "blades": d.blades, "rotation": f(d.rotation),
             "ratio": f(d.ratio), "focus_obj": d.focus_obj.and_then(|i| s.object(i)).map(|o| o.name.clone())})
     });
-    let mut d = json!({"type": if c.proj == Proj::Ortho { "ORTHO" } else { "PERSP" }, "lens": f(c.lens), "sensor": f(c.sensor),
+    let kind = match c.proj {
+        Proj::Ortho => "ORTHO",
+        Proj::Pano => "PANO",
+        // its rays are Kiln code, which Blender cannot run ([`compile`] says so)
+        Proj::Persp | Proj::Custom => "PERSP",
+    };
+    let mut d = json!({"type": kind, "lens": f(c.lens), "sensor": f(c.sensor),
         "fit": match c.fit { SensorFit::Auto => "AUTO", SensorFit::Horizontal => "HORIZONTAL", SensorFit::Vertical => "VERTICAL" },
         "ortho": f(c.ortho_scale), "clip": fs(&c.clip), "dof": dof});
     if c.sensor_height != 24.0 {
         d["sensor_h"] = f(c.sensor_height);
     }
+    if c.shift != [0.0; 2] {
+        d["shift"] = fs(&c.shift);
+    }
+    if let Some(p) = c.pano {
+        d["pano"] = pano_d(p);
+    }
+    if let Some(p) = c.stereo {
+        d["stereo"] = stereo_d(p);
+    }
     d
+}
+
+fn pano_d(p: Pano) -> Value {
+    let set = |kind: &str, v: Value| {
+        let mut v = v;
+        v["panorama_type"] = json!(kind);
+        v
+    };
+    match p {
+        Pano::Equirect { lat, lon } => set(
+            "EQUIRECTANGULAR",
+            json!({"latitude_min": f(lat[0]), "latitude_max": f(lat[1]), "longitude_min": f(lon[0]), "longitude_max": f(lon[1])}),
+        ),
+        Pano::Equidistant { fov } => set("FISHEYE_EQUIDISTANT", json!({"fisheye_fov": f(fov)})),
+        Pano::Equisolid { fov, lens } => {
+            set("FISHEYE_EQUISOLID", json!({"fisheye_fov": f(fov), "fisheye_lens": f(lens)}))
+        }
+        Pano::Poly { fov, k } => {
+            let mut v = json!({"fisheye_fov": f(fov)});
+            for (i, k) in k.iter().enumerate() {
+                v[format!("fisheye_polynomial_k{i}")] = json!(f64::from(*k));
+            }
+            set("FISHEYE_LENS_POLYNOMIAL", v)
+        }
+        Pano::Mirror => set("MIRRORBALL", json!({})),
+        Pano::Cylinder { lon, tall, radius } => set(
+            "CENTRAL_CYLINDRICAL",
+            json!({"central_cylindrical_range_u_min": f(lon[0]), "central_cylindrical_range_u_max": f(lon[1]),
+                "central_cylindrical_range_v_min": f(tall[0]), "central_cylindrical_range_v_max": f(tall[1]),
+                "central_cylindrical_radius": f(radius)}),
+        ),
+        Pano::Face => set("EQUIANGULAR_CUBEMAP_FACE", json!({})),
+    }
+}
+
+fn stereo_d(p: Stereo) -> Value {
+    json!({"mode": match p.mode { Eyes::Offaxis => "OFFAXIS", Eyes::Parallel => "PARALLEL", Eyes::Toe => "TOE" },
+        "ipd": f(p.ipd), "converge": f(p.converge),
+        "pivot": match p.pivot { -1 => "LEFT", 1 => "RIGHT", _ => "CENTER" },
+        "spherical": p.spherical, "poles": p.poles.map(|a| fs(&a)),
+        "layout": match p.layout { Layout::Sbs => "sbs", Layout::Tb => "tb", Layout::Left => "left", Layout::Right => "right" }})
 }
 
 /// Blender UV map name the glTF importer gives UV set `i`.
@@ -276,6 +333,7 @@ impl Cx<'_> {
                     p
                 }
                 GK::UvMap(i) | GK::NormalMap(i) => json!({"uv_map": uv_name(*i)}),
+                GK::Bevel => json!({"samples": graph::BEVEL_SAMPLES}),
                 GK::Math(op) => json!({"operation": op}),
                 GK::MixMul => json!({"data_type": "RGBA", "blend_type": "MULTIPLY"}),
                 GK::MixAdd => json!({"data_type": "RGBA", "blend_type": "ADD"}),
@@ -308,7 +366,8 @@ impl Cx<'_> {
 
     fn material(&mut self, m: &Material) -> String {
         match (self.plan.mats.get(&m.id), mat_src(self.s, self.plan, m.id)) {
-            (Some(MatMode::Asset), Some((file, g))) => {
+            // the importer does not wire vertex colours into the shader
+            (Some(MatMode::Asset), Some((file, g))) if !m.vertex_color => {
                 call("mat_asset", &[json!(m.name), json!(file), json!(g)])
             }
             _ => self.mat_graph(m),
@@ -426,6 +485,12 @@ pub fn hier_order(s: &Scene) -> Vec<Id> {
 /// Analyse a scene: which assets to import, which IR objects adopt which imported objects, which
 /// materials reuse the importer's.
 pub fn plan(s: &Scene, base: &Path, opts: &Opts) -> Result<Plan, BridgeError> {
+    if s.needs_bake() {
+        return Err(BridgeError::Compile {
+            msg: "the scene's physics or code is not baked; call kiln_io::phys::lowered first"
+                .into(),
+        });
+    }
     // `tex` lines: Blender loads their images as files (kiln_io::tex2d)
     if let Err(e) = kiln_io::tex2d::write_all(s, base) {
         return Err(BridgeError::Compile {
@@ -639,6 +704,8 @@ fn mesh_bin(
 ) -> Option<String> {
     let mut head = Vec::new();
     let mut body: Vec<u8> = Vec::new();
+    // shape keys after every primitive's own data: one name list for the mesh, positions per primitive
+    let mut keys: Vec<u8> = Vec::new();
     for p in &md.prims {
         if p.mode != 4 {
             cx.notes
@@ -655,7 +722,12 @@ fn mesh_bin(
         let w = groups.is_some()
             && p.joints.len() == p.positions.len()
             && p.weights.len() == p.positions.len();
-        head.push(json!({"v": p.positions.len(), "i": idx.len(), "n": n, "uv": uv, "w": w}));
+        let c = !p.colors.is_empty() && p.colors.len() == p.positions.len();
+        let mut h = json!({"v": p.positions.len(), "i": idx.len(), "n": n, "uv": uv, "w": w, "t": p.targets.len()});
+        if c {
+            h["c"] = json!(true);
+        }
+        head.push(h);
         p.positions
             .iter()
             .flatten()
@@ -672,6 +744,12 @@ fn mesh_bin(
                 .flatten()
                 .for_each(|x| body.extend(x.to_le_bytes()));
         }
+        if c {
+            p.colors
+                .iter()
+                .flatten()
+                .for_each(|x| body.extend(x.clamp(0.0, 1.0).to_le_bytes()));
+        }
         if w {
             p.joints
                 .iter()
@@ -683,11 +761,13 @@ fn mesh_bin(
                 .for_each(|x| body.extend(x.to_le_bytes()));
         }
         idx.iter().for_each(|x| body.extend(x.to_le_bytes()));
-        if !p.targets.is_empty() {
-            cx.notes
-                .push(format!("mesh {name}: inline morph targets not built"));
+        for t in &p.targets {
+            for (a, b) in p.positions.iter().zip(&t.positions) {
+                (0..3).for_each(|k| keys.extend((a[k] + b[k]).to_le_bytes()));
+            }
         }
     }
+    body.extend(&keys);
     let h = match &groups {
         Some(g) => json!({"prims": head, "groups": g}),
         None => json!({"prims": head}),
@@ -720,6 +800,7 @@ fn track_call(cx: &Cx, t: &kiln_ir::Track) -> Option<String> {
         Prop::Focus => ("focus", 1),
         Prop::Fstop => ("fstop", 1),
         Prop::Lens => ("lens", 1),
+        Prop::Shift => ("shift", 2),
         Prop::Power => ("power", 1),
         Prop::Color => ("color", 3),
         Prop::Vis => ("vis", 1),
@@ -826,7 +907,7 @@ fn render_d(s: &Scene, ex: &Value) -> Value {
     cyc.entry("adaptive_threshold")
         .or_insert(json!(CYCLES_NOISE));
     json!({"res": [r.res[0], r.res[1]], "pct": r.pct, "transparent": r.transparent, "view": r.view, "look": r.look,
-        "exposure": f(r.exposure), "gamma": f(r.gamma), "spp": r.spp, "eevee": rr["eevee"], "cycles": cyc,
+        "exposure": f(r.exposure), "gamma": f(r.gamma), "spp": r.spp, "shutter": f(r.shutter), "eevee": rr["eevee"], "cycles": cyc,
         "view_extra": cm, "render_extra": other})
 }
 
@@ -841,6 +922,23 @@ fn world_call(s: &Scene, base: &Path) -> String {
             json!(hdri),
             fs(&w.rot),
             f(s.reflect()),
+            // `world fog=`: [density, r, g, b, anisotropy (, min xyz, max xyz)] (null = clear air)
+            match &w.fog {
+                Some(fg) => {
+                    let mut v = vec![
+                        fg.density,
+                        fg.color[0],
+                        fg.color[1],
+                        fg.color[2],
+                        fg.anisotropy,
+                    ];
+                    if let Some([lo, hi]) = &fg.bounds {
+                        v.extend(lo.iter().chain(hi));
+                    }
+                    json!(v)
+                }
+                None => Value::Null,
+            },
         ],
     )
 }
@@ -1182,9 +1280,16 @@ pub fn compile(s: &Scene, plan: &Plan) -> Result<Compiled, BridgeError> {
     // rigs: armature poses, keys and constraints, skin modifiers, bone parents, object
     // constraints (after every object exists)
     rig_calls(&mut cx, &mut out);
+    cx.notes.extend(kiln_ir::camera::idle_keys(s));
     // focus objects may be created after their camera
     for o in &s.objects {
         if let ObjKind::Camera(c) = &o.kind {
+            if c.proj == Proj::Custom {
+                cx.notes.push(format!("cam {}: Blender cannot run ray=, it gets a plain lens; render with fast or pt", o.name));
+            }
+            if c.proj == Proj::Pano && s.render.engine != kiln_ir::Engine::Cycles {
+                cx.notes.push(format!("cam {}: only Cycles draws pano=; render with engine=cycles, fast or pt", o.name));
+            }
             if c.dof.as_ref().is_some_and(|d| d.focus_obj.is_some()) {
                 out.push_str(&call("cam_set", &[json!(o.name), cam_d(s, c)]));
             }

@@ -104,6 +104,7 @@ impl Server {
         };
         let rev = pr.scene.rev;
         let dir = pr.dir.clone();
+        let finish = s(m, "finish")?.map(|f| dir.join(f));
         let doc = kiln_lang::seq::Doc {
             scene: Some(pr.scene.clone()),
             seq: pr.seq.clone(),
@@ -115,7 +116,7 @@ impl Server {
             } else {
                 fr
             };
-            return self.seq_sheet(&doc, &dir, f, res, out_arg, rev, inline, items);
+            return self.seq_sheet(&doc, &dir, f, res, out_arg, finish, rev, inline, items);
         } else {
             span
         };
@@ -124,7 +125,7 @@ impl Server {
             None => dir.join("renders").join(format!("r{rev}_edit.mp4")),
         };
         let spp = if mode == "fast" { 1 } else { FINAL_SPP };
-        self.seq_final(&doc, &dir, what_frames, res, out, spp, inline, block, items)
+        self.seq_final(&doc, &dir, what_frames, res, out, finish, spp, inline, block, items)
     }
 }
 
@@ -173,6 +174,7 @@ impl Server {
         _: Vec<i32>,
         _: Option<[u32; 2]>,
         _: Option<String>,
+        _: Option<PathBuf>,
         _: u64,
         _: bool,
         _: Vec<Item>,
@@ -188,6 +190,7 @@ impl Server {
         _: [i32; 2],
         _: Option<[u32; 2]>,
         _: PathBuf,
+        _: Option<PathBuf>,
         _: u32,
         _: bool,
         _: bool,
@@ -209,6 +212,17 @@ fn no_seq() -> Vec<ToolError> {
 #[cfg(feature = "render")]
 fn seq_err(e: kiln_seq::Error) -> ToolError {
     ToolError::new(e.code, e.msg, e.hint)
+}
+
+/// `finish=shot.kiln`: its comp lines on every frame, and the warning line for a glow that can't start there.
+#[cfg(feature = "render")]
+fn finished(o: kiln_seq::Options, f: Option<PathBuf>) -> Result<(kiln_seq::Options, String), Vec<ToolError>> {
+    let Some(f) = f else {
+        return Ok((o, String::new()));
+    };
+    let o = o.finish(&f).map_err(|e| vec![seq_err(e)])?;
+    let dim = o.comp.as_ref().and_then(kiln_seq::cli::dim_line);
+    Ok((o, dim.map(|l| l.replacen("warn:", "\n!", 1)).unwrap_or_default()))
 }
 
 #[cfg(feature = "render")]
@@ -235,6 +249,7 @@ impl Server {
         show: Vec<i32>,
         res: Option<[u32; 2]>,
         out_arg: Option<String>,
+        finish: Option<PathBuf>,
         rev: u64,
         inline: bool,
         mut items: Vec<Item>,
@@ -248,6 +263,7 @@ impl Server {
             res,
             ..Default::default()
         };
+        let (opts, dim) = finished(opts, finish)?;
         let locks = GpuLocks::from_env();
         let wait = GpuLocks::wait_from_env();
         let t0 = std::time::Instant::now();
@@ -289,7 +305,7 @@ impl Server {
         let fs: Vec<String> = show.iter().map(|f| f.to_string()).collect();
         let (w, h) = stills.first().map(|s| (s.w, s.h)).unwrap_or((0, 0));
         Ok(format!(
-            "done edit sheet f{} {w}x{h} composited by kiln-seq in {}ms -> {}{note}{}",
+            "done edit sheet f{} {w}x{h} composited by kiln-seq in {}ms -> {}{note}{dim}{}",
             fs.join(","),
             report::num(ms, 0),
             rel(dir, &out),
@@ -306,6 +322,7 @@ impl Server {
         span: [i32; 2],
         res: Option<[u32; 2]>,
         out: PathBuf,
+        finish: Option<PathBuf>,
         spp: u32,
         inline: bool,
         block: bool,
@@ -318,7 +335,7 @@ impl Server {
             (None, Some(s)) => seqcheck::res(s, &doc.seq),
             (None, None) => doc.seq.res.unwrap_or([1920, 1080]),
         };
-        let what = format!("edit kiln-seq ({codec}+aac) {n}f {w}x{h}");
+        let what = format!("edit kiln-seq fast ({codec}+aac) {n}f {w}x{h}");
         let id = self.jobs.add(what.clone(), n);
         let jobs = self.jobs.clone();
         let (doc, dir2, out2) = (doc.clone(), dir.to_path_buf(), out.clone());
@@ -328,6 +345,7 @@ impl Server {
             spp,
             ..Default::default()
         };
+        let (opts, dim) = finished(opts, finish)?;
         std::thread::Builder::new()
             .name("kiln-seq".into())
             .spawn(move || {
@@ -354,10 +372,10 @@ impl Server {
             })
             .map_err(|e| e1("E_RENDER", format!("spawn: {e}"), ""))?;
         if block {
-            return Ok(self.block_on(id));
+            return Ok(self.block_on(id) + &dim);
         }
         Ok(format!(
-            "job {id} {what} -> {}; wait jobs={id}",
+            "job {id} {what} -> {}; wait jobs={id}{dim}",
             rel(dir, &out)
         ))
     }

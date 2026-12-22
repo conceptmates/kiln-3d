@@ -29,7 +29,10 @@
 //! assert_eq!(s.call("scene", &serde_json::json!({"since": 1})).0, "unchanged @rev 1");
 //! std::fs::remove_dir_all(&dir).unwrap();
 //! ```
+pub mod aim;
+pub mod assets;
 pub mod backend;
+pub mod blend;
 #[cfg(feature = "bridge")]
 pub mod bridge;
 pub mod cli;
@@ -40,6 +43,7 @@ pub mod geolower;
 pub mod gpu;
 pub mod jobs;
 pub mod keys;
+pub mod lightrig;
 pub mod look;
 pub mod mp4;
 pub mod out;

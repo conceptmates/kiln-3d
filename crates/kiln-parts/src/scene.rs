@@ -150,6 +150,10 @@ fn scene_err(i: impl std::fmt::Display) -> PartError {
 /// assert_eq!(s.rev, 1);
 /// assert_eq!(s.object(a.object).unwrap().name, "Table");
 /// assert_eq!(s.mesh(a.mesh).unwrap().mats.len(), 2);
+/// assert!(s.mesh(a.mesh).unwrap().extras.get("solid").is_none());
+/// // open overlapping shells say so, for booleans to refuse
+/// let b = kiln_parts::add_part(&mut s, &dir, "sofa", &[], &Default::default()).unwrap();
+/// assert_eq!(s.mesh(b.mesh).unwrap().extras["solid"], false);
 /// std::fs::remove_dir_all(&dir).ok();
 /// ```
 pub fn add_part(
@@ -278,6 +282,10 @@ pub fn add_part(
             let mut extras = Extras::new();
             extras.insert("part".into(), json!(key));
             extras.insert("slots".into(), json!(ens.slots));
+            // open overlapping shells (room parts): booleans must refuse this mesh
+            if !def.solid {
+                extras.insert("solid".into(), json!(false));
+            }
             let id = tx
                 .add_mesh(Mesh {
                     id: Id(0),

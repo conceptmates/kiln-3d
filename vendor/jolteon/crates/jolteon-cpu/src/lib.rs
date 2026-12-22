@@ -16,6 +16,7 @@ pub mod encode;
 pub mod agx_exact;
 pub mod env;
 pub mod exr_dwa;
+pub mod exr_piz;
 pub mod fast_eevee;
 pub mod fixtures;
 pub mod jpeg;
@@ -412,7 +413,7 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
                 for px in 0..w {
                     let ndc_x = 2.0 * ((px as f32 + 0.5) / wf) - 1.0 + 2.0 * scene.camera.shift_x;
                     let ray = match scene.camera.projection {
-                        CameraProjection::Perspective => {
+                        CameraProjection::Perspective | CameraProjection::Lens(_) | CameraProjection::Rays { .. } => {
                             let dir = (cam_f + cam_r * (ndc_x * half_w) + cam_u * (ndc_y * half_h)).normalize();
                             Ray::new(scene.camera.pos, dir, scene.camera.z_near, scene.camera.z_far)
                         }

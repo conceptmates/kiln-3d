@@ -1,0 +1,14 @@
+kiln 1
+# Rockets climb, die, and their deaths emit the bursts.
+scene fireworks
+timeline fps=30 frames=0..149
+render res=1280x720
+bloom strength=0.35
+world color=#060914 strength=1
+mat Water base=#0a0f18 rough=0.08
+mesh ground plane size=400
+obj Ground mesh=ground mat=Water
+particles Rockets from=box area=26,8,0.1 rate=2.6 warm=2 life=1.7..2.1 vel=0,0,24 spread=5 size=0.12 draw=trail trail=0.35 color=#ffd9a0 glow=25 pos=0,0,0.2
+particles Burst from=death:Rockets count=170 life=1.1..2 speed=7..8.5 gravity=0.35 drag=0.9 size=0.09 draw=trail trail=0.22 glow=45 inherit=0.1
+rule Burst color = hsv(noise(birth*0.11)*2.4 + 0.1*rand, 0.8, 1); glow = glow*(1-age)*(age > 0.6 ? 0.5 + noise(vec3(time*30, id, 0)) : 1)
+cam Cam pos=0,-52,5 rot=104,0,0 lens=30

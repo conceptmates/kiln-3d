@@ -24,11 +24,32 @@ pub struct Sequence {
     pub frames: Option<[i32; 2]>,
     /// Background colour under channel 1 (default opaque black).
     pub bg: Option<[f32; 4]>,
+    /// Loudness the mix is brought to, LUFS (EBU R128 / BS.1770 integrated), e.g. -14.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness: Option<f32>,
+    /// Limiter ceiling of the mix, dBTP (true peak); -1 when only `loudness` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak: Option<f32>,
     pub strips: Vec<Strip>,
     pub sounds: Vec<Sound>,
 }
 
 impl Sequence {
+    /// The clock a sound runs on: its own, or the one of the strip it follows (then in the strip's source frames).
+    pub fn sound_clock<'a>(&'a self, s: &'a Sound) -> Clock<'a> {
+        let strip = s
+            .follow
+            .as_ref()
+            .and_then(|n| self.strips.iter().find(|t| t.name == *n));
+        match strip {
+            Some(t) => Clock {
+                to: t.frames[1] as f64 + 1.0,
+                ..t.clock()
+            },
+            None => s.clock(),
+        }
+    }
+
     /// `true` when there are no strips, no sounds and no header.
     pub fn is_empty(&self) -> bool {
         *self == Sequence::default()
@@ -255,12 +276,17 @@ impl Keyed {
     /// assert_eq!(Keyed::Const(0.8).at(3.0), 0.8);
     /// ```
     pub fn at(&self, f: f64) -> f32 {
+        self.at64(f) as f32
+    }
+
+    /// [`Keyed::at`] without the rounding to `f32` (frame numbers).
+    pub fn at64(&self, f: f64) -> f64 {
         match self {
-            Keyed::Const(v) => *v,
+            Keyed::Const(v) => *v as f64,
             Keyed::Keys(k) => {
                 let Some(first) = k.first() else { return 0.0 };
                 if f <= first.0 as f64 {
-                    return first.1;
+                    return first.1 as f64;
                 }
                 for w in k.windows(2) {
                     let (a, b) = (w[0], w[1]);
@@ -271,10 +297,10 @@ impl Keyed {
                         } else {
                             1.0
                         };
-                        return (a.1 as f64 + (b.1 - a.1) as f64 * t) as f32;
+                        return a.1 as f64 + (b.1 - a.1) as f64 * t;
                     }
                 }
-                k[k.len() - 1].1
+                k[k.len() - 1].1 as f64
             }
         }
     }
@@ -282,6 +308,105 @@ impl Keyed {
     /// `true` if this is the constant `v`.
     pub fn is(&self, v: f32) -> bool {
         matches!(self, Keyed::Const(c) if *c == v)
+    }
+}
+
+/// Keyed time of a clip, instead of a constant `speed`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Remap {
+    /// Speed keys (source frames per timeline frame) on timeline frames: 0 holds, below 0 runs backwards.
+    Speed(Vec<(i32, f32)>),
+    /// The source frame shown, constant (a freeze frame) or keyed on timeline frames. Replaces `trim`.
+    Time(Keyed),
+}
+
+/// Area under linear keys from the first key to `x` (values held outside the keys).
+fn area(k: &[(i32, f32)], x: f64) -> f64 {
+    let Some(first) = k.first() else { return 0.0 };
+    let (mut t, mut v, mut sum) = (first.0 as f64, first.1 as f64, 0.0);
+    if x <= t {
+        return (x - t) * v;
+    }
+    for &(b, w) in &k[1..] {
+        let (b, w) = (b as f64, w as f64);
+        if x <= b {
+            let at = v + (w - v) * (x - t) / (b - t);
+            return sum + (x - t) * (v + at) * 0.5;
+        }
+        sum += (b - t) * (v + w) * 0.5;
+        (t, v) = (b, w);
+    }
+    sum + (x - t) * v
+}
+
+/// The one place that maps timeline time to source time: pictures, sounds, motion blur and the checks all ask it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clock<'a> {
+    /// First timeline frame, and the time reverse counts back from (a strip's last frame; a sound's end).
+    pub from: f64,
+    pub to: f64,
+    pub trim: i32,
+    pub speed: f32,
+    pub remap: Option<&'a Remap>,
+    pub reverse: bool,
+}
+
+impl Clock<'_> {
+    /// Source frame (from the source's first frame) at a (fractional) timeline frame.
+    ///
+    /// ```
+    /// use kiln_ir::seq::*;
+    /// let mut s = Strip::new("m", StripKind::Movie { file: "a.mp4".into() }, [1, 41]);
+    /// // from full speed to a stop in 20 frames: half the distance
+    /// s.remap = Some(Remap::Speed(vec![(1, 1.0), (21, 0.0)]));
+    /// assert_eq!(s.clock().at(21.0), 10.0);
+    /// assert_eq!(s.clock().at(41.0), 10.0);
+    /// ```
+    pub fn at(&self, f: f64) -> f64 {
+        if self.reverse {
+            self.forward(self.from) + self.forward(self.to) - self.forward(f)
+        } else {
+            self.forward(f)
+        }
+    }
+
+    fn forward(&self, f: f64) -> f64 {
+        // whole frames stay whole: key values are f32, the sums are rounded to 1/10000 frame
+        let r = |v: f64| (v * 1e4).round() / 1e4;
+        match self.remap {
+            None => self.trim as f64 + (f - self.from) * self.speed as f64,
+            Some(Remap::Speed(k)) => self.trim as f64 + r(area(k, f) - area(k, self.from)),
+            Some(Remap::Time(k)) => r(k.at64(f)),
+        }
+    }
+
+    /// Source frames per timeline frame around `f`, over a 180 degree shutter inside the clip (0 = held, below 0 =
+    /// backwards).
+    pub fn rate(&self, f: f64) -> f64 {
+        if self.remap.is_none() {
+            let v = self.speed as f64;
+            return if self.reverse { -v } else { v };
+        }
+        let (a, b) = ((f - 0.25).max(self.from), (f + 0.25).min(self.to));
+        if b <= a {
+            return 0.0;
+        }
+        (self.at(b) - self.at(a)) / (b - a)
+    }
+
+    /// Lowest and highest source frame shown on the whole timeline frames `frames`.
+    pub fn span(&self, frames: [i32; 2]) -> [f64; 2] {
+        let first = self.at(frames[0] as f64);
+        (frames[0]..=frames[1]).fold([first; 2], |s, f| {
+            let v = self.at(f as f64);
+            [s[0].min(v), s[1].max(v)]
+        })
+    }
+
+    /// `true` if the clip just runs at one speed, forwards.
+    pub fn is_plain(&self) -> bool {
+        self.remap.is_none() && !self.reverse
     }
 }
 
@@ -298,6 +423,12 @@ pub struct Strip {
     pub trim: i32,
     /// Source frames per timeline frame (default 1).
     pub speed: f32,
+    /// Speed keys or a time remap; then `speed` is not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remap: Option<Remap>,
+    /// Play the same part of the source backwards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reverse: bool,
     /// Opacity 0..1, constant or keyed.
     pub opacity: Keyed,
     pub blend: Blend,
@@ -320,6 +451,8 @@ impl Strip {
             ch: 1,
             trim: 0,
             speed: 1.0,
+            remap: None,
+            reverse: false,
             opacity: Keyed::Const(1.0),
             blend: Blend::Over,
             offset: [0.0, 0.0],
@@ -355,7 +488,80 @@ impl Strip {
     /// assert_eq!(s.source_frame(12), 9.0);
     /// ```
     pub fn source_frame(&self, f: i32) -> f64 {
-        self.trim as f64 + (f - self.frames[0]) as f64 * self.speed as f64
+        self.clock().at(f as f64)
+    }
+
+    /// How the strip's time runs.
+    pub fn clock(&self) -> Clock<'_> {
+        Clock {
+            from: self.frames[0] as f64,
+            to: self.frames[1] as f64,
+            trim: self.trim,
+            speed: self.speed,
+            remap: self.remap.as_ref(),
+            reverse: self.reverse,
+        }
+    }
+}
+
+/// What a sound can take from an object of the scene on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Motion {
+    /// Metres per second as seen: slowed time slows it, a hold is 0.
+    Speed,
+    /// Height of its origin above the ground plane, m.
+    Height,
+    /// Distance from the camera, m.
+    Dist,
+}
+
+impl Motion {
+    pub const NAMES: [&'static str; 3] = ["speed", "height", "dist"];
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+    pub fn parse(s: &str) -> Option<Motion> {
+        Some(match s {
+            "speed" => Motion::Speed,
+            "height" => Motion::Height,
+            "dist" | "distance" => Motion::Dist,
+            _ => return None,
+        })
+    }
+}
+
+/// A sound setting read off a moving object: `keys` are (motion value, setting), linear between, held outside.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Drive {
+    /// Object (or camera) name in the scene of the strip on screen.
+    pub obj: String,
+    pub what: Motion,
+    pub keys: Vec<(f32, f32)>,
+}
+
+impl Drive {
+    /// The setting at motion value `x`.
+    ///
+    /// ```
+    /// use kiln_ir::seq::{Drive, Motion};
+    /// let d = Drive { obj: "Car".into(), what: Motion::Speed, keys: vec![(0.0, 0.2), (20.0, 1.0)] };
+    /// assert_eq!((d.at(-5.0), d.at(10.0), d.at(99.0)), (0.2, 0.6, 1.0));
+    /// ```
+    pub fn at(&self, x: f32) -> f32 {
+        let Some(first) = self.keys.first() else {
+            return 1.0;
+        };
+        if x <= first.0 {
+            return first.1;
+        }
+        for w in self.keys.windows(2) {
+            let ((a, va), (b, vb)) = (w[0], w[1]);
+            if x <= b {
+                return va + (vb - va) * (x - a) / (b - a).max(1e-9);
+            }
+        }
+        self.keys[self.keys.len() - 1].1
     }
 }
 
@@ -371,6 +577,35 @@ pub struct Sound {
     pub trim: i32,
     /// Playback rate (pitch follows, like Blender's sound strip speed).
     pub speed: f32,
+    /// Speed keys or a time remap; then `speed` is not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remap: Option<Remap>,
+    /// Play the same part of the sound backwards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reverse: bool,
+    /// Take the time (trim, speed, remap, reverse) from this strip, so sound and picture stay together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<String>,
+    /// Change the speed without changing the pitch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_pitch: bool,
+    /// Pitch factor, constant or keyed (2 = an octave up). The file runs that much faster too, like a tape; with
+    /// `keep_pitch` only the pitch changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch: Option<Keyed>,
+    /// Low-pass cutoff in Hz, constant or keyed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lowpass: Option<Keyed>,
+    /// Repeat the file (the seam is crossfaded).
+    #[serde(default, rename = "loop", skip_serializing_if = "std::ops::Not::not")]
+    pub looped: bool,
+    /// Factors on `vol` and `pitch`, and the low-pass cutoff (the lower of the two holds), from an object's motion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vol_from: Option<Drive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_from: Option<Drive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lowpass_from: Option<Drive>,
     /// Volume (linear gain), constant or keyed.
     pub vol: Keyed,
     /// Pan -1 (left) .. 1 (right), constant or keyed.
@@ -388,10 +623,32 @@ impl Sound {
             frames,
             trim: 0,
             speed: 1.0,
+            remap: None,
+            reverse: false,
+            follow: None,
+            keep_pitch: false,
+            pitch: None,
+            lowpass: None,
+            looped: false,
+            vol_from: None,
+            pitch_from: None,
+            lowpass_from: None,
             vol: Keyed::Const(1.0),
             pan: Keyed::Const(0.0),
             fade_in: 0,
             fade_out: 0,
+        }
+    }
+
+    /// How the sound's own time runs (a sound with `follow` uses the strip's clock).
+    pub fn clock(&self) -> Clock<'_> {
+        Clock {
+            from: self.frames[0] as f64,
+            to: self.frames[1] as f64 + 1.0,
+            trim: self.trim,
+            speed: self.speed,
+            remap: self.remap.as_ref(),
+            reverse: self.reverse,
         }
     }
 
@@ -403,5 +660,109 @@ impl Sound {
     /// `true` for a zero-length sound.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip(remap: Option<Remap>, reverse: bool) -> Strip {
+        let kind = StripKind::Movie {
+            file: "a.mp4".into(),
+        };
+        let mut s = Strip::new("m", kind, [10, 50]);
+        s.trim = 5;
+        s.remap = remap;
+        s.reverse = reverse;
+        s
+    }
+
+    #[test]
+    fn speed_keys_add_up() {
+        // 1 until 20, down to 0.5 at 30, held at 0.5
+        let s = clip(Some(Remap::Speed(vec![(20, 1.0), (30, 0.5)])), false);
+        let c = s.clock();
+        assert_eq!(
+            [c.at(10.0), c.at(20.0), c.at(30.0), c.at(50.0)],
+            [5.0, 15.0, 22.5, 32.5]
+        );
+        assert!((c.rate(15.0) - 1.0).abs() < 1e-3);
+        assert!((c.rate(25.0) - 0.75).abs() < 1e-3);
+        assert!((c.rate(50.0) - 0.5).abs() < 1e-3);
+        // the same as adding the speed up in small steps
+        let k = Keyed::Keys(vec![(20, 1.0), (30, 0.5)]);
+        let sum: f64 = (0..4000)
+            .map(|i| k.at64(10.0 + (i as f64 + 0.5) / 100.0) / 100.0)
+            .sum();
+        assert!((sum - 27.5).abs() < 1e-6, "{sum}");
+    }
+
+    #[test]
+    fn hold_and_rewind() {
+        let s = clip(
+            Some(Remap::Speed(vec![
+                (20, 1.0),
+                (21, 0.0),
+                (30, 0.0),
+                (31, -1.0),
+            ])),
+            false,
+        );
+        let c = s.clock();
+        assert_eq!((c.at(21.0), c.at(30.0), c.rate(25.0)), (15.5, 15.5, 0.0));
+        assert_eq!(c.at(41.0), 5.0);
+        assert!((c.rate(40.0) + 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn time_keys_name_source_frames() {
+        let s = clip(
+            Some(Remap::Time(Keyed::Keys(vec![
+                (10, 0.0),
+                (30, 40.0),
+                (40, 40.0),
+            ]))),
+            false,
+        );
+        let c = s.clock();
+        assert_eq!(
+            [c.at(10.0), c.at(20.0), c.at(35.0), c.at(50.0)],
+            [0.0, 20.0, 40.0, 40.0]
+        );
+        // the first and last frame of a clip keep the full speed of their side
+        assert!((c.rate(10.0) - 2.0).abs() < 1e-3);
+        assert_eq!(c.rate(35.0), 0.0);
+        let s = clip(Some(Remap::Time(Keyed::Const(12.0))), false);
+        assert_eq!(s.clock().span(s.frames), [12.0, 12.0]);
+    }
+
+    #[test]
+    fn reverse_plays_the_same_frames() {
+        for remap in [None, Some(Remap::Speed(vec![(10, 1.0), (50, 0.25)]))] {
+            let (f, b) = (clip(remap.clone(), false), clip(remap, true));
+            assert_eq!(f.clock().span(f.frames), b.clock().span(b.frames));
+            assert_eq!(b.source_frame(50), 5.0);
+            assert!((f.clock().rate(30.0) + b.clock().rate(30.0)).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_followed_sound_sits_on_its_picture() {
+        for reverse in [false, true] {
+            let mut q = Sequence::default();
+            q.strips.push(clip(
+                Some(Remap::Speed(vec![(10, 1.0), (50, 0.5)])),
+                reverse,
+            ));
+            let mut a = Sound::new("a", "a.mp4", [10, 50]);
+            a.follow = Some("m".into());
+            let c = q.sound_clock(&a);
+            for f in [10, 23, 50] {
+                // the picture stands for one frame: compare with the sound in its middle
+                let pic = q.strips[0].source_frame(f) + 0.5;
+                assert!((c.at(f as f64 + 0.5) - pic).abs() <= 0.5, "{f} {reverse}");
+            }
+        }
     }
 }

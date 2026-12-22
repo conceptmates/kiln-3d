@@ -164,9 +164,45 @@ fn geo_lines_scatter_merge_and_drop() {
     assert!(sc.contains("geo Trees"), "{sc}");
 
     // help lists the recipes and the node kinds
-    let h = s.ok("inspect", json!({"what": "help"}));
+    let h = s.ok("inspect", json!({"what": "help", "sel": "geo"}));
     assert!(
         h.contains("scatter on=Ground inst=Pine") && h.contains("curve_to_mesh"),
         "{h}"
     );
+}
+
+/// What a `code` block makes is found by name like anything else.
+#[test]
+fn code_objects_are_seen() {
+    let d = dir("code_seen");
+    std::fs::write(d.join("scene.kiln"), SCENE).unwrap();
+    let mut s = Srv::start(&d);
+    s.ok("scene", json!({"open": "scene.kiln"}));
+    let t = s.ok("edit", json!({"kiln": "code City {\n  for i in 0..3 { box(pos=[i*4, 0, 0.5], mat=grass) }\n  sphere(Ball, r=0.5, pos=[0, 5, 3])\n}\ncode Up frame { Ball.pos.z += time }"}));
+    assert!(
+        t.contains("code City: 4 objects") && t.contains("code Up: 11 frames"),
+        "{t}"
+    );
+    let mut see = |a: Value| s.ok("inspect", a);
+    let t = see(json!({"what": "bbox", "sel": "Ball,City.2"}));
+    assert!(
+        t.contains("City.2 bb=3.5,-0.5,0..4.5,0.5,1") && t.contains("Ball bb=-0.5,4.5,2.5"),
+        "{t}"
+    );
+    let t = see(json!({"what": "contacts", "sel": "City.*", "frame": 10}));
+    assert_eq!(t.matches("on Ground").count(), 3, "{t}");
+    let t = see(json!({"what": "motion", "sel": "Ball"}));
+    assert!(t.contains("span=0,0,0.333"), "{t}");
+    let t = see(json!({"what": "help", "sel": "code"}));
+    assert!(t.contains(kiln_code::CARD.trim_end()), "{t}");
+    // a line cannot change it from outside: the answer names the block
+    for (e, by) in [
+        ("rm Ball", "code City makes 'Ball'"),
+        ("obj Hat parent=Ball", "code City makes 'Ball'"),
+        ("rm City.2", "code City makes 'City.2'"),
+        ("obj Ball pos=0,0,9", "code City: second object 'Ball'"),
+    ] {
+        let (t, err) = s.call("edit", json!({ "kiln": e }));
+        assert!(err && t.contains(by), "{e}: {t}");
+    }
 }

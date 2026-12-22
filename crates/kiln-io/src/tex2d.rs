@@ -190,3 +190,53 @@ pub fn write_all(s: &Scene, dir: &Path) -> Result<Vec<PathBuf>, String> {
     }
     Ok(done)
 }
+
+/// Smoke puffs for particle cards: [`kiln_phys::cloud::PUFFS`] squared of them, `px` wide each, lumpy inside and clear
+/// well before their edge.
+pub fn puffs(px: u32) -> Result<Vec<u8>, String> {
+    use kiln_ir::noise::fbm_n;
+    let n = kiln_phys::cloud::PUFFS;
+    let size = px * n;
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    let ease = |a: f32, b: f32, x: f32| {
+        let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    for y in 0..size {
+        for x0 in (0..size).step_by(16) {
+            // the place in the puff, -1..1, and in the noise
+            let at: [[f32; 2]; 16] = std::array::from_fn(|l| {
+                [x0 + l as u32, y].map(|v| ((v % px) as f32 + 0.5) / px as f32 * 2.0 - 1.0)
+            });
+            let which = (y / px * n + x0 / px) as f32;
+            let look = |scale: f32, z: f32| {
+                let p = [
+                    std::array::from_fn(|l| at[l][0] * scale + which * 7.3),
+                    std::array::from_fn(|l| at[l][1] * scale - which * 3.1),
+                    [z; 16],
+                ];
+                let mut out = [0.0f32; 16];
+                fbm_n(&p, 5, &mut out);
+                out
+            };
+            let (lumps, shade) = (look(1.7, 0.5), look(2.6, 9.5));
+            for l in 0..16 {
+                let rim = 1.0 - at[l][0].hypot(at[l][1]);
+                let a = ease(0.0, 1.0, rim * 1.5 + lumps[l] * 0.9 - 0.12) * ease(0.02, 0.3, rim);
+                let v = (0.86 + 0.3 * shade[l]).clamp(0.55, 1.0);
+                let o = ((y * size + x0 + l as u32) * 4) as usize;
+                data[o..o + 3].fill((v * 255.0) as u8);
+                data[o + 3] = (a * 255.0) as u8;
+            }
+        }
+    }
+    let mut out = vec![];
+    let mut e = png::Encoder::new(&mut out, size, size);
+    e.set_color(png::ColorType::Rgba);
+    e.set_depth(png::BitDepth::Eight);
+    e.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    let mut w = e.write_header().map_err(|e| e.to_string())?;
+    w.write_image_data(&data).map_err(|e| e.to_string())?;
+    w.finish().map_err(|e| e.to_string())?;
+    Ok(out)
+}

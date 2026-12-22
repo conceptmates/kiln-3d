@@ -8,6 +8,11 @@ rust-version.workspace = true
 
 [dependencies]
 kiln-ir = { path = "../kiln-ir" }
+# `body` / `cloth` / `joint` lines baked before export
+kiln-phys = { path = "../kiln-phys" }
+# `code` blocks run before that
+kiln-code = { path = "../kiln-code" }
+kiln-lang = { path = "../kiln-lang" }
 serde_json = { version = "1", features = ["raw_value"] }
 # `tex` lines: generated images written as PNG (MIT/Apache-2.0)
 png = "0.18"
@@ -28,4 +33,4 @@ gltf = { version = "1.4", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-kiln-lang = { path = "../kiln-lang" }
+kiln-skip = { path = "../kiln-skip" }

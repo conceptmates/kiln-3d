@@ -253,6 +253,8 @@ struct BlasGeo {
     tri_count: u32,
     opaque: bool,
     allow_update: bool,
+    /// kiln patch k90: rebuilt with this many triangles instead of refit.
+    live: Option<u32>,
     /// Byte offset of this BLAS's update scratch inside `Resident::blas_scratch`.
     scratch_offset: u64,
 }
@@ -264,6 +266,10 @@ struct Resident {
     masks: Vec<u8>,
     inst_buf: Buffer,
     tlas_scratch: Buffer,
+    /// kiln patch k90: instances after `instances` in `inst_buf` are written in place; this many are drawn.
+    pool: usize,
+    pool_live: usize,
+    build_scratch: Option<Buffer>,
     dirty: bool,
 }
 
@@ -308,6 +314,9 @@ fn vk_instance(idx: usize, inst: &TlasInstanceDesc, blas_addr: u64) -> vk::Accel
     }
 }
 
+/// kiln patch k90: a TLAS instance record of the mesh-copy pool.
+pub(crate) type PoolRecord = vk::AccelerationStructureInstanceKHR;
+
 fn instances_geometry(addr: u64) -> vk::AccelerationStructureGeometryKHR<'static> {
     let data = vk::AccelerationStructureGeometryInstancesDataKHR::default()
         .data(vk::DeviceOrHostAddressConstKHR { device_address: addr });
@@ -346,6 +355,7 @@ impl Device {
                 tri_count: u32::try_from(m.tri_count).map_err(|_| "too many Vulkan primitives")?,
                 opaque: m.opaque,
                 allow_update: m.allow_update,
+                live: None,
                 scratch_offset: 0,
             };
             let flags = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
@@ -389,6 +399,7 @@ impl Device {
             .map(|(idx, inst)| vk_instance(idx, inst, blas_addrs[inst.blas_index as usize]))
             .collect();
         let input = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+            | vk::BufferUsageFlags::STORAGE_BUFFER // kiln patch k91
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let inst_buf = self.initialized(&vk_insts, input)?;
         let inst_count = u32::try_from(vk_insts.len()).map_err(|_| "too many Vulkan instances")?;
@@ -410,6 +421,9 @@ impl Device {
                 masks,
                 inst_buf,
                 tlas_scratch,
+                pool: 0,
+                pool_live: 0,
+                build_scratch: None,
                 dirty: false,
             }),
         })
@@ -446,6 +460,47 @@ impl AccelerationStructure {
         self.resident.as_ref().is_some_and(|r| r.dirty)
     }
 
+    /// kiln patch k90: the last `n` instances become a pool, written in place with [`Self::pool_mut`].
+    pub(crate) fn make_pool(&mut self, n: usize) -> Result<(), String> {
+        let r = self.resident_mut()?;
+        let fixed = r.instances.len().checked_sub(n).ok_or("pool larger than the TLAS")?;
+        r.instances.truncate(fixed);
+        r.instances.shrink_to_fit();
+        r.pool = n;
+        r.dirty = true;
+        Ok(())
+    }
+
+    /// kiln patch k90: the records of `protos` (as uploaded, visible) and the first `live` slots of the pool.
+    pub(crate) fn pool_protos(&mut self, protos: &[usize], live: usize) -> Result<Vec<PoolRecord>, String> {
+        let r = self.resident_mut()?;
+        if live > r.pool {
+            return Err(format!("{live} mesh copies do not fit {} slots", r.pool));
+        }
+        let mut recs = Vec::with_capacity(protos.len());
+        for &t in protos {
+            let mut rec = *r.instances.get(t).ok_or("TLAS instance index out of range")?;
+            rec.instance_custom_index_and_mask = vk::Packed24_8::new(0, r.masks[t]);
+            recs.push(rec);
+        }
+        (r.pool_live, r.dirty) = (live, true);
+        Ok(recs)
+    }
+
+    /// kiln patch k91: the instance records, for a kernel that moves the pool, and the first of its slots.
+    pub(crate) fn pool_records(&mut self) -> Result<(&Buffer, usize), String> {
+        let r = self.resident_mut()?;
+        r.dirty = true;
+        Ok((&r.inst_buf, r.instances.len()))
+    }
+
+    /// kiln patch k90: build BLAS `b` anew from its first `tris` triangles whenever it is updated.
+    pub(crate) fn set_blas_triangles(&mut self, b: u32, tris: u32) -> Result<(), String> {
+        let g = self.resident_mut()?.geos.get_mut(b as usize).ok_or("BLAS index out of range")?;
+        g.live = Some(tris.min(g.tri_count));
+        Ok(())
+    }
+
     /// kiln patch k02: record refits of the `refit` BLASes (their vertices were rewritten earlier in `cmd`)
     /// and a rebuild of the TLAS from the current instance transforms. The caller submits and waits.
     pub(super) fn encode_refit(&mut self, cmd: vk::CommandBuffer, refit: &[u32]) -> Result<(), String> {
@@ -469,29 +524,72 @@ impl AccelerationStructure {
                 }
                 geoms.push([triangles_geometry(g)]);
             }
+            // kiln patch k90: scratch of the BLASes built anew
+            let mut built = vec![0u64; refit.len()];
+            let mut total = 0u64;
+            for ((&b, g), at) in refit.iter().zip(&geoms).zip(&mut built) {
+                if r.geos[b as usize].live.is_none() {
+                    continue;
+                }
+                let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                    .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                    .flags(
+                        vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+                            | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE,
+                    )
+                    .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                    .geometries(g);
+                let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+                // SAFETY: plain size query on this live device.
+                unsafe {
+                    ctx.accel.get_acceleration_structure_build_sizes(
+                        vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                        &info,
+                        &[r.geos[b as usize].tri_count],
+                        &mut sizes,
+                    );
+                }
+                *at = total;
+                total += sizes.build_scratch_size.next_multiple_of(align);
+            }
+            if total > 0 && r.build_scratch.as_ref().is_none_or(|s| (s.byte_len() as u64) < total + align) {
+                r.build_scratch = Some(Device(ctx.clone()).allocate(
+                    usize::try_from(total + align).map_err(|e| e.to_string())?,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                    MemoryAccess::Device,
+                )?);
+            }
+            let build_base = r.build_scratch.as_ref().map_or(0, |s| s.address().next_multiple_of(align));
             let infos: Vec<_> = refit
                 .iter()
                 .zip(&geoms)
                 .zip(&bottoms)
-                .map(|((&b, g), &raw)| {
+                .zip(&built)
+                .map(|(((&b, g), &raw), &at)| {
+                    let geo = &r.geos[b as usize];
+                    let (mode, src, scratch) = match geo.live {
+                        Some(_) => (vk::BuildAccelerationStructureModeKHR::BUILD, vk::AccelerationStructureKHR::null(), build_base + at),
+                        None => (vk::BuildAccelerationStructureModeKHR::UPDATE, raw, base + geo.scratch_offset),
+                    };
                     vk::AccelerationStructureBuildGeometryInfoKHR::default()
                         .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
                         .flags(
                             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
                                 | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE,
                         )
-                        .mode(vk::BuildAccelerationStructureModeKHR::UPDATE)
-                        .src_acceleration_structure(raw)
+                        .mode(mode)
+                        .src_acceleration_structure(src)
                         .dst_acceleration_structure(raw)
                         .geometries(g)
-                        .scratch_data(vk::DeviceOrHostAddressKHR {
-                            device_address: base + r.geos[b as usize].scratch_offset,
-                        })
+                        .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch })
                 })
                 .collect();
             let ranges: Vec<[vk::AccelerationStructureBuildRangeInfoKHR; 1]> = refit
                 .iter()
-                .map(|&b| [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(r.geos[b as usize].tri_count)])
+                .map(|&b| [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count({
+                    let g = &r.geos[b as usize];
+                    g.live.unwrap_or(g.tri_count)
+                })])
                 .collect();
             let range_refs: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> = ranges.iter().map(|x| &x[..]).collect();
             // SAFETY: every handle and device address belongs to this live device; the command buffer is recording.
@@ -542,8 +640,8 @@ impl AccelerationStructure {
             .scratch_data(vk::DeviceOrHostAddressKHR {
                 device_address: r.tlas_scratch.address().next_multiple_of(align),
             });
-        let ranges = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(n as u32)];
-        // SAFETY: as above; the TLAS keeps its size because the instance count never changes.
+        let ranges = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count((n + r.pool_live) as u32)];
+        // SAFETY: as above; the TLAS was sized for every instance, pool included.
         unsafe {
             let pre = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::HOST_WRITE)

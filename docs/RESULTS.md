@@ -24,11 +24,82 @@ Kiln `pt` sample sweep on the same frame (ms / SSIM vs Cycles): 4 spp 246 / 0.94
 at 8 spp (23× faster than Cycles) and 0.98 at 96 spp (4.5× faster).
 
 Wide 1920×1080 frame 45 (the README image): Cycles 13,779 ms / 1,762 MiB vs Kiln `pt` 96 spp 3,150 ms / 293 MiB,
-SSIM 0.987. A 90-frame 1920×1080 clip: EEVEE median 990 ms vs Kiln `fast` final 380 ms, per-frame SSIM vs EEVEE
+SSIM 0.987 (with Open Image Denoise, now the README image: 3,373 ms, SSIM 0.992; see below). A 90-frame 1920×1080 clip: EEVEE median 990 ms vs Kiln `fast` final 380 ms, per-frame SSIM vs EEVEE
 0.986 minimum, no frame below 0.98.
 
-Remaining `pt` gap: the denoiser (5×5 à-trous vs OIDN: grain in soft shadows), fine object detail, and Kiln
-2–3% darker in shadows and chrome.
+Remaining `pt` gap: fine object detail and Kiln 2–3% darker in shadows and chrome. The denoiser gap (5×5 à-trous
+vs OIDN: grain in soft shadows) is closed when Open Image Denoise is installed: next section.
+
+## Renderer: `pt` denoiser (Open Image Denoise)
+
+`pt` finals denoise with Intel Open Image Denoise 2.5.1 (official release, loaded at run time from `KILN_OIDN`) when
+it is installed, else with Kiln's own denoiser. Settings: OIDN's `RT` filter, HDR linear beauty, first-hit albedo
+and normal averaged over the samples, quality high; the albedo and normal are prefiltered first (OIDN's recipe) on
+CUDA and CPU, and passed raw on Metal (prefiltering took 2.5–3.6 GB more unified memory on a 16 GB Mac).
+
+**Method.** Four frames: the hero frame (1024², and the wide 1920×1080 version) and two of the generic test
+scenes at 1920×1080 (`product_pbr` frame 30: bottle, glass and cube on a table; `character_anim` frame 8: a walking
+figure on a floor). Reference = the mean of four Kiln `pt` renders at 1024 spp with independent seeds and no
+denoiser (4,096 spp). Every image is scored against that reference: SSIM as above and PSNR, both on 8-bit RGB, over
+the full frame and on a crop of the main soft shadow (hero: the microscope's shadow left of the stand, 416×192;
+wide: 700×180; `product_pbr`: the floor and table shadows, 1740×440; `character_anim`: the shadow under the feet,
+750×210). Cycles is Blender 5.3.1, 128 spp + OIDN on OptiX, from the runs above. Cycles is a different renderer, so
+its score also counts the engines' (small) differences, not only noise; the "vs Cycles" column is the README metric.
+Kiln times are medians of warm frames (3–4 per row), under the GPU lock with the GPU otherwise idle, but on a box
+whose CPU another user kept at load ~30 during these runs (the Kiln-denoiser row is 1,805 ms here vs 1,663 ms in
+the table above), so the CPU-side numbers (OIDN on the CPU) are pessimistic. The README gallery tile (Kiln `pt` 96 + OIDN, 1.49 s) was rendered
+with k41's raw aux on an idle box.
+
+SSIM / PSNR (dB) vs the 4,096-spp reference, full frame | shadow crop; ms = frame time; last column SSIM vs Cycles:
+
+| Frame | Render | ms | Full SSIM | Full PSNR | Shadow SSIM | Shadow PSNR | vs Cycles |
+|---|---|---:|---:|---:|---:|---:|---:|
+| hero 1024² | Kiln `pt` 96, no denoiser | 1,644 | 0.911 | 37.2 | 0.786 | 32.2 | |
+| | Kiln `pt` 96, Kiln's denoiser | 1,805 | 0.985 | 41.1 | 0.954 | 40.2 | 0.982 |
+| | **Kiln `pt` 96 + OIDN** | 1,891 | **0.992** | **44.4** | **0.984** | **44.9** | **0.990** |
+| | Kiln `pt` 416 + OIDN (Cycles' time) | 7,067 | 0.994 | 46.9 | 0.986 | 46.3 | |
+| | Cycles 128 + OIDN | 7,413 | 0.987 | 38.2 | 0.980 | 35.8 | 1 |
+| wide 1920×1080 | Kiln `pt` 96, no denoiser | 2,987 | 0.919 | 38.6 | 0.831 | 33.5 | |
+| | Kiln `pt` 96, Kiln's denoiser | 3,235 | 0.989 | 43.4 | 0.967 | 41.1 | 0.987 |
+| | **Kiln `pt` 96 + OIDN** | 3,373 | **0.994** | **46.7** | **0.987** | **45.1** | **0.992** |
+| | Kiln `pt` 416 + OIDN (Cycles' time) | 13,253 | 0.995 | 48.9 | 0.989 | 46.9 | |
+| | Cycles 128 + OIDN | 13,779 | 0.989 | 40.3 | 0.982 | 36.5 | 1 |
+| `product_pbr` | Kiln `pt` 96, no denoiser | 4,461 | 0.825 | 34.0 | 0.702 | 31.9 | |
+| | Kiln `pt` 96, Kiln's denoiser | 4,628 | 0.945 | 38.5 | 0.895 | 37.5 | 0.944 |
+| | **Kiln `pt` 96 + OIDN** | 4,829 | **0.985** | **45.8** | **0.975** | **44.5** | **0.987** |
+| | Kiln `pt` 256 + OIDN (≤ Cycles' time) | 12,147 | 0.986 | 46.6 | 0.976 | 45.0 | |
+| | Cycles 128 + OIDN | 14,194 | 0.980 | 35.4 | 0.975 | 33.8 | 1 |
+| `character_anim` | Kiln `pt` 96, no denoiser | 695 | 0.968 | 44.1 | 0.955 | 42.9 | |
+| | Kiln `pt` 96, Kiln's denoiser | 895 | 0.996 | 48.8 | 0.994 | 48.7 | 0.993 |
+| | **Kiln `pt` 96 + OIDN** | 1,088 | **0.997** | **52.2** | **0.996** | **51.7** | **0.994** |
+| | Kiln `pt` 256 + OIDN (≤ Cycles' time) | 2,258 | 0.997 | 53.5 | 0.996 | 52.4 | |
+| | Cycles 128 + OIDN | 4,916 | 0.994 | 46.8 | 0.993 | 45.9 | 1 |
+
+Equal wall time: the largest measured spp whose frame time stays under Cycles'; 288 spp (`product_pbr`, 16.1 s)
+and 768 spp (`character_anim`, 7.6 s) went over. One 1024-spp render without denoising scores 0.990 / 0.991 /
+0.976 / 0.996 (full) against the 4-render reference, which bounds how far the reference itself is from converged.
+
+Aux variants at 96 spp (full | shadow SSIM): prefiltered (default) 0.992 | 0.984, 0.994 | 0.987, 0.985 | 0.975,
+0.997 | 0.996; raw aux 0.992 | 0.983, 0.994 | 0.987, 0.982 | 0.967, 0.997 | 0.996; raw aux flagged clean 0.992 |
+0.983, 0.994 | 0.987, 0.969 | 0.936, 0.997 | 0.995 (hero, wide, `product_pbr`, `character_anim`). Prefiltering
+matters on the glossy / glass product and costs 170–330 ms on the RTX 3050.
+
+Denoise time per frame (ms; OIDN's own share of the frame time):
+
+| Device | hero 1024² | 1920×1080 frames |
+|---|---:|---:|
+| RTX 3050, OIDN CUDA, prefiltered aux | 212 | 400–423 |
+| RTX 3050, OIDN CUDA, raw aux | 44 | 81–91 |
+| 12-core box CPU (loaded, see above), OIDN CPU, prefiltered aux | 9,234 | 8,744–17,567 |
+| RTX 3050, Kiln's denoiser (GPU; its frame time minus the no-denoiser frame) | 161 | 167–247 |
+| Apple M6 Mac mini, OIDN Metal, raw aux | 74 | 134 (`product_pbr`) |
+| Apple M6 Mac mini, OIDN CPU, raw aux | 621 | 1,678 (`product_pbr`) |
+
+On the Mac (Metal) the hero frame at 96 spp takes 1,914 ms with OIDN vs 1,736 ms with Kiln's denoiser; the first
+OIDN frame of a process pays a one-time GPU kernel compile (a few seconds on Metal and CUDA).
+
+Images: [shadow crop, Kiln's denoiser vs OIDN](img/oidn_shadow_crop.jpg) and
+[hero frame, Kiln's denoiser / OIDN / Cycles](img/oidn_3up.jpg).
 
 ## Renderer: test scenes
 
@@ -139,5 +210,5 @@ graphics 11.0 vs 15.9 s, character 2.3 vs 11.9 s).
 
 Correction (2026-12-22): this section used to call all 12 `blender` mode times "Blender bridge". Eight were Blender
 itself, including toon and motion graphics. Four (product, character and one agent-edited version of each) had run
-on a standalone Cycles build instead, because `KILN_CYCLES` was set on that machine; leave it unset to render in
-Blender. The four scenes are still to be timed again with Blender.
+on a standalone Cycles build instead, because `KILN_CYCLES` was set on that machine. `kiln render --engine cycles`
+now always means Blender's Cycles and names its renderer. The four scenes are still to be timed again with Blender.

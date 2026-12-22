@@ -14,6 +14,7 @@ use gltf::animation::Interpolation;
 use jolteon_gpu::DeformMesh;
 use jolteon_ir::{Camera, Mat4, Scene, Vec3};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Per-vertex xyz triples read from a glTF accessor.
@@ -112,6 +113,10 @@ pub fn scene_files(path: &Path, extras_path: Option<&Path>) -> (PathBuf, Option<
 }
 
 impl GltfScene {
+    pub(crate) fn snapshot_mut(&mut self) -> &mut SceneSnapshot {
+        &mut self.snap
+    }
+
     /// Load `path` (a scene directory holding `scene.glb` [+ `extras.json`], or a `.glb` file).
     pub fn load(path: &Path, opts: &GltfOptions) -> Result<Self> {
         let (glb_path, ex_path) = scene_files(path, opts.extras_path.as_deref());
@@ -258,7 +263,7 @@ impl GltfScene {
         let yup = Mat4::yup_to_zup();
         let mut local0 = rest_local.clone();
         let mut buf = vec![0.0f32; 64];
-        apply_channels(&channels, 0.0, &mut local0, &mut Vec::new(), &mut buf);
+        apply_channels(&channels, 0.0, 0.0, &mut local0, &mut Vec::new(), &mut buf);
         let mut world0 = Vec::new();
         graph.world(&local0, &mut world0);
         let node_by_name = |nm: &str| {
@@ -275,13 +280,14 @@ impl GltfScene {
             });
         }
         let mut scene = Scene::default();
-        let (_, map) = jolteon_cpu::loaders::load_glb_mapped(&mut scene, &glb.to_bytes(), name)
+        let (_, mut map) = jolteon_cpu::loaders::load_glb_mapped(&mut scene, &glb.to_bytes(), name)
             .map_err(load_err)?;
         // Blender's glTF importer parks `occlusionTexture` in an unconnected "glTF Material Output" group, so
         // EEVEE and Cycles render without it; Jolteon would multiply it into the world light.
         for m in &mut scene.materials {
             m.textures.occlusion = None;
         }
+        hide_objects(&mut scene, &mut map, ex, &node_by_name);
         warnings.append(&mut scene.warnings.clone());
         if !scene.camera_from_asset {
             let b = scene.hero_bounds(false, 0);
@@ -301,6 +307,10 @@ impl GltfScene {
         let mut skin_base: Vec<(usize, u32)> = Vec::new();
         let mut morphs: Vec<MorphSlot> = Vec::new();
         for &(oi, ni) in &map.objects {
+            if !scene.objects[oi].visible {
+                // Hidden (`hide_objects`): never uploaded, so it neither moves nor deforms.
+                continue;
+            }
             let node = doc
                 .nodes()
                 .nth(ni)
@@ -586,6 +596,11 @@ impl GltfScene {
         &self.object_nodes
     }
 
+    /// World matrix of glTF node `ni` at the time last sampled.
+    pub(crate) fn node_world(&self, ni: usize) -> Option<Mat4> {
+        self.world.get(ni).map(|m| self.yup * *m)
+    }
+
     /// glTF node of the camera that became the render camera.
     pub fn camera_node(&self) -> Option<usize> {
         self.camera_all.map(|(ni, _)| ni)
@@ -612,7 +627,8 @@ impl GltfScene {
             .object_nodes
             .iter()
             .copied()
-            .filter(|&(_, ni)| sub[ni])
+            // hidden objects are not uploaded: nothing to move (unhiding one re-uploads the shot)
+            .filter(|&(oi, ni)| sub[ni] && self.snap.scene.objects[oi].visible)
             .collect();
         if let Some(&(oi, _)) = objs
             .iter()
@@ -668,10 +684,67 @@ impl GltfScene {
     }
 }
 
-/// Sample every channel at `t` into node locals (TRS) and per-morph-slot weights.
+/// Objects hidden in renders (extras `hidden_in_scene`: kiln-io writes `obj ... hide=true`, Blender's
+/// `hide_render`). Their meshes stay in the snapshot with `visible = false`, so the upload skips them (no BLAS, no
+/// camera, shadow or GI rays, no mesh light); their lights are dropped. As in Blender, a hidden parent does not
+/// hide its children.
+fn hide_objects(
+    scene: &mut Scene,
+    map: &mut jolteon_cpu::loaders::GltfNodeMap,
+    ex: &Value,
+    node_by_name: &dyn Fn(&str) -> Option<usize>,
+) {
+    let names: Vec<&str> = ex
+        .get("hidden_in_scene")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let nodes: HashSet<usize> = names.iter().filter_map(|n| node_by_name(n)).collect();
+    for &(oi, ni) in &map.objects {
+        if nodes.contains(&ni) {
+            scene.objects[oi].visible = false;
+        }
+    }
+    let gone: Vec<bool> = (0..scene.lights.len())
+        .map(|li| {
+            names.contains(&scene.lights[li].name.as_str())
+                || map
+                    .lights
+                    .iter()
+                    .any(|&(l, ni)| l == li && nodes.contains(&ni))
+        })
+        .collect();
+    if gone.iter().any(|&g| g) {
+        let mut new_index = vec![usize::MAX; gone.len()];
+        let mut n = 0;
+        for (li, &g) in gone.iter().enumerate() {
+            if !g {
+                new_index[li] = n;
+                n += 1;
+            }
+        }
+        let mut li = 0;
+        scene.lights.retain(|_| {
+            li += 1;
+            !gone[li - 1]
+        });
+        map.lights.retain(|&(l, _)| !gone[l]);
+        for (l, _) in &mut map.lights {
+            *l = new_index[*l];
+        }
+    }
+}
+
+/// Sample every channel at `t` (constant keys at `held`) into node locals (TRS) and per-morph-slot weights.
 fn apply_channels(
     channels: &[Channel],
     t: f32,
+    held: f32,
     local: &mut [NodeLocal],
     weights: &mut Vec<(usize, Vec<f32>)>,
     buf: &mut Vec<f32>,
@@ -680,7 +753,7 @@ fn apply_channels(
         if buf.len() < c.track.width {
             buf.resize(c.track.width, 0.0);
         }
-        c.track.sample(t, buf);
+        c.track.sample(if c.track.interp == Interp::Step { held } else { t }, buf);
         match (&mut local[c.node], c.target) {
             (NodeLocal::Trs { t, .. }, Target::T) => t.copy_from_slice(&buf[..3]),
             (NodeLocal::Trs { r, .. }, Target::R) => r.copy_from_slice(&buf[..4]),
@@ -697,12 +770,17 @@ impl SceneSource for GltfScene {
     }
 
     fn sample(&mut self, t: f64, out: &mut FrameDeltas) {
+        self.sample_shutter(t, t, out);
+    }
+
+    fn sample_shutter(&mut self, centre: f64, t: f64, out: &mut FrameDeltas) {
         let t = t as f32;
         self.local.clone_from(&self.rest_local);
         let mut w_anim = Vec::new();
         apply_channels(
             &self.channels,
             t,
+            centre as f32,
             &mut self.local,
             &mut w_anim,
             &mut self.scratch,
@@ -742,7 +820,7 @@ impl SceneSource for GltfScene {
             out.camera = Some(cam);
         }
         if let Some((dof, ex)) = &self.focus {
-            let frame = (t as f64 * self.snap.timeline.fps).round() as i64;
+            let frame = (centre * self.snap.timeline.fps).round() as i64;
             let mut cam = out.camera.unwrap_or(self.snap.scene.camera);
             cam.focus_distance = extras::focus_at(dof, ex, frame) as f32;
             out.camera = Some(cam);

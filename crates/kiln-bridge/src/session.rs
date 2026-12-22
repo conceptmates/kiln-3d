@@ -179,6 +179,8 @@ pub struct BlenderSession {
     pub log_path: PathBuf,
     sock: PathBuf,
     cur: Option<(Scene, Plan)>,
+    /// Baked particle systems of the loaded scene, with the lowered scene that names their objects.
+    clouds: Option<(Scene, Vec<kiln_io::cloud::Cloud>)>,
 }
 
 impl BlenderSession {
@@ -262,6 +264,7 @@ impl BlenderSession {
             log_path,
             sock,
             cur: None,
+            clouds: None,
         })
     }
 
@@ -340,12 +343,102 @@ impl BlenderSession {
             native_materials: self.cfg.native_materials,
             cache: self.cfg.work.clone(),
         };
-        let plan = compile::plan(s, base, &opts)?;
-        let c = compile::compile(s, &plan)?;
+        let (baked, clouds) = crate::baked(s, base)?;
+        let plan = compile::plan(&baked, base, &opts)?;
+        let c = compile::compile(&baked, &plan)?;
         let compile_ms = ms(t);
         let (rep, bms) = self.exec(if why.is_some() { "reload" } else { "load" }, &c.script, t)?;
         self.cur = Some((s.clone(), plan));
+        self.clouds = None;
+        if !clouds.is_empty() {
+            self.set_clouds(baked.into_owned(), clouds)?;
+        }
         Ok(loaded(rep, ms(t), compile_ms, bms, why, c.stats, c.notes))
+    }
+
+    /// [`Self::load`] of an already baked scene and its particle systems.
+    pub(crate) fn load_baked(
+        &mut self,
+        s: &Scene,
+        clouds: Vec<kiln_io::cloud::Cloud>,
+        base: &Path,
+    ) -> Result<Loaded, BridgeError> {
+        let l = self.load(s, base)?;
+        if !clouds.is_empty() {
+            self.set_clouds(s.clone(), clouds)?;
+        }
+        Ok(l)
+    }
+
+    fn set_clouds(
+        &mut self,
+        s: Scene,
+        clouds: Vec<kiln_io::cloud::Cloud>,
+    ) -> Result<(), BridgeError> {
+        self.exec("particles", crate::particles::PY, Instant::now())?;
+        self.clouds = Some((s, clouds));
+        Ok(())
+    }
+
+    /// [`Self::render`] with particles: a few frames at a time, their quads and copies on disk meanwhile.
+    fn render_particles(
+        &mut self,
+        frames: &[i32],
+        engine: &str,
+        spp: u32,
+        out: &Path,
+    ) -> Result<Rendered, BridgeError> {
+        let Some((s, clouds)) = self.clouds.take() else {
+            return self.render(frames, engine, spp, out);
+        };
+        let dir = self.cfg.work.join("particles");
+        let mut files = vec![];
+        let r = (|| {
+            std::fs::create_dir_all(&dir).map_err(io)?;
+            let per = crate::particles::frame_bytes(&clouds).max(1);
+            let batch = (crate::particles::BATCH_BYTES / per).clamp(1, 64) as usize;
+            let mut all: Option<Rendered> = None;
+            for part in frames.chunks(batch) {
+                let (rep, _) = self.exec(
+                    "particle views",
+                    &format!("RESULT = particle_views({part:?})"),
+                    Instant::now(),
+                )?;
+                let mut show = serde_json::Map::new();
+                for (k, f) in part.iter().enumerate() {
+                    let v = crate::particles::view(&rep["result"][k]).ok_or(BridgeError::Io {
+                        msg: "no camera from Blender".into(),
+                    })?;
+                    let d = crate::particles::write(&s, &clouds, *f, &v, &dir, &mut files)?;
+                    show.insert(f.to_string(), json!(d));
+                }
+                let code = format!(
+                    "import json\nparticle_frames(json.loads({}))",
+                    json!(Value::Object(show).to_string())
+                );
+                self.exec("particle frames", &code, Instant::now())?;
+                let r = self.render(part, engine, spp, out)?;
+                for p in files.drain(..) {
+                    let _ = std::fs::remove_file(p);
+                }
+                match &mut all {
+                    None => all = Some(r),
+                    Some(a) => {
+                        a.files.extend(r.files);
+                        a.frame_ms.extend(r.frame_ms);
+                        a.wall_ms += r.wall_ms;
+                    }
+                }
+            }
+            all.ok_or(BridgeError::Io {
+                msg: "no frames to render".into(),
+            })
+        })();
+        for p in files {
+            let _ = std::fs::remove_file(p);
+        }
+        self.clouds = Some((s, clouds));
+        r
     }
 
     /// Bring the loaded scene to `new`. `cs` defaults to `kiln_ir::diff(old, new)`. Changes that need a
@@ -366,6 +459,12 @@ impl BlenderSession {
             }
         };
         let base = plan.base.clone();
+        if old.needs_bake() || new.needs_bake() {
+            return self.load_why(new, &base, Some("physics and code are baked again".into()));
+        }
+        if old.has_moves() || new.has_moves() {
+            return self.load_why(new, &base, Some("camera moves are keyed again".into()));
+        }
         match compile::delta(&old, new, cs, &plan) {
             Ok(c) => {
                 let compile_ms = ms(t);
@@ -389,6 +488,9 @@ impl BlenderSession {
         spp: u32,
         out: &Path,
     ) -> Result<Rendered, BridgeError> {
+        if self.clouds.is_some() && !frames.is_empty() {
+            return self.render_particles(frames, engine, spp, out);
+        }
         let t = Instant::now();
         let rep = self.call(
             "render",

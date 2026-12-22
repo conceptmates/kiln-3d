@@ -19,6 +19,11 @@ const USAGE: &str = "usage: kiln-render-bench [options] <scene-dir|scene.glb|sce
   --mode fast|pt     render mode (fast)
   --spp N            pt samples per pixel (16)
   --samples N        fast samples per frame: 1 = preview (default), N > 1 = final quality (accumulated)
+  --denoise D        pt denoiser: oidn (default; Kiln's own when the library is missing), kiln, off
+  --shutter F        motion blur, frames the shutter is open (0 = off; default: the scene's)
+  --seed N           pt seed (default: the renderer's)
+  --seeds N          pt: play N loops with seeds N0, N0+1, ... (N0 = --seed or 1000) and save the mean of the
+                     saved frames over all loops (a reference made of N independent renders)
   --frames A..B      source frames, inclusive (default: each timeline)
   --loops N          play the range N times (1)
   --env-dir DIR      converted world HDRIs (repeatable)
@@ -40,6 +45,10 @@ struct Args {
     mode: Mode,
     spp: u32,
     samples: u32,
+    denoise: kiln_render::Denoise,
+    shutter: Option<f64>,
+    seed: Option<u32>,
+    seeds: usize,
     frames: Option<(i64, i64)>,
     loops: usize,
     env_dirs: Vec<PathBuf>,
@@ -63,6 +72,10 @@ fn parse_args() -> Result<Args, String> {
         mode: Mode::Fast,
         spp: 16,
         samples: 1,
+        denoise: kiln_render::Denoise::Oidn,
+        shutter: None,
+        seed: None,
+        seeds: 0,
         frames: None,
         loops: 1,
         env_dirs: vec![],
@@ -92,6 +105,12 @@ fn parse_args() -> Result<Args, String> {
             "--mode" => a.mode = Mode::parse(&need(&mut it, &s)?).ok_or("--mode fast|pt")?,
             "--spp" => a.spp = need(&mut it, &s)?.parse().map_err(|_| "--spp N")?,
             "--samples" => a.samples = need(&mut it, &s)?.parse().map_err(|_| "--samples N")?,
+            "--denoise" => {
+                a.denoise = kiln_render::Denoise::parse(&need(&mut it, &s)?).ok_or("--denoise oidn|kiln|off")?
+            }
+            "--shutter" => a.shutter = Some(need(&mut it, &s)?.parse().map_err(|_| "--shutter F")?),
+            "--seed" => a.seed = Some(need(&mut it, &s)?.parse().map_err(|_| "--seed N")?),
+            "--seeds" => a.seeds = need(&mut it, &s)?.parse().map_err(|_| "--seeds N")?,
             "--frames" => {
                 let v = need(&mut it, &s)?;
                 let (x, y) = v.split_once("..").ok_or("--frames A..B")?;
@@ -135,6 +154,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if a.inputs.is_empty() {
         return Err(USAGE.into());
+    }
+    if a.seeds > 0 {
+        a.loops = a.seeds;
     }
     Ok(a)
 }
@@ -239,8 +261,13 @@ fn run(a: &Args, t_main: Instant) -> Result<(), String> {
         spp: if a.mode == Mode::Pt { a.spp } else { a.samples },
         audit: a.audit,
         tonemap: a.tonemap,
+        denoise: a.denoise,
         ..RenderRequest::fast(a.w, a.h)
     };
+    if let Some(seed) = a.seed {
+        s.set_pt_seed(seed);
+    }
+    s.set_shutter(a.shutter);
     let opts = GltfOptions {
         extras: kiln_render::extras::ExtrasOptions {
             env_dirs: a.env_dirs.clone(),
@@ -353,7 +380,15 @@ fn run(a: &Args, t_main: Instant) -> Result<(), String> {
         let mut per_clip = vec![];
         let mut frame_list = vec![];
         let mut first = None;
+        let mut den: Vec<f64> = vec![];
+        let mut den_name = "none";
+        let mut blur: Vec<kiln_render::MotionStats> = vec![];
+        // --seeds: per saved frame, the sum of every loop's pixels and the last frame (for its label).
+        let mut acc: Vec<(String, i64, Vec<u32>, Frame)> = vec![];
         for lp in 0..a.loops {
+            if a.seeds > 0 {
+                s.set_pt_seed(a.seed.unwrap_or(1000) + lp as u32);
+            }
             for c in &clips {
                 s.activate(c.shot).map_err(|e| e.to_string())?;
                 s.reset_history();
@@ -372,6 +407,12 @@ fn run(a: &Args, t_main: Instant) -> Result<(), String> {
                             fr.timing.update_ms, fr.timing.render_ms, fr.timing.readback_ms
                         );
                     } else {
+                        if a.mode == Mode::Pt {
+                            let (n, ms) = s.last_denoise();
+                            den_name = n;
+                            den.push(ms);
+                        }
+                        blur.extend(s.last_motion());
                         walls.push(wall);
                         up.push(fr.timing.update_ms);
                         rd.push(fr.timing.render_ms);
@@ -384,7 +425,12 @@ fn run(a: &Args, t_main: Instant) -> Result<(), String> {
                     if a.frame_list {
                         frame_list.push(json!([lp, f, r2(wall)]));
                     }
-                    if lp == 0 {
+                    if a.seeds > 0 && a.save.is_some() && a.save_frames.contains(&f) {
+                        match acc.iter_mut().find(|e| e.0 == c.name && e.1 == f) {
+                            Some(e) => e.2.iter_mut().zip(&fr.rgba).for_each(|(x, y)| *x += u32::from(*y)),
+                            None => acc.push((c.name.clone(), f, fr.rgba.iter().map(|&y| u32::from(y)).collect(), fr.clone())),
+                        }
+                    } else if lp == 0 {
                         if let Some(dir) = &a.save {
                             if a.save_frames.contains(&f) {
                                 save_png(dir, &c.name, f, &fr)?;
@@ -399,6 +445,25 @@ fn run(a: &Args, t_main: Instant) -> Result<(), String> {
                         "p95_ms": r2(pct(&sc, 0.95)), "max_ms": r2(sc.last().copied().unwrap_or(0.0))}));
                 }
             }
+        }
+        if let Some(dir) = &a.save {
+            for (name, f, sum, mut fr) in acc {
+                let n = a.loops.max(1) as u32;
+                fr.rgba = sum.iter().map(|&x| ((x + n / 2) / n).min(255) as u8).collect();
+                save_png(dir, &name, f, &fr)?;
+            }
+        }
+        if !den.is_empty() {
+            println!("denoise={den_name} denoise_ms={:.2} (median)", median(&den));
+            out["denoise"] = json!(den_name);
+            out["denoise_ms"] = json!(r2(median(&den)));
+        }
+        if !blur.is_empty() {
+            let of = |f: fn(&kiln_render::MotionStats) -> f64| median(&blur.iter().map(f).collect::<Vec<_>>());
+            println!(
+                "motion blur: {} of {} frames, poses={} motion_px={:.0} pose_ms={:.2} trace_ms={:.2} (medians)",
+                blur.len(), walls.len(), of(|m| m.poses as f64), of(|m| m.motion_px as f64), of(|m| m.pose_ms), of(|m| m.trace_ms)
+            );
         }
         let mut sw = walls.clone();
         sw.sort_by(f64::total_cmp);

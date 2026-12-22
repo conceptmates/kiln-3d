@@ -111,12 +111,12 @@ fn comp_lines_edit_render_inspect() {
     assert!(sc.contains("\nbloom strength=0.5 size=0.7\n"), "{sc}");
     assert!(!sc.contains("comp bloom"), "{sc}");
 
-    // add, merge by name; fast/pt name what they skip
+    // add, merge by name; fast and pt run every node, so no skip line
     let t = s.ok(
         "edit",
         json!({"kiln": "comp g blur size=4\ncomp e exposure ev=-0.5"}),
     );
-    assert!(t.contains("! comp: fast/pt skip g"), "{t}");
+    assert!(!t.contains("! comp:"), "{t}");
     s.ok("edit", json!({"kiln": "comp g blur size=8"}));
     let sc = s.ok("scene", json!({}));
     assert!(
@@ -125,7 +125,7 @@ fn comp_lines_edit_render_inspect() {
     );
 
     let t = s.ok("inspect", json!({"what": "comp"}));
-    let want = "fast/pt apply: bloom, e; mode=blender only: g";
+    let want = "fast, pt and mode=blender run the whole graph";
     assert!(
         t.contains("comp g blur size=8,8") && t.contains(want),
         "{t}"
@@ -185,6 +185,6 @@ fn comp_lines_edit_render_inspect() {
     );
     assert!(!sc.contains("\nbloom "), "{sc}");
 
-    let h = s.ok("inspect", json!({"what": "help"}));
+    let h = s.ok("inspect", json!({"what": "help", "sel": "comp"}));
     assert!(h.contains("fog_glow: not yet (use bloom)"), "{h}");
 }

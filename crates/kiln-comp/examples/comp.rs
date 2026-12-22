@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut comp = Comp::new()?;
     match a[1].as_str() {
         "apply" => {
+            comp.set_shot(kiln_comp::Shot { frame: 1.0, ..Default::default() }); // Blender's parity scene is at frame 1
             let out = comp.run(&g, &px, w, h)?;
             let bytes: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(&a[6], bytes)?;

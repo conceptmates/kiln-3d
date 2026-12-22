@@ -19,6 +19,8 @@ pub struct Layer {
     pub strip: usize,
     /// Source frame (0 = the source's first frame).
     pub src: f64,
+    /// Source frames per timeline frame here (0 = held, below 0 = backwards): scales the motion blur.
+    pub rate: f64,
     /// Opacity × crossfades, 0..1.
     pub alpha: f32,
     /// Colour multiplier for fades to/from black, 0..1.
@@ -93,6 +95,7 @@ pub fn layers(q: &Sequence, f: i32) -> Vec<Layer> {
             let mut l = Layer {
                 strip: i,
                 src: s.source_frame(f),
+                rate: s.clock().rate(f as f64),
                 alpha: s.opacity.at(f as f64).clamp(0.0, 1.0),
                 black: 1.0,
                 wipe: None,

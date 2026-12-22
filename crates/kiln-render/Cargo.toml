@@ -7,20 +7,27 @@ rust-version.workspace = true
 description = "Kiln resident GPU render session on the Kiln-owned Jolteon fork: upload once, incremental animated updates, fast/pt modes, NVENC MP4."
 
 [dependencies]
+rayon = "1"
 jolteon-ir = { path = "../../vendor/jolteon/crates/jolteon-ir" }
 jolteon-cpu = { path = "../../vendor/jolteon/crates/jolteon-cpu" }
-jolteon-gpu = { path = "../../vendor/jolteon/crates/jolteon-gpu" }
+jolteon-gpu = { path = "../../vendor/jolteon/crates/jolteon-gpu", default-features = false }
 kiln-ir = { path = "../kiln-ir" }
 kiln-io = { path = "../kiln-io" }
 # Blender's Glare node on the GPU for the path tracer's `bloom` (replaces jolteon's CPU port).
-kiln-comp = { path = "../kiln-comp" }
+kiln-comp = { path = "../kiln-comp", features = ["jolteon"] }
 # kiln-render-bench: `.kiln` scene inputs (the scenes kiln-mcp renders), parsed as kiln-mcp does.
 kiln-lang = { path = "../kiln-lang" }
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "KHR_lights_punctual"] }
 serde_json = "1"
 png = "0.17"
 
+[features]
+# Intel Open Image Denoise (Apache-2.0) for `pt` renders, loaded at run time from KILN_OIDN (no build-time
+# dependency). Without it, or without the library at run time, `pt` uses Kiln's own denoiser.
+oidn = ["jolteon-gpu/oidn"]
+
 [dev-dependencies]
+kiln-skip = { path = "../kiln-skip" }
 # tests/gltf_loading.rs: a WebP texture to load (the encoder of the crate kiln-io decodes with; MIT OR Apache-2.0)
 image-webp = "0.2"
 

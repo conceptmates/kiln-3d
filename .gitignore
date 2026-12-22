@@ -3,4 +3,8 @@ target/
 *.exr
 *.mp4
 /out/
+.kiln-cache/
+__pycache__/
+*.pyc
 !docs/img/*.png
+!vendor/jolteon/crates/jolteon-cpu/tests/fixtures/*.exr

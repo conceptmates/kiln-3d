@@ -2,100 +2,73 @@
 //!
 //! ## Native renders
 //!
-//! kiln-render hands back view-transformed 8-bit frames, so kiln-comp cannot run on its linear
-//! output from here yet (IR_REQUESTS.md asks the render worker for a linear frame). What
-//! kiln-render already does before its view transform, exactly as Blender's compositor would, is
-//! used instead:
-//! - a Glare Bloom (High) on the render as the first node: kiln-render's bloom (`Render.bloom`);
-//! - Exposure nodes at the end of the chain: added to the scene exposure (`Render.exposure`,
-//!   applied after the compositor, like an Exposure node there).
-//!
-//! Other nodes are skipped by fast / pt and named in the reply; `render mode=blender` runs the
-//! whole graph in Blender's compositor.
+//! kiln-render runs the whole graph on the linear image, before exposure and the view transform, as
+//! Blender's compositor does. A graph that is only a first Glare Bloom (High) and Exposure nodes at the
+//! end is written as the scene's bloom and exposure instead ([`lowered`]): the same image from the
+//! renderer's own bloom, without copying the frame to the compositor.
 use kiln_comp::{Op, Src};
 use kiln_ir::Scene;
 use std::borrow::Cow;
 
-/// What fast / pt make of a scene's comp graph.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Native {
-    /// Nodes the native renderers do not apply.
-    pub skipped: Vec<String>,
-    /// Nodes they do (bloom, exposure).
-    pub applied: Vec<String>,
-}
-
-/// `s` with its comp graph lowered for kiln-render, and what was applied / skipped.
+/// `s` as kiln-render gets it: a bloom + end exposure graph as `Render.bloom` / `Render.exposure`, any
+/// other graph as it is.
 ///
 /// ```
-/// let s = kiln_lang::parse("kiln 1\nscene s\nrender exposure=0.5\nbloom strength=0.4\ncomp b blur size=3\ncomp e exposure ev=-1\n").unwrap();
-/// let (low, n) = kiln_mcp::comp::lowered(&s);
+/// let s = kiln_lang::parse("kiln 1\nscene s\nrender exposure=0.5\nbloom strength=0.4\ncomp e exposure ev=-1\n").unwrap();
+/// let low = kiln_mcp::comp::lowered(&s);
 /// assert_eq!(low.render.exposure, -0.5);
 /// assert!(low.render.comp.is_empty() && low.render.bloom.is_some());
-/// assert_eq!((n.applied, n.skipped), (vec!["bloom".to_string(), "e".into()], vec!["b".to_string()]));
+/// let s = kiln_lang::parse("kiln 1\nscene s\nbloom strength=0.4\ncomp b blur size=3\ncomp e exposure ev=-1\n").unwrap();
+/// assert_eq!(*kiln_mcp::comp::lowered(&s), s);
 /// ```
-pub fn lowered(s: &Scene) -> (Cow<'_, Scene>, Native) {
+pub fn lowered(s: &Scene) -> Cow<'_, Scene> {
     if s.render.comp.is_empty() {
-        let applied = s.render.bloom.iter().map(|_| "bloom".to_string()).collect();
-        return (
-            Cow::Borrowed(s),
-            Native {
-                applied,
-                ..Default::default()
-            },
-        );
+        return Cow::Borrowed(s);
     }
+    // a graph that does not parse goes on too: the render fails with its error
+    let Ok(g) = kiln_lang::comp::graph(&s.render) else {
+        return Cow::Borrowed(s);
+    };
     let mut out = s.clone();
     out.render.comp.clear();
     out.render.bloom = None;
-    let mut n = Native::default();
-    let Ok(g) = kiln_lang::comp::graph(&s.render) else {
-        return (Cow::Owned(out), n);
-    };
-    let mut nodes: &[kiln_comp::Node] = &g.nodes;
-    if let Some(b) = nodes.first().and_then(kiln_lang::comp::as_bloom) {
-        out.render.bloom = Some(b);
-        n.applied.push(nodes[0].name.clone());
-        nodes = &nodes[1..];
-    }
-    // trailing exposure nodes, each on the node before it
-    let mut tail = vec![];
-    let mut end = nodes.len();
-    while end > 0 {
-        let prev = match end {
-            1 if n.applied.is_empty() => Src::Render,
-            1 => Src::Node(n.applied[0].clone()),
-            _ => Src::Node(nodes[end - 2].name.clone()),
-        };
-        match &nodes[end - 1].op {
-            Op::Exposure { input, ev } if *input == prev => {
-                out.render.exposure += ev;
-                tail.push(nodes[end - 1].name.clone());
-                end -= 1;
-            }
-            _ => break,
+    let mut prev = Src::Render;
+    for (i, n) in g.nodes.iter().enumerate() {
+        match (&n.op, kiln_lang::comp::as_bloom(n)) {
+            (_, Some(b)) if i == 0 => out.render.bloom = Some(b),
+            (Op::Exposure { input, ev }, _) if *input == prev => out.render.exposure += ev,
+            _ => return Cow::Borrowed(s),
         }
+        prev = Src::Node(n.name.clone());
     }
-    n.skipped = nodes[..end].iter().map(|x| x.name.clone()).collect();
-    tail.reverse();
-    n.applied.extend(tail);
-    (Cow::Owned(out), n)
+    Cow::Owned(out)
 }
 
-/// One `!` line when fast / pt skip comp nodes (empty when they apply the whole graph).
+/// `s` with its first bloom node at strength 0 (None when it has none), for measuring what the bloom adds.
 ///
 /// ```
-/// let n = kiln_mcp::comp::Native { skipped: vec!["b".into()], applied: vec![] };
-/// assert!(kiln_mcp::comp::skip_line(&n).starts_with("\n! comp: fast/pt skip b"));
+/// let s = kiln_lang::parse("kiln 1\nscene s\nbloom strength=0.4\ncomp b blur in=bloom size=3\n").unwrap();
+/// assert_eq!(kiln_mcp::comp::without_bloom(&s).unwrap().render.bloom.unwrap().strength, 0.0);
 /// ```
-pub fn skip_line(n: &Native) -> String {
-    if n.skipped.is_empty() {
-        return String::new();
+pub fn without_bloom(s: &Scene) -> Option<Scene> {
+    let mut out = s.clone();
+    if let Some(b) = &mut out.render.bloom {
+        b.strength = 0.0;
+        return Some(out);
     }
-    format!(
-        "\n! comp: fast/pt skip {} (they apply a first bloom glare and end exposure nodes); render mode=blender runs the whole graph",
-        n.skipped.join(",")
-    )
+    let g = kiln_lang::comp::graph(&s.render).ok()?;
+    let i = g.nodes.iter().position(
+        |n| matches!(&n.op, Op::Glare { glare, .. } if glare.kind == kiln_comp::GlareKind::Bloom),
+    )?;
+    let mut n = g.nodes[i].clone();
+    if let Op::Glare { glare, .. } = &mut n.op {
+        glare.strength = 0.0;
+    }
+    let before = kiln_comp::Graph {
+        nodes: g.nodes[..i].to_vec(),
+    };
+    *out.render.comp.get_mut(i)? = kiln_lang::comp::compact(&n, &before);
+    Some(out)
 }
 
 // ## Edits
@@ -179,7 +152,7 @@ pub fn route(
 // ## inspect what=comp
 
 /// What a fast frame measured, for the review: the frame as fast/pt render it, and the same frame
-/// without the native bloom (None when no bloom is applied natively).
+/// without its bloom (None when it has none).
 pub struct Measured {
     pub with: kiln_oracle::Exposure,
     pub without_bloom: Option<kiln_oracle::Exposure>,
@@ -190,7 +163,7 @@ fn r2(x: f32) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// `inspect what=comp`: one line per node, which ones fast/pt apply, then review items, each with
+/// `inspect what=comp`: one line per node, where the graph runs, then review items, each with
 /// an applyable `fix:` edit.
 ///
 /// ```
@@ -216,19 +189,7 @@ pub fn inspect(s: &Scene, m: Option<&Measured>) -> String {
         };
         out.push(kiln_lang::comp::compact(n, &prev));
     }
-    let (_, nat) = lowered(s);
-    let mut l = format!(
-        "fast/pt apply: {}",
-        if nat.applied.is_empty() {
-            "none".into()
-        } else {
-            nat.applied.join(", ")
-        }
-    );
-    if !nat.skipped.is_empty() {
-        l += &format!("; mode=blender only: {}", nat.skipped.join(", "));
-    }
-    out.push(l);
+    out.push("fast, pt and mode=blender run the whole graph".into());
     out.extend(review(s, &g, m));
     out.join("\n")
 }

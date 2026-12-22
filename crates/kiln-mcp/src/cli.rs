@@ -33,6 +33,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
             }
         }
     }
+    // `particles ... code=<plugin>` lines
+    #[cfg(feature = "plugins")]
+    kiln_plugin::particles::register();
     let mut srv = crate::Server::new(crate::Config::from_env());
     if let Some(p) = project {
         if let Err(e) = srv.open(&p) {

@@ -36,6 +36,11 @@ pub struct Plugins {
 /// A plugin's proposal applied to a copy of the scene, ready to commit.
 pub struct Applied {
     pub scene: Scene,
+    /// New files written (`assets.write`), relative to the scene folder.
+    pub files: Vec<String>,
+    /// To remove them again when the commit fails.
+    #[cfg(feature = "plugins")]
+    pub written: kiln_plugin::files::Written,
     /// The plugin's one-line log.
     pub log: String,
     /// Render requests (`render.request` capability), for the agent to act on.
@@ -200,9 +205,14 @@ impl Plugins {
             .propose(scene, &self.dir, target, args, None)
             .map_err(errs)?;
         let mut new = scene.clone();
-        kiln_plugin::apply(&mut new, &p).map_err(errs)?;
+        let w = self.host.write_files(&self.dir, &p).map_err(errs)?;
+        kiln_plugin::apply(&mut new, &p)
+            .inspect_err(|_| w.undo())
+            .map_err(errs)?;
         Ok(Applied {
             scene: new,
+            files: p.files.iter().map(|f| f.path.clone()).collect(),
+            written: w,
             log: p.log,
             render: p.render,
         })

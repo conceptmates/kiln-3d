@@ -346,7 +346,10 @@ fn glare_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = bil_b((vec2<f32>(t) + 0.5) / vec2<f32>(p.so), false);
     var hsv = rgb_to_hsv(g.rgb);
     hsv.y = clamp(hsv.y * p.f0.w, 0.0, 1.0);
-    let gr = hsv_to_rgb(hsv);
+    var gr = hsv_to_rgb(hsv);
+    if ((p.flag & 8) != 0) {
+        gr *= dirt(t);
+    }
     st_o(t, vec4<f32>(inp.rgb + gr * p.f0.rgb, inp.a));
 }
 

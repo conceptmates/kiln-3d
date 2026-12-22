@@ -4,6 +4,7 @@ mod buffer;
 mod compute;
 
 pub use acceleration::AccelerationStructure;
+
 pub use buffer::Buffer;
 pub(super) use compute::{Arg, CommandQueue, ComputePipeline, Library};
 
@@ -35,6 +36,9 @@ struct Shared {
     scratch_alignment: u64,
     queue: vk::Queue,
     family: u32,
+    /// kiln patch e02: the physical device, and whether queue 1 of `family` exists (for `KilnVulkan`).
+    gpu: vk::PhysicalDevice,
+    second_queue: bool,
     name: String,
     /// kiln patch k33: Vulkan requires external synchronization of a `VkQueue`; sessions on several threads
     /// submit one command buffer and wait for it under this lock.
@@ -137,11 +141,13 @@ impl Shared {
                 continue;
             }
             match create_device(&instance.raw, gpu, &props) {
-                Ok((raw, family, scratch_alignment)) => {
+                Ok((raw, family, scratch_alignment, second_queue)) => {
                     let queue = unsafe { raw.get_device_queue(family, 0) };
                     let memory = unsafe { instance.raw.get_physical_device_memory_properties(gpu) };
                     let accel = khr::acceleration_structure::Device::new(&instance.raw, &raw);
                     return Ok(Shared {
+                        gpu,
+                        second_queue,
                         _instance: instance,
                         raw,
                         accel,
@@ -164,11 +170,50 @@ impl Shared {
     }
 }
 
+/// Device extensions jolteon needs and enables.
+const EXTENSIONS: [&CStr; 3] = [
+    khr::acceleration_structure::NAME,
+    khr::ray_query::NAME,
+    khr::deferred_host_operations::NAME,
+];
+
+/// kiln patch e02: the process-wide Vulkan device, for a compositor that works on jolteon's buffers. It is never
+/// destroyed. `queue_index` is a queue jolteon does not submit to.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct KilnVulkan {
+    pub entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub gpu: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub family: u32,
+    pub queue_index: u32,
+    pub api_version: u32,
+    pub extensions: &'static [&'static CStr],
+}
+
+impl Device {
+    /// kiln patch e02: `None` when the queue family has one queue only.
+    pub(super) fn kiln_vulkan(&self) -> Option<KilnVulkan> {
+        let s = self.0.shared;
+        s.second_queue.then(|| KilnVulkan {
+            entry: s._instance._loader.clone(),
+            instance: s._instance.raw.clone(),
+            gpu: s.gpu,
+            device: s.raw.clone(),
+            family: s.family,
+            queue_index: 1,
+            api_version: vk::API_VERSION_1_2,
+            extensions: &EXTENSIONS,
+        })
+    }
+}
+
 fn create_device(
     instance: &ash::Instance,
     gpu: vk::PhysicalDevice,
     props: &vk::PhysicalDeviceProperties,
-) -> Result<(ash::Device, u32, u64), String> {
+) -> Result<(ash::Device, u32, u64, bool), String> {
     if props.api_version < vk::API_VERSION_1_2 {
         return Err("requires Vulkan 1.2".into());
     }
@@ -179,15 +224,14 @@ fn create_device(
     {
         return Err("path tracing requires 21 storage buffers in one compute stage".into());
     }
-    let family = unsafe { instance.get_physical_device_queue_family_properties(gpu) }
+    let families = unsafe { instance.get_physical_device_queue_family_properties(gpu) };
+    let family = families
         .iter()
         .position(|q| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::COMPUTE))
         .ok_or("no compute queue")? as u32;
-    let extensions = [
-        khr::acceleration_structure::NAME,
-        khr::ray_query::NAME,
-        khr::deferred_host_operations::NAME,
-    ];
+    // kiln patch e02: a second queue for the compositor's wgpu device ([`KilnVulkan`]).
+    let second_queue = families[family as usize].queue_count > 1;
+    let extensions = EXTENSIONS;
     let supported = unsafe { instance.enumerate_device_extension_properties(gpu) }
         .map_err(|e| e.to_string())?;
     for ext in extensions {
@@ -240,13 +284,15 @@ fn create_device(
         .uniform_and_storage_buffer8_bit_access(true)
         .shader_float16(true)
         .shader_int8(true)
-        .buffer_device_address(true);
+        .buffer_device_address(true)
+        // kiln patch e02: wgpu waits on timeline semaphores (every Vulkan 1.2 device has them).
+        .timeline_semaphore(true);
     let mut acceleration =
         vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
     let mut rays = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
     let queues = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(family)
-        .queue_priorities(&[1.0])];
+        .queue_priorities(if second_queue { &[1.0, 1.0] } else { &[1.0] })];
     let names = extensions.map(CStr::as_ptr);
     let info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queues)
@@ -257,5 +303,5 @@ fn create_device(
         .push_next(&mut rays);
     let device = unsafe { instance.create_device(gpu, &info, None) }
         .map_err(|e| format!("create device: {e}"))?;
-    Ok((device, family, scratch_alignment))
+    Ok((device, family, scratch_alignment, second_queue))
 }

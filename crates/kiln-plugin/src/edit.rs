@@ -72,6 +72,8 @@ pub struct Proposal {
     pub log: String,
     /// Render requests (needs `render.request`); passed through to the caller.
     pub render: Vec<Value>,
+    /// New files (needs `assets.write`); the host writes them ([`crate::files::write`]).
+    pub files: Vec<crate::files::NewFile>,
 }
 
 /// What the plugin may do with this call.
@@ -79,6 +81,7 @@ pub struct Proposal {
 pub struct Policy {
     pub can_edit: bool,
     pub can_render: bool,
+    pub can_write: bool,
     /// Object names the plugin could see (its view).
     pub visible: HashSet<String>,
     /// Material names it may bind (empty without `scene.read`).
@@ -296,12 +299,12 @@ pub(crate) fn parse_value(v: Value, max_edits: usize) -> Result<Proposal, Vec<Pl
     }
     if let Some(k) = m
         .keys()
-        .find(|k| !["edits", "log", "render"].contains(&k.as_str()))
+        .find(|k| !["edits", "log", "render", "files"].contains(&k.as_str()))
     {
         return Err(e1(
             "E_OUTPUT",
             format!("unknown key '{k}' in output"),
-            "keys: edits log render",
+            "keys: edits log render files",
         ));
     }
     let edits = match m.get("edits") {
@@ -347,6 +350,10 @@ pub(crate) fn parse_value(v: Value, max_edits: usize) -> Result<Proposal, Vec<Pl
         edits: out,
         log,
         render,
+        files: match m.get("files") {
+            None => vec![],
+            Some(f) => crate::files::parse(f)?,
+        },
     })
 }
 
@@ -377,6 +384,16 @@ pub fn check(p: &Proposal, pol: &Policy, plugin: &str) -> Result<(), Vec<PluginE
             "E_CAP",
             format!("plugin '{plugin}' requested a render without render.request"),
             "add \"render.request\" to capabilities",
+        ));
+    }
+    if !p.files.is_empty() && !pol.can_write {
+        errs.push(PluginError::new(
+            "E_CAP",
+            format!(
+                "plugin '{plugin}' returned {} files without assets.write",
+                p.files.len()
+            ),
+            "add \"assets.write\" to capabilities in kiln-plugin.toml",
         ));
     }
     let mut seen = pol.visible.clone();
@@ -582,6 +599,7 @@ mod tests {
         Policy {
             can_edit: true,
             can_render: false,
+            can_write: false,
             visible: vis.iter().map(|s| s.to_string()).collect(),
             materials: ["red".to_string()].into(),
             max_edits: 100,

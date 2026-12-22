@@ -8,6 +8,11 @@ SwiftShader, WARP) are refused.
 
 ## `comp` lines
 
+**Where a grade lands.** `comp` nodes work on the linear image, before exposure and the view transform (AgX): light
+adds up as in the scene, and values above 1 are bright light, not clipped white. So a last node
+`exposure ev=1` equals `render exposure=1`, a lift or a curve point is a linear value (mid grey is 0.18, not 0.5), and AgX
+still rolls off the highlights after the grade. Judge a grade on the rendered picture.
+
 There is one `.kiln` line per node. Nodes run in order and the last one is the output:
 
 ```text
@@ -71,6 +76,62 @@ comp k curves c=0:0,0.25:0.2,0.75:0.8,1:1
 comp l lens dispersion=0.03
 ```
 
+## The lens look
+
+Six one-line effects for what a real lens and film add. None is on unless its line is in the scene. They are relative to
+the frame, so a look is the same at every resolution (glare `streaks` lengths are in pixels, as Blender's).
+
+| op | what it does | keys (defaults) |
+|---|---|---|
+| `vignette` | darkens towards the corners, following the frame's shape | `amount` (0.35, light lost at the end), `size` (0.3, where it starts: 0 centre, 1 corner), `soft` (0.9, width of the falloff) |
+| `grain` | film grain in stops; a new pattern every frame, the same one whenever that frame is rendered | `amount` (0.2), `size` (1.6 px of a 1920 px wide frame), `color` (0.3; 0 grey, 1 every channel its own), `seed` (0) |
+| `flare` | a glow at a light and ghosts across the frame. The light's place comes from the scene, and what stands in front of it hides the flare | `light=<name>` (the first sun), `at=x,y` (a fixed place instead, 0..1, y up), `strength` (0.3), `size` (1), `tint` (1,1,1) |
+| `dirt` | smudges and specks on the glass that light up in the bloom of bright things | `threshold` (1), `strength` (0.6), `size` (0.9, bloom size), `scale` (1, size of the marks), `seed` (0) |
+| `halation` | the red-orange edge film has around bright lights | Glare Bloom with `strength=0.5 size=0.35 tint=1,0.22,0.06`; every `glare` key works |
+| `anamorphic` | long level blue streaks | Glare Streaks with `streaks=2 threshold=2 strength=0.4 tint=0.35,0.6,1`; every `glare` key works |
+
+`halation` and `anamorphic` are shorthands: the scene keeps them as the `glare` line they stand for. Colour fringes and
+barrel distortion are the `lens` node: `comp edge lens dispersion=0.02`, `comp wide lens distort=0.05 fit=true`.
+
+```text
+comp glow halation strength=0.4
+comp sun flare light=Sun strength=0.5
+comp edge lens dispersion=0.01
+comp corners vignette amount=0.3
+comp film grain amount=0.15
+```
+
+Put them in this order: light effects, then the lens, then the film. `render mode=blender` builds each one from Blender's
+own nodes (Image Coordinates, Noise Texture, Map Range, Glare, Mix) and keys a flare's light on every frame.
+
+### On finished frames
+
+One command puts the look on frames that are already rendered, by Kiln or anything else:
+
+```text
+kiln seq render frames/ out.mp4 --fps 24 --finish shot.kiln
+```
+
+`frames/` is a folder of PNG or JPEG images, or a pattern such as `"frames/f_####.png"`; an edit (`edit.kiln`) works too.
+`--finish` takes the `comp` lines of a `.kiln` and runs them on every frame, in linear light. Pass the shot's own `.kiln`:
+a `flare` finds its light there, and the scene's geometry hides it. The first image is the scene's first frame. Without a
+scene, give the flare a place: `at=0.7,0.8`.
+
+```text
+comp glow halation threshold=0.7 strength=0.4
+comp sun flare light=Sun strength=0.4
+comp corners vignette amount=0.2
+comp film grain amount=0.1
+```
+
+Over MCP: open an edit with `strip f images=frames frames=1..240`, then `render finish=shot.kiln` (paths from the project's
+folder; `frames=0,30` gives a quick sheet with the look on).
+
+Finished frames have no light above 1, so `halation`, `dirt`, `anamorphic` and bloom need a `threshold` below 1 there
+(`kiln seq render` warns). In a render from the scene keep 1 or more. The scene's `bloom` line is not run by `--finish`.
+Encoders smooth fine grain away, so a graph with `grain` is encoded at `--cq 90` on a Mac and `--cq 10` on
+NVIDIA (about 16 Mbit/s at 1080p) unless you set `--cq`. Encode once, after the grain.
+
 ## In a scene
 
 `comp` lines are scene lines: kiln-lang parses and prints them (`crates/kiln-lang/src/comp.rs`, which calls
@@ -85,7 +146,7 @@ in `Render.comp`.
   `rm comp <name>` removes it.
 - Errors carry kiln-comp's code (`E_COMP`, `E_COMP_REF`, `E_COMP_UNSUPPORTED`) and a hint. Fog Glow fails
   with `E_COMP_UNSUPPORTED`, and its hint is the same line with `type=bloom`.
-- `inspect what=comp` prints one line per node, which nodes fast/pt apply, and review items:
+- `inspect what=comp` prints one line per node, where the graph runs, and review items:
   - bloom that clips large areas (measured on a fast frame with and without the bloom);
   - exposure that blows out or crushes the frame;
   - lens dispersion above 0.03 (text and thin lines stop reading).
@@ -97,8 +158,21 @@ Where the graph runs:
 | path | what runs |
 |---|---|
 | `render mode=blender` (kiln-bridge) | the whole graph, as Blender compositor nodes (`kiln_rt.comp_graph`; mapping in `crates/kiln-bridge/src/comp.rs`). `crates/kiln-bridge/tests/comp_tree.py` builds all 154 parity cases both ways and finds every socket and property equal. |
-| `render mode=fast\|pt` (kiln-mcp, `kiln render`) | a first Glare Bloom (kiln-render's bloom, before the view transform) and the exposure nodes at the end of the chain (added to the render exposure). Other nodes are skipped, and the reply names them in a `! comp:` line. kiln-render returns only view-transformed 8-bit frames, so kiln-comp can't run between the render and the view transform yet. |
-| sequencer strips | not yet: a scene strip renders its scene's graph only in Blender mode. |
+| kiln-render (`Session::load` + `render`, fast and pt) | the whole graph, once per output frame, on the scene-linear image: after sample accumulation and depth of field, before exposure and the view transform. A `bloom` line is the graph's first node then, so bloom runs once. A graph that fails, fails the render. In pt the graph sees alpha 1. Fast mode keeps the frame on the card (`kiln_comp::CardComp`, feature `jolteon`): kiln-comp works on the renderer's own buffer, and all sessions of a process share one compositor. A GPU with one compute queue copies frames through host memory, and says so on stderr. |
+| `render mode=fast\|pt` (kiln-mcp, `kiln render`) | the whole graph, through kiln-render. A graph of only a first Glare Bloom (High) and exposure nodes at the end runs as the renderer's own bloom and exposure: the same images as before. |
+| sequencer scene strips | the whole graph, through kiln-render in fast mode. |
+
+Example: a graded shot in an edit. `shot.kiln` ends with these lines, and the strip plays it with the grade:
+
+```text
+bloom threshold=1 strength=0.5
+comp grade color_balance mode=lgg gain_color=1.05,1,0.92
+comp edge lens dispersion=0.02
+```
+
+```text
+strip s1 scene=shot.kiln cam=Cam frames=0..59 ch=1
+```
 
 ## API
 
@@ -184,8 +258,7 @@ For comparison:
   kiln-render support.
 - Map Range bounds and steps are constants, not linkable inputs.
 - All image inputs of a node must have the frame's size.
-- Native fast/pt finals don't run the full graph yet (see "In a scene"). That needs a linear-frame API from
-  kiln-render.
+- In pt the graph sees alpha 1 (the renderer's hook hands out RGB).
 
 ## On a whole edit
 

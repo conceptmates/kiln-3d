@@ -23,7 +23,7 @@ cam Cam lens=35 pos=0,-6,1.5 rot=80,0,0
 #[ignore = "needs Blender + GPU; run through timed.sh"]
 fn warm_session() {
     if find_blender(None).is_err() {
-        eprintln!("no Blender: skipped");
+        kiln_skip::skip("no Blender");
         return;
     }
     let dir = std::env::temp_dir().join(format!("kiln-mcp-bridge-{}", std::process::id()));
@@ -36,6 +36,7 @@ fn warm_session() {
     let s = kiln_lang::parse(SRC).unwrap();
     let req = |out: &str, inline: bool| BlenderReq {
         engine: kiln_ir::Engine::Eevee,
+        standalone: false,
         frames: vec![1],
         res: [320, 180],
         spp: 4,
@@ -126,6 +127,7 @@ fn dark_pixels(
     s.render.bounces = bounces;
     let req = BlenderReq {
         engine: kiln_ir::Engine::Cycles,
+        standalone: false,
         frames: vec![s.timeline.start],
         res: [240, 135],
         spp: 128,
@@ -156,10 +158,7 @@ fn dark_pixels(
 fn glass_is_not_black_in_cycles() {
     let src = scenes_root().join("baseline/scenes/product_pbr");
     if find_blender(None).is_err() || !src.join("scene.glb").exists() {
-        eprintln!(
-            "no Blender or {} missing (set KILN_SCENES): skipped",
-            src.display()
-        );
+        kiln_skip::skip(format!("no Blender or {} missing (set KILN_SCENES)", src.display()));
         return;
     }
     let dir = std::env::temp_dir().join(format!("kiln-mcp-glass-{}", std::process::id()));
@@ -208,7 +207,7 @@ fn glass_is_not_black_in_cycles() {
 #[ignore = "needs Blender; run through timed.sh"]
 fn run_changes_reset_at_next_render() {
     if find_blender(None).is_err() {
-        eprintln!("no Blender: skipped");
+        kiln_skip::skip("no Blender");
         return;
     }
     let dir = std::env::temp_dir().join(format!("kiln-mcp-runreset-{}", std::process::id()));
@@ -230,6 +229,7 @@ fn run_changes_reset_at_next_render() {
     assert!(t.starts_with("9.0\n") && !t.contains("note:"), "{t}");
     let req = BlenderReq {
         engine: kiln_ir::Engine::Eevee,
+        standalone: false,
         frames: vec![1],
         res: [64, 36],
         spp: 1,
@@ -263,7 +263,7 @@ cam Cam lens=50 pos=0,-4,0 rot=90,0,0
 #[ignore = "needs Blender + GPU; run through timed.sh"]
 fn polished_metal_reads_in_a_dark_world() {
     if find_blender(None).is_err() {
-        eprintln!("no Blender: skipped");
+        kiln_skip::skip("no Blender");
         return;
     }
     let dir = std::env::temp_dir().join(format!("kiln-mcp-chrome-{}", std::process::id()));
@@ -276,6 +276,7 @@ fn polished_metal_reads_in_a_dark_world() {
         let s = kiln_lang::parse(&CHROME.replace("REFLECT", reflect)).unwrap();
         let req = BlenderReq {
             engine: kiln_ir::Engine::Eevee,
+            standalone: false,
             frames: vec![1],
             res: [96, 96],
             spp: 16,
@@ -308,7 +309,7 @@ fn polished_metal_reads_in_a_dark_world() {
 #[ignore = "needs Blender; run through timed.sh"]
 fn keys_and_part_moves_reach_blender() {
     if find_blender(None).is_err() {
-        eprintln!("no Blender: skipped");
+        kiln_skip::skip("no Blender");
         return;
     }
     let dir = std::env::temp_dir().join(format!("kiln-mcp-keys-{}", std::process::id()));
@@ -330,5 +331,79 @@ fn keys_and_part_moves_reach_blender() {
     let t = b.run(&s, &dir, code).unwrap();
     assert!(t.contains("1 0.5 False\n2 2.0 True"), "{t}");
     assert!(t.contains("card [2.0, 0.5, 1.0]"), "{t}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `engine=kiln-cycles` fails by name when the standalone build is missing or lacks something;
+/// it never falls back to Blender (which would start here).
+#[test]
+fn standalone_never_falls_back() {
+    let dir = std::env::temp_dir().join(format!("kiln-mcp-standalone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = KilnBridge::new(SessionCfg {
+        work: dir.join("work"),
+        ..SessionCfg::default()
+    });
+    let dust = "particles Dust pos=0,0,1 from=box area=1,1,1 burst=0:20 life=1\n";
+    for src in [
+        SRC.replace("render ", "render look=Punchy "),
+        format!("{SRC}{dust}"),
+    ] {
+        let s = kiln_lang::parse(&src).unwrap();
+        let req = BlenderReq {
+            engine: kiln_ir::Engine::Cycles,
+            standalone: true,
+            frames: vec![1],
+            res: [64, 36],
+            spp: 1,
+            out: dir.join("k.png"),
+            video: false,
+            inline: false,
+            stills: vec![],
+        };
+        let e = b.render(&s, &dir, &req, &mut |_| {}).unwrap_err();
+        assert!(["E_NO_CYCLES", "E_UNSUPPORTED"].contains(&e.code), "{e:?}");
+        assert!(e.hint.contains("Blender Cycles") && !b.started(), "{e:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With `KILN_CYCLES` set, `engine=cycles` still renders in Blender; only `kiln-cycles` runs the
+/// standalone build. Both run the scene's code and physics first.
+#[test]
+#[ignore = "needs Blender + GPU; run through timed.sh"]
+fn cycles_is_blender_unless_named() {
+    let Some(k) = std::env::var_os("KILN_CYCLES") else {
+        kiln_skip::skip("KILN_CYCLES unset");
+        return;
+    };
+    if find_blender(None).is_err() || !Path::new(&k).is_file() {
+        kiln_skip::skip("no Blender or no standalone Cycles");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("kiln-mcp-engines-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = KilnBridge::new(SessionCfg {
+        work: dir.join("work"),
+        ..SessionCfg::default()
+    });
+    let made = "code Row {\n  for i in 0..3 { sphere(r=0.3, pos=[i - 1, -1, 1], mat=red) }\n}\n";
+    let s = kiln_lang::parse(&format!("{SRC}body A active\n{made}")).unwrap();
+    for (standalone, label) in [(false, "blender-bridge"), (true, "cycles-standalone")] {
+        let req = BlenderReq {
+            engine: kiln_ir::Engine::Cycles,
+            standalone,
+            frames: vec![1],
+            res: [160, 90],
+            spp: 4,
+            out: dir.join(format!("{label}.png")),
+            video: false,
+            inline: false,
+            stills: vec![],
+        };
+        let d = b.render(&s, &dir, &req, &mut |_| {}).unwrap();
+        assert!(d.note.starts_with(label), "{}", d.note);
+        assert!(req.out.is_file());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

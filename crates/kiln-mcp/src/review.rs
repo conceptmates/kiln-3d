@@ -495,6 +495,18 @@ pub fn motion_lines(s: &Scene, anim: &Anim, geo: Option<&Geo>) -> String {
         } else if m.swing >= 0.5 {
             t += &format!(" swings {}°", num(m.swing, 0));
         }
+        // the angle is relative to the parent: say so when an ancestor turns too (a wheel on a
+        // turning arm read as the sum of both)
+        if m.swing >= 0.5 && joint(&m.name).is_none() {
+            let mut p = s.object(m.id).and_then(|o| o.parent);
+            while let Some(q) = p {
+                if let Some(a) = mv.iter().find(|a| a.id == q && a.swing >= 0.5) {
+                    t += &format!(" on top of {}'s turn", a.name);
+                    break;
+                }
+                p = s.object(q).and_then(|o| o.parent);
+            }
+        }
         t += ",";
     }
     t.pop();
@@ -1144,8 +1156,8 @@ fn contact_line(pr: &mut Project, s: &Scene) -> String {
 // ---------------------------------------------------------------- camera and light
 
 /// Thin-lens blur (circle of confusion) in pixels for something at distance `d` when the camera
-/// focuses at `focus`: `c = f² |d - focus| / (N d (focus - f))`, scaled from the sensor width to
-/// the image width. Cycles uses this thin-lens model (Blender `intern/cycles/blender/camera.cpp`:
+/// focuses at `focus`: `c = f² |d - focus| / (N d (focus - f))`, scaled from the sensor span to
+/// the pixels across it ([`sensor_span`]). Cycles uses this thin-lens model (Blender `intern/cycles/blender/camera.cpp`:
 /// aperture size = focal length / (2 f-stop)).
 ///
 /// ```
@@ -1153,10 +1165,34 @@ fn contact_line(pr: &mut Project, s: &Scene) -> String {
 /// let px = kiln_mcp::review::blur_px(50.0, 36.0, 1.4, 4.34, 6.6, 1920);
 /// assert!((px - 7.6).abs() < 0.3, "{px}");
 /// ```
-pub fn blur_px(lens: f32, sensor: f32, fstop: f32, focus: f32, d: f32, res_x: u32) -> f32 {
+pub fn blur_px(lens: f32, sensor: f32, fstop: f32, focus: f32, d: f32, span_px: u32) -> f32 {
     let f = lens / 1000.0;
     let c = f * f * (d - focus).abs() / (fstop * d * (focus - f).max(1e-4));
-    c / (sensor / 1000.0) * res_x as f32
+    c / (sensor / 1000.0) * span_px as f32
+}
+
+/// The sensor size (mm) the frame spans and the pixels across it: the width with `sensor` for a
+/// horizontal (or landscape auto) fit, the height otherwise, with `sensor_height` for a Vertical
+/// fit (Blender `BKE_camera_sensor_size`, as kiln-io's export and kiln-oracle).
+///
+/// ```
+/// use kiln_ir::{Camera, SensorFit};
+/// let mut c = Camera { sensor: 36.0, sensor_height: 24.0, ..Camera::default() };
+/// assert_eq!(kiln_mcp::review::sensor_span(&c, [1920, 1080]), (36.0, 1920));
+/// assert_eq!(kiln_mcp::review::sensor_span(&c, [1080, 1920]), (36.0, 1920)); // auto portrait: height
+/// c.fit = SensorFit::Vertical;
+/// assert_eq!(kiln_mcp::review::sensor_span(&c, [1080, 1920]), (24.0, 1920));
+/// assert_eq!(kiln_mcp::review::sensor_span(&c, [1920, 1080]), (24.0, 1080));
+/// ```
+pub fn sensor_span(c: &kiln_ir::Camera, res: [u32; 2]) -> (f32, u32) {
+    let aspect = res[0] as f32 / res[1].max(1) as f32;
+    if kiln_io::conv::fits_width(c.fit, aspect) {
+        (c.sensor, res[0])
+    } else if c.fit == kiln_ir::SensorFit::Vertical {
+        (c.sensor_height, res[1])
+    } else {
+        (c.sensor, res[1])
+    }
 }
 
 /// Depth of field the camera asks for (`fstop=`) against what it shows: background blur at the
@@ -1183,8 +1219,10 @@ fn dof_line(s: &Scene, geo: &Geo, cam: &CamView) -> String {
     }
     ts.sort_by(|a, b| a.total_cmp(b));
     let bg = ts[ts.len() * 8 / 10];
-    let res = cam.res[0];
-    let px = blur_px(c.lens, c.sensor, d.fstop, d.focus, bg, res) * 1920.0 / res as f32;
+    let (sensor, span) = sensor_span(c, cam.res);
+    // at 1080p: the frame's long side as 1920 px
+    let long = cam.res[0].max(cam.res[1]).max(1);
+    let px = blur_px(c.lens, sensor, d.fstop, d.focus, bg, span) * 1920.0 / long as f32;
     let num = |x: f32, k: usize| kiln_oracle::report::num(x as f64, k);
     let mut t = format!(
         "\ndof f/{} focus {} m: background ({} m) blurs {} px at 1080p",

@@ -32,7 +32,7 @@ fn open(p: &Path, o: &Options) -> Option<Viewer> {
     match Viewer::open(p, o) {
         Ok(v) => Some(v),
         Err(e) if e.code == "E_NO_GPU" && !required => {
-            eprintln!("skipped: {e}");
+            kiln_skip::skip(format!("{e}"));
             None
         }
         Err(e) => panic!("{e}"),
@@ -201,7 +201,7 @@ fn headless_script_dumps_pngs() {
     let required = std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1");
     let s = match kiln_viewer::run::headless(&args) {
         Ok(s) => s,
-        Err(e) if e.code == "E_NO_GPU" && !required => return eprintln!("skipped: {e}"),
+        Err(e) if e.code == "E_NO_GPU" && !required => return kiln_skip::skip(format!("{e}")),
         Err(e) => panic!("{e}"),
     };
     let mut names: Vec<String> = std::fs::read_dir(&out)

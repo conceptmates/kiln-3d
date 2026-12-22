@@ -116,7 +116,8 @@ fn ty_name(t: T) -> String {
 /// ```
 /// let s = kiln_lang::edit::key_schema("camera").unwrap();
 /// assert_eq!(s.kw, "cam");
-/// assert_eq!(s.ty("lens"), Some("num"));
+/// assert_eq!(s.ty("fstop"), Some("num"));
+/// assert_eq!(s.ty("lens"), Some("text")); // mm or a name: 85, portrait
 /// assert!(s.aliases.contains(&("focal_length", "lens")));
 /// ```
 pub fn key_schema(kw: &str) -> Option<KeySchema> {

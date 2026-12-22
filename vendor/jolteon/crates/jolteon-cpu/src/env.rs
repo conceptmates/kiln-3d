@@ -999,8 +999,9 @@ pub(crate) fn exr_unpredict_and_deinterleave(raw: &mut [u8]) -> Vec<u8> {
 }
 
 /// Zero-dependency pure-Rust OpenEXR scanline reader for custom HDRI environment maps.
-/// Supports `NONE`, `RLE`, `ZIPS`, `ZIP`, `DWAA` and `DWAB` compression (kiln patch k45: DWA, the
-/// format of Blender's bundled world HDRIs, via [`crate::exr_dwa`]) with `HALF` (`f16`) and
+/// Supports `NONE`, `RLE`, `ZIPS`, `ZIP`, `PIZ`, `DWAA` and `DWAB` compression (kiln patch k45: DWA, the
+/// format of Blender's bundled world HDRIs, via [`crate::exr_dwa`]; k64: PIZ, common in HDRI libraries,
+/// via [`crate::exr_piz`]) with `HALF` (`f16`) and
 /// `FLOAT` (`f32`) RGB/RGBA/Y channels, parallelized across scanline chunks.
 pub fn load_openexr_env(name: &str, bytes: &[u8]) -> Result<Texture2D, String> {
     if bytes.len() < 8 || &bytes[0..4] != b"\x76\x2f\x31\x01" {
@@ -1122,15 +1123,16 @@ pub fn load_openexr_env(name: &str, bytes: &[u8]) -> Result<Texture2D, String> {
         1 => 1,  // RLE_COMPRESSION
         2 => 1,  // ZIPS_COMPRESSION
         3 => 16, // ZIP_COMPRESSION
-        4 => return Err("exr: PIZ compression is not yet supported (re-save as ZIP/ZIPS/RLE/NONE/DWAB .exr or .hdr)".into()),
+        4 => crate::exr_piz::PIZ_LINES, // PIZ_COMPRESSION (kiln patch k64)
         8 => 32,  // DWAA_COMPRESSION (kiln patch k45)
         9 => 256, // DWAB_COMPRESSION (kiln patch k45)
-        other => return Err(format!("exr: unsupported compression mode {other} (supported: NONE=0, RLE=1, ZIPS=2, ZIP=3, DWAA=8, DWAB=9)")),
+        other => return Err(format!("exr: unsupported compression mode {other} (supported: NONE=0, RLE=1, ZIPS=2, ZIP=3, PIZ=4, DWAA=8, DWAB=9)")),
     };
     let dwa_chans: Vec<crate::exr_dwa::DwaChannel> = channels
         .iter()
         .map(|c| crate::exr_dwa::DwaChannel { name: c.name.clone(), pixel_type: c.pixel_type, p_linear: c.p_linear })
         .collect();
+    let pixel_types: Vec<i32> = channels.iter().map(|c| c.pixel_type).collect();
 
     let find_chan = |exact: &str, suffix: &str| -> Option<usize> {
         channels
@@ -1212,6 +1214,12 @@ pub fn load_openexr_env(name: &str, bytes: &[u8]) -> Result<Texture2D, String> {
                 packed
             } else if compression == 8 || compression == 9 {
                 decoded = crate::exr_dwa::dwa_decompress(packed, &dwa_chans, width, n_rows)?;
+                &decoded
+            } else if compression == 4 {
+                decoded = crate::exr_piz::piz_decompress(packed, &pixel_types, width, n_rows)?;
+                if decoded.len() != expected_bytes {
+                    return Err(format!("exr: PIZ chunk {bi} size {} != {expected_bytes}", decoded.len()));
+                }
                 &decoded
             } else {
                 let mut tmp = match compression {

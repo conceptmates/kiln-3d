@@ -17,7 +17,9 @@
 //! assert!(canon.contains("obj Ball mesh=ball pos=0,0,1\n"));
 //! assert_eq!(kiln_lang::canonical(&canon).unwrap(), canon);
 //! ```
+pub mod code;
 pub mod comp;
+pub mod looks;
 pub mod edit;
 mod gbnf;
 pub mod geo;
@@ -30,7 +32,7 @@ mod schema;
 pub mod seq;
 
 pub use gbnf::Grammar;
-pub use parse::parse;
+pub use parse::{parse, parse_onto};
 pub use print::print;
 
 /// The canonical-form GBNF grammar (`crates/kiln-lang/kiln.gbnf`).

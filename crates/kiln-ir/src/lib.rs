@@ -18,7 +18,15 @@
 //! assert_eq!(cs.changes, vec![Change::Add(Kind::Object, id)]);
 //! assert_eq!(select(&s, "type=light").unwrap(), vec![id]);
 //! ```
+pub mod camera;
+pub mod code;
+pub use code::Code;
+pub mod moves;
+pub mod expr;
 pub mod math;
+pub mod noise;
+pub mod particles;
+pub mod phys;
 mod scene;
 mod select;
 pub mod seq;

@@ -1,0 +1,23 @@
+kiln 1
+# Snow that drifts, lands and stays.
+scene snow
+timeline fps=30 frames=0..149
+render res=1280x720
+world color=#5b6f8c strength=0.55
+mat Ground base=#aebccd rough=0.9
+mat Bark base=#4a3325 rough=0.9
+mat Wood base=#7a4a2c rough=0.7
+mesh ground plane size=14
+mesh log cylinder r=0.32 depth=2.6 verts=48
+mesh ball sphere r=0.45 seg=48 rings=24
+obj Ground mesh=ground mat=Ground
+obj Log mesh=log mat=Bark pos=-0.5,0.2,0.32 rot=90,0,70
+obj Ball mesh=ball mat=Wood pos=1.6,0,0.45
+body Ground passive
+body Log passive shape=mesh
+body Ball passive shape=mesh
+light Moon sun strength=2.2 color=#dfe8ff angle=4 rot=40,0,35
+physics wind=0.35,0,0 gust=0.4
+particles Snow pos=0,0,3.6 from=box area=9,6,1 rate=900 warm=6 life=30 vel=0,0,-0.8 gravity=0.12 drag=1.4 size=0.012..0.03 color=#ffffff,#e8f0ff hit=stick max=60000
+force Snow turbulence strength=0.9 scale=0.9 speed=0.4
+cam Cam pos=0,-7,1.5 rot=84,0,0 lens=35

@@ -1,0 +1,32 @@
+kiln 1
+scene shadowmap_pointlight
+timeline fps=30 frames=0..120
+render res=1280x720 view=Standard
+world color=0,0,0
+mat Wall base=0.35,0.42,0.43 rough=0.7 emit=0.004,0.004,0.013
+mat Shell base=0.8,0.8,0.8 rough=0.5 cull=false
+mat Blue base=0,0,0 emit=0,0.25,1 emit_strength=30
+mat Pink base=0,0,0 emit=1,0.25,0.25 emit_strength=30
+cam Eye pos=0,-40,10 rot=90,0,0 lens=24.1
+code Room {
+  h = 15
+  for r in [[0, 0], [90, 0], [180, 0], [0, 90], [0, -90]] { plane(size=30, pos=[0, 0, 10] + turn([0, 0, -h], [r.x, r.y, 0]), rot=[r.x, r.y, 0], mat=Wall) }
+  // open bands around a ball, each with a real thickness
+  shell = join(tube([[0, 0, 0], [0, 0, 0.01]], r=0.001), tube([[0, 0, 0], [0, 0, 0.01]], r=0.001))
+  for k in 0..5 {
+    ring = []
+    for j in 0..=8 { a = pi*(k + j/16)/4.5; if a < pi { ring.push([2*sin(a), 2*cos(a)]) } }
+    for j in 0..=8 { a = pi*(k + 0.5 - j/16)/4.5; if a < pi { ring.push([1.94*sin(a), 1.94*cos(a)]) } }
+    shell = join(shell, lathe(ring, 96))
+  }
+  for name, c in [[0, 0.25, 1], [1, 0.25, 0.25]] {
+    b = obj("Ball{name}", mesh=shell, mat=Shell)
+    light(point, power=1500, radius=0.12, color=c, parent=b)
+    sphere(r=0.3, mat=name == 0 ? Blue : Pink, parent=b, shadow=false)
+  }
+}
+code Drift frame on=Ball* {
+  t = time + 4 + i*10000
+  pos = [sin(t*0.6)*9, -sin(t*0.8)*9, sin(t*0.7)*9 + 6]
+  rot = [degrees(t), degrees(t), 0]
+}

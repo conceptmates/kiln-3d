@@ -4,6 +4,7 @@
 //! Output is compact and capped.
 mod doctor;
 mod render;
+mod sim;
 
 use kiln_io::glb::{self, Assets};
 use kiln_ir::*;
@@ -19,6 +20,7 @@ const USAGE: &str = "usage:
   kiln export <scene.kiln> -o <out.glb|sequence.json>   (+ extras.json next to the glb)
   kiln sel <scene.kiln> <selector>
   kiln render <scene.kiln> [--mode fast|pt|blender] [--frames 0..59] [-o out.png|out.mp4] ...
+  kiln sim <scene.kiln> [--json]        bake rigid bodies and cloth, report contacts, rest and overlap
   kiln seq render <edit.kiln> <out.mp4>  video sequencer + audio mix (kiln seq help)
   kiln view <scene.kiln> [--mode fast|pt] [--once --out f.png]   live viewer (kiln view --help)
   kiln parts list|describe|make|add|bench ...   standard parts library
@@ -44,6 +46,7 @@ fn delegate(cmd: &str, rest: &[String]) -> Option<ExitCode> {
     Some(match cmd {
         "render" => render::run(&rest),
         "doctor" => doctor::run(&rest),
+        "sim" => sim::run(&rest),
         "mcp" => kiln_mcp::cli::run(rest),
         "parts" => kiln_parts::cli::run(rest),
         #[cfg(feature = "viewer")]
@@ -143,7 +146,7 @@ fn load(path: &str) -> Result<Scene, ExitCode> {
         ExitCode::from(2)
     })?;
     // a file may also hold a video edit (strip/sound lines): those are checked, the scene is used
-    kiln_lang::seq::parse_scene(&src).map_err(|errs| {
+    let s = kiln_lang::seq::parse_scene(&src).map_err(|errs| {
         for e in errs.iter().take(ERR_CAP) {
             println!("{path}:{e}");
         }
@@ -151,7 +154,11 @@ fn load(path: &str) -> Result<Scene, ExitCode> {
             println!("{path}: +{} more errors", errs.len() - ERR_CAP);
         }
         ExitCode::from(1)
-    })
+    })?;
+    for n in kiln_ir::camera::idle_keys(&s) {
+        eprintln!("warning: {n}");
+    }
+    Ok(s)
 }
 
 fn counts(s: &Scene) -> String {
@@ -298,8 +305,27 @@ fn cmd_check(a: &Args) -> Result<ExitCode, String> {
             return Ok(ExitCode::from(1));
         }
     }
-    println!("ok: {}", counts(&s));
-    Ok(ExitCode::SUCCESS)
+    match run_code(&s, path) {
+        Ok(st) => {
+            println!("ok: {}", counts(&s));
+            st.iter().for_each(|x| println!("{x}"));
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(c) => Ok(c),
+    }
+}
+
+/// Run the `code` blocks of a scene file; mistakes are printed like those of the format.
+fn run_code(s: &Scene, path: &str) -> Result<Vec<kiln_code::Stat>, ExitCode> {
+    match kiln_io::code::lowered(s, &mut Assets::new(dir_of(path))) {
+        Ok((_, st)) => Ok(st),
+        Err(errs) => {
+            errs.iter()
+                .take(ERR_CAP)
+                .for_each(|e| println!("{path}:{e}"));
+            Err(ExitCode::from(1))
+        }
+    }
 }
 
 fn cmd_print(a: &Args) -> Result<ExitCode, String> {
@@ -438,6 +464,8 @@ fn cmd_sel(a: &Args) -> Result<ExitCode, String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "plugins")]
+    kiln_plugin::particles::register();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = raw.split_first() else {
         eprintln!("{USAGE}");

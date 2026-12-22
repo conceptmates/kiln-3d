@@ -30,7 +30,7 @@ pub struct MTLAccelerationStructureSizes {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct MetalInstanceDescriptor {
+pub(crate) struct MetalInstanceDescriptor {
     columns: [[f32; 3]; 4],
     options: u32,
     mask: u32,
@@ -514,6 +514,11 @@ impl MetalDevice {
         Ok(MetalBuffer { raw, len, _mem: Some(self.ticket(raw)) })
     }
 
+    /// kiln patch e02: a buffer the compositor's queue also reads and writes.
+    pub(crate) fn new_shared_buffer(&self, len: usize) -> Result<MetalBuffer, String> {
+        self.new_buffer_empty(len)
+    }
+
     pub(crate) fn new_readback_buffer(&self, len: usize) -> Result<MetalBuffer, String> {
         self.new_buffer_empty(len)
     }
@@ -714,6 +719,11 @@ impl MetalBuffer {
         assert!(count * std::mem::size_of::<T>() <= self.len);
         let ptr = unsafe { msg0_ptr(self.raw, sel("contents")) } as *const T;
         unsafe { std::slice::from_raw_parts(ptr, count) }
+    }
+
+    /// kiln patch e02: the `id<MTLBuffer>`.
+    pub(crate) fn kiln_raw(&self) -> *mut std::ffi::c_void {
+        self.raw.cast()
     }
 
     pub fn as_mut_slice<T: Copy>(&mut self, count: usize) -> &mut [T] {

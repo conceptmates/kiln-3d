@@ -235,7 +235,7 @@ fn seq_edit_flow() {
     let i = s2.ok("inspect", json!({"what": "seq"}));
     assert!(i.starts_with("seq f1..400 @30fps"), "{i}");
     assert!(i.contains("E_SEQ_RANGE"), "{i}");
-    let h = s2.ok("inspect", json!({"what": "help"}));
+    let h = s2.ok("inspect", json!({"what": "help", "sel": "seq"}));
     assert!(
         h.contains("strip title text=") && h.contains("sound music file="),
         "{h}"
@@ -547,4 +547,42 @@ fn seq_local_contrast_and_progress() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(seen.iter().any(|k| *k > 0 && *k < 300), "{seen:?}");
+}
+
+/// `render finish=`: a finishing look on an edit; a scene has its own comp lines, and a bad file is an error at once.
+#[test]
+#[cfg(feature = "render")]
+fn finish_is_checked_before_the_gpu() {
+    let d = dir("seq_finish");
+    std::fs::write(d.join("look.kiln"), "comp corners vignette amount=0.2\n").unwrap();
+    std::fs::write(d.join("empty.kiln"), "kiln 1\nscene s\n").unwrap();
+    let mut s = Srv::start(&d, true);
+    s.ok("scene", json!({"open": "a.kiln"}));
+    let (t, err) = s.call("render", json!({"finish": "look.kiln"}));
+    assert!(err && t.contains("finish= is for a video edit"), "{t}");
+    s.ok("edit", json!({"kiln": "seq fps=30 res=320x180\nstrip c color=#808080 frames=1..4"}));
+    for (f, want) in [("nope.kiln", "E_FILE"), ("empty.kiln", "no comp lines")] {
+        let (t, err) = s.call("render", json!({"finish": f}));
+        assert!(err && t.contains(want), "{t}");
+    }
+}
+
+/// The look reaches the frames: a vignette darkens the corner and not the centre, in the sheet and in the MP4.
+#[test]
+#[ignore = "GPU + NVENC/VideoToolbox: cargo test -- --include-ignored (through the GPU lock)"]
+#[cfg(feature = "render")]
+fn finish_on_an_edit() {
+    let (w, h) = (640u32, 360u32);
+    let d = dir("seq_finish_gpu");
+    std::fs::write(d.join("look.kiln"), "comp glow halation\ncomp corners vignette amount=0.6\n").unwrap();
+    let mut s = Srv::start(&d, false);
+    s.ok("scene", json!({"open": "a.kiln"}));
+    s.ok("edit", json!({"kiln": format!("seq fps=30 res={w}x{h}\nstrip c color=#808080 frames=1..8")}));
+    let t = s.ok("render", json!({"finish": "look.kiln", "frames": "1", "out": "one.png"}));
+    assert!(t.contains("done edit sheet") && t.contains("! comp glow does nothing here"), "{t}");
+    let t = s.ok("render", json!({"finish": "look.kiln", "out": "e.mp4", "wait": true}));
+    let rgb = frame_rgb(&d.join("e.mp4"), 3, w, h);
+    let at = |x: u32, y: u32| rgb[((y * w + x) * 3) as usize] as i32;
+    assert!((at(w / 2, h / 2) - 128).abs() < 6, "{t}: centre {}", at(w / 2, h / 2));
+    assert!(at(2, 2) < 100, "corner {}", at(2, 2));
 }

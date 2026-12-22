@@ -52,7 +52,7 @@ fn opts() -> GltfOptions {
 #[test]
 fn resident_session_end_to_end() {
     let Some(mut s) = session_or_skip() else {
-        eprintln!("skipped: no GPU or no test scenes (set KILN_TEST_SCENES)");
+        kiln_skip::skip("no GPU or no test scenes (set KILN_TEST_SCENES)");
         return;
     };
     assert!(!s.device_name().is_empty());
@@ -146,7 +146,7 @@ fn resident_session_end_to_end() {
             assert!(rep.video.bytes > 0 && mp4.is_file());
         }
         Err(e) if e.kind == ErrorKind::Encode => {
-            eprintln!("ffmpeg/NVENC unavailable, sequence encode skipped: {e}")
+            kiln_skip::skip(format!("only the sequence encode, ffmpeg/NVENC unavailable: {e}"))
         }
         Err(e) => panic!("{e}"),
     }
@@ -207,7 +207,7 @@ fn ir_scene() -> kiln_ir::Scene {
 #[test]
 fn kiln_ir_scene_edits() {
     let Some(mut s) = session_or_skip() else {
-        eprintln!("skipped: no GPU or no test scenes (set KILN_TEST_SCENES)");
+        kiln_skip::skip("no GPU or no test scenes (set KILN_TEST_SCENES)");
         return;
     };
     let mut scene = ir_scene();
@@ -273,7 +273,7 @@ fn kiln_ir_scene_edits() {
 #[test]
 fn camera_override_and_pt_seed() {
     let Some(mut s) = session_or_skip() else {
-        eprintln!("skipped: no GPU or no test scenes (set KILN_TEST_SCENES)");
+        kiln_skip::skip("no GPU or no test scenes (set KILN_TEST_SCENES)");
         return;
     };
     s.load_source(Box::new(
@@ -327,7 +327,7 @@ fn fast_frames_are_deterministic() {
         Some(s.render(&RenderRequest::fast(960, 540)).unwrap().rgba)
     };
     let Some(a) = render() else {
-        eprintln!("skipped: no GPU or no test scenes");
+        kiln_skip::skip("no GPU or no test scenes");
         return;
     };
     let b = render().unwrap();
@@ -384,7 +384,7 @@ fn fast_light_centre_on_a_wall() {
         Some(sum / (f.rgba.len() / 4) as f64)
     };
     let Some(on) = mean(-1.0) else {
-        eprintln!("skipped: no GPU or no test scenes");
+        kiln_skip::skip("no GPU or no test scenes");
         return;
     };
     let behind = mean(-1.02).unwrap();
@@ -434,7 +434,7 @@ fn slab_scene(shadow: bool, camera: bool, cam_z: f32) -> kiln_ir::Scene {
 #[test]
 fn object_shadow_and_camera_visibility() {
     let Some(mut s) = session_or_skip() else {
-        eprintln!("skipped: no GPU or no test scenes");
+        kiln_skip::skip("no GPU or no test scenes");
         return;
     };
     let mut mean = |shadow: bool, camera: bool, cam_z: f32, pt: bool| -> f64 {
@@ -463,12 +463,88 @@ fn object_shadow_and_camera_visibility() {
     }
 }
 
+/// kiln k67: `obj ... hide=true` (Blender `hide_render`, kiln-io extras `hidden_in_scene`) is not rendered by
+/// K-native: a hidden mesh is seen by no camera, shadow or bounce ray (p2-room: the hidden Window was drawn), a hidden
+/// light lights nothing, and the image equals the scene without them. Unhiding re-uploads the shot; hiding a shown
+/// object stays in place.
+#[test]
+fn hidden_objects_and_lights_are_not_rendered() {
+    let Some(mut s) = session_or_skip() else {
+        kiln_skip::skip("no GPU or no test scenes");
+        return;
+    };
+    let named = |sc: &kiln_ir::Scene, n: &str| sc.find(kiln_ir::Kind::Object, n).unwrap();
+    let hidden = |name: &str, cam_z: f32| {
+        let mut sc = slab_scene(true, true, cam_z);
+        let id = named(&sc, name);
+        sc.objects.iter_mut().find(|o| o.id == id).unwrap().visible = false;
+        sc
+    };
+    let without = |name: &str, cam_z: f32| {
+        let mut sc = slab_scene(true, true, cam_z);
+        let id = named(&sc, name);
+        sc.objects.retain(|o| o.id != id);
+        sc
+    };
+    let mean = |f: &kiln_render::Frame| -> f64 {
+        let sum: f64 = f.rgba.chunks(4).map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64).sum();
+        sum / (f.rgba.len() / 4) as f64
+    };
+    for pt in [false, true] {
+        let req = if pt { RenderRequest::pt(160, 90, 16) } else { RenderRequest::fast_final(160, 90, 4) };
+        let mut run = |sc: &kiln_ir::Scene| -> f64 {
+            let mut assets = kiln_render::Assets::new(tmp_dir());
+            let id = s.load(sc, &mut assets).unwrap();
+            s.activate(id).unwrap();
+            s.set_pt_seed(3);
+            mean(&s.render(&req).unwrap())
+        };
+        // From above the slab (z 3) and below it (z 1: the floor in its shadow).
+        let (seen, shaded) = (run(&slab_scene(true, true, 3.0)), run(&slab_scene(true, true, 1.0)));
+        let (h_above, n_above) = (run(&hidden("slab", 3.0)), run(&without("slab", 3.0)));
+        let (h_below, n_below) = (run(&hidden("slab", 1.0)), run(&without("slab", 1.0)));
+        // The sunlit slab from above, with the sun hidden or gone.
+        let (sun, h_sun, n_sun) = (seen, run(&hidden("Sun", 3.0)), run(&without("Sun", 3.0)));
+        eprintln!(
+            "pt={pt}: above: slab {seen:.1}, hidden {h_above:.1}, none {n_above:.1}; below: shaded {shaded:.1}, \
+             hidden {h_below:.1}, none {n_below:.1}; sun {sun:.1}, hidden sun {h_sun:.1}, no sun {n_sun:.1}"
+        );
+        assert!((seen - n_above).abs() > 15.0 && (shaded - n_below).abs() > 15.0, "pt={pt}: the slab shows");
+        assert!((h_above - n_above).abs() < 2.0, "pt={pt}: the camera sees a hidden slab ({h_above:.1} vs {n_above:.1})");
+        assert!((h_below - n_below).abs() < 2.0, "pt={pt}: a hidden slab shadows or occludes ({h_below:.1} vs {n_below:.1})");
+        assert!((h_sun - n_sun).abs() < 2.0 && sun - h_sun > 15.0, "pt={pt}: a hidden sun lights ({h_sun:.1} vs {n_sun:.1})");
+    }
+
+    // Edits: unhiding re-uploads (the slab was never uploaded); hiding it again is in place.
+    let req = RenderRequest::fast_final(160, 90, 4);
+    let mut sc = hidden("slab", 3.0);
+    let mut assets = kiln_render::Assets::new(tmp_dir());
+    let id = s.load(&sc, &mut assets).unwrap();
+    s.activate(id).unwrap();
+    let none = mean(&s.render(&req).unwrap());
+    let slab = named(&sc, "slab");
+    let mut tx = sc.begin();
+    tx.object(slab).unwrap().visible = true;
+    let cs = tx.commit().unwrap();
+    let r = s.apply(&sc, &cs, &mut assets).unwrap();
+    assert!(r.reloaded, "unhide must re-upload: {r:?}");
+    let shown = mean(&s.render(&req).unwrap());
+    let mut tx = sc.begin();
+    tx.object(slab).unwrap().visible = false;
+    let cs = tx.commit().unwrap();
+    let r = s.apply(&sc, &cs, &mut assets).unwrap();
+    assert!(!r.reloaded, "hide is in place: {r:?}");
+    let again = mean(&s.render(&req).unwrap());
+    eprintln!("edits: hidden {none:.1}, shown {shown:.1}, hidden again {again:.1}");
+    assert!((shown - none).abs() > 15.0 && (again - none).abs() < 2.0, "{none:.1} / {shown:.1} / {again:.1}");
+}
+
 /// Compositor passes (jolteon k53): Blender's Normal / Depth semantics from fast (one sample and a multi-sample
 /// final) and pt, which agree with each other; off again, no passes.
 #[test]
 fn passes_normal_and_depth() {
     let Some(mut s) = session_or_skip() else {
-        eprintln!("skipped: no GPU or no test scenes");
+        kiln_skip::skip("no GPU or no test scenes");
         return;
     };
     let scene = ir_scene();
@@ -519,7 +595,7 @@ fn passes_normal_and_depth() {
 #[test]
 fn sessions_on_many_threads() {
     if session_or_skip().is_none() {
-        eprintln!("skipped: no GPU or no test scenes (set KILN_TEST_SCENES)");
+        kiln_skip::skip("no GPU or no test scenes (set KILN_TEST_SCENES)");
         return;
     }
     const THREADS: usize = 4;
@@ -554,17 +630,14 @@ fn sessions_on_many_threads() {
 #[test]
 fn pt_toggles_world_sun() {
     let Some(mut s) = session_or_skip() else {
-        eprintln!("skipped: no GPU or no test scenes (set KILN_TEST_SCENES)");
+        kiln_skip::skip("no GPU or no test scenes (set KILN_TEST_SCENES)");
         return;
     };
     let env = std::env::var_os("KILN_TEST_ENV")
         .map(PathBuf::from)
         .unwrap_or_default();
     if !env.join("world_interior.exr").is_file() {
-        eprintln!(
-            "skipped: no {} (set KILN_TEST_ENV)",
-            env.join("world_interior.exr").display()
-        );
+        kiln_skip::skip(format!("no {} (set KILN_TEST_ENV)", env.join("world_interior.exr").display()));
         return;
     }
     let mut o = opts();
@@ -659,7 +732,7 @@ fn glass_cup_scene() -> kiln_ir::Scene {
 #[test]
 fn glass_rim_in_a_white_furnace() {
     let Some(mut s) = session_or_skip() else {
-        eprintln!("skipped: no GPU or no test scenes");
+        kiln_skip::skip("no GPU or no test scenes");
         return;
     };
     let (w, h) = (320usize, 180usize);
@@ -691,6 +764,77 @@ fn glass_rim_in_a_white_furnace() {
     assert!(bg > 150.0, "the white world ({bg:.1})");
     assert!((rim - bg).abs() < 6.0, "the glass rim is the world's brightness ({rim:.1} vs {bg:.1})");
     assert!((inner - bg).abs() < 6.0, "through the glass base, the world ({inner:.1} vs {bg:.1})");
+}
+
+/// Mean absolute luma step between horizontal neighbours (grain + edges), 8-bit units.
+fn grain(f: &kiln_render::Frame) -> f64 {
+    let (w, h) = (f.width as usize, f.height as usize);
+    let l = |i: usize| {
+        let p = &f.rgba[i * 4..][..3];
+        0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64
+    };
+    let mut s = 0.0;
+    for y in 0..h {
+        for x in 1..w {
+            s += (l(y * w + x) - l(y * w + x - 1)).abs();
+        }
+    }
+    s / ((w - 1) * h) as f64
+}
+
+/// `RenderRequest::denoise`: `off` keeps the path tracer's grain, `kiln` and `oidn` remove most of it, `oidn`
+/// runs Open Image Denoise when this build and machine have it (`KILN_OIDN`) and falls back to Kiln's own
+/// denoiser otherwise; `Session::last_denoise` names what ran.
+#[test]
+fn pt_denoise_modes() {
+    let Some(mut s) = session_or_skip() else {
+        kiln_skip::skip("no GPU or no test scenes (set KILN_TEST_SCENES)");
+        return;
+    };
+    s.load_source(Box::new(
+        GltfScene::load(&scenes_dir().join("product_pbr"), &opts()).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(s.last_denoise().0, "none");
+    let mut req = RenderRequest::pt(320, 180, 4);
+    let mut run = |d: kiln_render::Denoise| {
+        req.denoise = d;
+        s.set_pt_seed(11);
+        let f = s.render(&req).unwrap();
+        (f, s.last_denoise())
+    };
+    let (off, (n_off, _)) = run(kiln_render::Denoise::Off);
+    let (kiln, (n_kiln, _)) = run(kiln_render::Denoise::Kiln);
+    let (oidn, (n_oidn, ms)) = run(kiln_render::Denoise::Oidn);
+    let (g_off, g_kiln, g_oidn) = (grain(&off), grain(&kiln), grain(&oidn));
+    eprintln!("pt 4 spp grain: off {g_off:.2} kiln {g_kiln:.2} {n_oidn} {g_oidn:.2} ({ms:.1} ms)");
+    assert_eq!((n_off, n_kiln), ("off", "kiln"));
+    assert!(g_kiln < g_off * 0.8, "kiln {g_kiln} vs off {g_off}");
+    assert!(g_oidn < g_off * 0.8, "{n_oidn} {g_oidn} vs off {g_off}");
+    match s.oidn() {
+        Ok(dev) => {
+            assert_eq!(n_oidn, format!("oidn-{dev}"));
+            assert!(ms > 0.0);
+            assert_ne!(oidn.rgba, kiln.rgba);
+        }
+        Err(why) => {
+            eprintln!("OIDN not used here: {why}");
+            assert_eq!(n_oidn, "kiln");
+            assert_eq!(oidn.rgba, kiln.rgba);
+        }
+    }
+    // Fast mode ignores the setting.
+    let f = RenderRequest::fast_final(160, 90, 4);
+    s.reset_history();
+    let a = s.render(&f).unwrap();
+    s.reset_history();
+    let b = s
+        .render(&RenderRequest {
+            denoise: kiln_render::Denoise::Off,
+            ..f
+        })
+        .unwrap();
+    assert_eq!(a.rgba, b.rgba);
 }
 
 /// A unit cube on the origin under a white world, seen from 8 m above; `ink` adds an inverted-hull outline (0.1 m,
@@ -752,7 +896,7 @@ fn inked_cube_scene(ink: bool) -> kiln_ir::Scene {
 #[test]
 fn inked_cube_is_lit_by_the_world_in_pt() {
     let Some(mut s) = session_or_skip() else {
-        eprintln!("skipped: no GPU or no test scenes");
+        kiln_skip::skip("no GPU or no test scenes");
         return;
     };
     let (w, h) = (160usize, 160usize);
@@ -796,7 +940,7 @@ fn inked_cube_is_lit_by_the_world_in_pt() {
 fn fast_bloom_glows_like_kiln_comps_blender_bloom() {
     use kiln_ir::{Bloom, Camera, Id, Material, MeshData, Mesh, MeshInst, MeshSrc, ObjKind, Object, PrimData};
     let Some(mut s) = session_or_skip() else {
-        eprintln!("skipped: no GPU or no test scenes");
+        kiln_skip::skip("no GPU or no test scenes");
         return;
     };
     let (w, h) = (320usize, 180usize);
@@ -867,5 +1011,463 @@ fn fast_bloom_glows_like_kiln_comps_blender_bloom() {
         assert!(pt[r] > 2.0, "pt (kiln-comp) glows at {r} px ({:.1})", pt[r]);
         let d = (fast[r] - pt[r]).abs();
         assert!(d < 0.10 * pt[r] + 1.5, "fast bloom at {r} px {:.1} vs kiln-comp's {:.1}", fast[r], pt[r]);
+    }
+}
+
+/// jolteon k64: a PIZ-compressed world HDRI (OpenEXR's wavelet codec, e.g. Poly Haven's studio_small_03 in
+/// hero_microscope) lights the scene in fast and pt exactly like the same pixels stored as ZIP. Before k64 the loader
+/// refused PIZ and the native modes lost all world light (genre bake-off c37424d: hero_microscope pt mean 81 vs
+/// Cycles 194).
+#[test]
+fn piz_world_hdri_lights_fast_and_pt_like_zip() {
+    let Some(mut s) = session_or_skip() else {
+        kiln_skip::skip("no GPU or no test scenes");
+        return;
+    };
+    let fx = |n: &str| format!("{}/../../vendor/jolteon/crates/jolteon-cpu/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"));
+    let (w, h) = (160usize, 160usize);
+    let mut lum = |hdri: &str, pt: bool| -> f64 {
+        let mut sc = inked_cube_scene(false);
+        sc.world.hdri = Some(fx(hdri));
+        let mut assets = kiln_render::Assets::new(tmp_dir());
+        let id = s.load(&sc, &mut assets).unwrap();
+        s.activate(id).unwrap();
+        s.set_pt_seed(5);
+        let req = if pt { RenderRequest::pt(w as u32, h as u32, 16) } else { RenderRequest::fast(w as u32, h as u32) };
+        let f = s.render(&req).unwrap();
+        // the cube's camera-facing face: the central 20 x 20 px
+        let mut sum = 0.0;
+        for y in h / 2 - 10..h / 2 + 10 {
+            for x in w / 2 - 10..w / 2 + 10 {
+                let p = &f.rgba[(y * w + x) * 4..][..3];
+                sum += 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+            }
+        }
+        sum / 400.0
+    };
+    for pt in [false, true] {
+        let (piz, zip) = (lum("piz_narrow_half.exr", pt), lum("piz_narrow_half_zip.exr", pt));
+        eprintln!("{} cube face under a PIZ world {piz:.2}, same world as ZIP {zip:.2}", if pt { "pt" } else { "fast" });
+        assert!(zip > 10.0, "the ZIP world lights the cube ({zip:.2})");
+        assert!((piz - zip).abs() <= 0.01 * zip + 0.5, "PIZ world {piz:.2} vs ZIP {zip:.2}");
+    }
+}
+
+/// jolteon k65: toon ramps in the path tracer. A toon cube's camera-facing top face under a straight-down sun
+/// (strength 2, black world: Fac = 0.8 / pi * 2 = 0.51) falls in the middle band (0.6) of a constant ramp in pt as
+/// in fast (k14). Before k65 pt kept the glTF shading: the flat toon colour, i.e. the top band.
+#[test]
+fn toon_ramp_bands_in_pt_like_fast() {
+    use kiln_ir::{Light, LightKind, ObjKind, Object, Ramp, RampInterp, Stop};
+    let Some(mut s) = session_or_skip() else {
+        kiln_skip::skip("no GPU or no test scenes");
+        return;
+    };
+    let mut sc = inked_cube_scene(false);
+    sc.render.view = "Standard".into();
+    sc.world.color = [0.0; 3];
+    sc.world.strength = 0.0;
+    let rid = sc.alloc_id();
+    let stop = |pos: f32, v: f32| Stop { pos, color: [v, v, v, 1.0] };
+    sc.ramps.push(Ramp { id: rid, name: "bands".into(), interp: RampInterp::Constant, stops: vec![stop(0.0, 0.2), stop(0.4, 0.6), stop(0.8, 1.0)] });
+    let m = &mut sc.materials[0];
+    m.base = [1.0, 0.5, 0.25, 1.0];
+    m.toon = Some(rid);
+    let mut sun = Object::new(kiln_ir::Id(0), "Sun");
+    let mut l = Light::new(LightKind::Sun);
+    l.power = 2.0 * kiln_ir::LUX_PER_W_M2; // Blender strength 2 (k68: was 2 lux, the bottom band)
+    sun.kind = ObjKind::Light(l);
+    sc.add_object(sun);
+    let (w, h) = (160usize, 160usize);
+    let mut face = |req: RenderRequest| -> [f64; 3] {
+        let mut assets = kiln_render::Assets::new(tmp_dir());
+        let id = s.load(&sc, &mut assets).unwrap();
+        s.activate(id).unwrap();
+        s.set_pt_seed(5);
+        let f = s.render(&req).unwrap();
+        let mut sum = [0.0f64; 3];
+        for y in h / 2 - 8..h / 2 + 8 {
+            for x in w / 2 - 8..w / 2 + 8 {
+                for (c, v) in sum.iter_mut().enumerate() {
+                    *v += f.rgba[(y * w + x) * 4 + c] as f64 / 256.0;
+                }
+            }
+        }
+        sum
+    };
+    let fast = face(RenderRequest::fast_final(w as u32, h as u32, 8));
+    let pt = face(RenderRequest::pt(w as u32, h as u32, 16));
+    eprintln!("toon top face: fast {fast:.1?}, pt {pt:.1?} (middle band 0.6: ~203,149,108; top band: 255,188,137)");
+    for c in 0..3 {
+        assert!((pt[c] - fast[c]).abs() < 8.0, "pt {pt:.1?} vs fast {fast:.1?}");
+    }
+    assert!(pt[0] < 230.0, "pt shows the middle band, not the flat colour ({pt:.1?})");
+}
+
+/// jolteon k68: toon ramps with stops past 1 (kiln-mcp's `toon=N` preset under strong lights). Straight-down sun of
+/// strength 5 on a black world: the top face's Fac = 0.8 / pi * 5 = 1.27. With a top stop at 1.1 the face is in the
+/// top band, with it at 1.5 in the middle one, in fast and pt alike, as kiln-cycles' graph (positions and the 0.8
+/// diffuse divided by the top stop). Before k68 jolteon's ramp covered Fac 0..1 only: both showed the middle band.
+#[test]
+fn toon_ramp_stops_past_one_keep_their_bands() {
+    use kiln_ir::{Light, LightKind, ObjKind, Object, Ramp, RampInterp, Stop};
+    let Some(mut s) = session_or_skip() else {
+        kiln_skip::skip("no GPU or no test scenes");
+        return;
+    };
+    let scene = |top: f32| {
+        let mut sc = inked_cube_scene(false);
+        sc.render.view = "Standard".into();
+        sc.world.color = [0.0; 3];
+        sc.world.strength = 0.0;
+        let rid = sc.alloc_id();
+        let stop = |pos: f32, v: f32| Stop { pos, color: [v, v, v, 1.0] };
+        sc.ramps.push(Ramp { id: rid, name: "bands".into(), interp: RampInterp::Constant, stops: vec![stop(0.0, 0.2), stop(0.5, 0.6), stop(top, 1.0)] });
+        let m = &mut sc.materials[0];
+        m.base = [1.0, 0.5, 0.25, 1.0];
+        m.toon = Some(rid);
+        let mut sun = Object::new(kiln_ir::Id(0), "Sun");
+        let mut l = Light::new(LightKind::Sun);
+        l.power = 5.0 * kiln_ir::LUX_PER_W_M2; // Blender strength 5
+        sun.kind = ObjKind::Light(l);
+        sc.add_object(sun);
+        sc
+    };
+    let (w, h) = (160usize, 160usize);
+    let mut red = |sc: &kiln_ir::Scene, req: RenderRequest| -> f64 {
+        let mut assets = kiln_render::Assets::new(tmp_dir());
+        let id = s.load(sc, &mut assets).unwrap();
+        s.activate(id).unwrap();
+        s.set_pt_seed(5);
+        let f = s.render(&req).unwrap();
+        let mut sum = 0.0f64;
+        for y in h / 2 - 8..h / 2 + 8 {
+            for x in w / 2 - 8..w / 2 + 8 {
+                sum += f.rgba[(y * w + x) * 4] as f64;
+            }
+        }
+        sum / 256.0
+    };
+    for pt in [false, true] {
+        let req = || if pt { RenderRequest::pt(w as u32, h as u32, 16) } else { RenderRequest::fast_final(w as u32, h as u32, 8) };
+        let (low, high) = (red(&scene(1.1), req()), red(&scene(1.5), req()));
+        eprintln!("pt={pt}: top face red, top stop 1.1: {low:.1} (top band ~255), 1.5: {high:.1} (middle band ~203)");
+        assert!(low > 240.0, "pt={pt}: Fac 1.27 passes a top stop at 1.1 ({low:.1})");
+        assert!(high > 190.0 && high < 220.0, "pt={pt}: Fac 1.27 stays under a top stop at 1.5 ({high:.1})");
+    }
+}
+
+/// k66: a toon material's rim (kiln-cycles' graph: Layer Weight facing 1 - |N.V| > 1 - rim adds 0.5 grey).
+/// The cube is tilted 45 degrees, so the faces at the centre have facing 1 - cos 45 = 0.29: a 0.99 rim lights
+/// them in fast and pt, a 0.5 rim (threshold 0.5) leaves them alone.
+#[test]
+fn toon_rim_lights_faces_past_the_facing_threshold_in_fast_and_pt() {
+    use kiln_ir::{Light, LightKind, ObjKind, Object, Ramp, RampInterp, Stop};
+    let Some(mut s) = session_or_skip() else {
+        kiln_skip::skip("no GPU or no test scenes");
+        return;
+    };
+    let mut sc = inked_cube_scene(false);
+    sc.render.view = "Standard".into();
+    sc.world.color = [0.0; 3];
+    sc.world.strength = 0.0;
+    let rid = sc.alloc_id();
+    let stop = |pos: f32, v: f32| Stop { pos, color: [v, v, v, 1.0] };
+    sc.ramps.push(Ramp { id: rid, name: "bands".into(), interp: RampInterp::Constant, stops: vec![stop(0.0, 0.2), stop(0.4, 0.6), stop(0.8, 1.0)] });
+    sc.materials[0].base = [1.0, 0.5, 0.25, 1.0];
+    sc.materials[0].toon = Some(rid);
+    sc.objects.iter_mut().find(|o| o.name == "cube").unwrap().xf.rot = [std::f32::consts::FRAC_PI_4, 0.0, 0.0];
+    let mut sun = Object::new(kiln_ir::Id(0), "Sun");
+    let mut l = Light::new(LightKind::Sun);
+    l.power = 2.0;
+    sun.kind = ObjKind::Light(l);
+    sc.add_object(sun);
+    let (w, h) = (160usize, 160usize);
+    let mut face = |rim: f32, req: RenderRequest| -> [f64; 3] {
+        sc.materials[0].rim = rim;
+        let mut assets = kiln_render::Assets::new(tmp_dir());
+        let id = s.load(&sc, &mut assets).unwrap();
+        s.activate(id).unwrap();
+        s.set_pt_seed(5);
+        let f = s.render(&req).unwrap();
+        let mut sum = [0.0f64; 3];
+        for y in h / 2 - 8..h / 2 + 8 {
+            for x in w / 2 - 8..w / 2 + 8 {
+                for (c, v) in sum.iter_mut().enumerate() {
+                    *v += f.rgba[(y * w + x) * 4 + c] as f64 / 256.0;
+                }
+            }
+        }
+        sum
+    };
+    let fast = || RenderRequest::fast_final(w as u32, h as u32, 8);
+    let pt = || RenderRequest::pt(w as u32, h as u32, 16);
+    let (f0, f_narrow, f_wide) = (face(0.0, fast()), face(0.5, fast()), face(0.99, fast()));
+    let (p0, p_wide) = (face(0.0, pt()), face(0.99, pt()));
+    eprintln!("toon rim, tilted cube: fast {f0:.1?} narrow {f_narrow:.1?} wide {f_wide:.1?}; pt {p0:.1?} wide {p_wide:.1?}");
+    for c in 0..3 {
+        assert!((f_narrow[c] - f0[c]).abs() < 1.0, "a 0.5 rim leaves faces at facing 0.29 alone");
+        assert!((p_wide[c] - f_wide[c]).abs() < 8.0, "pt rim {p_wide:.1?} vs fast {f_wide:.1?}");
+    }
+    // + 0.5 linear grey on ramp x colour: green gains well over 50 levels in Standard sRGB
+    assert!(f_wide[1] - f0[1] > 50.0 && p_wide[1] - p0[1] > 50.0, "fast {f0:.1?} -> {f_wide:.1?}, pt {p0:.1?} -> {p_wide:.1?}");
+}
+
+/// `ir_scene` with the cube in `rgb`: the reload test tells its scenes apart by colour.
+fn coloured_ir_scene(rgb: [f32; 3]) -> kiln_ir::Scene {
+    let mut s = ir_scene();
+    s.materials[0].base = [rgb[0], rgb[1], rgb[2], 1.0];
+    s
+}
+
+/// Mean RGB of the centre 20 x 20 px (the cube).
+fn centre_rgb(f: &kiln_render::Frame) -> [f64; 3] {
+    let (cx, cy) = (f.width / 2, f.height / 2);
+    let mut m = [0.0; 3];
+    for y in cy - 10..cy + 10 {
+        for x in cx - 10..cx + 10 {
+            let p = ((y * f.width + x) * 4) as usize;
+            for (c, v) in m.iter_mut().enumerate() {
+                *v += f.rgba[p + c] as f64 / 400.0;
+            }
+        }
+    }
+    m
+}
+
+/// k74: a second full load is drawn (it was the first shot loaded, so kiln-mcp's full reloads rendered its
+/// first scene), `reload_ir_with` replaces the active shot in place and frees the old copy, `unload` frees one.
+#[test]
+fn reloads_draw_the_new_scene_and_free_the_old_copy() {
+    let Some(mut s) = session_or_skip() else {
+        kiln_skip::skip("no GPU or no test scenes (set KILN_TEST_SCENES)");
+        return;
+    };
+    let mut assets = kiln_render::Assets::new(tmp_dir());
+    let opts = kiln_render::IrOptions::default();
+    let req = RenderRequest::fast(160, 90);
+    let dominant = |m: [f64; 3], c: usize| (0..3).all(|k| k == c || m[c] > m[k] + 20.0);
+
+    let red = s.load(&coloured_ir_scene([0.8, 0.05, 0.05]), &mut assets).unwrap();
+    let r = centre_rgb(&s.render(&req).unwrap());
+    assert!(dominant(r, 0), "red {r:?}");
+    let one = s.memory().allocated_bytes;
+
+    let green = s.load(&coloured_ir_scene([0.05, 0.8, 0.05]), &mut assets).unwrap();
+    assert_eq!(s.active(), Some(green));
+    let g = centre_rgb(&s.render(&req).unwrap());
+    assert!(dominant(g, 1), "second load not drawn: {g:?}");
+    let two = s.memory().allocated_bytes;
+    let copy = two.saturating_sub(one);
+    assert!(copy > 0, "second copy allocated nothing ({one} -> {two})");
+
+    // Full reload: same id, the new scene is drawn, the old copy is freed (allocation stays at two copies).
+    let blue = s
+        .reload_ir_with(&coloured_ir_scene([0.05, 0.05, 0.8]), &mut assets, &opts)
+        .unwrap();
+    assert_eq!(blue, green);
+    let b = centre_rgb(&s.render(&req).unwrap());
+    assert!(dominant(b, 2), "reload not drawn: {b:?}");
+    let after = s.memory().allocated_bytes;
+    assert!(after.abs_diff(two) < copy / 4, "reload kept the old copy: {two} -> {after} (copy {copy})");
+    for _ in 0..3 {
+        s.reload_ir_with(&coloured_ir_scene([0.05, 0.05, 0.8]), &mut assets, &opts)
+            .unwrap();
+    }
+    s.render(&req).unwrap();
+    let after3 = s.memory().allocated_bytes;
+    assert!(after3.abs_diff(two) < copy / 4, "3 more reloads: {two} -> {after3}");
+
+    // unload frees a shot; its id is an error from then on; the active shot still renders.
+    s.unload(red).unwrap();
+    let freed = s.memory().allocated_bytes;
+    assert!(freed + copy * 3 / 4 < after3, "unload freed too little: {after3} -> {freed} (copy {copy})");
+    assert!(s.activate(red).is_err() && s.shot_info(red).is_err());
+    assert_eq!(s.active(), Some(blue));
+    assert!(dominant(centre_rgb(&s.render(&req).unwrap()), 2));
+
+    // Unloading the active shot leaves none; a reload then loads a new shot.
+    s.unload(blue).unwrap();
+    assert_eq!(s.active(), None);
+    assert!(s.render(&req).is_err());
+    let again = s
+        .reload_ir_with(&coloured_ir_scene([0.8, 0.05, 0.05]), &mut assets, &opts)
+        .unwrap();
+    assert!(again != red && again != blue && s.active() == Some(again));
+    assert!(dominant(centre_rgb(&s.render(&req).unwrap()), 0));
+}
+
+/// A 1 m grey cube (`mat bevel=`) under a sun straight above, the camera looking at its top-front edge (image centre).
+fn bevel_cube_scene(bevel: f32) -> kiln_ir::Scene {
+    use kiln_ir::{
+        Camera, Id, Light, LightKind, Material, Mesh, MeshInst, MeshSrc, ObjKind, Object, Prim,
+    };
+    let mut s = kiln_ir::Scene::new("bevel_test");
+    let (mat, mesh) = (s.alloc_id(), s.alloc_id());
+    let mut grey = Material::new(mat, "grey");
+    grey.base = [0.6, 0.6, 0.6, 1.0];
+    grey.rough = 0.5;
+    grey.bevel = bevel;
+    s.materials.push(grey);
+    s.meshes.push(Mesh {
+        id: mesh,
+        name: "box".into(),
+        src: MeshSrc::Prim(Prim::Cube { size: 1.0 }),
+        mats: vec![mat],
+        targets: vec![],
+        extras: Default::default(),
+    });
+    let mut cube = Object::new(Id(0), "Cube");
+    cube.kind = ObjKind::Mesh(MeshInst {
+        mesh,
+        skin: None,
+        morph: vec![],
+        outline: None,
+    });
+    s.add_object(cube);
+    let mut sun = Object::new(Id(0), "Sun");
+    let mut l = Light::new(LightKind::Sun);
+    l.power = 4.0 * kiln_ir::LUX_PER_W_M2; // Blender strength 4, straight down
+    sun.kind = ObjKind::Light(l);
+    sun.xf.pos = [0.0, 0.0, 5.0];
+    s.add_object(sun);
+    let mut cam = Object::new(Id(0), "Cam");
+    cam.kind = ObjKind::Camera(Camera::default());
+    cam.xf.pos = [0.0, -3.0, 2.0];
+    cam.xf.rot = [59f32.to_radians(), 0.0, 0.0]; // looks at the edge (0, -0.5, 0.5)
+    s.add_object(cam);
+    s
+}
+
+/// k75: `mat bevel=` rounds edges in pt as Cycles' Bevel node (a wide band of in-between shading across the lit top /
+/// unlit front edge) and is ignored in fast, as EEVEE ignores the node.
+#[test]
+fn cycles_bevel_rounds_edges_in_pt_and_is_ignored_in_fast() {
+    let Some(mut s) = session_or_skip() else {
+        kiln_skip::skip("no GPU or no test scenes (set KILN_TEST_SCENES)");
+        return;
+    };
+    let (w, h) = (160u32, 160u32);
+    let mut render = |bevel: f32, req: RenderRequest| -> kiln_render::Frame {
+        let mut assets = kiln_render::Assets::new(tmp_dir());
+        s.load(&bevel_cube_scene(bevel), &mut assets).unwrap();
+        s.render(&req).unwrap()
+    };
+    // Rows whose luma (mean of the 11 centre columns) lies 20-80% of the way from the front face to the top face.
+    let band = |f: &kiln_render::Frame| -> (usize, f64, f64) {
+        let luma = |y: u32| -> f64 {
+            (w / 2 - 5..=w / 2 + 5)
+                .map(|x| {
+                    let p = ((y * w + x) * 4) as usize;
+                    0.2126 * f.rgba[p] as f64 + 0.7152 * f.rgba[p + 1] as f64 + 0.0722 * f.rgba[p + 2] as f64
+                })
+                .sum::<f64>()
+                / 11.0
+        };
+        let col: Vec<f64> = (h / 2 - 30..h / 2 + 30).map(luma).collect();
+        let top = col[..6].iter().sum::<f64>() / 6.0;
+        let front = col[col.len() - 6..].iter().sum::<f64>() / 6.0;
+        let (lo, hi) = (front + 0.2 * (top - front), front + 0.8 * (top - front));
+        (col.iter().filter(|l| **l > lo && **l < hi).count(), top, front)
+    };
+    let pt = RenderRequest::pt(w, h, 64);
+    let (sharp, top, front) = band(&render(0.0, pt));
+    assert!(top > front + 60.0, "top {top:.0} front {front:.0}: the edge is not in view");
+    let (round, top_b, front_b) = band(&render(0.15, pt));
+    eprintln!("pt edge band: {sharp} px sharp, {round} px bevelled (top {top:.0}/{top_b:.0}, front {front:.0}/{front_b:.0})");
+    assert!(
+        round >= sharp + 4,
+        "pt edge band {sharp} px sharp, {round} px bevelled (top {top_b:.0}, front {front_b:.0})"
+    );
+    let fast = RenderRequest::fast_final(w, h, 8);
+    assert_eq!(render(0.0, fast).rgba, render(0.15, fast).rgba, "fast must ignore bevel=");
+}
+
+/// Empty world (colour 0.05) under a sun straight down; the camera looks along +Y. `fog`: 0 none, 1 a fog box filling
+/// the LEFT of the view (x -6..-0.3, y 2..8), 2 the same fog filling the world.
+fn fog_scene(fog: u8) -> kiln_ir::Scene {
+    use kiln_ir::{Camera, Fog, Id, Light, LightKind, ObjKind, Object};
+    let mut s = kiln_ir::Scene::new("fog_test");
+    s.world.color = [0.05, 0.05, 0.05];
+    s.world.strength = 1.0;
+    if fog > 0 {
+        s.world.fog = Some(Fog {
+            density: 0.3,
+            color: [1.0; 3],
+            anisotropy: 0.0,
+            bounds: (fog == 1).then_some([[-6.0, 2.0, -3.0], [-0.3, 8.0, 3.0]]),
+        });
+    }
+    // a small cube behind the camera (the GPU needs some geometry)
+    let (mat, mesh) = (s.alloc_id(), s.alloc_id());
+    s.materials.push(kiln_ir::Material::new(mat, "grey"));
+    s.meshes.push(kiln_ir::Mesh {
+        id: mesh,
+        name: "box".into(),
+        src: kiln_ir::MeshSrc::Prim(kiln_ir::Prim::Cube { size: 0.1 }),
+        mats: vec![mat],
+        targets: vec![],
+        extras: Default::default(),
+    });
+    let mut cube = Object::new(Id(0), "Cube");
+    cube.kind = ObjKind::Mesh(kiln_ir::MeshInst {
+        mesh,
+        skin: None,
+        morph: vec![],
+        outline: None,
+    });
+    cube.xf.pos = [0.0, -20.0, 0.0];
+    s.add_object(cube);
+    let mut sun = Object::new(Id(0), "Sun");
+    let mut l = Light::new(LightKind::Sun);
+    l.power = 4.0 * kiln_ir::LUX_PER_W_M2; // Blender strength 4
+    sun.kind = ObjKind::Light(l);
+    sun.xf.pos = [0.0, 0.0, 10.0];
+    s.add_object(sun);
+    let mut cam = Object::new(Id(0), "Cam");
+    cam.kind = ObjKind::Camera(Camera::default());
+    cam.xf.rot = [90f32.to_radians(), 0.0, 0.0];
+    s.add_object(cam);
+    s
+}
+
+/// k72 fog box (p2-render8 had no GPU test): a sun outside the box lights the fog in it through clear air (fast and
+/// pt), the clear part of the view keeps the world colour, and the same fog filling the world stays dark (Blender's
+/// world volume absorbs the sun; Kiln reaches 60 m into it).
+#[test]
+fn fog_box_is_lit_by_a_sun_outside_it_and_world_fog_is_dark() {
+    let Some(mut s) = session_or_skip() else {
+        kiln_skip::skip("no GPU or no test scenes (set KILN_TEST_SCENES)");
+        return;
+    };
+    let (w, h) = (96u32, 64u32);
+    // mean luma of the left and right quarters
+    let mut halves = |fog: u8, req: RenderRequest| -> (f64, f64) {
+        let mut assets = kiln_render::Assets::new(tmp_dir());
+        s.load(&fog_scene(fog), &mut assets).unwrap();
+        let f = s.render(&req).unwrap();
+        let q = |x0: u32| -> f64 {
+            let mut sum = 0.0;
+            for y in 0..h {
+                for x in x0..x0 + w / 4 {
+                    let p = ((y * w + x) * 4) as usize;
+                    sum += 0.2126 * f.rgba[p] as f64 + 0.7152 * f.rgba[p + 1] as f64 + 0.0722 * f.rgba[p + 2] as f64;
+                }
+            }
+            sum / (h * w / 4) as f64
+        };
+        (q(0), q(3 * w / 4))
+    };
+    for (name, req) in [("fast", RenderRequest::fast_final(w, h, 8)), ("pt", RenderRequest::pt(w, h, 32))] {
+        let (clear_l, clear_r) = halves(0, req);
+        let (box_l, box_r) = halves(1, req);
+        let (world_l, world_r) = halves(2, req);
+        eprintln!(
+            "{name}: clear {clear_l:.1}/{clear_r:.1}, fog box {box_l:.1}/{box_r:.1}, world fog {world_l:.1}/{world_r:.1}"
+        );
+        assert!((clear_l - clear_r).abs() < 3.0, "{name}: clear air is not uniform");
+        assert!(box_l > clear_l + 25.0, "{name}: the sun does not light the fog box ({box_l:.1} vs {clear_l:.1})");
+        assert!((box_r - clear_r).abs() < 4.0, "{name}: fog outside its box ({box_r:.1} vs {clear_r:.1})");
+        assert!(world_l < box_l - 20.0, "{name}: world fog is lit like the box ({world_l:.1} vs {box_l:.1})");
     }
 }

@@ -1,0 +1,25 @@
+kiln 1
+scene instancing_dynamic
+timeline fps=30 frames=0..180
+render res=1280x720 view=Standard
+world color=0.42,0.69,0.79 strength=0.9
+light Sun sun strength=4 angle=4 rot=40,0,25
+cam Eye pos=0,-10,10 lens=24.1
+code Field n=100 seed=7 {
+  // a picture with soft light edges, on tiles from black to pale cyan
+  px = []
+  for y in 0..64 { for x in 0..64 { e = min(min(x, 63 - x), min(y, 63 - y))/64; px.push([1, 1, 1]*mix(0.45, 0.8, smoothstep(0.02, 0.1, abs(e - 0.07)))) } }
+  image(Edge, 64, px)
+  for k in 0..24 { l = rand(0.5, 1); m = (l - (1 - l)*rand(0.5, 1))**2.2; mat("Tile{k}", base=[0.002, m, m], base_tex=Edge, rough=0.6) }
+  for x in 0..n { for y in 0..n { box(pos=[x - n/2 + 0.5, y - n/2 + 0.5, 0], size=[1, 1, 2], mat="Tile{floor(rand(0, 24))}") } }
+}
+code Bob frame on=Field {
+  s = white([i, 3, 1])
+  pos.z = abs(sin((time + s)*2 + s))
+}
+code Look frame {
+  t = time/4
+  Eye.pos = [10*sin(t), -10*cos(t), 8 + 2*cos(2*t)]
+  d = [-8*sin(t), 8*cos(2*t), 0] - Eye.pos
+  Eye.rot = [90 + degrees(asin(d.z/length(d))), 0, degrees(atan2(-d.x, d.y))]
+}

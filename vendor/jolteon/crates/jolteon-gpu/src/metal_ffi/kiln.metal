@@ -419,12 +419,28 @@ kernel void kernel_kiln_dof_coc(
     float hh = as_type<float>(params[1].w);
     float max_r = as_type<float>(params[2].x);
     float t = min(pix[i * 4u + 2u].w, 1e6f);
-    float nx = (2.0f * (float(tid.x) + 0.5f) / float(w) - 1.0f) * hw;
-    float ny = (1.0f - 2.0f * (float(tid.y) + 0.5f) / float(h)) * hh;
-    float z = t / sqrt(1.0f + nx * nx + ny * ny);
+    // kiln patch k93: params[2].y = 0 perspective, 1 orthographic (hw = half width in m), else a lens that focuses at
+    // a distance; .zw = shift
+    uint kind = params[2].y;
+    float nx = (2.0f * (float(tid.x) + 0.5f) / float(w) - 1.0f + 2.0f * as_type<float>(params[2].z)) * hw;
+    float ny = (1.0f - 2.0f * (float(tid.y) + 0.5f) / float(h) + 2.0f * as_type<float>(params[2].w)) * hh;
+    float z = kind == 0u ? t / sqrt(1.0f + nx * nx + ny * ny) : t;
     // blur radius in the focus plane (world units) -> pixels at the focus distance
-    float coc = lens_r * (z - zf) / max(z, 1e-4f) * (float(w) / (2.0f * hw * zf));
-    prep[i] = float4(pix[i * 4u].xyz, clamp(coc, -max_r, max_r));
+    float per = float(w) / (2.0f * hw * zf);
+    float coc = lens_r * (z - zf) / (kind == 1u ? 1.0f : max(z, 1e-4f)) * per;
+    coc = clamp(coc, -max_r, max_r);
+    // kiln patch k88: an anti-aliased edge pixel holds some light of the surface next to it but only one depth. With
+    // the blur radius of the background it would throw the light of a sharp bright object around as a dotted ring:
+    // it takes the radius of the nearest surface in its 3 x 3 pixels when that is sharper.
+    float zn = z;
+    for (int k = 0; k < 9; ++k) {
+        int x = clamp(int(tid.x) + k % 3 - 1, 0, int(w) - 1);
+        int y = clamp(int(tid.y) + k / 3 - 1, 0, int(h) - 1);
+        zn = min(zn, pix[(uint(y) * w + uint(x)) * 4u + 2u].w / (kind == 0u ? sqrt(1.0f + nx * nx + ny * ny) : 1.0f));
+    }
+    float coc_n = clamp(lens_r * (zn - zf) / (kind == 1u ? 1.0f : max(zn, 1e-4f)) * per, -max_r, max_r);
+    if (fabs(coc_n) < fabs(coc)) coc = coc_n;
+    prep[i] = float4(pix[i * 4u].xyz, coc);
 }
 
 // Tile max of |CoC| over 16 x 16 pixels. params[0] = w, h, tiles x, tiles y.
@@ -450,12 +466,18 @@ kernel void kernel_kiln_dof_tile(
     tiles[tid.y * tw + tid.x] = float4(m, 0.0f, 0.0f, 0.0f);
 }
 
-static inline float kiln_dof_tap_weight(float coc, float r) {
-    return saturate(coc - r + 0.5f) / max(coc * coc, 0.25f);
+// kiln patch k93: `o` (right, up) as a part of an aperture of radius 1 with `blades` straight edges: 1 on its edge.
+// The first edge faces `turn` (Cycles' regular_polygon_sample).
+static inline float aperture_edge(float2 o, float r, uint blades, float turn) {
+    if (blades < 3u) return r;
+    float s = 6.28318531f / float(blades);
+    float t = atan2(o.y, o.x) - turn;
+    t -= s * rint(t / s);
+    return r * cos(t) / cos(0.5f * s);
 }
 
-// Gather: golden-angle disc of taps sized by the 3 x 3 tile max, scatter-as-gather weights; replaces the beauty rgb.
-// params[0] = w, h, tiles x, tiles y.
+// Gather: the disc of pixels sized by the 3 x 3 tile max, scatter-as-gather weights; replaces the beauty rgb.
+// params[0] = w, h, tiles x, tiles y; [1] = blades, their turn, width / height of the blur.
 kernel void kernel_kiln_dof_gather(
     device const float4* prep [[buffer(0)]],
     device const uint4* params [[buffer(1)]],
@@ -482,24 +504,61 @@ kernel void kernel_kiln_dof_gather(
         }
     }
     if (reach < 0.5f) return;
-    float w0 = kiln_dof_tap_weight(coc_c, 0.0f);
-    float3 acc = c.xyz * w0;
-    float wsum = w0;
-    int n = clamp(int(reach * reach * 0.6f) + 8, 8, 96);
-    for (int k = 0; k < n; ++k) {
-        float r = reach * sqrt((float(k) + 0.5f) / float(n));
-        float a = float(k) * 2.39996323f;
-        int sx = clamp(int(tid.x) + int(rint(r * cos(a))), 0, int(w) - 1);
-        int sy = clamp(int(tid.y) + int(rint(r * sin(a))), 0, int(h) - 1);
+    // kiln patch k93: the blur has the shape of the aperture, `wide` times as wide as high
+    uint blades = params[1].x;
+    float turn = as_type<float>(params[1].y);
+    float wide = as_type<float>(params[1].z);
+    float area = wide * (blades < 3u ? 3.14159265f : 0.5f * float(blades) * sin(6.28318531f / float(blades)));
+    // kiln patch k88: every pixel within 5, then up to 96 taps in the ring outside (each stands for its share of the
+    // ring's area); three layers by depth, so a sharp object keeps its edge and a blurred one lets the scene behind
+    // it through where it covers a pixel only in part.
+    int g = min(int(ceil(reach * max(wide, 1.0f))), 5);
+    int side = 2 * g + 1;
+    int inner = side * side;
+    float rg = (float(g) + 0.5f) / max(wide, 1.0f);
+    float ring = max(reach * reach - rg * rg, 0.0f);
+    int outer = ring > 0.0f ? clamp(int(ring * 3.2f) + 4, 4, 96) : 0;
+    float ring_px = 3.14159265f * wide * ring / float(max(outer, 1));
+    float4 near = float4(0.0f);
+    float4 same = float4(0.0f);
+    float4 far = float4(0.0f);
+    for (int k = 0; k < min(inner + outer, 217); ++k) {
+        int ox = k % side - g;
+        int oy = k / side - g;
+        float px = 1.0f;
+        if (k >= inner) {
+            float q = float(k - inner);
+            float r = sqrt(rg * rg + ring * (q + 0.5f) / float(outer));
+            float a = q * 2.39996323f;
+            ox = int(rint(r * cos(a) * wide));
+            oy = int(rint(r * sin(a)));
+            // an oval ring reaches into the pixels already taken
+            if (wide != 1.0f && max(abs(ox), abs(oy)) <= g) continue;
+            px = ring_px;
+        }
+        int sx = clamp(int(tid.x) + ox, 0, int(w) - 1);
+        int sy = clamp(int(tid.y) + oy, 0, int(h) - 1);
         float4 s = prep[uint(sy) * w + uint(sx)];
+        float d = sqrt(float(ox * ox + oy * oy));
         float coc_s = fabs(s.w);
-        if (s.w > c.w) coc_s = min(coc_s, coc_c);
-        float ws = kiln_dof_tap_weight(coc_s, r);
-        acc += s.xyz * ws;
-        wsum += ws;
+        // the blur of a point is the aperture, upside down in front of the focus
+        float2 o = float2(-float(ox) / wide, float(oy));
+        float r = length(o);
+        float f = d / max(r, 1e-6f); // pixels in one step across the aperture, this way
+        float ds = aperture_edge(s.w < 0.0f ? -o : o, r, blades, turn);
+        float dc = aperture_edge(c.w < 0.0f ? -o : o, r, blades, turn);
+        float ws = (d < 0.5f ? 1.0f : saturate((coc_s - ds) * f + 0.5f)) * px / max(max(area * coc_s * coc_s, 1.0f), px);
+        float kn = saturate(c.w - s.w - 0.5f);
+        float kf = saturate(s.w - c.w - 0.5f);
+        near += float4(s.xyz, 1.0f) * (ws * kn);
+        same += float4(s.xyz, 1.0f) * (ws * (1.0f - kn - kf));
+        far += float4(s.xyz, 1.0f) * ((d < 0.5f ? 1.0f : saturate((coc_c - dc) * f + 0.5f)) * px * kf);
     }
+    float3 col = same.xyz / max(same.w, 1e-6f);
+    if (far.w > 0.0f) col = mix(far.xyz / far.w, col, saturate(same.w));
+    col = col * (1.0f - saturate(near.w)) + near.xyz / max(near.w, 1.0f);
     float4 b = pix[i * 4u];
-    b.xyz = acc / max(wsum, 1e-6f);
+    b.xyz = col;
     pix[i * 4u] = b;
 }
 
@@ -533,4 +592,33 @@ kernel void kernel_kiln_film(
     }
     uint4 o = uint4(clamp(acc + 0.5f, 0.0f, 255.0f));
     dst[uint(y * w + x)] = o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
+}
+
+// ---- kernel_kiln_linear_out / _in: kiln patch e01, the final linear beauty to and from the caller's hook ----
+// Ports of vulkan/kiln/kernel_kiln_linear_{out,in}.slang. One thread per pixel over (w, h).
+
+kernel void kernel_kiln_linear_out(
+    device const float4* pix [[buffer(0)]],
+    device const uint4* params [[buffer(1)]],
+    device float4* lin [[buffer(2)]],
+    device uint* ids [[buffer(3)]],
+    uint2 tid [[thread_position_in_grid]])
+{
+    uint w = params[0].x;
+    if (tid.x >= w || tid.y >= params[0].y) return;
+    uint i = tid.y * w + tid.x;
+    lin[i] = pix[i * 4u];
+    ids[i] = as_type<uint>(pix[i * 4u + 3u].y);
+}
+
+kernel void kernel_kiln_linear_in(
+    device const float4* lin [[buffer(0)]],
+    device const uint4* params [[buffer(1)]],
+    device float4* pix [[buffer(2)]],
+    uint2 tid [[thread_position_in_grid]])
+{
+    uint w = params[0].x;
+    if (tid.x >= w || tid.y >= params[0].y) return;
+    uint i = tid.y * w + tid.x;
+    pix[i * 4u] = lin[i];
 }

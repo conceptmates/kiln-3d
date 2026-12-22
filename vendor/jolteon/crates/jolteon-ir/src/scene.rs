@@ -25,6 +25,8 @@ pub struct Mesh {
     pub uvs: Vec<Vec2>,
     /// Optional tangent `[tx, ty, tz, handedness]` (matches glTF `TANGENT` / Hullyeah normal baking).
     pub tangents: Vec<[f32; 4]>,
+    /// kiln patch c01: linear colour per vertex (glTF `COLOR_0`), read by `LOBE_VERTEX_COLOR` materials; empty = white.
+    pub colors: Vec<[f32; 3]>,
     pub indices: Vec<[u32; 3]>,
     /// Per-triangle material index into `Scene::materials`.
     pub tri_materials: Vec<u32>,
@@ -650,6 +652,30 @@ impl SceneObject {
 pub enum CameraProjection {
     Perspective,
     Orthographic { ortho_scale: f32 },
+    /// kiln patch k93: a panoramic lens.
+    Lens(KilnLens),
+    /// kiln patch k93: every pixel's ray from a table ([`Scene::kiln_rays`]) of `size` points.
+    Rays { size: [u32; 2] },
+}
+
+/// kiln patch k93: a panoramic lens (`kiln_lens_ray` in `shaders.metal`; Cycles' formulas and numbers).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KilnLens {
+    /// 1 equirectangular, 2 fisheye equidistant, 3 equisolid, 4 polynomial, 5 mirror ball, 6 cylinder, 7 cube face.
+    pub kind: u32,
+    pub p: [f32; 8],
+    /// Spherical stereo: this eye's place (m, right is positive), convergence distance (0 = parallel), and the
+    /// latitudes between which the eyes meet (0, 0 = never).
+    pub eye: f32,
+    pub converge: f32,
+    pub poles: [f32; 2],
+}
+
+/// kiln patch k93: rays of a custom camera on a grid over the picture, corners included, from the bottom left:
+/// `[x, y, z, 1]` of the place and `[x, y, z, ok]` of the direction in camera axes (right, up, forward).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KilnRays {
+    pub rays: Vec<[[f32; 4]; 2]>,
 }
 
 /// Physical camera with Blender-exact lens/sensor/shift/DoF parity.
@@ -702,11 +728,13 @@ impl Default for Camera {
 impl Camera {
     /// Radius in scene meters of the perspective camera's circular aperture.
     pub fn aperture_radius(&self) -> f32 {
-        if matches!(self.projection, CameraProjection::Perspective)
-            && self.f_stop > 0.01 && self.focus_distance > 0.05 {
-            0.0005 * self.focal_length_mm / self.f_stop
-        } else {
-            0.0
+        if self.f_stop <= 0.01 || self.focus_distance <= 0.05 {
+            return 0.0;
+        }
+        match self.projection {
+            CameraProjection::Perspective | CameraProjection::Lens(_) => 0.0005 * self.focal_length_mm / self.f_stop,
+            // kiln patch k93: Blender's rule for cameras without a focal length
+            CameraProjection::Orthographic { .. } | CameraProjection::Rays { .. } => 0.5 / self.f_stop,
         }
     }
 
@@ -761,7 +789,7 @@ impl Camera {
         let x = rel.dot(right);
         let y = rel.dot(up);
         match self.projection {
-            CameraProjection::Perspective => {
+            CameraProjection::Perspective | CameraProjection::Lens(_) | CameraProjection::Rays { .. } => {
                 let half_h = (self.fov_y_deg * 0.5 * PI / 180.0).tan();
                 let half_w = half_h * aspect;
                 let ndc_x = x / (z * half_w) - 2.0 * self.shift_x;
@@ -813,6 +841,8 @@ pub struct Light {
     pub power: f32,
     /// Cycles Light Falloff smoothing in squared scene units.
     pub falloff_smooth: f32,
+    /// kiln patch k90: `fast` traces one shadow ray for all lights of the group instead of one each.
+    pub shadow_group: bool,
     /// Studio softbox UV edge feathering (`0.0` = sharp uniform edge, `0.0..=0.98` = flux-conserving smoothstep baffle roll-off).
     pub feather: f32,
 }
@@ -826,6 +856,7 @@ impl Light {
             mesh_emitter: false,
             angular_profile: None,
             falloff_smooth: 0.0,
+            shadow_group: false,
             feather: 0.0,
             visible_camera: false,
             kind: LightKind::AreaRect { size_x: size_x.max(0.01), size_y: size_y.max(0.01), spread_rad: PI },
@@ -845,6 +876,7 @@ impl Light {
             mesh_emitter: false,
             angular_profile: None,
             falloff_smooth: 0.0,
+            shadow_group: false,
             feather: 0.0,
             visible_camera: false,
             kind: LightKind::AreaDisk { radius: radius.max(0.005), spread_rad: PI },
@@ -862,6 +894,7 @@ impl Light {
             mesh_emitter: false,
             angular_profile: None,
             falloff_smooth: 0.0,
+            shadow_group: false,
             feather: 0.0,
             visible_camera: false,
             kind: LightKind::Sun { angular_diameter_rad: (angle_deg.max(0.05)) * PI / 180.0 },
@@ -879,6 +912,7 @@ impl Light {
             mesh_emitter: false,
             angular_profile: None,
             falloff_smooth: 0.0,
+            shadow_group: false,
             feather: 0.0,
             visible_camera: false,
             kind: LightKind::Point { radius: radius.max(0.0) },
@@ -907,6 +941,7 @@ impl Light {
             mesh_emitter: false,
             angular_profile: None,
             falloff_smooth: 0.0,
+            shadow_group: false,
             feather: 0.0,
             visible_camera: false,
             kind: LightKind::Spot {
@@ -1098,6 +1133,9 @@ pub struct WorldVolume {
     pub max_distance: f32,
     /// Volumetric emission radiance per meter at base density (`Vec3::ZERO` by default).
     pub emission: Vec3,
+    /// kiln patch k72: optional axis-aligned box (Z-up world min, max) the medium is confined to (`None` = the whole
+    /// world). Blender's Principled Volume cube: light from outside (sun, sky) reaches it through clear air.
+    pub bounds: Option<(Vec3, Vec3)>,
 }
 
 impl Default for WorldVolume {
@@ -1110,6 +1148,7 @@ impl Default for WorldVolume {
             height_base: 0.0,
             max_distance: 0.0,
             emission: Vec3::ZERO,
+            bounds: None,
         }
     }
 }
@@ -1348,6 +1387,9 @@ pub struct RenderConfig {
     pub max_bounces: u32,
     pub adaptive_threshold: f32,
     pub denoise: DenoiseMode,
+    /// kiln patch k63: path tracing denoises with Open Image Denoise when jolteon-gpu has it (feature `oidn` and
+    /// the library at run time); `false` keeps the built-in denoiser. Ignored with `denoise: Off`.
+    pub oidn: bool,
     pub tonemap: ToneMapper,
     pub exposure_ev: f32,
     pub auto_exposure: bool,
@@ -1399,6 +1441,7 @@ impl Default for RenderConfig {
             max_bounces: 6,
             adaptive_threshold: 0.02,
             denoise: DenoiseMode::Atrous5x5,
+            oidn: true,
             tonemap: ToneMapper::Agx,
             exposure_ev: 0.0,
             auto_exposure: false,
@@ -1575,6 +1618,8 @@ impl Default for KilnLineArt {
 
 #[derive(Clone, Debug)]
 pub struct Scene {
+    /// kiln patch k93: the table of a [`CameraProjection::Rays`] camera.
+    pub kiln_rays: Option<std::sync::Arc<KilnRays>>,
     pub meshes: Vec<std::sync::Arc<Mesh>>,
     pub mesh_convex_edges: Vec<std::sync::Arc<Vec<ConvexEdgeSeg>>>,
     pub materials: Vec<Material>,
@@ -1615,6 +1660,7 @@ pub struct Scene {
 impl Default for Scene {
     fn default() -> Self {
         Self {
+            kiln_rays: None,
             meshes: Vec::new(),
             mesh_convex_edges: Vec::new(),
             materials: vec![Material::default()],
@@ -1745,6 +1791,7 @@ mod volume_tests {
             height_base: 1.5,
             max_distance: 30.0,
             emission: Vec3::ZERO,
+            bounds: None,
         };
         // Test ray crossing height_base both upward and downward
         for &(o, d, t) in &[

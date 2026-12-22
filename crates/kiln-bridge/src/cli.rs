@@ -1,8 +1,10 @@
 //! The `kiln-blender` command line (also `kiln blender ...`): Blender-identical render mode.
 //!
 //! ```text
-//! kiln-blender render scene.kiln [--mode blender] --engine eevee|cycles --frames a..b|a,b -o out
+//! kiln-blender render scene.kiln [--mode blender] --engine eevee|cycles|kiln-cycles --frames a..b|a,b -o out
 //!              [--spp N] [--backend auto|bridge|standalone] [--mp4] [--native-materials]
+//!     --engine cycles = Blender Cycles (always the bridge), kiln-cycles = standalone Cycles only
+//!     (Cycles XML, not Blender); --backend overrides (auto: standalone when it can, the old default)
 //! kiln-blender script scene.kiln [--native-materials]      print the compiled bpy script
 //! kiln-blender bench scene.kiln --engine eevee --frames 0 -o out   warm-session latencies vs cold
 //! kiln-blender check scene.kiln                             features standalone Cycles cannot render
@@ -31,7 +33,7 @@ struct Args {
 }
 
 fn usage() -> String {
-    "usage: kiln-blender render|script|bench|check <scene.kiln> | geo-import <file.blend> | import <file.blend> -o <scene.kiln> [--frame N] [--engine eevee|cycles|workbench] [--frames a..b] [-o out] [--spp N] [--backend auto|bridge|standalone] [--mp4] [--native-materials]".into()
+    "usage: kiln-blender render|script|bench|check <scene.kiln> | geo-import <file.blend> | import <file.blend> -o <scene.kiln> [--frame N] [--engine eevee|cycles|kiln-cycles|workbench] [--frames a..b] [-o out] [--spp N] [--backend auto|bridge|standalone] [--mp4] [--native-materials]\n  --engine cycles = Blender Cycles (always Blender), kiln-cycles = standalone Cycles (KILN_CYCLES; Cycles XML, not Blender)".into()
 }
 
 fn args(argv: Vec<String>) -> Result<Args, String> {
@@ -44,10 +46,11 @@ fn args(argv: Vec<String>) -> Result<Args, String> {
         frames: None,
         out: None,
         spp: None,
-        backend: BackendPick::Auto,
+        backend: BackendPick::Bridge,
         mp4: false,
         native: false,
     };
+    let mut backend_flag = None;
     while let Some(x) = it.next() {
         let mut val = |n: &str| it.next().ok_or(format!("{n} needs a value"));
         match x.as_str() {
@@ -58,23 +61,18 @@ fn args(argv: Vec<String>) -> Result<Args, String> {
                 }
             }
             "--engine" => {
-                a.engine = match val("--engine")?.as_str() {
-                    "eevee" => Engine::Eevee,
-                    "cycles" => Engine::Cycles,
-                    "workbench" => Engine::Workbench,
-                    e => return Err(format!("unknown engine {e}")),
-                }
+                (a.engine, a.backend) = crate::parse_engine(&val("--engine")?)?;
             }
             "--frames" | "--frame" => a.frames = Some(val("--frames")?),
             "-o" | "--out" => a.out = Some(PathBuf::from(val("-o")?)),
             "--spp" => a.spp = Some(val("--spp")?.parse().map_err(|_| "bad --spp")?),
             "--backend" => {
-                a.backend = match val("--backend")?.as_str() {
+                backend_flag = Some(match val("--backend")?.as_str() {
                     "auto" => BackendPick::Auto,
                     "bridge" => BackendPick::Bridge,
                     "standalone" => BackendPick::Standalone,
                     b => return Err(format!("unknown backend {b}")),
-                }
+                })
             }
             "--mp4" => a.mp4 = true,
             "--native-materials" => a.native = true,
@@ -84,6 +82,10 @@ fn args(argv: Vec<String>) -> Result<Args, String> {
     }
     if a.scene.as_os_str().is_empty() {
         return Err(usage());
+    }
+    // an explicit --backend wins over the engine's (backward compatible: --backend auto)
+    if let Some(b) = backend_flag {
+        a.backend = b;
     }
     Ok(a)
 }
@@ -119,7 +121,11 @@ fn exec(a: &Args) -> Result<Value, BridgeError> {
     if a.cmd == "import" {
         return blend_import(a);
     }
-    let (s, base) = load_scene(&a.scene)?;
+    let (mut s, base) = load_scene(&a.scene)?;
+    if a.cmd != "render" {
+        // a render bakes itself, and shows the particles frame by frame
+        s = crate::baked(&s, &base)?.0.into_owned();
+    }
     let cfg = SessionCfg {
         native_materials: a.native,
         ..SessionCfg::default()
@@ -160,7 +166,7 @@ fn exec(a: &Args) -> Result<Value, BridgeError> {
         }
         "bench" => bench(a, &s, &base, cfg, &frames),
         "check" => Ok(
-            json!({"scene": s.name, "standalone_unsupported": kiln_cycles::standalone::unsupported(&s, &base)}),
+            json!({"scene": s.name, "standalone_unsupported": kiln_cycles::standalone::unsupported(&s)}),
         ),
         c => Err(BridgeError::Compile {
             msg: format!("unknown command {c}; {}", usage()),
@@ -229,6 +235,12 @@ fn bench(
     let out = a.out.clone().ok_or(BridgeError::Compile {
         msg: "-o <dir> required".into(),
     })?;
+    if a.backend == BackendPick::Standalone {
+        return Err(BridgeError::Unsupported {
+            backend: "cycles-standalone".into(),
+            features: vec!["bench (it times the Blender bridge)".into()],
+        });
+    }
     let eng = match a.engine {
         Engine::Eevee => "eevee",
         Engine::Cycles => "cycles",
@@ -275,6 +287,7 @@ fn bench(
     let lat = |l: &crate::session::Loaded| json!({"wall_ms": l.wall_ms, "compile_ms": l.compile_ms, "blender_ms": l.blender_ms, "reloaded": l.reloaded});
     Ok(json!({
         "scene": s.name, "engine": eng, "spp": spp, "frames": frames,
+        "renderer": crate::renderer_name(a.engine, crate::Backend::BlenderBridge),
         "start_ms": start_ms, "ping_ms": ping,
         "load": {"wall_ms": l0.wall_ms, "compile_ms": l0.compile_ms, "blender_ms": l0.blender_ms, "stats": l0.stats, "n_warn": l0.n_warn},
         "warm_render_1": {"wall_ms": r1.wall_ms, "frame_ms": r1.frame_ms},
@@ -312,5 +325,54 @@ pub fn run(argv: Vec<String>) -> ExitCode {
             println!("{}", json!({"error": e}));
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(v: &[&str]) -> Args {
+        args(v.iter().map(|x| x.to_string()).collect()).unwrap()
+    }
+
+    #[test]
+    fn engine_names_the_renderer() {
+        // cycles = Blender Cycles always (KILN_CYCLES set or not); kiln-cycles = standalone only
+        let c = a(&["render", "s.kiln", "--engine", "cycles"]);
+        assert_eq!((c.engine, c.backend), (Engine::Cycles, BackendPick::Bridge));
+        let k = a(&["render", "s.kiln", "--engine", "kiln-cycles"]);
+        assert_eq!(
+            (k.engine, k.backend),
+            (Engine::Cycles, BackendPick::Standalone)
+        );
+        let e = a(&["render", "s.kiln"]);
+        assert_eq!((e.engine, e.backend), (Engine::Eevee, BackendPick::Bridge));
+        // an explicit --backend still wins, in either order (old scripts: --backend auto)
+        let o = a(&[
+            "render",
+            "s.kiln",
+            "--backend",
+            "auto",
+            "--engine",
+            "cycles",
+        ]);
+        assert_eq!(o.backend, BackendPick::Auto);
+        let o = a(&[
+            "render",
+            "s.kiln",
+            "--engine",
+            "cycles",
+            "--backend",
+            "standalone",
+        ]);
+        assert_eq!(o.backend, BackendPick::Standalone);
+        assert!(args(vec![
+            "render".into(),
+            "s.kiln".into(),
+            "--engine".into(),
+            "blender".into()
+        ])
+        .is_err());
     }
 }

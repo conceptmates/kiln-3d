@@ -1,0 +1,10 @@
+code: programs in the scene. An edit writes, runs and checks one; a mistake changes nothing.
+code City n=9 seed=4 { for i in 0..n { box(pos=[i*2, 0, 1], size=[1, 1, rand(1, 3)], mat=Red) } }
+code Name [frame|verts|sim] [on=Obj,Leaf*,City] key=value { }  keys are variables; edit `code City n=20` keeps the block.
+Calls work only inside the braces. No kind: runs once, makes things. frame: sets values each frame, Ball.pos.z += sin(time*4); Lamp.power = 9; with on= own pos rot scale visible, i, n (count). verts: each vertex of on=, pos normal uv color i n. sim: frame code with memory, state v = 0. Inputs time (s) frame dt.
+Things: box plane(size=) sphere(r=) cylinder cone(r=, h=) torus(r=, minor=), name first or none; pos rot scale mat parent, or color rough metal emit. .kiln lines as calls: light(Key, area, power=200, pos=[2, 0, 4]); g = mat(Gold, base=#fc6). z up, metres, degrees, centred.
+key(Ball, 0, pos=[0, 0, 1], ease=smooth). copies(thing, pos=points, rot=list, scale=list).
+obj(mesh=M, pos=, mat=), M: lathe([[r, z], ..]) extrude([[x, y], ..], h) tube(points, r=0.1) sweep(outline, path) surface(fn, nu, nv) of fn(u, v) grid(size, nx, ny) join(a, b) moved(m, pos=) or {verts=[..], faces=[[0, 1, 2], ..]}. Points: curve(points, n) bezier(a, b, c, d).
+if a > 1 { } else { }; for i in 0..10 { }, for v in list, for i, v in list; while; fn f(a, b=2) { return a*b }; [x, y, z] is a vector; xs = [] xs.push(v) xs[-1] xs.count, list(1, 2) for few numbers; r = {a=1} r.a; "text {x}"; a ? b : c.
+image(Pic, 64, pixels) with [r, g, b] linear, row by row from the top: mat(M, base_tex=Pic), world(hdri=Pic). colors=[[r, g, b], ..] per vertex show with mat vcol=true.
+sin cos (radians) sqrt abs floor min max clamp mix smoothstep length normalize cross dot noise(p) fbm(p, 4) (both 0 to 1, mostly 0.3 to 0.7) curl(p) rand(a, b) pick(list) hsv(h, s, v) pi tau; log("x", x) shows in the reply.

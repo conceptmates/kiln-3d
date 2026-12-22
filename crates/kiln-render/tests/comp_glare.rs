@@ -29,7 +29,7 @@ fn pt_bloom_is_kiln_comps_blender_bloom() {
         Ok(c) => c,
         Err(e) => {
             assert!(std::env::var("KILN_REQUIRE_GPU").as_deref() != Ok("1"), "no GPU: {e}");
-            eprintln!("skipped: {e}");
+            kiln_skip::skip(format!("{e}"));
             return;
         }
     };

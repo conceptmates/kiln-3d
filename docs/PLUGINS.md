@@ -46,11 +46,39 @@ the args, fills in defaults, and rejects unknown keys before the plugin runs.
 | `scene.read` | the whole scene in the view, plus material and mesh names | the view holds only the selected objects |
 | `scene.edit` | returning edits | any edit is rejected (`E_CAP`) |
 | `assets.read` | reading the files listed in `assets` | no file access at all |
+| `assets.write` | returning new `files`, which the host writes under the scene folder | rejected (`E_CAP`) |
 | `render.request` | returning `render` requests, which go to the caller | rejected |
 | `net` | network access (Python only; ABI 1 WASM has no network import) | sockets are blocked |
 
 Edits can also be rejected when they touch an object outside the view, or use a parent, source
 or material that the plugin cannot see.
+
+### Writing files: `assets.write`
+
+A plugin never opens a file for writing, in either language. It returns the files, and the host
+checks and writes them together with the edits:
+
+```python
+# kiln-plugin.toml: capabilities = ["scene.read", "scene.edit", "assets.write"]
+import kiln_plugin
+
+def heights(scene, args):
+    e = kiln_plugin.Edits(scene)
+    rows = ["name,top"] + ["%s,%.3f" % (o.name, o.bbox[5]) for o in scene.objects if o.bbox]
+    e.write("data/heights.csv", "\n".join(rows) + "\n")   # str or bytes
+    e.log("wrote data/heights.csv")
+    return e
+```
+
+In the raw JSON output (WASM) that is `"files":[{"path":"data/heights.csv","text":"..."}]`, or
+`"base64"` for binary data. Rules:
+
+- Paths are relative to the scene folder and made of plain names: no `..`, no hidden names, no
+  `plugins/`, no symlinked folder on the way.
+- Types: `png jpg jpeg webp exr hdr glb gltf bin obj wav json csv txt`.
+- New files only: an existing file is never changed.
+- At most 64 files and 16 MB per call.
+- All or nothing: if one file or the edits fail, everything the call wrote is removed.
 
 ## The call: view in, edits out (JSON, ABI 1)
 
@@ -67,7 +95,7 @@ Input: `{"abi":1, "op":"array", "args":{...}, "scene":VIEW}`. The view looks lik
 Units are metres, radians (XYZ Euler) and Z-up. `pos`/`rot`/`scale` are relative to the
 parent. `bbox` is the world AABB of a mesh object.
 
-Output: `{"edits":[...], "log":"one line", "render":[{...}]}`, or
+Output: `{"edits":[...], "log":"one line", "render":[{...}], "files":[{...}]}`, or
 `{"error":{"code":"E_ARG","msg":"...","hint":"..."}}`. The edit ops are:
 
 - `{"op":"add","name":"B.001","from":"B","pos":[..]}` makes a linked duplicate.

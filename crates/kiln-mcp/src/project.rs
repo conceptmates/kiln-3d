@@ -34,6 +34,23 @@ pub struct Project {
     anims: Vec<(u64, Arc<Anim>)>,
     geos: Vec<(u64, i32, Arc<Geo>)>,
     rigs: crate::riglower::RigCache,
+    /// Look presets on edits (`look::preset_stmts`); the server sets it from its config.
+    pub looks: bool,
+    /// The CC0 asset library (`crate::assets`); the server sets it from its config.
+    pub assets: Arc<crate::assets::Lib>,
+}
+
+/// An `add asset=` waiting for its placement (after the parse).
+#[derive(Clone, Debug, Default)]
+pub struct AssetAdd {
+    name: String,
+    id: String,
+    title: String,
+    at: [f32; 2],
+    z: Option<f32>,
+    on: Option<String>,
+    dims: Vec<f32>,
+    new_bytes: u64,
 }
 
 /// A committed edit.
@@ -68,7 +85,8 @@ fn err_open(p: &Path, e: impl std::fmt::Display) -> ToolError {
 /// assert!(!b.iter().any(|l| l == "kiln 1"));
 /// ```
 pub fn body(txt: &str) -> Vec<String> {
-    txt.lines()
+    kiln_lang::code::fold(txt)
+        .lines()
         .filter(|l| !l.is_empty() && *l != "kiln 1")
         .map(|l| {
             if l.starts_with("scene ") {
@@ -124,7 +142,10 @@ impl Project {
             if ext == "kiln" && !path.exists() {
                 // a new name starts a scene: camera + key light, so a preview works at once
                 std::fs::write(path, new_scene(&stem(path))).map_err(|e| err_open(path, e))?;
-                note = " (new scene: cam + light; add parts with edit `add part=`)".into();
+                note = format!(
+                    " (new scene: cam + light; add parts with edit `add part=`)\n{}",
+                    crate::look::QUALITY
+                );
             }
             path.to_path_buf()
         };
@@ -193,6 +214,8 @@ impl Project {
             anims: vec![],
             geos: vec![],
             rigs: Default::default(),
+            looks: false,
+            assets: Arc::new(crate::assets::Lib::from_env()),
             scene,
         };
         p.snaps.push_back((p.scene.rev, canon.into()));
@@ -269,7 +292,25 @@ impl Project {
 
     /// Apply edit text as one transaction. `Ok(None)` = nothing changed.
     pub fn edit(&mut self, src: &str) -> Result<Option<Committed>, Vec<ToolError>> {
-        self.edit_in(src, false)
+        let r = self.edit_in(src, false);
+        r.map_err(|v| v.into_iter().map(|e| self.made_by_code(e)).collect())
+    }
+
+    /// A name that is missing here may be one that a `code` block makes: say so.
+    fn made_by_code(&self, mut e: ToolError) -> ToolError {
+        let missing = e.msg.starts_with("unknown obj '") || e.msg.starts_with("nothing named '");
+        if !missing || self.scene.code.is_empty() {
+            return e;
+        }
+        let n = e.msg.split('\'').nth(1).unwrap_or("").to_string();
+        let (low, _) = crate::geolower::lowered(&self.scene, &self.dir);
+        if low.objects.iter().any(|o| o.name == n) {
+            let by = self.scene.code.iter().find(|c| c.makes(&n));
+            let by = by.map_or("a code block".into(), |c| format!("code {}", c.name));
+            e.hint =
+                format!("{by} makes '{n}': change that block; lines outside it cannot name it");
+        }
+        e
     }
 
     /// Would `src` apply to the current scene? Nothing is committed (the reply digest checks
@@ -323,9 +364,35 @@ impl Project {
             let new = d.scene.unwrap_or_else(|| Scene::new(&self.scene.name));
             return self.commit(new, Some(d.seq), Some(format!("undo to rev {target}")));
         }
+        // look presets (crate::look::preset_stmts): new mats/lights/cams/objs get the active
+        // preset's keys; `render look=X` switches it and applies it to what exists
+        let stmts = if self.looks {
+            crate::look::preset_stmts(&stmts, &self.scene).0
+        } else {
+            stmts
+        };
+        // `aim=<obj|x,y,z>` on a light / cam: the rot= that points it there
+        let mut aim_errs = vec![];
+        let stmts: Vec<(usize, String)> = stmts
+            .into_iter()
+            .map(|(no, st)| match crate::aim::rewrite(&st, &self.scene) {
+                Ok(s2) => (no, s2),
+                Err(m) => {
+                    aim_errs.push(
+                        ToolError::new("E_EDIT", m, "aim=<object name> or aim=x,y,z").at(no, 1),
+                    );
+                    (no, st)
+                }
+            })
+            .collect();
+        if !aim_errs.is_empty() {
+            return Err(aim_errs);
+        }
         let base = self.text();
-        let mut lines: Vec<(String, Option<usize>)> =
-            base.lines().map(|l| (l.to_string(), None)).collect();
+        let mut lines: Vec<(String, Option<usize>)> = kiln_lang::code::fold(&base)
+            .lines()
+            .map(|l| (l.to_string(), None))
+            .collect();
         let mut index: HashMap<Key, usize> = HashMap::new();
         for (i, (l, _)) in lines.iter().enumerate() {
             if let Some(k) = text::key(&text::tokens(l)) {
@@ -338,7 +405,25 @@ impl Project {
         let mut keys: Vec<(usize, crate::keys::KeyLine)> = vec![];
         let mut amps: Vec<(usize, crate::keys::AmpLine)> = vec![];
         let mut offs: Vec<(String, kiln_ir::Prop, [f32; 3])> = vec![];
+        // library assets (crate::assets): models placed after the parse, texture repeats
+        let mut asset_adds: Vec<(usize, AssetAdd)> = vec![];
+        let mut tex_pend: Vec<(String, f32)> = vec![];
+        let mut light_adds: Vec<(usize, crate::parts::Kv)> = vec![];
+        let mut asset_notes: Vec<String> = vec![];
         for (no, st) in &stmts {
+            if text::is_code(st) {
+                let k = text::key(&text::tokens(st));
+                match k.as_ref().and_then(|k| index.get(k)) {
+                    Some(&i) => lines[i] = (kiln_lang::code::merge(&lines[i].0, st), Some(*no)),
+                    None => {
+                        lines.push((st.clone(), Some(*no)));
+                        k.into_iter().for_each(|k| {
+                            index.insert(k, lines.len() - 1);
+                        });
+                    }
+                }
+                continue;
+            }
             // `mat X toon=N`: an N-band ramp fitted to the lights, made on first use
             let preset = crate::look::toon_preset(st, &self.scene);
             let st = match &preset {
@@ -352,6 +437,39 @@ impl Project {
                     s2
                 }
                 None => st,
+            };
+            // `base_tex=` with nothing: that texture (and its _xf/_uv/..) comes off the material
+            let cleared = text::cleared_tex(st);
+            if let Some((s2, slots)) = &cleared {
+                if let Some(&i) = text::key(&text::tokens(s2)).and_then(|k| index.get(&k)) {
+                    for slot in slots {
+                        for k in ["", "_xf", "_uv", "_wrap", "_filter"] {
+                            lines[i].0 = text::drop_key(&lines[i].0, &format!("{slot}_tex{k}"), 1);
+                        }
+                    }
+                }
+            }
+            let st = cleared.as_ref().map_or(st, |c| &c.0);
+            let lib_st;
+            let st = if st.contains("polyhaven:")
+                && text::keyword(st.split_whitespace().next().unwrap_or("")) != "add"
+            {
+                match crate::assets::rewrite(st, &self.assets, &self.dir) {
+                    Ok((s2, pend, note)) => {
+                        tex_pend.extend(pend);
+                        if !note.is_empty() {
+                            asset_notes.push(note);
+                        }
+                        lib_st = s2;
+                        &lib_st
+                    }
+                    Err(e) => {
+                        errs.push(e.at(*no, 1));
+                        continue;
+                    }
+                }
+            } else {
+                st
             };
             let toks = text::tokens(st);
             let Some(kw0) = toks.first() else { continue };
@@ -374,7 +492,19 @@ impl Project {
             }
             match text::keyword(&kw0.text).as_str() {
                 "rm" | "remove" | "delete" | "del" => {
-                    rm(&toks[1..], *no, &mut lines, &mut index, &mut errs)
+                    let mut args = toks[1..].to_vec();
+                    // a library model goes with its parts (rm8 had to remove each by hand)
+                    for t in &toks[1..] {
+                        for n in self.model_parts(&text::unquote(&t.text)) {
+                            if !args.iter().any(|a| text::unquote(&a.text) == n) {
+                                args.push(text::Tok {
+                                    text: text::quote(&n),
+                                    ..t.clone()
+                                });
+                            }
+                        }
+                    }
+                    rm(&args, *no, &mut lines, &mut index, &mut errs)
                 }
                 "import" => {
                     if let Err(e) = self.import(&toks, *no, &mut lines, &mut index) {
@@ -383,6 +513,13 @@ impl Project {
                 }
                 // catalog parts: added after the text lines, so they can use this edit's mats
                 "add" => match crate::parts::words(&toks[1..], *no) {
+                    Ok(kv) if kv.iter().any(|(k, _)| k == "asset") => {
+                        match self.add_asset(&kv, &mut lines, &mut index) {
+                            Ok(a) => asset_adds.push((*no, a)),
+                            Err(e) => errs.push(e.at(*no, 1)),
+                        }
+                    }
+                    Ok(kv) if kv.iter().any(|(k, _)| k == "lights") => light_adds.push((*no, kv)),
                     Ok(kv) => adds.push((*no, kv)),
                     Err(e) => errs.push(e),
                 },
@@ -482,17 +619,50 @@ impl Project {
         }
         for _ in 0..4 {
             let txt: Vec<&str> = lines.iter().map(|l| l.0.as_str()).collect();
-            match kiln_lang::seq::parse_doc(&txt.join("\n")) {
+            match kiln_lang::seq::parse_doc(&kiln_lang::code::unfold(&txt.join("\n"))) {
                 Ok(doc) => {
                     let seq = doc.seq;
                     let mut s = doc.scene.unwrap_or_else(|| Scene::new(&self.scene.name));
                     let mut added = vec![];
+                    let mut notes = asset_notes.clone();
+                    if !asset_adds.is_empty() || !tex_pend.is_empty() {
+                        self.place_assets(&mut s, &asset_adds, &tex_pend, &mut notes)?;
+                    }
                     for (no, kv) in &adds {
-                        let name = crate::parts::add(&mut s, &self.dir, kv)
-                            .map_err(|e| vec![e.at(*no, 1)])?;
+                        let mut kv = kv.clone();
+                        self.drop_on(&s, &mut kv).map_err(|e| vec![e.at(*no, 1)])?;
+                        let kv = &kv;
+                        let name = crate::parts::add(&mut s, &self.dir, kv).map_err(|mut e| {
+                            // the clash is with a line of this same edit (adds run after the
+                            // text lines): P2 motion r2 wrote `obj X` and `add ... name=X`
+                            let n = kv.iter().find(|(k, _)| k == "name").map(|(_, v)| v.as_str());
+                            if let Some(n) = n.filter(|n| {
+                                e.msg.contains("name_taken")
+                                    && !self.scene.objects.iter().any(|o| o.name == *n)
+                            }) {
+                                e.hint = format!("this edit's own `obj {n}` line made {n} first (add runs after the text lines): drop that line; add takes name=, at=, parent=, mat=");
+                            }
+                            vec![e.at(*no, 1)]
+                        })?;
                         added.push(name);
                     }
-                    let mut notes = vec![];
+                    for (no, kv) in &light_adds {
+                        let (l, note) = {
+                            let (low, _) = crate::geolower::lowered(&s, &self.dir);
+                            let a = Anim::load(&low, &mut self.cache.assets);
+                            let g = Geo::build(&low, &a, &mut self.cache, s.timeline.start);
+                            let bb =
+                                |id: Id| g.inst(id).map(|i| (g.insts[i].bb.min, g.insts[i].bb.max));
+                            let cam = s
+                                .active_camera(s.timeline.start)
+                                .and_then(|c| g.world.get(&c))
+                                .map(|m| [m[0][3] as f32, m[1][3] as f32, m[2][3] as f32]);
+                            crate::lightrig::lines(&s, kv, &bb, cam)
+                                .map_err(|e| vec![e.at(*no, 1)])?
+                        };
+                        s = upsert(&s, &l).map_err(|e| vec![e.at(*no, 1)])?;
+                        notes.push(note);
+                    }
                     for (no, op) in &rigops {
                         notes.push(
                             crate::rigbind::apply(&mut s, &self.dir, op)
@@ -523,6 +693,15 @@ impl Project {
                         let anim = Anim::load(&s, &mut self.cache.assets);
                         crate::look::focus_dist(&mut s, &anim);
                     }
+                    // code runs before anything is kept: a mistake leaves the scene as it was
+                    if !s.code.is_empty() {
+                        let st = crate::geolower::code(&s, &self.dir).map_err(|es| {
+                            es.iter()
+                                .map(|e| map_err(e, &lines, &stmts))
+                                .collect::<Vec<_>>()
+                        })?;
+                        notes.extend(st.iter().filter(|x| !x.kept).map(|x| x.to_string()));
+                    }
                     if dry {
                         return Ok(None);
                     }
@@ -537,11 +716,12 @@ impl Project {
                 Err(es) => {
                     let mut fixed = false;
                     for e in &es {
+                        let at = refold(e.line, &lines).0;
                         let k = e
                             .msg
                             .strip_suffix("' given twice")
                             .and_then(|m| m.strip_prefix('\''));
-                        if let (Some(k), Some(l)) = (k, lines.get_mut(e.line.wrapping_sub(1))) {
+                        if let (Some(k), Some(l)) = (k, lines.get_mut(at)) {
                             if l.1.is_some() {
                                 l.0 = text::drop_key(&l.0, k, 1);
                                 fixed = true;
@@ -901,6 +1081,478 @@ impl Project {
             .collect()
     }
 
+    /// `add ... on=Obj`: drop the part onto Obj (P2 room r1/r2 placed books on shelf boards and
+    /// mugs on tables by probing heights with test cubes). x,y from `at=` (Obj's bbox centre when
+    /// missing); z = the first surface of Obj straight below at's z (from above Obj when `at=` has
+    /// no z). Works on parts added earlier in the same edit.
+    /// The objects `add asset=` made under the parent `name` (its own meshes only: things parented
+    /// to it later stay).
+    fn model_parts(&self, name: &str) -> Vec<String> {
+        let s = &self.scene;
+        let Some(p) = s
+            .objects
+            .iter()
+            .find(|o| o.name == name && matches!(o.kind, ObjKind::Empty))
+        else {
+            return vec![];
+        };
+        let from_lib = |o: &Object| match &o.kind {
+            ObjKind::Mesh(m) => s.mesh(m.mesh).is_some_and(|m| match &m.src {
+                MeshSrc::Ref(r) => r.file.contains("assets/polyhaven/"),
+                _ => false,
+            }),
+            ObjKind::Empty => true,
+            _ => false,
+        };
+        let mut ids = vec![p.id];
+        let mut out = vec![];
+        let mut i = 0;
+        while i < ids.len() {
+            let at = ids[i];
+            for o in s.objects.iter().filter(|o| {
+                o.parent == Some(at) && o.name.starts_with(&format!("{name}_")) && from_lib(o)
+            }) {
+                ids.push(o.id);
+                out.push(o.name.clone());
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// `add asset=polyhaven:<id> at=x,y[,z] on=Obj rot= scale= name=` (crate::assets): fetch the
+    /// model, import it with every root under one new parent object `name` (default from the id).
+    /// The parent's final position (bottom centre on the floor / z / on=) is set by `place_assets`.
+    fn add_asset(
+        &mut self,
+        kv: &[(String, String)],
+        lines: &mut Vec<(String, Option<usize>)>,
+        index: &mut HashMap<Key, usize>,
+    ) -> Result<AssetAdd, ToolError> {
+        let usage = "add asset=polyhaven:<id> at=x,y[,z] on=Obj rot=rx,ry,rz scale=s name=N";
+        let bad = |k: &str, v: &str| ToolError::new("E_EDIT", format!("bad {k}={v}"), usage);
+        let mut p = AssetAdd::default();
+        let mut rf = String::new();
+        let mut rot = [0f32; 3];
+        let mut scale = [1f32; 3];
+        for (k, v) in kv {
+            let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            match k.as_str() {
+                "asset" => rf = v.clone(),
+                "at" | "pos" => match n.as_slice() {
+                    [x, y] => p.at = [*x, *y],
+                    [x, y, z] => {
+                        p.at = [*x, *y];
+                        p.z = Some(*z);
+                    }
+                    _ => return Err(bad(k, v)),
+                },
+                "on" => p.on = Some(v.clone()),
+                "rot" => match n.as_slice() {
+                    [x, y, z] => rot = [*x, *y, *z],
+                    [z] => rot = [0.0, 0.0, *z],
+                    _ => return Err(bad(k, v)),
+                },
+                "scale" => match n.as_slice() {
+                    [s] => scale = [*s; 3],
+                    [x, y, z] => scale = [*x, *y, *z],
+                    _ => return Err(bad(k, v)),
+                },
+                "name" => p.name = v.clone(),
+                _ => {
+                    return Err(ToolError::new(
+                        "E_EDIT",
+                        format!("'{k}' in add asset="),
+                        usage,
+                    ))
+                }
+            }
+        }
+        let f = self
+            .assets
+            .fetch(crate::assets::Kind::Model, &rf, &self.dir)?;
+        let taken = |n: &str| index.contains_key(&Key::Ent("obj", n.to_string()));
+        if p.name.is_empty() {
+            let base = crate::assets::obj_name(&f.id);
+            p.name = (1..)
+                .map(|i| {
+                    if i == 1 {
+                        base.clone()
+                    } else {
+                        format!("{base}{i}")
+                    }
+                })
+                .find(|c| !taken(c))
+                .unwrap_or(base);
+        } else if taken(&p.name) {
+            return Err(ToolError::new(
+                "E_EDIT",
+                format!("object '{}' already exists", p.name),
+                "pick another name=, or omit it",
+            ));
+        }
+        let opts = kiln_io::import::ImportOpts {
+            asset_ref: f.main.clone(),
+            extras: None,
+            base: Some(self.dir.clone()),
+            name: None,
+        };
+        let mut imp = kiln_io::import::import_gltf(&self.dir.join(&f.main), &opts)
+            .map_err(|e| ToolError::new("E_ASSET", e.to_string(), "the cached file may be bad"))?
+            .scene;
+        // every entity becomes `<Name>_<orig>` (unique against the scene)
+        let all: HashSet<Key> = index.keys().cloned().collect();
+        let mut renames = vec![];
+        for k in Kind::ALL {
+            let ns = text::namespace(k.keyword()).unwrap_or("obj");
+            let mut mine = HashSet::new();
+            for (id, n) in imp.entities(k).collect::<Vec<_>>() {
+                let clean: String = n
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let base = format!("{}_{clean}", p.name);
+                let mut cand = base.clone();
+                let mut i = 1;
+                while all.contains(&Key::Ent(ns, cand.clone())) || mine.contains(&cand) {
+                    cand = format!("{base}.{i:03}");
+                    i += 1;
+                }
+                mine.insert(cand.clone());
+                renames.push((id, cand));
+            }
+        }
+        {
+            let ae = |e: kiln_ir::Issue| ToolError::new("E_ASSET", e.msg, e.hint);
+            let mut tx = imp.begin();
+            for (id, n) in renames {
+                tx.rename(id, &n).map_err(ae)?;
+            }
+            let mut e = Object::new(Id(0), &p.name);
+            e.xf.pos = [p.at[0], p.at[1], p.z.unwrap_or(0.0)];
+            e.xf.rot = rot.map(|d| d.to_radians());
+            e.xf.scale = scale;
+            let eid = tx.add_object(e).map_err(ae)?;
+            for o in tx
+                .scene()
+                .objects
+                .iter_mut()
+                .filter(|o| o.parent.is_none() && o.id != eid)
+            {
+                o.parent = Some(eid);
+            }
+            tx.commit()
+                .map_err(|is| ToolError::new("E_ASSET", is[0].msg.clone(), is[0].hint.clone()))?;
+        }
+        let printed = kiln_lang::print(&imp);
+        let mut mine: Vec<String> = vec![];
+        for l in printed.lines() {
+            let t = text::tokens(l);
+            let Some(k) = text::key(&t) else { continue };
+            if matches!(k, Key::Single(_) | Key::Extra(_)) {
+                continue;
+            }
+            // the parent first (children name it)
+            if k == Key::Ent("obj", p.name.clone()) {
+                let at = mine
+                    .iter()
+                    .position(|m| matches!(text::key(&text::tokens(m)), Some(Key::Ent("obj", _))))
+                    .unwrap_or(mine.len());
+                mine.insert(at, l.to_string());
+            } else {
+                mine.push(l.to_string());
+            }
+        }
+        for l in mine {
+            let k = text::key(&text::tokens(&l));
+            lines.push((l, None));
+            if let Some(k) = k {
+                index.insert(k, lines.len() - 1);
+            }
+        }
+        p.id = f.id;
+        p.title = f.name;
+        p.dims = f.dims;
+        p.new_bytes = f.new_bytes;
+        Ok(p)
+    }
+
+    /// After the parse: each `add asset=` parent moved so the model's bottom centre sits at its
+    /// spot (floor z=0, the given z, or on=), rescaled when the file's size is far from Poly
+    /// Haven's real size; `tex=polyhaven:` materials get a repeat from the objects using them.
+    fn place_assets(
+        &mut self,
+        s: &mut Scene,
+        adds: &[(usize, AssetAdd)],
+        tex: &[(String, f32)],
+        notes: &mut Vec<String>,
+    ) -> Result<(), Vec<ToolError>> {
+        type Bb = ([f32; 3], [f32; 3]);
+        let union = |a: Option<Bb>, b: Bb| -> Bb {
+            match a {
+                None => b,
+                Some((lo, hi)) => (
+                    [0, 1, 2].map(|i| lo[i].min(b.0[i])),
+                    [0, 1, 2].map(|i| hi[i].max(b.1[i])),
+                ),
+            }
+        };
+        type Users = Vec<(String, f32)>;
+        let (boxes, mats): (Vec<Option<Bb>>, Vec<Users>) = {
+            let (low, _) = crate::geolower::lowered(s, &self.dir);
+            let a = Anim::load(&low, &mut self.cache.assets);
+            let g = Geo::build(&low, &a, &mut self.cache, s.timeline.start);
+            let bb_of = |id: Id| -> Option<Bb> {
+                g.inst(id).map(|i| (g.insts[i].bb.min, g.insts[i].bb.max))
+            };
+            let parent: HashMap<Id, Option<Id>> =
+                s.objects.iter().map(|o| (o.id, o.parent)).collect();
+            let boxes = adds
+                .iter()
+                .map(|(_, ad)| {
+                    let eid = s.objects.iter().find(|o| o.name == ad.name)?.id;
+                    let under = |mut id: Id| loop {
+                        match parent.get(&id).copied().flatten() {
+                            Some(p) if p == eid => return true,
+                            Some(p) => id = p,
+                            None => return false,
+                        }
+                    };
+                    let mut bb = None;
+                    for o in s.objects.iter().filter(|o| under(o.id)) {
+                        if let Some(b) = bb_of(o.id) {
+                            bb = Some(union(bb, b));
+                        }
+                    }
+                    bb
+                })
+                .collect();
+            let mats = tex
+                .iter()
+                .map(|(m, _)| {
+                    let Some(mid) = s.materials.iter().find(|x| x.name == *m).map(|x| x.id) else {
+                        return vec![];
+                    };
+                    s.objects
+                        .iter()
+                        .filter(|o| {
+                            o.mats.contains(&mid)
+                                || match &o.kind {
+                                    ObjKind::Mesh(mi) => {
+                                        o.mats.is_empty()
+                                            && s.mesh(mi.mesh)
+                                                .is_some_and(|me| me.mats.contains(&mid))
+                                    }
+                                    _ => false,
+                                }
+                        })
+                        .filter_map(|o| {
+                            let (lo, hi) = bb_of(o.id)?;
+                            let d = [0, 1, 2].map(|i| hi[i] - lo[i]);
+                            Some((o.name.clone(), d.into_iter().fold(0f32, f32::max)))
+                        })
+                        .collect()
+                })
+                .collect();
+            (boxes, mats)
+        };
+        let n = |x: f32| report::num(x as f64, 3);
+        for ((no, ad), bb) in adds.iter().zip(boxes) {
+            let Some(i) = s.objects.iter().position(|o| o.name == ad.name) else {
+                continue;
+            };
+            let Some((mut lo, mut hi)) = bb else {
+                notes.push(format!("{}: polyhaven:{} has no mesh", ad.name, ad.id));
+                continue;
+            };
+            let e = s.objects[i].xf.pos;
+            // real-world size: the file against Poly Haven's dimensions
+            let have = [0, 1, 2]
+                .map(|k| hi[k] - lo[k])
+                .into_iter()
+                .fold(0f32, f32::max);
+            let want = ad.dims.iter().copied().fold(0f32, f32::max);
+            let mut fix = String::new();
+            if have > 1e-6 && want > 1e-6 && !(0.5..=2.0).contains(&(want / have)) {
+                let f = want / have;
+                for k in 0..3 {
+                    lo[k] = e[k] + f * (lo[k] - e[k]);
+                    hi[k] = e[k] + f * (hi[k] - e[k]);
+                    s.objects[i].xf.scale[k] *= f;
+                }
+                fix = format!(", scaled x{} to real size", n(f));
+            }
+            let z = match &ad.on {
+                Some(t) => {
+                    let at = match ad.z {
+                        Some(z) => format!("{},{},{z}", ad.at[0], ad.at[1]),
+                        None => format!("{},{}", ad.at[0], ad.at[1]),
+                    };
+                    let mut kv = vec![("on".to_string(), t.clone()), ("at".to_string(), at)];
+                    self.drop_on(s, &mut kv).map_err(|e| vec![e.at(*no, 1)])?;
+                    kv.iter()
+                        .find(|(k, _)| k == "at")
+                        .and_then(|(_, v)| v.rsplit(',').next()?.parse().ok())
+                        .unwrap_or(0.0)
+                }
+                None => ad.z.unwrap_or(0.0),
+            };
+            let target = [ad.at[0], ad.at[1], z];
+            let bottom = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, lo[2]];
+            for k in 0..3 {
+                s.objects[i].xf.pos[k] += target[k] - bottom[k];
+            }
+            notes.push(format!(
+                "{}: polyhaven:{} \"{}\" {}x{}x{} m, bottom at {},{},{}{fix}{}",
+                ad.name,
+                ad.id,
+                ad.title,
+                n(hi[0] - lo[0]),
+                n(hi[1] - lo[1]),
+                n(hi[2] - lo[2]),
+                n(target[0]),
+                n(target[1]),
+                n(target[2]),
+                crate::assets::size_note(ad.new_bytes)
+            ));
+        }
+        for ((m, tile), users) in tex.iter().zip(mats) {
+            let Some(mat) = s.materials.iter_mut().find(|x| x.name == *m) else {
+                continue;
+            };
+            let Some((who, ext)) = users.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
+                notes.push(format!(
+                    "{m}: no object uses it yet, repeat 1 (tile {} m: tex_repeat=<size>/{} for real scale)",
+                    n(*tile),
+                    n(*tile)
+                ));
+                continue;
+            };
+            let r = ((ext / tile.max(0.05)) * 2.0).round().max(2.0) / 2.0;
+            for t in mat.tex.iter_mut().filter(|t| {
+                matches!(t.slot, TexSlot::Base | TexSlot::Mr | TexSlot::Normal) && t.xf.is_none()
+            }) {
+                t.xf = Some(TexXf {
+                    offset: [0.0, 0.0],
+                    rotation: 0.0,
+                    scale: [r, r],
+                });
+            }
+            notes.push(format!(
+                "{m}: tile {} m, tex_repeat={} ({who} {} m)",
+                n(*tile),
+                n(r),
+                n(ext)
+            ));
+        }
+        Ok(())
+    }
+
+    fn drop_on(&mut self, s: &Scene, kv: &mut Vec<(String, String)>) -> Result<(), ToolError> {
+        let Some(i) = kv.iter().position(|(k, _)| k == "on") else {
+            return Ok(());
+        };
+        let target = kv.remove(i).1;
+        let hint = "on=<object> with at=x,y (or x,y,z: the first surface below z)";
+        if kv.iter().any(|(k, _)| k == "parent") {
+            return Err(ToolError::new(
+                "E_EDIT",
+                "on= takes world x,y; drop parent= here",
+                "parent it in a later `obj N parent=P` line",
+            ));
+        }
+        let Some(id) = s.objects.iter().find(|o| o.name == target).map(|o| o.id) else {
+            return Err(ToolError::new(
+                "E_EDIT",
+                format!("on={target}: no such object"),
+                hint,
+            ));
+        };
+        let (low, _) = crate::geolower::lowered(s, &self.dir);
+        let a = Anim::load(&low, &mut self.cache.assets);
+        let g = Geo::build(&low, &a, &mut self.cache, s.timeline.start);
+        // an empty parent (an `add asset=` model): its descendants' meshes
+        let mut tis: Vec<usize> = g.inst(id).into_iter().collect();
+        if tis.is_empty() {
+            let par: HashMap<Id, Option<Id>> = s.objects.iter().map(|o| (o.id, o.parent)).collect();
+            for o in &s.objects {
+                let mut c = o.id;
+                while let Some(p) = par.get(&c).copied().flatten() {
+                    if p == id {
+                        tis.extend(g.inst(o.id));
+                        break;
+                    }
+                    c = p;
+                }
+            }
+        }
+        let Some(&ti) = tis.first() else {
+            return Err(ToolError::new(
+                "E_EDIT",
+                format!("on={target}: {target} has no mesh"),
+                hint,
+            ));
+        };
+        let mut bb = g.insts[ti].bb;
+        for &i in &tis[1..] {
+            for k in 0..3 {
+                bb.min[k] = bb.min[k].min(g.insts[i].bb.min[k]);
+                bb.max[k] = bb.max[k].max(g.insts[i].bb.max[k]);
+            }
+        }
+        let at = kv.iter().position(|(k, _)| k == "at" || k == "pos");
+        let n: Vec<f32> = at
+            .map(|j| {
+                kv[j]
+                    .1
+                    .split(',')
+                    .filter_map(|x| x.trim().parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (x, y) = match n.as_slice() {
+            [x, y, ..] => (*x, *y),
+            _ => ((bb.min[0] + bb.max[0]) * 0.5, (bb.min[1] + bb.max[1]) * 0.5),
+        };
+        let z0 = match n.as_slice() {
+            [_, _, z] => *z,
+            _ => bb.max[2] + 0.01,
+        };
+        let tmax = z0 - bb.min[2] + 0.01;
+        let Some(t) = (tmax > 0.0)
+            .then(|| {
+                tis.iter()
+                    .filter_map(|&i| {
+                        g.insts[i].ray([x, y, z0], [0.0, 0.0, -1.0], tmax, Default::default())
+                    })
+                    .min_by(|a, b| a.total_cmp(b))
+            })
+            .flatten()
+        else {
+            return Err(ToolError::new(
+                "E_EDIT",
+                format!(
+                    "on={target}: no surface of {target} below {},{},{}",
+                    report::num(x as f64, 3),
+                    report::num(y as f64, 3),
+                    report::num(z0 as f64, 3)
+                ),
+                format!("{target} {}", report::bbox(&bb)),
+            ));
+        };
+        let v = format!(
+            "{},{},{}",
+            report::num(x as f64, 4),
+            report::num(y as f64, 4),
+            report::num((z0 - t) as f64, 4)
+        );
+        match at {
+            Some(j) => kv[j] = ("at".into(), v),
+            None => kv.push(("at".into(), v)),
+        }
+        Ok(())
+    }
+
     /// New problems caused by `cs` (0 lines when clean): touched objects that now float, sink,
     /// intersect something new, or leave the frame; camera changes that cut objects.
     fn lint(&mut self, before: &Scene, cs: &ChangeSet) -> (Vec<String>, Vec<Id>) {
@@ -926,13 +1578,25 @@ impl Project {
         let ca = self.camera(&after, &ga, f0);
         let cb = self.camera(before, &gb, f0);
         let mut out = vec![];
+        // objects this edit added: overlaps among them are the agent's own assembly (P2 room r1
+        // "fixed" Clock_Body sunk into Clock_Face, r2 a lamp neck sunk into its base), so they
+        // are not findings; frame cuts of new objects fold into one line
+        let fresh: HashSet<usize> = touched
+            .iter()
+            .filter(|id| gb.inst(**id).is_none())
+            .filter_map(|id| ga.inst(*id))
+            .collect();
+        let mut cut_new: Vec<String> = vec![];
         for id in &touched {
             let Some(ia) = ga.inst(*id) else { continue };
             let ib = gb.inst(*id);
             let name = &ga.insts[ia].name;
             let sa = oracle::support(&ga, ia);
             let sb = ib.map(|i| oracle::support(&gb, i));
+            let own = |j: usize| fresh.contains(&ia) && fresh.contains(&j);
+            let assembly = matches!(sa, Support::Sunk(j, _) if own(j));
             if !matches!(sa, Support::On(_) | Support::Hangs(..))
+                && !assembly
                 && !same_support(&ga, &sa, &gb, sb.as_ref())
             {
                 out.push(format!("! {name} {}", report::support(&ga, sa.clone())));
@@ -951,7 +1615,9 @@ impl Project {
             };
             let new: Vec<(usize, f32)> = oracle::intersections(&ga, ia)
                 .into_iter()
-                .filter(|(j, _)| !old.contains(&ga.insts[*j].name) && Some(*j) != sunk_in)
+                .filter(|(j, _)| {
+                    !old.contains(&ga.insts[*j].name) && Some(*j) != sunk_in && !own(*j)
+                })
                 .collect();
             if !new.is_empty() {
                 out.push(format!("! {name} {}", report::hits(&ga, &new)));
@@ -960,8 +1626,39 @@ impl Project {
                 let fa = oracle::framing(&ga, ca, ia);
                 let fb = ib.zip(cb.as_ref()).map(|(i, c)| oracle::framing(&gb, c, i));
                 if newly_cut(&fa, fb.as_ref()) {
-                    out.push(format!("! {name} {}", report::framing(&ga, &fa)));
+                    if fresh.contains(&ia) {
+                        cut_new.push(name.clone());
+                    } else {
+                        out.push(format!("! {name} {}", report::framing(&ga, &fa)));
+                    }
                 }
+            }
+        }
+        match cut_new.len() {
+            0 => {}
+            1 | 2 => {
+                if let Some(ca) = &ca {
+                    for n in &cut_new {
+                        if let Some(i) = ga.insts.iter().position(|x| &x.name == n) {
+                            out.push(format!(
+                                "! {n} {}",
+                                report::framing(&ga, &oracle::framing(&ga, ca, i))
+                            ));
+                        }
+                    }
+                }
+            }
+            k => {
+                let names: Vec<&str> = cut_new.iter().take(6).map(|s| s.as_str()).collect();
+                let more = if k > 6 {
+                    format!(" +{}", k - 6)
+                } else {
+                    String::new()
+                };
+                out.push(format!(
+                    "! {k} new objects cut or outside the frame: {}{more} (fine if meant; inspect what=frame)",
+                    names.join(" ")
+                ));
             }
         }
         if cam_changed {
@@ -1018,6 +1715,11 @@ impl Project {
         let cam = count(&|k| matches!(k, ObjKind::Camera(_)));
         // the route `render` takes by default (tools.rs auto_mode)
         let mode = match s.render.engine {
+            _ if s.render.mode == kiln_ir::Mode::Fast => "native fast".into(),
+            _ if s.render.mode == kiln_ir::Mode::Pt => match crate::look::fast_look(s) {
+                Some(why) => format!("native fast ({why})"),
+                None => "native pt".into(),
+            },
             kiln_ir::Engine::Eevee | kiln_ir::Engine::Cycles => {
                 let t = if s.render.engine == kiln_ir::Engine::Eevee {
                     "fast"
@@ -1080,6 +1782,13 @@ impl Project {
                 t += &format!("- {}\n", crate::digest::split(f).0.trim_start_matches("! "));
             }
         }
+        let cr = crate::assets::credits(&self.dir, canon);
+        if !cr.is_empty() {
+            t += "\n## Assets (CC0, Poly Haven)\n";
+            for c in cr {
+                t += &format!("- {c}\n");
+            }
+        }
         t += &format!(
             "\n## Resume\n`scene since={}` returns only what changed after this file was written; `edit` takes .kiln lines.\n",
             s.rev
@@ -1111,6 +1820,7 @@ pub fn doc_text(scene: &Scene, seq: &kiln_ir::seq::Sequence) -> String {
 /// ```
 /// let s = kiln_lang::parse(&kiln_mcp::project::new_scene("shot")).unwrap();
 /// assert_eq!((s.name.as_str(), s.objects.len()), ("shot", 2));
+/// assert_eq!(s.render.mode, kiln_ir::Mode::Pt); // best quality unless the user wants fast
 /// ```
 pub fn new_scene(name: &str) -> String {
     let name: String = name
@@ -1124,7 +1834,7 @@ pub fn new_scene(name: &str) -> String {
         })
         .collect();
     format!(
-        "kiln 1\nscene {name}\nrender res=1280x720\ncam Cam lens=50 pos=0,-4,1.2 rot=80,0,0\nlight Key area power=300 pos=-1.5,-2,3\n"
+        "kiln 1\nscene {name}\nrender mode=pt res=1280x720\ncam Cam lens=50 pos=0,-4,1.2 rot=80,0,0\nlight Key area power=300 pos=-1.5,-2,3\n"
     )
 }
 
@@ -1415,21 +2125,48 @@ fn rm(
 /// ```
 /// assert_eq!(kiln_mcp::project::did_you_mean("Botle", &["Bottle", "Glass"]), "did you mean 'Bottle'?");
 /// ```
-pub fn did_you_mean(got: &str, opts: &[&str]) -> String {
-    fn lev(a: &str, b: &str) -> usize {
-        let a: Vec<char> = a.to_lowercase().chars().collect();
-        let b: Vec<char> = b.to_lowercase().chars().collect();
-        let mut prev: Vec<usize> = (0..=b.len()).collect();
-        for i in 1..=a.len() {
-            let mut cur = vec![i; b.len() + 1];
-            for j in 1..=b.len() {
-                let c = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-                cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + c);
+/// `s` with statement lines merged in (known names change only the keys given), re-parsed.
+fn upsert(s: &Scene, new: &[String]) -> Result<Scene, ToolError> {
+    let txt = kiln_lang::print(s);
+    let mut lines: Vec<String> = kiln_lang::code::fold(&txt)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    for l in new {
+        let k = text::key(&text::tokens(l));
+        match lines
+            .iter()
+            .position(|x| k.is_some() && text::key(&text::tokens(x)) == k)
+        {
+            Some(i) => {
+                lines[i] = text::merge(&lines[i], l).map_err(|m| ToolError::new("E_EDIT", m, ""))?
             }
-            prev = cur;
+            None => lines.push(l.clone()),
         }
-        prev[b.len()]
     }
+    kiln_lang::parse(&kiln_lang::code::unfold(&lines.join("\n"))).map_err(|es| {
+        let e = &es[0];
+        ToolError::new("E_PARSE", e.msg.clone(), e.hint.clone())
+    })
+}
+
+/// Edit distance (case-insensitive).
+pub fn lev(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.to_lowercase().chars().collect();
+    let b: Vec<char> = b.to_lowercase().chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let c = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + c);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+pub fn did_you_mean(got: &str, opts: &[&str]) -> String {
     let mut best: Vec<(usize, &str)> = opts.iter().map(|o| (lev(got, o), *o)).collect();
     best.sort();
     match best.first() {
@@ -1438,11 +2175,63 @@ pub fn did_you_mean(got: &str, opts: &[&str]) -> String {
     }
 }
 
+/// Index of the entry a line of the unfolded text is in, and how many lines into it.
+fn refold(line: usize, lines: &[(String, Option<usize>)]) -> (usize, usize) {
+    let mut left = line.wrapping_sub(1);
+    for (i, l) in lines.iter().enumerate() {
+        let n = 1 + l.0.matches(kiln_lang::code::FOLD).count();
+        if left < n {
+            return (i, left);
+        }
+        left -= n;
+    }
+    (usize::MAX, 0)
+}
+
+/// A mistake in a `code` block: the place is in the edit text when the block came with it.
+fn code_err(
+    e: &kiln_lang::Error,
+    line: &str,
+    down: usize,
+    no: Option<usize>,
+    stmts: &[(usize, String)],
+) -> ToolError {
+    let te = ToolError::new("E_CODE", e.msg.clone(), e.hint.clone());
+    let st = stmts
+        .iter()
+        .find(|(n, _)| Some(*n) == no)
+        .map_or("", |s| s.1.as_str());
+    let body = |s: &str| {
+        s.find('{')
+            .map(|i| (s[..i].chars().count(), s[i..].to_string()))
+    };
+    match (body(line), body(st), no) {
+        (Some((a, x)), Some((b, y)), Some(no)) if x == y => te.at(
+            no + down,
+            if down == 0 {
+                (e.col + b).saturating_sub(a).max(1)
+            } else {
+                e.col
+            },
+        ),
+        (.., Some(no)) if down == 0 => te.at(no, 1),
+        _ => ToolError::new(
+            "E_CODE",
+            format!("{} (line {}:{} of the block)", e.msg, down + 1, e.col),
+            e.hint.clone(),
+        ),
+    }
+}
+
 fn map_err(
     e: &kiln_lang::Error,
     lines: &[(String, Option<usize>)],
     stmts: &[(usize, String)],
 ) -> ToolError {
+    let (at, down) = refold(e.line, lines);
+    if let Some((l, no)) = lines.get(at).filter(|l| text::is_code(&l.0)) {
+        return code_err(e, l, down, *no, stmts);
+    }
     // `E_COMP_UNSUPPORTED: ...` messages carry their own code
     if let Some((code, msg)) = e
         .msg
@@ -1462,7 +2251,7 @@ fn map_err(
         te.code = code;
         return te;
     }
-    let Some((txt, origin)) = lines.get(e.line.wrapping_sub(1)) else {
+    let Some((txt, origin)) = lines.get(at) else {
         return ToolError::new("E_PARSE", e.msg.clone(), e.hint.clone());
     };
     match origin {

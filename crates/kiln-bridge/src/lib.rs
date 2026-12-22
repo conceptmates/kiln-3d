@@ -3,14 +3,18 @@
 //! Blender-identical render mode. [`compile`] turns Kiln IR into a short bpy script that rebuilds
 //! the scene in a factory-empty Blender 5.3.1 (glTF assets through Blender's own importer, the rest
 //! from IR). [`session::BlenderSession`] keeps one Blender warm: `load`, incremental `apply`,
-//! `render`, `run_bpy`. [`render_blender`] is the one entry point: it picks standalone Cycles when
-//! the scene's features allow it, else the bridge, and labels every result with its backend.
+//! `render`, `run_bpy`. [`render_blender`] is the one entry point; [`BackendPick`] says whether a
+//! Cycles job may use standalone Cycles (`kiln-cycles`, Cycles XML: NOT Blender), and every result
+//! names its renderer ([`renderer_name`]: "Blender Cycles", "kiln-cycles (standalone Cycles)", ...).
+//! The command lines (`kiln render`, `kiln-blender`) render `--engine cycles` with Blender Cycles
+//! always; standalone Cycles only with `--engine kiln-cycles`.
 pub mod cli;
 pub mod comp;
 pub mod compile;
 pub mod export;
 pub mod geo;
 pub mod glbinfo;
+mod particles;
 pub mod pyfmt;
 pub mod rig;
 pub mod session;
@@ -88,14 +92,64 @@ impl Backend {
     }
 }
 
+/// The renderer that made a result, by name: Blender's engines through the bridge, or the
+/// standalone Cycles build (`kiln-cycles`, which is not Blender and can differ from it).
+///
+/// ```
+/// use kiln_bridge::{renderer_name, Backend};
+/// use kiln_ir::Engine;
+/// assert_eq!(renderer_name(Engine::Cycles, Backend::BlenderBridge), "Blender Cycles");
+/// assert_eq!(renderer_name(Engine::Eevee, Backend::BlenderBridge), "Blender EEVEE");
+/// assert_eq!(
+///     renderer_name(Engine::Cycles, Backend::CyclesStandalone),
+///     "kiln-cycles (standalone Cycles, not Blender)"
+/// );
+/// ```
+pub fn renderer_name(e: Engine, b: Backend) -> &'static str {
+    match (b, e) {
+        (Backend::CyclesStandalone, _) => "kiln-cycles (standalone Cycles, not Blender)",
+        (Backend::BlenderBridge, Engine::Cycles) => "Blender Cycles",
+        (Backend::BlenderBridge, Engine::Eevee) => "Blender EEVEE",
+        (Backend::BlenderBridge, Engine::Workbench) => "Blender Workbench",
+    }
+}
+
 /// Backend choice for a job.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackendPick {
-    /// Standalone Cycles for Cycles jobs whose features it supports, else the bridge.
+    /// Library default: standalone Cycles for Cycles jobs whose features it supports when its
+    /// binary is configured, else the bridge. The command lines never use it implicitly.
     #[default]
     Auto,
+    /// Blender (EEVEE / Cycles / Workbench) through the bridge, always.
     Bridge,
+    /// Standalone Cycles only (`kiln-cycles`); an error if the scene needs Blender.
     Standalone,
+}
+
+/// An `--engine` value of the command lines: `eevee`, `cycles` (Blender Cycles, always the bridge),
+/// `kiln-cycles` (standalone Cycles only) or `workbench`.
+///
+/// ```
+/// use kiln_bridge::{parse_engine, BackendPick};
+/// use kiln_ir::Engine;
+/// assert_eq!(parse_engine("cycles").unwrap(), (Engine::Cycles, BackendPick::Bridge));
+/// assert_eq!(parse_engine("kiln-cycles").unwrap(), (Engine::Cycles, BackendPick::Standalone));
+/// assert_eq!(parse_engine("eevee").unwrap(), (Engine::Eevee, BackendPick::Bridge));
+/// assert!(parse_engine("blender").is_err());
+/// ```
+pub fn parse_engine(s: &str) -> Result<(Engine, BackendPick), String> {
+    Ok(match s {
+        "eevee" => (Engine::Eevee, BackendPick::Bridge),
+        "cycles" => (Engine::Cycles, BackendPick::Bridge),
+        "kiln-cycles" => (Engine::Cycles, BackendPick::Standalone),
+        "workbench" => (Engine::Workbench, BackendPick::Bridge),
+        e => {
+            return Err(format!(
+                "unknown engine {e}: eevee, cycles (Blender Cycles), kiln-cycles (standalone Cycles) or workbench"
+            ))
+        }
+    })
 }
 
 /// A render job.
@@ -140,6 +194,9 @@ pub struct RenderResult {
     pub mode: &'static str,
     pub engine: Engine,
     pub backend: Backend,
+    /// [`renderer_name`] of the engine and backend ("Blender Cycles", "kiln-cycles (standalone
+    /// Cycles, not Blender)", ...); "mixed: ..." when shots of a sequence used different ones.
+    pub renderer: String,
     pub timings: Timings,
     /// Why the bridge was used for a Cycles job (standalone-unsupported features), and compile notes.
     pub notes: Vec<String>,
@@ -214,6 +271,7 @@ pub fn render_blender(job: &Job) -> Result<RenderResult, BridgeError> {
         mode: "blender",
         engine: job.engine,
         backend: Backend::BlenderBridge,
+        renderer: String::new(),
         timings: Timings::default(),
         notes: vec![],
         warn: vec![],
@@ -288,6 +346,16 @@ pub fn render_blender(job: &Job) -> Result<RenderResult, BridgeError> {
     Ok(res)
 }
 
+/// `s` with its physics simulated (kiln-phys, cached next to the scene): Blender gets keyframes and shape keys, and
+/// the particle systems frame by frame.
+pub(crate) fn baked<'a>(
+    s: &'a Scene,
+    base: &Path,
+) -> Result<(std::borrow::Cow<'a, Scene>, Vec<kiln_io::cloud::Cloud>), BridgeError> {
+    kiln_io::phys::lowered_all(s, &mut kiln_io::glb::Assets::new(base))
+        .map_err(|e| BridgeError::Compile { msg: e.to_string() })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_one(
     job: &Job,
@@ -298,26 +366,52 @@ fn render_one(
     sess: &mut Option<BlenderSession>,
     res: &mut RenderResult,
 ) -> Result<(), BridgeError> {
+    let (plain, clouds) = baked(s, base)?;
+    let s: &Scene = &plain;
     let spp = job.spp.unwrap_or(s.render.spp);
     let mut backend = Backend::BlenderBridge;
+    if job.engine != Engine::Cycles && job.backend == BackendPick::Standalone {
+        return Err(BridgeError::Unsupported {
+            backend: "cycles-standalone".into(),
+            features: vec![format!("engine {}", engine_name(job.engine))],
+        });
+    }
     if job.engine == Engine::Cycles && job.backend != BackendPick::Bridge {
-        let un = kiln_cycles::standalone::unsupported(s, base);
-        if un.is_empty() {
+        let mut un = kiln_cycles::standalone::unsupported(s);
+        if !clouds.is_empty() {
+            un.push("particles".into());
+        }
+        // Auto never picks a standalone binary that is not there (KILN_CYCLES unset)
+        let have = job.backend == BackendPick::Standalone
+            || job
+                .cycles
+                .clone()
+                .unwrap_or_else(|| cycles_cfg(&job.session.work))
+                .binary
+                .is_file();
+        if un.is_empty() && have {
             backend = Backend::CyclesStandalone;
         } else if job.backend == BackendPick::Standalone {
             return Err(BridgeError::Unsupported {
                 backend: "cycles-standalone".into(),
                 features: un,
             });
-        } else {
+        } else if !un.is_empty() {
             res.notes.push(format!(
-                "{}: bridge (standalone lacks: {})",
+                "{}: Blender Cycles (standalone lacks: {})",
                 s.name,
                 un.join(", ")
             ));
         }
     }
     res.backend = backend;
+    let name = renderer_name(job.engine, backend);
+    if res.renderer.is_empty() {
+        res.renderer = name.to_string();
+    } else if !res.renderer.contains(name) {
+        let prev = res.renderer.trim_start_matches("mixed: ").to_string();
+        res.renderer = format!("mixed: {prev} + {name}");
+    }
     let tmp = if remap.is_some() {
         job.out.join(format!(".shot-{}", s.name))
     } else {
@@ -349,7 +443,7 @@ fn render_one(
                 *sess = Some(ss);
             }
             let ss = sess.as_mut().unwrap();
-            let l = ss.load(s, base)?;
+            let l = ss.load_baked(s, clouds, base)?;
             res.timings.load_ms += l.wall_ms;
             res.notes.extend(l.notes.iter().take(20).cloned());
             res.warn.extend(l.warn.iter().take(50).cloned());

@@ -31,11 +31,17 @@ pub mod curves;
 #[cfg(feature = "gpu")]
 mod gpu;
 pub mod ir;
+pub mod look;
+#[cfg(feature = "jolteon")]
+mod card;
 
 #[cfg(feature = "gpu")]
 pub use gpu::{
     blur_weights, filter_kernel, filter_kernel_value, is_cpu_adapter, Comp, Image, NodeTime,
 };
+#[cfg(feature = "jolteon")]
+pub use card::CardComp;
+pub use look::{FlareLight, Shot};
 pub use ir::{
     Glare, GlareKind, Graph, Kind, MapInterp, MapRange, MathOp, Node, Op, Quality, Src, VecOp,
 };

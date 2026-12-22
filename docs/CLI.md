@@ -12,8 +12,9 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 | `kiln info <scene.kiln>` | kiln-ir | counts, timeline, render settings |
 | `kiln export <scene.kiln> -o <out.glb\|sequence.json>` | kiln-io | glTF + `extras.json` |
 | `kiln sel <scene.kiln> <selector>` | kiln-ir | what a selector picks |
-| `kiln render <scene.kiln> [--mode fast\|pt\|blender] [--engine cycles\|eevee] [--frames 0..59\|0,30] [--res WxH\|N%] [-o out.png\|out.mp4] [--stills 0,30]` | kiln-mcp backends: kiln-render, kiln-bridge, kiln-cycles | one PNG per still, an MP4 for several frames; waits and prints the result line |
-| `kiln seq render <edit.kiln> <out.mp4> [--codec h264_nvenc\|hevc_nvenc\|h264_videotoolbox] [--audio aac\|opus] [--frames a..b] [--res WxH] [--spp N] [--comp graph.kiln]` | kiln-seq | the video sequencer: strips and sounds in the `.kiln` file to an MP4 (GPU composite + GPU encode); `--comp`: a kiln-comp graph (`comp` lines, `render` = the edit) run on every frame before encoding; `kiln seq check\|print <edit.kiln>` |
+| `kiln render <scene.kiln> [--mode fast\|pt\|blender] [--engine cycles\|eevee\|kiln-cycles] [--frames 0..59\|0,30] [--res WxH\|N%] [-o out.png\|out.mp4] [--stills 0,30] [--denoise oidn\|kiln\|off]` | kiln-mcp backends: kiln-render, kiln-bridge, kiln-cycles | one PNG per still, an MP4 for several frames; waits and prints the result line |
+| `kiln sim <scene.kiln> [--json] [--fresh] [--all]` | kiln-phys | bakes rigid bodies and cloth; contacts, rest, overlap, stretch, time ([PHYSICS.md](PHYSICS.md)) |
+| `kiln seq render <edit.kiln\|frames/\|f_####.png> <out.mp4> [--fps N] [--finish shot.kiln] [--codec h264_nvenc\|hevc_nvenc\|h264_videotoolbox] [--audio aac\|opus] [--frames a..b] [--res WxH] [--spp N] [--comp graph.kiln]` | kiln-seq | the video sequencer: strips and sounds in the `.kiln` file to an MP4 (GPU composite + GPU encode); `--comp`: a kiln-comp graph (`comp` lines, `render` = the edit) run on every frame before encoding; `--finish`: the same in linear light, with the shot's scene for flares ([COMP.md](COMP.md#on-finished-frames)); `kiln seq check\|print <edit.kiln>` |
 | `kiln view <scene.kiln> [...]` | kiln-viewer | live window, or headless `--once --out f.png` / `--script steps.txt --out DIR` ([VIEWER.md](VIEWER.md)) |
 | `kiln parts list\|describe\|make\|add\|bench ...` | kiln-parts | the parts catalog ([PARTS.md](PARTS.md)) |
 | `kiln plugin list\|install\|run\|run-script ...` | kiln-plugin | plugins and scripts ([PLUGINS.md](PLUGINS.md)) |
@@ -26,7 +27,7 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 
 ## Features
 
-`render`, `bridge`, `viewer`, `plugins`, `seq`, all on by default. A command whose feature is off answers
+`render`, `oidn`, `bridge`, `viewer`, `plugins`, `seq`, all on by default. A command whose feature is off answers
 `E_FEATURE: this kiln was built without the <f> feature` (exit 2). Without `render`, `kiln render --mode fast|pt`
 answers `E_NO_RENDER`; without `bridge`, `--mode blender` answers `E_NO_BLENDER`. The kiln-mcp crate has a
 `plugins` feature too (default on); a lean `kiln` leaves wasmtime out and plugin calls answer `E_NO_PLUGINS`.
@@ -36,11 +37,21 @@ answers `E_NO_RENDER`; without `bridge`, `--mode blender` answers `E_NO_BLENDER`
 The same code as the MCP `render` tool: the scene is opened as a project (so `PROJECT.kiln.md` and `.kiln/` next
 to it hold the render log), the render runs on the resident backend, and the command waits for it (`wait` calls
 until the job is done). `-o` is relative to the current folder; without it, files go to `renders/` next to the
-scene as `r<rev>_<mode>_<frames>.png|mp4`. Without `--mode` a render goes native when that keeps the whole scene: `fast` for an EEVEE scene, `pt` for a
+scene as `r<rev>_<mode>_<frames>.png|mp4`. Without `--mode` a render uses the scene's `render mode=fast|pt`. Scenes
+started with MCP `scene open=<new name>` say `mode=pt` (best quality). In a pt scene toon, ink and flat looks and
+stills at half size or less still render `fast`; `--mode pt` forces pt. A scene with neither goes native when that keeps the whole scene: `fast` for an EEVEE scene, `pt` for a
 Cycles one, and `blender` when the native renderer would drop something (the reply's `route:` line says which and
 why; as in the MCP tool). Native finals render `fast` at 32 samples.
+In blender mode `--engine cycles` (and a Cycles scene without `--engine`) is Blender's Cycles, also when `KILN_CYCLES`
+is set; `--engine kiln-cycles` is the standalone Cycles build in `KILN_CYCLES` (Cycles XML, not Blender) and fails when
+the job could not run on it. The command prints `engine: Blender Cycles` (or the other name) on stderr.
+`kiln blender render` uses the same names.
 `KILN_MCP_BACKEND=stub` swaps in the test backends. Exit 0 on success, 1 when the render fails, 2 on bad
 arguments or a scene that does not parse.
+
+`--denoise` picks the `pt` denoiser for this render (else the scene's `render denoise=` line, default `oidn`):
+`oidn` = Intel Open Image Denoise when `KILN_OIDN` points at the library (Kiln's own denoiser otherwise, and a line on stderr says so), `kiln` =
+Kiln's own, `off` = none. The result line names the one that ran (`jolteon-vulkan+oidn-cuda`, `+kiln`, `+off`).
 
 ## `kiln seq`
 
@@ -60,11 +71,42 @@ sound v1 file=vo.flac frames=20..80 vol=20:0,30:1 pan=-0.3
   `adjust` (`gain= lift= sat=`). Every strip takes `frames=a..b` (inclusive), `ch=` (higher draws on top), `trim=`
   (source frames skipped), `speed=`, `opacity=` (`0.8` or keys `1:0,30:1`), `blend=over|add|mul`, `offset=x,y` (pixels),
   `scale=`.
+- **Time of a clip** (strips and sounds; key frames are timeline frames):
+  - `speed=0.5`, or keys: `speed=30:1,45:0.2,80:0.2,95:1` is a speed ramp. 0 holds, below 0 runs back.
+  - `time=1:0,40:39,80:39` names the source frame itself (0 = the source's first) instead of `trim=` and `speed=`;
+    `time=12` is a freeze frame. Straight lines between keys: for a soft change use `speed=`.
+  - `reverse=1` plays the same part backwards.
+  - A scene strip renders the moments in between, it does not blend frames. Its shutter opens for the strip's own speed:
+    at a quarter of the speed the blur is a quarter as long, and a held frame is sharp. Movies and images show their nearest
+    earlier frame.
+  - `sound a1 file=run.mp4 follow=c1` runs on the time of strip `c1` (frames too, unless given). The pitch follows
+    the speed like a tape; `keep_pitch=1` keeps it. A held clip is silent.
+
+  ```
+  strip c1 movie=run.mp4 frames=1..120 ch=1 speed=30:1,45:0.2,80:0.2,95:1
+  sound a1 file=run.mp4 follow=c1 keep_pitch=1
+  strip c2 scene=shot.kiln frames=121..200 ch=1 time=121:0,150:29,170:29,200:59
+  strip c3 movie=run.mp4 frames=201..260 ch=1 trim=40 reverse=1
+  ```
 - **Transitions:** cut (default); `fade=N` / `fade_in=N` / `fade_out=N` crossfade with what is below (overlap two strips
   on different channels for a crossfade); `in=`/`out=` `wipe|wipe_left|wipe_up|wipe_down|black:N` for wipes and fades
   to/from black.
 - **Sounds:** any file ffmpeg reads (wav, flac, mp3, ogg), mixed to 48 kHz stereo: `vol=` (constant or keys), `pan=` -1..1,
-  `fade=` / `fade_in=` / `fade_out=`, `trim=`, `speed=`. Muxed as AAC (`--audio opus` for Opus).
+  `fade=` / `fade_in=` / `fade_out=`, `trim=`, `speed=` and the other time keys. Muxed as AAC (`--audio opus` for Opus).
+- **Sound from motion:** `vol_from=`, `pitch_from=` and `lowpass_from=` read an object of the scene strip on screen:
+  `"Car.speed 0:0.1,20:1"` is 0.1 standing and 1 from 20 m/s on, straight in between. `speed` is m/s as seen (slow motion
+  slows it, a hold is 0), `height` is m above the ground plane, `dist` is m from the camera (it jumps with a cut). A camera
+  has a speed and a height too. They multiply `vol=` and `pitch=`; of two low-passes the lower one holds.
+  - `pitch=1.5` (or keys) plays higher and that much faster, like a tape; with `keep_pitch=1` only higher.
+    `lowpass=800` cuts above 800 Hz, 12 dB per octave. `loop=1` repeats the file without a click.
+
+  ```
+  strip s1 scene=chase.kiln cam=Side frames=1..240 ch=1
+  sound engine file=engine.wav frames=1..240 loop=1 vol_from="Car.speed 0:0.2,30:1" pitch_from="Car.speed 0:0.7,30:1.6" lowpass_from="Car.dist 3:16000,60:700"
+  ```
+- **Loudness:** `seq loudness=-14 peak=-1` brings the whole mix to -14 LUFS (EBU R128) with a limiter that keeps the true
+  peak under -1 dBTP; `peak=` alone only limits. -14 suits the web, -23 TV. The limit holds for
+  the finished file: what AAC or Opus put on top is measured and taken off. The render prints the loudness it reached.
 - **GPU only:** frames are composited with wgpu and encoded with NVENC (Linux) or VideoToolbox (macOS); `--codec libx264`
   answers `E_CODEC`. Scene strips render with the Kiln renderer (fast mode; `--spp N` for final quality).
 - **Where to put it:** `kiln check`, `kiln render` and the MCP tools read the scene lines only and reject `strip`/`sound`/`seq`
@@ -76,10 +118,11 @@ sound v1 file=vo.flac frames=20..80 vol=20:0,30:1 pan=-0.3
 ## `kiln doctor`
 
 ```text
-ok   kiln     kiln 0.0.1 (linux-x86_64), features: render bridge viewer plugins
+ok   kiln     kiln 0.0.1 (linux-x86_64), features: render oidn bridge viewer plugins seq
 ok   gpu      vulkan NVIDIA GeForce RTX 3050 Laptop GPU (jolteon-vulkan)
+ok   oidn     Open Image Denoise cuda 2.5.1 /home/u/oidn-2.5.1.x86_64.linux/lib/libOpenImageDenoise.so.2
 ok   blender  Blender 5.3.1 /home/u/sdk/blender-5.3.1-linux-x64/blender
-warn cycles   standalone Cycles not at ...; fix: set KILN_CYCLES=/path/to/cycles; until then Cycles renders go through Blender
+warn cycles   standalone Cycles not at ...; fix: set KILN_CYCLES=/path/to/cycles; only --engine kiln-cycles needs it (cycles is Blender Cycles)
 ok   ffmpeg   ffmpeg 6.1.1: h264_nvenc,hevc_nvenc; h264_nvenc encodes
 ok   python   Python 3.12.3 (python3)
 ok   home     /home/u/.kiln (created on first use)
@@ -88,10 +131,11 @@ warn display  no DISPLAY or WAYLAND_DISPLAY: kiln view runs headless only; fix: 
 
 | Check | ok when | otherwise |
 |---|---|---|
-| `kiln` | all four features are built in | warn, with the install command |
+| `kiln` | all default features are built in | warn, with the install command |
 | `gpu` | kiln-render opens a session (Vulkan ray queries on Linux, Metal on macOS); prints backend and device | fail (needs the `render` feature for the check itself) |
+| `oidn` | Open Image Denoise loads (`KILN_OIDN`) and opens a device; prints device, version and library | warn: `pt` uses Kiln's own denoiser |
 | `blender` | Blender found (`KILN_BLENDER`, `~/sdk/blender-5.3.1-linux-x64/blender`, `PATH`) and `--version` says 5.3 | warn if missing or another version; fail if it does not run |
-| `cycles` | the standalone Cycles binary (`KILN_CYCLES`) and an OCIO config (`KILN_OCIO`) exist | warn: Cycles finals go through Blender |
+| `cycles` | the standalone Cycles binary (`KILN_CYCLES`) and an OCIO config (`KILN_OCIO`) exist | warn: no `--engine kiln-cycles` (`--engine cycles` is Blender Cycles either way) |
 | `ffmpeg` | ffmpeg runs, lists the OS's hardware encoder (`h264_nvenc` on Linux, `h264_videotoolbox` on macOS) and a 0.2 s test encode with it works | fail: no MP4 output |
 | `python` | `KILN_PYTHON` (default `python3`) runs | warn: Python plugins off, WASM plugins work |
 | `home` | `KILN_HOME` (default `~/.kiln`) is writable, or can be created | fail |

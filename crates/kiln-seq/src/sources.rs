@@ -46,7 +46,8 @@ enum Source {
     Scene {
         shot: usize,
         tex: Tex,
-        cur: Option<f64>,
+        /// Source frame and shutter it holds.
+        cur: Option<(f64, f64)>,
     },
 }
 
@@ -61,7 +62,17 @@ struct Movie {
     /// Index of the next frame the pipe yields.
     next: i64,
     buf: Vec<u8>,
+    /// Frames the movie has, once its end was seen.
+    len: Option<i64>,
+    /// Playing backwards: the frames `back_from..`, decoded forwards in one go.
+    back: Vec<Vec<u8>>,
+    back_from: i64,
+    /// Last frame asked for.
+    last: i64,
 }
+
+/// Memory for the frames of a movie played backwards.
+const BACK_BYTES: usize = 256 << 20;
 
 impl Movie {
     fn open(ffmpeg: &Path, ffprobe: &Path, file: &Path, fps: f32) -> Result<Movie> {
@@ -104,6 +115,10 @@ impl Movie {
             child: None,
             next: 0,
             buf: vec![0; (w * h * 3 / 2) as usize],
+            len: None,
+            back: vec![],
+            back_from: 0,
+            last: -1,
         })
     }
 
@@ -154,27 +169,85 @@ impl Movie {
         }
     }
 
+    /// Read the next frame into `buf`; `false` at the end of the movie.
+    fn read(&mut self) -> bool {
+        let Some((_, out)) = self.child.as_mut() else {
+            return false;
+        };
+        if out.read_exact(&mut self.buf).is_ok() {
+            self.next += 1;
+            return true;
+        }
+        self.stop();
+        self.len = Some(self.next);
+        false
+    }
+
     /// Frame `k` (sequence-rate frames from the start); holds the last frame past the end.
     fn frame(&mut self, k: i64) -> Result<&[u8]> {
-        let k = k.max(0);
-        if self.child.is_none() || k < self.next - 1 || k > self.next + 60 {
-            self.start(k)?;
+        let k = self.inside(k);
+        let backwards = k < self.last && k >= self.last - 60;
+        self.last = k;
+        let i = usize::try_from(k - self.back_from).unwrap_or(usize::MAX);
+        if i < self.back.len() {
+            return Ok(&self.back[i]);
         }
-        while self.next <= k {
-            let Some((_, out)) = self.child.as_mut() else {
-                break;
-            };
-            match out.read_exact(&mut self.buf) {
-                Ok(()) => self.next += 1,
-                Err(_) => {
-                    // end of the movie: hold the last frame
-                    self.stop();
-                    self.next = i64::MAX / 2;
-                    break;
-                }
+        if backwards {
+            return self.chunk(k);
+        }
+        self.back.clear();
+        if self.next != k + 1 {
+            if self.child.is_none() || k < self.next || k > self.next + 60 {
+                self.start(k)?;
             }
+            let from = self.next;
+            while self.next <= k && self.read() {}
+            if self.next == from {
+                self.find_end(from)?;
+            }
+            self.last = self.inside(k);
         }
         Ok(&self.buf)
+    }
+
+    /// `k` within the movie, as far as its length is known.
+    fn inside(&self, k: i64) -> i64 {
+        k.min(self.len.map_or(i64::MAX, |n| n - 1)).max(0)
+    }
+
+    /// There is no frame `k`: go back until there is one, and read on to the last.
+    fn find_end(&mut self, mut k: i64) -> Result<()> {
+        let mut step = 32;
+        while k > 0 {
+            k = (k - step).max(0);
+            step *= 4;
+            self.start(k)?;
+            while self.read() {}
+            if self.next > k {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode the frames up to `k` in one go, for playing backwards: one start of the decoder for many frames.
+    fn chunk(&mut self, mut k: i64) -> Result<&[u8]> {
+        let n = (BACK_BYTES / self.buf.len().max(1)).clamp(4, 64) as i64;
+        self.back.clear();
+        for _ in 0..2 {
+            self.back_from = (k + 1 - n).max(0);
+            self.start(self.back_from)?;
+            while self.next <= k && self.read() {
+                self.back.push(self.buf.clone());
+            }
+            if !self.back.is_empty() {
+                break;
+            }
+            self.find_end(self.back_from)?;
+            k = self.inside(k);
+        }
+        self.stop();
+        Ok(self.back.last().unwrap_or(&self.buf))
     }
 }
 
@@ -189,6 +262,8 @@ struct Shot {
     id: kiln_render::ShotId,
     /// first frame of the scene's timeline
     start: i32,
+    /// The scene's shutter, frames.
+    shutter: f64,
 }
 
 /// All strip sources of a sequence.
@@ -453,6 +528,49 @@ pub fn with_camera(scene: &Scene, cam: Option<&str>) -> Result<Scene> {
     Ok(s)
 }
 
+/// The scene a scene strip shows, with its camera chosen, and the folder its paths start from.
+pub fn strip_scene(st: &Strip, own: Option<&Scene>, dir: &Path) -> Result<(Scene, PathBuf)> {
+    let StripKind::Scene { scene: sname, cam } = &st.kind else {
+        return Err(Error::new(
+            "E_REF",
+            format!("strip {} shows no scene", st.name),
+            "",
+        ));
+    };
+    let (scene, sdir) = if sname.ends_with(".kiln") {
+        let p = need_file(dir, sname, &st.name)?;
+        let text = std::fs::read_to_string(&p)
+            .map_err(|e| Error::new("E_FILE", format!("{}: {e}", p.display()), ""))?;
+        let d = kiln_lang::seq::parse_doc(&text).map_err(|e| {
+            Error::new(
+                "E_PARSE",
+                format!("{}: {}", p.display(), e[0]),
+                "fix the scene file",
+            )
+        })?;
+        let s = d.scene.ok_or_else(|| {
+            Error::new(
+                "E_REF",
+                format!("{} has no scene", p.display()),
+                "scene= needs a file with a 3D scene",
+            )
+        })?;
+        (s, p.parent().map(Path::to_path_buf).unwrap_or_default())
+    } else {
+        match own {
+            Some(s) if s.name == *sname => (s.clone(), dir.to_path_buf()),
+            _ => {
+                return Err(Error::new(
+                    "E_REF",
+                    format!("strip {}: unknown scene '{sname}'", st.name),
+                    "scene= is the scene name in this file or a .kiln path",
+                ))
+            }
+        }
+    };
+    Ok((with_camera(&scene, cam.as_deref())?, sdir))
+}
+
 impl Sources {
     /// Prepare every strip's source. `scene` is the file's own scene; `dir` resolves paths.
     pub fn new(
@@ -517,7 +635,7 @@ impl Sources {
                     let shot = match shot_keys.get(&key) {
                         Some(i) => *i,
                         None => {
-                            let i = me.load_shot(st, sname, cam.as_deref(), scene, dir)?;
+                            let i = me.load_shot(st, scene, dir)?;
                             shot_keys.insert(key, i);
                             i
                         }
@@ -534,46 +652,8 @@ impl Sources {
         Ok(me)
     }
 
-    fn load_shot(
-        &mut self,
-        st: &Strip,
-        sname: &str,
-        cam: Option<&str>,
-        own: Option<&Scene>,
-        dir: &Path,
-    ) -> Result<usize> {
-        let (scene, sdir) = if sname.ends_with(".kiln") {
-            let p = need_file(dir, sname, &st.name)?;
-            let text = std::fs::read_to_string(&p)
-                .map_err(|e| Error::new("E_FILE", format!("{}: {e}", p.display()), ""))?;
-            let d = kiln_lang::seq::parse_doc(&text).map_err(|e| {
-                Error::new(
-                    "E_PARSE",
-                    format!("{}: {}", p.display(), e[0]),
-                    "fix the scene file",
-                )
-            })?;
-            let s = d.scene.ok_or_else(|| {
-                Error::new(
-                    "E_REF",
-                    format!("{} has no scene", p.display()),
-                    "scene= needs a file with a 3D scene",
-                )
-            })?;
-            (s, p.parent().map(Path::to_path_buf).unwrap_or_default())
-        } else {
-            match own {
-                Some(s) if s.name == sname => (s.clone(), dir.to_path_buf()),
-                _ => {
-                    return Err(Error::new(
-                        "E_REF",
-                        format!("strip {}: unknown scene '{sname}'", st.name),
-                        "scene= is the scene name in this file or a .kiln path",
-                    ))
-                }
-            }
-        };
-        let scene = with_camera(&scene, cam)?;
+    fn load_shot(&mut self, st: &Strip, own: Option<&Scene>, dir: &Path) -> Result<usize> {
+        let (scene, sdir) = strip_scene(st, own, dir)?;
         if self.session.is_none() {
             let s = kiln_render::Session::new().map_err(|e| {
                 Error::new(
@@ -599,6 +679,7 @@ impl Sources {
         self.shots.push(Shot {
             id,
             start: scene.timeline.start,
+            shutter: f64::from(scene.render.shutter),
         });
         Ok(self.shots.len() - 1)
     }
@@ -649,7 +730,10 @@ impl Sources {
                     }
                 }
                 Source::Scene { shot, tex, cur } => {
-                    if *cur == Some(l.src) {
+                    // the shutter is open for a part of the edit's frame: at a quarter of the speed
+                    // the scene moves a quarter as far in it, and a held frame is sharp
+                    let open = shots[*shot].shutter * l.rate.abs();
+                    if *cur == Some((l.src, open)) {
                         continue;
                     }
                     let sess = session
@@ -668,6 +752,7 @@ impl Sources {
                     if jump {
                         sess.reset_history();
                     }
+                    sess.set_shutter(Some(open));
                     sess.set_time((sh.start as f64 + l.src) / fps.max(1e-6))
                         .map_err(re)?;
                     let fr = sess.render(req).map_err(re)?;
@@ -676,7 +761,7 @@ impl Sources {
                     let t1 = Instant::now();
                     gpu.upload_rgba(tex, &fr.rgba);
                     timing.upload_ms += ms(t1);
-                    *cur = Some(l.src);
+                    *cur = Some((l.src, open));
                     *last_shot = Some((*shot, l.src));
                 }
                 Source::Solid | Source::Adjust | Source::Static(_) => {}

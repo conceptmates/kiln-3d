@@ -110,17 +110,33 @@ const POST_WGSL: &str = r#"
 @group(0) @binding(0) var src_t: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> img: array<vec4<f32>>;
 @group(0) @binding(2) var dst_t: texture_storage_2d<rgba16float, write>;
+/// The graph works on light instead of display values.
+override linear: bool = false;
+
+fn decode(c: vec3<f32>) -> vec3<f32> {
+    let v = max(c, vec3(0.0));
+    return select(pow((v + 0.055) / 1.055, vec3(2.4)), v / 12.92, v <= vec3(0.04045));
+}
+
+fn encode(c: vec3<f32>) -> vec3<f32> {
+    let v = max(c, vec3(0.0));
+    return select(1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3(0.0031308));
+}
 
 @compute @workgroup_size(8, 8) fn to_buf(@builtin(global_invocation_id) g: vec3<u32>) {
     let d = textureDimensions(src_t);
     if (g.x >= d.x || g.y >= d.y) { return; }
-    img[g.y * d.x + g.x] = textureLoad(src_t, vec2<i32>(g.xy), 0);
+    var c = textureLoad(src_t, vec2<i32>(g.xy), 0);
+    if (linear) { c = vec4(decode(c.rgb), c.a); }
+    img[g.y * d.x + g.x] = c;
 }
 
 @compute @workgroup_size(8, 8) fn to_tex(@builtin(global_invocation_id) g: vec3<u32>) {
     let d = textureDimensions(dst_t);
     if (g.x >= d.x || g.y >= d.y) { return; }
-    textureStore(dst_t, vec2<i32>(g.xy), img[g.y * d.x + g.x]);
+    var c = img[g.y * d.x + g.x];
+    if (linear) { c = vec4(encode(c.rgb), c.a); }
+    textureStore(dst_t, vec2<i32>(g.xy), c);
 }
 "#;
 
@@ -281,7 +297,7 @@ pub struct Gpu {
     post: Option<Post>,
 }
 
-/// A finishing graph on the composited frame (display-referred values, as the encoder gets them).
+/// A finishing graph on the composited frame (display values, as the encoder gets them, or the light they stand for).
 struct Post {
     comp: kiln_comp::Comp,
     graph: kiln_comp::Graph,
@@ -649,7 +665,7 @@ impl Gpu {
 
     /// Run `graph` (kiln-comp, `render` = the composited frame) on every frame before encoding.
     /// Values are display-referred (sRGB-encoded 0..1), as image strips and the encoder see them.
-    pub fn set_post(&mut self, graph: kiln_comp::Graph) -> Result<()> {
+    pub fn set_post(&mut self, graph: kiln_comp::Graph, linear: bool) -> Result<()> {
         graph
             .validate()
             .map_err(|e| Error::new("E_COMP", e.msg, e.hint))?;
@@ -711,7 +727,10 @@ impl Gpu {
                 layout: Some(&layout),
                 module: &m,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("linear", f64::from(u8::from(linear)))],
+                    ..Default::default()
+                },
                 cache: None,
             })
         };
@@ -725,6 +744,13 @@ impl Gpu {
             bgl_out,
         });
         Ok(())
+    }
+
+    /// The frame the finishing graph runs on next: its number (film grain) and its flares' lights.
+    pub fn set_post_shot(&mut self, shot: kiln_comp::Shot) {
+        if let Some(p) = self.post.as_mut() {
+            p.comp.set_shot(shot);
+        }
     }
 
     /// The finishing graph on acc[cur], in place: `enc` is submitted first and replaced.

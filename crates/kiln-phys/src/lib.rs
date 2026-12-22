@@ -1,0 +1,215 @@
+//! # kiln-phys
+//!
+//! Simulates a scene's `body` / `cloth` / `joint` lines and bakes the result into plain IR: rigid bodies get
+//! per-frame `pos` / `quat` tracks, cloth gets one morph target per kept frame plus a `morph` track. Every
+//! consumer (fast, pt, glTF export, the Blender bridge) then plays the same motion with no physics code.
+//!
+//! * [`lower`] is the one entry point: prepare ([`setup`]), look the inputs up in the cache, simulate
+//!   ([`rigid`], then [`cloth`]), bake ([`bake`]). `kiln_io::phys::lowered` calls it with asset loading.
+//! * The whole range is simulated from its first frame, always. Frame N is read from the bake, so seeking to N
+//!   and playing to N give the same picture.
+//! * The cache key is a hash of the prepared inputs (world-space shapes, sampled motion, settings) and
+//!   [`VERSION`]. Same inputs, same bytes.
+//! * Particles ([`particles`], [`cloud`]) are too many for tracks: they are baked to a file of their own, frame by
+//!   frame, and come back as [`Baked::clouds`] beside the scene.
+//! * Coupling is one way: rigid bodies push cloth, cloth does not push rigid bodies.
+//!
+//! Units: metres, kilograms, seconds, Z-up; `f64` inside, `f32` in the IR.
+pub mod arrays;
+pub mod bake;
+pub mod cache;
+pub mod cloth;
+pub mod cloud;
+pub mod lamps;
+pub mod mesh;
+pub mod particles;
+pub mod rigid;
+pub mod setup;
+
+use kiln_ir::{Mesh, MeshData, Scene, Track};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Part of the cache key: bump it when the solver's results change.
+pub const VERSION: u32 = 1;
+
+/// Why a scene cannot be simulated, and what to do about it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhysError {
+    pub msg: String,
+    pub hint: String,
+}
+
+impl PhysError {
+    pub(crate) fn new(msg: impl Into<String>, hint: impl Into<String>) -> PhysError {
+        PhysError {
+            msg: msg.into(),
+            hint: hint.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for PhysError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "physics: {} ({})", self.msg, self.hint)
+    }
+}
+
+impl std::error::Error for PhysError {}
+
+/// What the simulator needs from its host: mesh data, all clips' tracks (files included) and the track sampler
+/// the rest of Kiln uses.
+pub struct Host<'a> {
+    pub mesh: &'a mut dyn FnMut(&Mesh) -> Result<MeshData, String>,
+    pub tracks: Vec<Track>,
+    pub sample: &'a dyn Fn(&Track, f32) -> Vec<f32>,
+    /// Folder of the bakes; `None` = do not cache.
+    pub cache: Option<PathBuf>,
+    /// The scene's folder (where `code=` looks for plugins).
+    pub dir: PathBuf,
+    /// The built-in smoke puffs ([`cloud::PUFFS`] x that many pictures), as a file next to the scene.
+    pub puff: Option<String>,
+    /// Simulate even when the bake exists, and replace it.
+    pub fresh: bool,
+}
+
+/// What happened to one rigid body.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BodyReport {
+    pub name: String,
+    pub kind: String,
+    pub shape: String,
+    /// kg (0 for passive and animated bodies).
+    pub mass: f64,
+    /// First frame it touches something.
+    pub contact: Option<i32>,
+    /// Frame it came to rest (asleep to the end of the range).
+    pub rest: Option<i32>,
+    /// Speed at the last frame, m/s.
+    pub speed: f64,
+}
+
+/// What happened to one cloth.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClothReport {
+    pub name: String,
+    pub verts: usize,
+    pub tris: usize,
+    pub substeps: u32,
+    pub pinned: usize,
+    /// Edge strain at the last frame: mean and largest.
+    pub stretch: [f64; 2],
+    /// Deepest vertex below a collider's surface at any frame's end, m.
+    pub depth: f64,
+    /// Vertices closer to a collider than twice the thickness at the last frame.
+    pub touching: usize,
+    /// Edges passing through a triangle of the cloth at the last frame.
+    pub crossings: usize,
+    /// RMS speed at the last frame, m/s.
+    pub speed: f64,
+}
+
+/// Summary of a simulation. Nothing in it depends on the machine or the clock.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub frames: [i32; 2],
+    pub substeps: u32,
+    pub bodies: Vec<BodyReport>,
+    pub cloths: Vec<ClothReport>,
+    /// Touching pairs at the last frame.
+    pub contacts: usize,
+    /// Deepest rigid overlap over the whole run (m), its frame and bodies.
+    pub depth: f64,
+    pub depth_at: Option<(i32, String, String)>,
+    /// Deepest rigid overlap at the last frame, m.
+    pub rest_depth: f64,
+    pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub particles: Vec<particles::ParticleReport>,
+}
+
+/// Simulated motion, frame by frame over [`Report::frames`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Motion {
+    /// Per active body: world position and rotation (x, y, z, w) per frame.
+    pub bodies: Vec<Vec<[f64; 7]>>,
+    /// Per cloth, per frame: positions of the render vertices (all primitives in order), object space.
+    pub cloths: Vec<Vec<Vec<[f32; 3]>>>,
+}
+
+/// A baked scene.
+pub struct Baked {
+    /// Plain IR: no physics lines left.
+    pub scene: Scene,
+    pub report: Report,
+    /// Cache key of the inputs.
+    pub key: String,
+    /// Read from the cache instead of simulated.
+    pub cached: bool,
+    /// Simulation wall time, ms (0 when cached): rigid, cloth.
+    pub ms: [f64; 2],
+    /// Particle systems: the scene has an object for each, whose geometry a renderer fills in from here.
+    pub clouds: Vec<cloud::Cloud>,
+    /// Particle simulation wall time, ms (0 when cached).
+    pub particle_ms: f64,
+}
+
+/// Simulate `s` (or read the cached bake) and return it as plain IR. A scene without physics comes back as is.
+pub fn lower(s: &Scene, host: &mut Host) -> Result<Baked, PhysError> {
+    let set = setup::prepare(s, host)?;
+    let key = cache::key(&set);
+    let empty = set.actives().next().is_none() && set.cloths.is_empty();
+    let path = host
+        .cache
+        .as_ref()
+        .filter(|_| !empty)
+        .map(|d| d.join(format!("{key}.bin")));
+    let parts = s
+        .objects
+        .iter()
+        .any(|o| o.phys.as_ref().is_some_and(|p| p.particles.is_some()));
+    let mut moved = None;
+    let mut ms = [0.0; 2];
+    let hit = path
+        .as_ref()
+        .filter(|_| !host.fresh)
+        .and_then(|p| cache::read(p, &set));
+    let cached = hit.is_some();
+    let (motion, mut report) = match hit {
+        Some(x) => x,
+        None => {
+            let t = std::time::Instant::now();
+            let r = rigid::simulate(&set);
+            moved = parts.then(|| r.clone());
+            ms[0] = t.elapsed().as_secs_f64() * 1e3;
+            let t = std::time::Instant::now();
+            let (motion, report) = cloth::simulate(&set, s, host, r)?;
+            ms[1] = t.elapsed().as_secs_f64() * 1e3;
+            // the report as the cache returns it (JSON may move the last bit of a float)
+            let report: Report = serde_json::to_vec(&report)
+                .and_then(|v| serde_json::from_slice(&v))
+                .unwrap_or(report);
+            if let Some(p) = &path {
+                if let Err(e) = cache::write(p, &motion, &report) {
+                    eprintln!("note: physics bake not cached: {}: {e}", p.display());
+                }
+            }
+            (motion, report)
+        }
+    };
+    let mut scene = bake::apply(s, host, &set, &motion, &mut report);
+    let (mut clouds, mut particle_ms) = (vec![], 0.0);
+    if parts {
+        (clouds, particle_ms) =
+            particles::lower(s, host, &set, &key, moved, &mut scene, &mut report)?;
+    }
+    Ok(Baked {
+        scene,
+        clouds,
+        particle_ms,
+        report,
+        key,
+        cached,
+        ms,
+    })
+}

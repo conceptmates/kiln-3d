@@ -678,6 +678,64 @@ fn synthetic_scene_roundtrips_through_glb() {
 }
 
 #[test]
+fn cubic_euler_rotation_eases_like_blender() {
+    // reel room camera: `track keys Camera.rot cubic 0:0,0,0/83,0,24/0,0,0 149:0,0,0/83,0,-22/0,0,0`;
+    // Blender (Bezier, flat end handles) has yaw 15.83 deg at f40 (linear keys gave 11.65)
+    let mut s = Scene::new("ease");
+    let p = add(
+        &mut s,
+        "P",
+        ObjKind::Empty,
+        None,
+        xf([0.0; 3], [0.0; 3], [1.0; 3]),
+    );
+    let r = |d: f32| d.to_radians();
+    let mut v = vec![0.0; 3];
+    v.extend([r(83.0), 0.0, r(24.0)]);
+    v.extend([0.0; 6]);
+    v.extend([r(83.0), 0.0, r(-22.0)]);
+    v.extend([0.0; 3]);
+    let clip = s.alloc_id();
+    let tr = track(p, Prop::Rot, Interp::Cubic, &[0.0, 149.0], &v);
+    s.clips.push(Clip {
+        id: clip,
+        name: "ease".into(),
+        src: None,
+        bind: vec![],
+        tracks: vec![tr],
+        extras: Extras::new(),
+    });
+    s.canonical_ids();
+    let d = tmp("ease");
+    kiln_io::export::export_glb(&s, &mut Assets::new(&d), &d.join("scene.glb")).unwrap();
+    let opts = kiln_io::import::ImportOpts {
+        asset_ref: "scene.glb".into(),
+        ..Default::default()
+    };
+    let t = kiln_io::import::import_gltf(&d.join("scene.glb"), &opts)
+        .unwrap()
+        .scene;
+    let (tracks, _) = kiln_io::load::clip_tracks(&t, &t.clips[0], &mut Assets::new(&d)).unwrap();
+    let q = &tracks[0];
+    let k = q
+        .times
+        .iter()
+        .position(|f| (f - 40.0).abs() < 1e-3)
+        .expect("a key at f40");
+    let got: Vec<f64> = q.values[k * 4..k * 4 + 4]
+        .iter()
+        .map(|x| *x as f64)
+        .collect();
+    let want = kiln_ir::math::euler_to_quat([83f64.to_radians(), 0.0, 15.8347f64.to_radians()]);
+    let dot: f64 = (0..4).map(|i| got[i] * want[i]).sum::<f64>().abs().min(1.0);
+    let err_deg = 2.0 * dot.acos().to_degrees();
+    assert!(
+        err_deg < 0.05,
+        "f40 rotation off Blender's by {err_deg} deg"
+    );
+}
+
+#[test]
 fn euler_spin_survives_export() {
     let mut s = Scene::new("spin");
     let p = add(
@@ -763,14 +821,206 @@ fn camera_sensor_fit_exports_blender_fov() {
     };
     let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
     // Portrait: Auto fits the 36 mm sensor to the height, Vertical the sensor_height, Horizontal the width.
-    assert!(close(fov("cam C lens=50", "1080x1920").0, 2.0 * (18.0f32 / 50.0).atan()));
-    assert!(close(fov("cam C lens=50 fit=vertical sensor_height=24", "1080x1920").0, 2.0 * (12.0f32 / 50.0).atan()));
+    assert!(close(
+        fov("cam C lens=50", "1080x1920").0,
+        2.0 * (18.0f32 / 50.0).atan()
+    ));
+    assert!(close(
+        fov("cam C lens=50 fit=vertical sensor_height=24", "1080x1920").0,
+        2.0 * (12.0f32 / 50.0).atan()
+    ));
     let h = fov("cam C lens=50 fit=horizontal", "1080x1920").0;
     assert!(close((h / 2.0).tan(), 18.0 / 50.0 * 1920.0 / 1080.0));
     // Landscape: Auto and Horizontal fit the width; Vertical fits sensor_height to the height.
-    assert!(close((fov("cam C lens=50", "1920x1080").0 / 2.0).tan(), 18.0 / 50.0 * 1080.0 / 1920.0));
-    assert!(close(fov("cam C lens=50 fit=vertical sensor_height=24", "1920x1080").0, 2.0 * (12.0f32 / 50.0).atan()));
+    assert!(close(
+        (fov("cam C lens=50", "1920x1080").0 / 2.0).tan(),
+        18.0 / 50.0 * 1080.0 / 1920.0
+    ));
+    assert!(close(
+        fov("cam C lens=50 fit=vertical sensor_height=24", "1920x1080").0,
+        2.0 * (12.0f32 / 50.0).atan()
+    ));
     // Orthographic: ortho_scale spans the fitted side.
-    assert_eq!(fov("cam C ortho=6", "1920x1080").1, Some([3.0, 3.0 * 1080.0 / 1920.0]));
-    assert_eq!(fov("cam C ortho=6 fit=vertical", "1920x1080").1, Some([3.0 * 1920.0 / 1080.0, 3.0]));
+    assert_eq!(
+        fov("cam C ortho=6", "1920x1080").1,
+        Some([3.0, 3.0 * 1080.0 / 1920.0])
+    );
+    assert_eq!(
+        fov("cam C ortho=6 fit=vertical", "1920x1080").1,
+        Some([3.0 * 1920.0 / 1080.0, 3.0])
+    );
+}
+
+/// A world imported from Blender's extras (no `kiln` round-trip section) keeps Blender's look: `world reflect=0`, so
+/// the IR's automatic glossy-only gradient for dark worlds with polished metal (`Scene::reflect`) stays off; a Kiln
+/// round trip keeps the automatic rule.
+#[test]
+fn blender_world_import_has_no_reflect_gradient() {
+    let s = kiln_lang::parse(
+        "kiln 1\nscene r\nworld color=0.012,0.015,0.035\nmat chrome base=0.9,0.9,0.95 metal=1 rough=0.2\nmesh Box cube size=1 mat=chrome\nobj Box mesh=Box\n",
+    )
+    .unwrap();
+    assert_eq!(
+        s.reflect(),
+        1.0,
+        "a dark world with polished metal gets the gradient"
+    );
+    let d = tmp("reflect");
+    let mut assets = Assets::new(&d);
+    kiln_io::export::export_glb(&s, &mut assets, &d.join("scene.glb")).unwrap();
+    let ex: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join("extras.json")).unwrap()).unwrap();
+    let import = |ex: serde_json::Value| {
+        let opts = kiln_io::import::ImportOpts {
+            asset_ref: "scene.glb".into(),
+            extras: Some(ex),
+            base: Some(d.clone()),
+            name: None,
+        };
+        kiln_io::import::import_gltf(&d.join("scene.glb"), &opts)
+            .unwrap()
+            .scene
+    };
+    let kiln = import(ex.clone());
+    assert_eq!(
+        (kiln.world.reflect, kiln.reflect()),
+        (None, 1.0),
+        "Kiln round trip"
+    );
+    let mut blender = ex;
+    blender.as_object_mut().unwrap().remove("kiln");
+    let b = import(blender);
+    assert_eq!(
+        (b.world.reflect, b.reflect()),
+        (Some(0.0), 0.0),
+        "Blender world"
+    );
+    assert!(
+        kiln_lang::print(&b).contains("reflect=0"),
+        "the .kiln shows it"
+    );
+}
+
+#[test]
+fn world_fog_and_bevel_survive_the_glb_round_trip() {
+    let s = kiln_lang::parse(
+        "kiln 1\nscene r\nworld fog=0.04 fog_color=0.9,0.95,1 fog_aniso=0.6 fog_min=-3,-3,0 fog_max=3,3,2.5\nmat edge bevel=0.003\nmat plain\nmesh Box cube size=1 mat=edge\nobj Box mesh=Box\n",
+    )
+    .unwrap();
+    let d = tmp("fogbevel");
+    let mut assets = Assets::new(&d);
+    kiln_io::export::export_glb(&s, &mut assets, &d.join("scene.glb")).unwrap();
+    let ex: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join("extras.json")).unwrap()).unwrap();
+    assert_eq!(
+        ex["world"]["fog"]["density"].as_f64().map(|v| v as f32),
+        Some(0.04)
+    );
+    assert_eq!(
+        ex["kiln"]["ir"]["mat"]["edge"]["bevel"]
+            .as_f64()
+            .map(|v| v as f32),
+        Some(0.003)
+    );
+    let opts = kiln_io::import::ImportOpts {
+        asset_ref: "scene.glb".into(),
+        extras: Some(ex),
+        base: Some(d.clone()),
+        name: None,
+    };
+    let b = kiln_io::import::import_gltf(&d.join("scene.glb"), &opts)
+        .unwrap()
+        .scene;
+    assert_eq!(b.world.fog, s.world.fog);
+    let bevel = |n: &str| b.materials.iter().find(|m| m.name == n).map(|m| m.bevel);
+    assert_eq!((bevel("edge"), bevel("plain")), (Some(0.003), Some(0.0)));
+}
+
+#[test]
+fn toon_rim_survives_the_glb_round_trip() {
+    let s = kiln_lang::parse(
+        "kiln 1\nscene r\nramp toon constant 0:0.3,0.3,0.3 0.5:1,1,1\nmat red base=1,0,0 toon=toon rim=0.25\nmat plain base=0.5,0.5,0.5\nmesh Box cube size=1 mat=red\nobj Box mesh=Box\n",
+    )
+    .unwrap();
+    assert_eq!(s.materials[0].rim, 0.25);
+    let d = tmp("rim");
+    let mut assets = Assets::new(&d);
+    kiln_io::export::export_glb(&s, &mut assets, &d.join("scene.glb")).unwrap();
+    let ex: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join("extras.json")).unwrap()).unwrap();
+    assert_eq!(
+        ex["kiln"]["ir"]["mat"]["red"]["rim"],
+        serde_json::json!(0.25)
+    );
+    let opts = kiln_io::import::ImportOpts {
+        asset_ref: "scene.glb".into(),
+        extras: Some(ex),
+        base: Some(d.clone()),
+        name: None,
+    };
+    let b = kiln_io::import::import_gltf(&d.join("scene.glb"), &opts)
+        .unwrap()
+        .scene;
+    let rim = |n: &str| b.materials.iter().find(|m| m.name == n).map(|m| m.rim);
+    assert_eq!((rim("red"), rim("plain")), (Some(0.25), Some(0.0)));
+}
+
+#[test]
+fn translucency_survives_plain_gltf() {
+    let s = kiln_lang::parse(
+        "kiln 1\nscene r\nmat leaf base=0.2,0.5,0.1 translucency=0.5\nmat lamp base=1,1,1 translucency=0.4 translucency_color=1,0.8,0.6\nmat plain\nmesh Box cube size=1 mat=leaf\nmesh Cap cube size=1 mat=lamp\nmesh Bit cube size=1 mat=plain\nobj Box mesh=Box\nobj Cap mesh=Cap\nobj Bit mesh=Bit\n",
+    )
+    .unwrap();
+    let d = tmp("translucency");
+    let mut assets = Assets::new(&d);
+    kiln_io::export::export_glb(&s, &mut assets, &d.join("scene.glb")).unwrap();
+    // no extras: KHR_materials_diffuse_transmission alone carries it
+    let opts = kiln_io::import::ImportOpts {
+        asset_ref: "scene.glb".into(),
+        extras: None,
+        base: Some(d.clone()),
+        name: None,
+    };
+    let b = kiln_io::import::import_gltf(&d.join("scene.glb"), &opts)
+        .unwrap()
+        .scene;
+    let get = |n: &str| {
+        let m = b.materials.iter().find(|m| m.name == n).unwrap();
+        (m.translucency, m.translucency_color)
+    };
+    assert_eq!(get("leaf"), (0.5, None), "the base colour comes through");
+    assert_eq!(get("lamp"), (0.4, Some([1.0, 0.8, 0.6])));
+    assert_eq!(get("plain"), (0.0, None));
+}
+
+/// glTF has no slot for subsurface scattering: it lives in `kiln.ir.mat`, default values stay out.
+#[test]
+fn subsurface_survives_the_glb_round_trip() {
+    let t = "kiln 1\nscene r\nmat skin subsurface=1\nmat wax subsurface=0.8 subsurface_radius=0.02,0.012,0.006 subsurface_anisotropy=0.5\n\
+             mat plain rough=0.4\nmesh b cube size=1\nobj A mesh=b mat=skin\nobj B mesh=b mat=wax\nobj C mesh=b mat=plain\n";
+    let a = kiln_lang::parse(t).unwrap();
+    let d = tmp("sss");
+    let path = d.join("scene.glb");
+    kiln_io::export::export_glb(&a, &mut Assets::new(&d), &path).unwrap();
+    let ex: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join("extras.json")).unwrap()).unwrap();
+    let opts = kiln_io::import::ImportOpts {
+        asset_ref: "scene.glb".into(),
+        extras: Some(ex.clone()),
+        base: Some(d.clone()),
+        name: None,
+    };
+    let b = kiln_io::import::import_gltf(&path, &opts).unwrap().scene;
+    let m = &ex["kiln"]["ir"]["mat"];
+    assert_eq!(m["skin"], serde_json::json!({"subsurface": 1.0}));
+    assert!(m["wax"]["subsurface_radius"][0].as_f64().is_some_and(|r| (r - 0.02).abs() < 1e-6));
+    assert!(m["plain"]["subsurface"].is_null());
+    for want in &a.materials {
+        let got = b.materials.iter().find(|m| m.name == want.name).unwrap();
+        assert_eq!(
+            (got.subsurface, got.subsurface_radius, got.subsurface_anisotropy),
+            (want.subsurface, want.subsurface_radius, want.subsurface_anisotropy),
+            "{}",
+            want.name
+        );
+    }
 }

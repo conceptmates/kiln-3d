@@ -12,7 +12,7 @@ so packages publish as **`kiln-3d`** (free on crates.io and npm, checked 2026-12
   (Cycles, Mantaflow, Bullet, libmv…) that Kiln can link directly. This adds a middle "library pack" tier.
 - **Performance is now measured on an M6 Mac mini**, not taken from the engine authors' M1 numbers.
   Blender on the M6 is faster than those baselines, so the expected gains are smaller, and are stated honestly.
-- **Found:** our Loophole pipeline already renders with **fastrender** (a custom GPU renderer), not EEVEE.
+- **Found:** our own video pipeline already renders with **fastrender** (a custom GPU renderer), not EEVEE.
   Kiln's big win is iteration speed and agent tokens, not final render speed.
 - **Agent tokens are modelled from our real scripts:** about 175k → 24k tokens per short (~7× fewer).
 - **Fixed an over-claim:** the Blender bridge reaches every *content* feature, but 22% of Blender's operators are UI-only.
@@ -87,7 +87,7 @@ Data files:
 
 All of these are in §3.
 
-**What our own pipeline uses** (Loophole Tales scripts, 8 shorts):
+**What our own pipeline uses** (scripts of 8 shorts):
 - **Scene build:** a three.js/Chromium export, then a Blender build script (`scene.py`, 44–67 KB per short), then a state dump, then **fastrender** (our own OpenGL renderer that copies the EEVEE look), then ffmpeg.
 - **Blender features:** toon materials (emission, transparent, mix, image textures, math/bump/noise), **solidify inverted-hull ink**, subsurf, bevel, boolean, fluid, geometry nodes, keyframes, and Standard view at exposure 0.45.
 - **Engines:** Workbench is used for QA proxies; EEVEE is the fallback.

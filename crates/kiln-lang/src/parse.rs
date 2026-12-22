@@ -8,10 +8,48 @@ use kiln_ir::*;
 use std::collections::{HashMap, HashSet};
 
 const KEYWORDS: &[&str] = &[
-    "kiln", "scene", "timeline", "render", "bloom", "world", "extra", "ramp", "mat", "mesh", "obj",
-    "light", "cam", "skin", "clip", "track", "shot", "lineart", "tex", "geo", "comp", "bone",
-    "pose", "ik", "con",
+    "kiln",
+    "scene",
+    "timeline",
+    "render",
+    "bloom",
+    "world",
+    "extra",
+    "ramp",
+    "mat",
+    "mesh",
+    "obj",
+    "light",
+    "cam",
+    "skin",
+    "clip",
+    "track",
+    "shot",
+    "lineart",
+    "tex",
+    "geo",
+    "comp",
+    "bone",
+    "pose",
+    "ik",
+    "con",
+    "physics",
+    "body",
+    "cloth",
+    "joint",
+    "particles",
+    "force",
+    "rule",
+    "move",
+    "code",
 ];
+
+#[path = "moves.rs"]
+pub(crate) mod moves;
+#[path = "particles.rs"]
+pub(crate) mod particles;
+#[path = "phys.rs"]
+pub(crate) mod phys;
 
 fn entity_kind(kw: &str) -> Option<Kind> {
     Some(match kw {
@@ -53,6 +91,9 @@ fn lev(a: &str, b: &str) -> usize {
 /// let e = kiln_lang::parse("mat ink base=0,0,0 shadow=false").unwrap_err();
 /// assert!(e[0].hint.starts_with("'shadow' is a obj/light key"), "{}", e[0].hint);
 /// assert!(e[0].hint.contains("emit_strength") && e[0].hint.contains("x={"));
+/// // an alias match still lists every key (the room test probed `obj X foo=1` for the list)
+/// let e = kiln_lang::parse("obj X foo=1").unwrap_err();
+/// assert!(e[0].hint.contains("valid: ") && e[0].hint.contains("parent"), "{}", e[0].hint);
 /// ```
 pub(crate) fn key_hint(kw: &str, key: &str, keys: &[&str]) -> String {
     let near = suggest(key, keys.iter().copied());
@@ -280,12 +321,18 @@ impl<'a> C<'a> {
                     .map(|(a, k)| (lev(&key, a), *k))
                     .min()
                     .filter(|(d, _)| *d <= 2);
+                // the full key list: agents probed `obj X foo=1` for it (P2 room r1/r2: 6 calls
+                // each when the alias match gave only "did you mean 'pos'?")
+                let keys: Vec<&str> = sc.keys.iter().map(|(k, _)| k.as_str()).collect();
+                // a one-letter typo keeps the short hint; a weak match (`foo` ~ `loc`) lists all
                 let hint = match alias {
-                    Some((_, k)) => format!("did you mean '{k}'?"),
-                    None => {
-                        let keys: Vec<&str> = sc.keys.iter().map(|(k, _)| k.as_str()).collect();
-                        key_hint(&st.kw, &key, &keys)
+                    Some((d, k)) if d <= 1 => format!("did you mean '{k}'?"),
+                    Some((_, k)) => {
+                        let h = key_hint(&st.kw, &key, &keys);
+                        let rest = h.find("valid: ").map(|i| &h[i..]).unwrap_or(&h);
+                        format!("did you mean '{k}'? {rest}")
                     }
+                    None => key_hint(&st.kw, &key, &keys),
                 };
                 errs.push(Error::new(
                     st.no,
@@ -388,14 +435,17 @@ impl<'a> C<'a> {
     }
     fn en(&mut self, k: &str, opts: &[&str]) -> Option<usize> {
         self.get(k, |t, no| {
-            let v = t.text.to_lowercase();
+            let mut v = t.text.to_lowercase();
+            if k == "shape" && v == "rect" {
+                v = "rectangle".into();
+            }
             opts.iter().position(|o| *o == v).ok_or_else(|| {
-                Error::new(
-                    no,
-                    t.col,
-                    format!("bad {k} '{}'", t.text),
-                    suggest(&v, opts.iter().copied()),
-                )
+                let hint = if k == "alpha" && v.parse::<f32>().is_ok() {
+                    format!("opacity is base's 4th number: base=r,g,b,{v} alpha=blend")
+                } else {
+                    suggest(&v, opts.iter().copied())
+                };
+                Error::new(no, t.col, format!("bad {k} '{}'", t.text), hint)
             })
         })
     }
@@ -550,7 +600,27 @@ fn extra_pos(st: &St, from: usize, errs: &mut Vec<Error>, hint: &str) {
 /// assert_eq!(e[0].to_string(), "2:15: unknown mesh 'bal' (declare it first, e.g. `mesh bal ...`)");
 /// ```
 pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
+    parse_with(None, src)
+}
+
+/// Parse more lines onto a scene: they may use its names, and what they declare is added to it.
+///
+/// ```
+/// let s = kiln_lang::parse("mat red base=0.8,0.1,0.1").unwrap();
+/// let t = kiln_lang::parse_onto(s, "mesh box cube size=1 mat=red\nobj Box mesh=box").unwrap();
+/// assert_eq!((t.materials.len(), t.objects.len()), (1, 1));
+/// ```
+pub fn parse_onto(base: Scene, src: &str) -> Result<Scene, Vec<Error>> {
+    parse_with(Some(base), src)
+}
+
+fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
     let mut errs: Vec<Error> = vec![];
+    let cut = crate::code::extract(src);
+    let (src, bodies) = match &cut {
+        Some((t, b)) => (t.as_str(), b.as_slice()),
+        None => (src, [].as_slice()),
+    };
     let mut sts: Vec<St> = vec![];
     for (i, line) in src.lines().enumerate() {
         let no = i + 1;
@@ -593,7 +663,11 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
                     // every statement, not the first 14 (agents probed with fake lines)
                     let s = suggest(&kw, KEYWORDS.iter().copied());
                     let all = format!("statements: {}", KEYWORDS.join(" "));
-                    if s.starts_with("did you mean") {
+                    let call = kwt.text.contains('(') || st_is_shape(&kw);
+                    if call {
+                        let n = kwt.text.split('(').next().unwrap_or_default();
+                        format!("calls belong in a code block: code Make {{ {n}(...) }}")
+                    } else if s.starts_with("did you mean") {
                         format!("{s} {all}")
                     } else {
                         all
@@ -635,6 +709,15 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
     // pass 1: names -> ids
     let mut names: Names = HashMap::new();
     let mut next = 1u64;
+    if let Some(b) = &base {
+        names.extend(
+            b.index()
+                .by_name
+                .iter()
+                .map(|((k, n), id)| ((*k, n.to_string()), *id)),
+        );
+        next = b.next_id;
+    }
     for st in &sts {
         let Some(kind) = entity_kind(&st.kw) else {
             continue;
@@ -656,8 +739,12 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
     }
 
     // `geo X ...` on a name no statement declares makes an empty X
+    // (`particles X` too)
     let mut geo_new: HashSet<String> = HashSet::new();
-    for st in sts.iter().filter(|st| st.kw == "geo") {
+    for st in sts
+        .iter()
+        .filter(|st| st.kw == "geo" || st.kw == "particles")
+    {
         if let Some(n) = st.pos.first().and_then(|t| unquote(t, st.no).ok()) {
             if !n.is_empty() && !names.contains_key(&(Kind::Object, n.clone())) {
                 names.insert((Kind::Object, n.clone()), Id(next));
@@ -669,17 +756,22 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
     let mut geos: Vec<(Id, crate::geo::Acc)> = vec![];
     let mut comps = crate::comp::Acc::default();
     let mut rigs = crate::rig::Acc::default();
+    let mut cam_moves = vec![];
     let mut rig_objs: Vec<(Id, usize)> = vec![];
+    let mut phys_acc = phys::Acc::default();
+    let mut parts = particles::Acc::default();
+    let raw: Vec<&str> = src.lines().collect();
 
     // pass 2: build
-    let mut s = Scene::new("untitled");
+    let fresh = base.is_none();
+    let mut s = base.unwrap_or_else(|| Scene::new("untitled"));
     s.next_id = next;
     let mut singles: HashSet<String> = HashSet::new();
     let mut tracks: HashMap<Id, Vec<Track>> = HashMap::new();
     for st in &sts {
         if matches!(
             st.kw.as_str(),
-            "kiln" | "scene" | "timeline" | "render" | "bloom" | "world"
+            "kiln" | "scene" | "timeline" | "render" | "bloom" | "world" | "physics"
         ) && !singles.insert(st.kw.clone())
         {
             errs.push(Error::new(
@@ -754,6 +846,10 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
                     // round-trips exactly
                     r.spp_set = r.spp == Render::default().spp;
                 }
+                if let Some(i) = c.en("denoise", DENOISERS) {
+                    r.denoise = kiln_ir::Denoise::ALL[i];
+                }
+                r.shutter = c.num("shutter").map_or(r.shutter, |v| v.max(0.0));
                 // bounces=N (max, glossy, transmission, transparent = N; diffuse = min(N, 4)) or
                 // max,diffuse,glossy,transmission,transparent
                 let bn = c.get("bounces", |t, no| {
@@ -827,6 +923,24 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
                 });
                 w.rot = c.ang3("rot").unwrap_or([0.0; 3]);
                 w.reflect = c.num("reflect");
+                let (fog, fog_color, fog_aniso) =
+                    (c.num("fog"), c.v3("fog_color"), c.num("fog_aniso"));
+                let fog_box = match (c.v3("fog_min"), c.v3("fog_max")) {
+                    (Some(a), Some(b)) => Some([
+                        [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])],
+                        [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
+                    ]),
+                    _ => None,
+                };
+                w.fog = fog.filter(|d| *d > 0.0).map(|density| {
+                    let d = kiln_ir::Fog::default();
+                    kiln_ir::Fog {
+                        density,
+                        color: fog_color.unwrap_or(d.color),
+                        anisotropy: fog_aniso.unwrap_or(d.anisotropy).clamp(-0.95, 0.95),
+                        bounds: fog_box,
+                    }
+                });
                 w.extras = c.json("x").unwrap_or_default();
                 c.done("");
             }
@@ -985,6 +1099,21 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
                     .unwrap_or(m.clearcoat_normal_scale);
                 m.toon = c.rf("toon", Kind::Ramp);
                 m.rim = c.num("rim").unwrap_or(m.rim);
+                m.bevel = c.num("bevel").unwrap_or(m.bevel).max(0.0);
+                m.translucency = c
+                    .num("translucency")
+                    .unwrap_or(m.translucency)
+                    .clamp(0.0, 1.0);
+                m.translucency_color = c.v3("translucency_color").or(m.translucency_color);
+                m.subsurface = c.num("subsurface").unwrap_or(m.subsurface).clamp(0.0, 1.0);
+                m.subsurface_radius = c
+                    .v3("subsurface_radius")
+                    .unwrap_or(m.subsurface_radius)
+                    .map(|r| r.max(0.0));
+                m.subsurface_anisotropy = c
+                    .num("subsurface_anisotropy")
+                    .unwrap_or(m.subsurface_anisotropy)
+                    .clamp(-0.99, 0.99);
                 for slot in TexSlot::ALL {
                     let k = slot.key();
                     let src = c.text(&format!("{k}_tex"));
@@ -1259,14 +1388,29 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
                             cam.proj = Proj::Ortho;
                             cam.ortho_scale = v;
                         }
-                        cam.lens = c.num("lens").unwrap_or(cam.lens);
-                        cam.sensor = c.num("sensor").unwrap_or(cam.sensor);
+                        // `sensor=super35` is its width and height; `lens=portrait` sees the same on any of them
+                        if let Some(s) = c.get("sensor", |t, no| match kiln_ir::camera::sensor(&unquote(t, no)?) {
+                            Some(s) => Ok([s[0], s[1]]),
+                            None => p_num(t, no)
+                                .map(|v| [v, Camera::default().sensor_height])
+                                .map_err(|e| Error { hint: named(&kiln_ir::camera::SENSORS.map(|s| s.0)), ..e }),
+                        }) {
+                            [cam.sensor, cam.sensor_height] = s;
+                        }
+                        let (w, d) = (cam.sensor, cam.lens);
+                        let given = c.get("lens", |t, no| match kiln_ir::camera::lens(&unquote(t, no)?, w) {
+                            Some(l) => Ok(l),
+                            None => p_num(t, no).map_err(|e| Error { hint: named(&kiln_ir::camera::LENSES.map(|l| l.0)), ..e }),
+                        });
+                        cam.lens = given.unwrap_or(d);
                         cam.sensor_height = c.num("sensor_height").unwrap_or(cam.sensor_height);
                         if let Some(i) = c.en("fit", FITS) {
                             cam.fit =
                                 [SensorFit::Auto, SensorFit::Horizontal, SensorFit::Vertical][i];
                         }
                         cam.clip = c.nrange("clip").unwrap_or(cam.clip);
+                        cam.shift = c.v2("shift").unwrap_or(cam.shift);
+                        cam_kind(&mut c, &mut cam, given);
                         // focus=<object>: focus on it (Blender's focus object)
                         if c.kv.get("focus").is_some_and(|t| p_num(t, st.no).is_err()) {
                             if let Some(t) = c.kv.remove("focus") {
@@ -1737,6 +1881,26 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
             "bone" | "pose" | "ik" | "con" => {
                 crate::rig::line(st.no, st.kw_col, &st.kw, &st.pos, &st.kv, &mut rigs)
             }
+            "code" => {
+                crate::code::line(st.no, st.kw_col, &st.pos, &st.kv, bodies, &mut s, &mut errs)
+            }
+            "physics" | "body" | "cloth" | "joint" => {
+                phys::line(st, &names, &mut s, &mut phys_acc, &mut errs)
+            }
+            "move" => cam_moves.extend(moves::line(st, &names, &mut errs)),
+            "particles" | "force" | "rule" => {
+                let mut made = None;
+                if let Some(n) = st.pos.first().and_then(|t| unquote(t, st.no).ok()) {
+                    if st.kw == "particles" && geo_new.remove(&n) {
+                        if let Some(&oid) = names.get(&(Kind::Object, n.clone())) {
+                            s.objects.push(Object::new(oid, &n));
+                            made = s.objects.last_mut();
+                        }
+                    }
+                }
+                let raw = raw[st.no - 1];
+                particles::line(st, raw, &names, made, &mut parts, &mut errs)
+            }
             "geo" => {
                 let Some(on) = need_name(st, &mut errs) else {
                     continue;
@@ -1802,8 +1966,11 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
             c.tracks = t;
         }
     }
-    s.render.comp = crate::comp::finish(&comps, s.render.bloom.as_ref(), &mut errs);
+    if fresh || sts.iter().any(|st| st.kw == "comp") {
+        s.render.comp = crate::comp::finish(&comps, s.render.bloom.as_ref(), &mut errs);
+    }
     crate::rig::finish(&rigs, &mut s, &rig_objs, &mut errs);
+    moves::finish(cam_moves, &mut s, &mut errs);
     for (oid, acc) in geos {
         crate::geo::finish(&acc, &mut errs);
         for (no, col, o) in &acc.objs {
@@ -1841,6 +2008,8 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
             }
         }
     }
+    phys::finish(phys_acc, &mut s, &mut errs);
+    particles::finish(parts, &mut s, &mut errs);
     if errs.is_empty() {
         for i in s.validate() {
             errs.push(Error::new(0, 0, i.msg, i.hint));
@@ -1860,6 +2029,82 @@ pub fn parse(src: &str) -> Result<Scene, Vec<Error>> {
         }
         return Err(errs);
     }
-    s.canonical_ids();
+    if fresh {
+        s.canonical_ids();
+    }
     Ok(s)
+}
+
+fn named(names: &[&str]) -> String {
+    format!("mm, or a name: {}", names.join(" "))
+}
+
+/// Panorama, field of view, ray code and stereo of a camera line. `lens`: as written.
+fn cam_kind(c: &mut C<'_>, cam: &mut Camera, lens: Option<f32>) {
+    use kiln_ir::camera::{self, Eyes, Layout, Pano, RayCode, Stereo};
+    let deg = |v: [f32; 2]| v.map(f32::to_radians);
+    let fov = c.ang("fov");
+    if let Some(i) = c.en("pano", &Pano::NAMES) {
+        cam.proj = Proj::Pano;
+        let mut p = Pano::named(Pano::NAMES[i]).unwrap_or(Pano::Mirror);
+        match &mut p {
+            Pano::Equirect { lat, lon } => {
+                *lat = c.nrange("lat").map_or(*lat, deg);
+                *lon = c.nrange("lon").map_or(*lon, deg);
+            }
+            Pano::Equidistant { fov: f } => *f = fov.unwrap_or(*f),
+            Pano::Equisolid { fov: f, lens: l } => {
+                *f = fov.unwrap_or(*f);
+                *l = lens.unwrap_or(*l);
+                cam.lens = *l;
+            }
+            Pano::Poly { fov: f, k } => {
+                *f = fov.unwrap_or(*f);
+                let v = c.get("k", |t, no| {
+                    let v: Vec<f32> = split(t, ',').iter().map(|p| p_num(p, no)).collect::<Result<_, _>>()?;
+                    <[f32; 5]>::try_from(v).map_err(|v| {
+                        Error::new(no, t.col, format!("k needs 5 numbers, got {}", v.len()), "k0,k1,k2,k3,k4 of the lens, r in mm")
+                    })
+                });
+                *k = v.unwrap_or(*k);
+            }
+            Pano::Cylinder { lon, tall, radius } => {
+                *lon = c.nrange("lon").map_or(*lon, deg);
+                *tall = c.nrange("tall").unwrap_or(*tall);
+                *radius = c.num("radius").unwrap_or(*radius);
+            }
+            Pano::Mirror | Pano::Face => {}
+        }
+        cam.pano = Some(p);
+    } else if let Some(f) = fov {
+        // Blender's `angle`: over the side the sensor is fitted to
+        let size = if cam.fit == SensorFit::Vertical { cam.sensor_height } else { cam.sensor };
+        cam.lens = camera::fov_to_lens(f, size);
+    }
+    let ray = c.get("ray", |t, no| {
+        let r = unquote(t, no)?;
+        RayCode::new(&r).map_err(|e| Error::new(no, t.col + e.col, e.msg, e.hint))?;
+        Ok(r)
+    });
+    if ray.is_some() {
+        (cam.proj, cam.pano, cam.ray) = (Proj::Custom, None, ray);
+    }
+    if let Some(i) = c.en("stereo", EYES) {
+        let d = Stereo::default();
+        cam.stereo = Some(Stereo {
+            mode: [Eyes::Offaxis, Eyes::Parallel, Eyes::Toe][i],
+            ipd: c.num("ipd").unwrap_or(d.ipd),
+            converge: c.num("converge").unwrap_or(d.converge),
+            pivot: c.en("pivot", PIVOTS).map_or(d.pivot, |i| i as i8 - 1),
+            spherical: c.boolean("spherical").unwrap_or(d.spherical),
+            poles: c.nrange("poles").map(deg),
+            layout: c.en("eyes", LAYOUTS).map_or(d.layout, |i| [Layout::Sbs, Layout::Tb, Layout::Left, Layout::Right][i]),
+        });
+    }
+}
+
+/// Shapes that exist as calls in code (`box(size=1)`), not as statements.
+fn st_is_shape(kw: &str) -> bool {
+    let more = ["box", "cube", "plane", "for", "copies"];
+    more.contains(&kw) || crate::schema::PRIM_KEYS.iter().any(|p| p.0 == kw)
 }

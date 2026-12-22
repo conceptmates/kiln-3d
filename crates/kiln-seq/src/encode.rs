@@ -36,6 +36,47 @@ pub enum AudioCodec {
 }
 
 impl AudioCodec {
+    fn args(self) -> Vec<String> {
+        let a = match self {
+            AudioCodec::Aac => ["-c:a", "aac", "-b:a", "192k"],
+            AudioCodec::Opus => ["-c:a", "libopus", "-b:a", "160k"],
+        };
+        a.map(String::from).to_vec()
+    }
+
+    /// True peak (dBTP) of `wav` once this codec has been over it: lossy codecs add a little.
+    pub fn true_peak(self, ffmpeg: &Path, wav: &Path) -> Result<f64> {
+        let tmp = wav.with_extension("mka");
+        let run = Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(wav)
+            .args(self.args())
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .output();
+        let peak = match run {
+            Ok(o) if o.status.success() => {
+                crate::audio::decode(ffmpeg, &tmp).map(|x| crate::master::true_peak(&x))
+            }
+            Ok(o) => Err(Error::new(
+                "E_AUDIO",
+                format!(
+                    "encode {}: {}",
+                    self.name(),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                "",
+            )),
+            Err(e) => Err(Error::new(
+                "E_AUDIO",
+                format!("spawn ffmpeg: {e}"),
+                "install ffmpeg",
+            )),
+        };
+        let _ = std::fs::remove_file(&tmp);
+        peak
+    }
+
     pub fn parse(s: &str) -> Option<AudioCodec> {
         match s {
             "aac" => Some(AudioCodec::Aac),
@@ -158,10 +199,7 @@ pub fn args(o: &EncodeOptions, out: &Path) -> Vec<String> {
         .map(String::from),
     );
     if let Some((_, c)) = &o.audio {
-        match c {
-            AudioCodec::Aac => a.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from)),
-            AudioCodec::Opus => a.extend(["-c:a", "libopus", "-b:a", "160k"].map(String::from)),
-        }
+        a.extend(c.args());
         a.extend(["-ar", "48000"].map(String::from));
     }
     a.extend(["-movflags", "+faststart"].map(String::from));

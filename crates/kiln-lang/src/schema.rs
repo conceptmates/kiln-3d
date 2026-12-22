@@ -53,8 +53,12 @@ impl Schema {
 
 pub(crate) const MODES: &[&str] = &["fast", "pt", "blender"];
 pub(crate) const ENGINES: &[&str] = &["eevee", "cycles", "workbench"];
+pub(crate) const DENOISERS: &[&str] = &["oidn", "kiln", "off"];
 pub(crate) const ALPHAS: &[&str] = &["opaque", "mask", "blend"];
 pub(crate) const SHAPES: &[&str] = &["square", "rectangle", "disk", "ellipse"];
+pub(crate) const EYES: &[&str] = &["offaxis", "parallel", "toe"];
+pub(crate) const PIVOTS: &[&str] = &["left", "center", "right"];
+pub(crate) const LAYOUTS: &[&str] = &["sbs", "tb", "left", "right"];
 pub(crate) const FITS: &[&str] = &["auto", "horizontal", "vertical"];
 pub(crate) const IBMS: &[&str] = &["identity", "rest"];
 pub(crate) const LIGHTS: &[&str] = &["point", "sun", "spot", "area"];
@@ -168,6 +172,12 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
         ("vcol", T::Bool),
         ("toon", T::Name),
         ("rim", T::Num),
+        ("bevel", T::Num),
+        ("translucency", T::Num),
+        ("translucency_color", T::V3),
+        ("subsurface", T::Num),
+        ("subsurface_radius", T::V3),
+        ("subsurface_anisotropy", T::Num),
     ]);
     for s in kiln_ir::TexSlot::ALL {
         mat.push((format!("{}_tex", s.key()), T::Str));
@@ -249,6 +259,8 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("res", T::Res),
                 ("pct", T::Int),
                 ("spp", T::Int),
+                ("denoise", T::Enum(DENOISERS)),
+                ("shutter", T::Num),
                 ("bounces", T::Nums),
                 ("transparent", T::Bool),
                 ("view", T::Text),
@@ -260,6 +272,7 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
             aliases: &[
                 ("resolution", "res"),
                 ("samples", "spp"),
+                ("motion_blur", "shutter"),
                 ("view_transform", "view"),
                 ("film_transparent", "transparent"),
             ],
@@ -289,6 +302,11 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("hdri", T::Str),
                 ("rot", T::Ang3),
                 ("reflect", T::Num),
+                ("fog", T::Num),
+                ("fog_color", T::V3),
+                ("fog_aniso", T::Num),
+                ("fog_min", T::V3),
+                ("fog_max", T::V3),
                 ("x", T::Json),
             ]),
             aliases: &[
@@ -381,8 +399,24 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
             kw: "cam",
             keys: with_xf(&[
                 ("ortho", T::Num),
-                ("lens", T::Num),
-                ("sensor", T::Num),
+                ("ray", T::Str),
+                ("pano", T::Enum(&kiln_ir::camera::Pano::NAMES)),
+                ("lat", T::NRange),
+                ("lon", T::NRange),
+                ("tall", T::NRange),
+                ("radius", T::Num),
+                ("fov", T::Ang),
+                ("k", T::Nums),
+                ("lens", T::Text),
+                ("shift", T::V2),
+                ("stereo", T::Enum(EYES)),
+                ("ipd", T::Num),
+                ("converge", T::Num),
+                ("pivot", T::Enum(PIVOTS)),
+                ("spherical", T::Bool),
+                ("poles", T::NRange),
+                ("eyes", T::Enum(LAYOUTS)),
+                ("sensor", T::Text),
                 ("sensor_height", T::Num),
                 ("fit", T::Enum(FITS)),
                 ("clip", T::NRange),
@@ -503,6 +537,203 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
             keys: vec![],
             aliases: &[],
         },
+        Schema {
+            kw: "physics",
+            keys: ks(&[
+                ("gravity", T::V3),
+                ("substeps", T::Int),
+                ("frames", T::IRange),
+                ("wind", T::V3),
+                ("gust", T::Num),
+                ("seed", T::Int),
+            ]),
+            aliases: &[("steps", "substeps"), ("turbulence", "gust")],
+        },
+        Schema {
+            kw: "code",
+            keys: vec![],
+            aliases: &[],
+        },
+        Schema {
+            kw: "particles",
+            keys: ks(&[
+                ("from", T::Text),
+                ("area", T::Text),
+                ("rate", T::Text),
+                ("count", T::Text),
+                ("burst", T::Text),
+                ("life", T::Text),
+                ("speed", T::Text),
+                ("drag", T::Text),
+                ("spin", T::Text),
+                ("size", T::Text),
+                ("lights", T::Int),
+                ("glow", T::Text),
+                ("opacity", T::Text),
+                ("flip", T::Text),
+                ("color", T::Text),
+                ("warm", T::Num),
+                ("spread", T::Num),
+                ("inherit", T::Num),
+                ("gravity", T::Num),
+                ("wind", T::Num),
+                ("max_speed", T::Num),
+                ("bounce", T::Num),
+                ("friction", T::Num),
+                ("stretch", T::Num),
+                ("trail", T::Num),
+                ("frames", T::IRange),
+                ("max", T::Int),
+                ("seed", T::Int),
+                ("steps", T::Int),
+                ("vel", T::V3),
+                ("fade", T::V2),
+                ("hit", T::Enum(&kiln_ir::particles::OnHit::NAMES)),
+                ("draw", T::Enum(&kiln_ir::particles::Draw::NAMES)),
+                ("align", T::Enum(&kiln_ir::particles::Align::NAMES)),
+                ("inst", T::Names),
+                ("soft", T::Bool),
+                ("pos", T::V3),
+                ("rot", T::V3),
+                ("parent", T::Name),
+                ("code", T::Name),
+                ("args", T::Json),
+                ("mat", T::Text),
+            ]),
+            aliases: &[
+                ("lifetime", "life"),
+                ("velocity", "vel"),
+                ("colour", "color"),
+                ("collide", "hit"),
+                ("restitution", "bounce"),
+                ("substeps", "steps"),
+                ("emission", "glow"),
+                ("alpha", "opacity"),
+                ("material", "mat"),
+                ("prewarm", "warm"),
+                ("instance", "inst"),
+            ],
+        },
+        Schema {
+            kw: "force",
+            keys: ks(&[
+                ("to", T::Text),
+                ("at", T::V3),
+                ("axis", T::V3),
+                ("along", T::Text),
+                ("strength", T::Num),
+                ("radius", T::Num),
+                ("scale", T::Num),
+                ("speed", T::Num),
+                ("align", T::Num),
+                ("cohere", T::Num),
+                ("separate", T::Num),
+            ]),
+            aliases: &[("size", "scale"), ("points", "along")],
+        },
+        Schema {
+            kw: "move",
+            keys: ks(&[
+                ("of", T::Name),
+                ("by", T::Num),
+                ("rise", T::Num),
+                ("lens", T::Num),
+                ("at", T::V3),
+                ("via", T::Text),
+                ("lag", T::Num),
+                ("ahead", T::Num),
+                ("amount", T::Num),
+                ("speed", T::Num),
+                ("hits", T::Nums),
+                ("bpm", T::Num),
+                ("decay", T::Num),
+                ("seed", T::Int),
+                ("ease", T::Enum(&kiln_ir::moves::Ease::NAMES)),
+                ("frames", T::IRange),
+            ]),
+            aliases: &[
+                ("to", "of"),
+                ("around", "of"),
+                ("target", "of"),
+                ("on", "of"),
+                ("deg", "by"),
+                ("angle", "by"),
+                ("dist", "by"),
+                ("distance", "by"),
+                ("strength", "amount"),
+                ("points", "via"),
+                ("along", "via"),
+                ("smooth", "lag"),
+                ("range", "frames"),
+            ],
+        },
+        Schema {
+            kw: "rule",
+            keys: vec![],
+            aliases: &[],
+        },
+        Schema {
+            kw: "body",
+            keys: ks(&[
+                ("shape", T::Enum(&kiln_ir::phys::BodyShape::NAMES)),
+                ("mass", T::Num),
+                ("density", T::Num),
+                ("friction", T::Num),
+                ("bounce", T::Num),
+                ("damping", T::V2),
+                ("vel", T::V3),
+                ("spin", T::Ang3),
+                ("start", T::Int),
+            ]),
+            aliases: &[
+                ("restitution", "bounce"),
+                ("bounciness", "bounce"),
+                ("velocity", "vel"),
+                ("angular_velocity", "spin"),
+                ("collision", "shape"),
+            ],
+        },
+        Schema {
+            kw: "cloth",
+            keys: ks(&[
+                ("pin", T::Names),
+                ("detail", T::Num),
+                ("density", T::Num),
+                ("stretch", T::Num),
+                ("shear", T::Num),
+                ("bend", T::Num),
+                ("thickness", T::Num),
+                ("friction", T::Num),
+                ("damping", T::Num),
+                ("substeps", T::Int),
+                ("self", T::Bool),
+            ]),
+            aliases: &[
+                ("pins", "pin"),
+                ("steps", "substeps"),
+                ("self_collision", "self"),
+            ],
+        },
+        Schema {
+            kw: "joint",
+            keys: ks(&[
+                ("to", T::Name),
+                ("at", T::V3),
+                ("at2", T::V3),
+                ("axis", T::V3),
+                ("limits", T::NRange),
+                ("length", T::Num),
+                ("stiffness", T::Num),
+                ("damping", T::Num),
+                ("collide", T::Bool),
+            ]),
+            aliases: &[
+                ("target", "to"),
+                ("pivot", "at"),
+                ("limit", "limits"),
+                ("rest", "length"),
+            ],
+        },
     ]
 });
 
@@ -565,7 +796,7 @@ pub fn generate() -> String {
     g += &format!("stmt ::= {}\n", names.join(" | "));
     for s in SCHEMAS.iter() {
         let body = match s.kw {
-            "timeline" | "render" | "bloom" | "world" => format!("\"{}\"{}", s.kw, opt_keys(&s.keys)),
+            "timeline" | "render" | "bloom" | "world" | "physics" => format!("\"{}\"{}", s.kw, opt_keys(&s.keys)),
             "extra" => "\"extra \" name \" \" json".into(),
             "ramp" => format!("\"ramp \" name \" \" {} (\" \" num \":\" col)+", rule(T::Enum(RAMPS))),
             "track" => format!(
@@ -581,16 +812,36 @@ pub fn generate() -> String {
                 let tail: Vec<(String, T)> = s.keys.iter().filter(|(k, _)| k == "mat" || k == "targets" || k == "x").cloned().collect();
                 format!("\"mesh \" name (\" from \" str | {}){}", prims.join(" | "), opt_keys(&tail))
             }
+            // names of lenses and sensors are written as their numbers
+            "cam" => {
+                let num = |k: &str| matches!(k, "lens" | "sensor");
+                let keys: Vec<_> = s.keys.iter().map(|(k, t)| (k.clone(), if num(k) { T::Num } else { *t })).collect();
+                format!("\"cam \" name{}", opt_keys(&keys))
+            }
             "light" => format!("\"light \" name \" \" {}{}", rule(T::Enum(LIGHTS)), opt_keys(&s.keys)),
             "skin" | "clip" => format!("\"{} \" name (\" from \" str)?{}", s.kw, opt_keys(&s.keys)),
             "tex" => {
                 let shapes: Vec<String> = SHAPE_KEYS.iter().map(|(n, _)| format!("\"{n}\"")).collect();
                 format!("\"tex \" name \" \" ({}){}", shapes.join(" | "), opt_keys(&s.keys))
             }
+            "body" => format!("\"body \" name \" \" {}{}", rule(T::Enum(&kiln_ir::phys::BodyKind::NAMES)), opt_keys(&s.keys)),
+            "cloth" => format!("\"cloth \" name \" \" {}{}", rule(T::Enum(&kiln_ir::phys::Fabric::NAMES)), opt_keys(&s.keys)),
+            "joint" => format!("\"joint \" name \" \" {}{}", rule(T::Enum(&kiln_ir::phys::JointKind::NAMES)), opt_keys(&s.keys)),
+            "force" => format!("\"force \" name \" \" {}{}", rule(T::Enum(&kiln_ir::particles::ForceKind::NAMES)), opt_keys(&s.keys)),
+            "move" => format!(
+                "\"move \" name \" \" {}{}",
+                rule(T::Enum(&kiln_ir::moves::MoveKind::NAMES)),
+                opt_keys(&s.keys).replace("\" via=\" name", "\" via=\" vias")
+            ),
+            "rule" => "\"rule \" name \" \" [^\\n]+".into(),
             "geo" => "\"geo \" name \" \" ident (\"=\" ident)? (\" \" ident \"=\" gval)*".into(),
             "comp" => "\"comp \" ident \" \" ident (\" \" ident \"=\" cval)*".into(),
             // kiln-rig lines: <Arm>.<bone>, bare words (connect, track_to), key=value
             "bone" | "pose" | "ik" | "con" => format!("\"{} \" name (\" \" (ident \"=\" cval | ident))*", s.kw),
+            "code" => format!(
+                "\"code \" name (\" \" {})? (\" on=\" names)? (\" \" ident \"=\" (cval | str))* \" \" block",
+                rule(T::Enum(&["frame", "verts", "sim"]))
+            ),
             kw => format!("\"{kw} \" name{}", opt_keys(&s.keys)),
         };
         g += &format!("st-{} ::= {}\n", s.kw, body);
@@ -611,8 +862,10 @@ ident ::= [A-Za-z_] [A-Za-z0-9_.-]*
 str ::= "\"" ([^"\\\x00-\x1F] | "\\" ["\\nrt])* "\""
 name ::= ident | str
 names ::= name ("," name)*
+vias ::= (vec3 | name) ("/" (vec3 | name))+
 gval ::= nums | nrange | name
 cval ::= [A-Za-z0-9_.:,-]+
+block ::= "{" ([^{}"] | str | block)* "}"
 pairs ::= name ":" name ("," name ":" name)*
 json ::= jobj | jarr | jstr | jnum | "true" | "false" | "null"
 jobj ::= "{" (jstr ":" json ("," jstr ":" json)*)? "}"

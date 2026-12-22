@@ -1,8 +1,10 @@
 # Kiln standard parts (`crates/kiln-parts`)
 
-Agents build scenes from a catalog of 29 parts: 9 primitives (plane, cube, sphere, ico, cylinder, cone, torus,
-capsule, text3d) and 20 parametric parts (table, chair, shelf, box_lid, bottle, drinking_glass, mug, plate,
-desk_lamp, picture_frame, stairs, door, window_frame, gear, pipe_elbow, column, podium, phone, laptop, sign).
+Agents build scenes from a catalog of 37 parts: 9 primitives (plane, cube, sphere, ico, cylinder, cone, torus,
+capsule, text3d) and 28 parametric parts (table, chair, shelf, box_lid, bottle, drinking_glass, mug, plate,
+desk_lamp, picture_frame, stairs, door, window_frame, gear, pipe_elbow, column, podium, phone, laptop, sign, and
+for rooms sofa, armchair, potted_plant, floor_lamp, table_lamp, books, curtain, tv). The room parts are open
+shells that overlap (cushions on a base, leaves on stems), so they are not watertight solids.
 They need no Blender and no hand-written geometry. Geometry comes from the vendored Sculta kernel
 (`vendor/sculta`, see its `KILN_PATCHES.md`).
 
@@ -93,6 +95,12 @@ kiln-parts rig scene.kiln Hero --bind Body --weights w.json    # + Blender-equal
 ```
 From Rust: `rigs::scene_rig`, `rigs::fit`, `rigs::rig_lines`, `rigs::scene_mesh` (welds the GLB's
 split vertices) and `rigs::bind`. Blender parity is in [RIG.md](RIG.md#metarigs).
+
+## MCP placement
+`edit` takes `add part=<name> ... at=x,y,z`; `on=Obj` drops the part onto Obj instead: x,y from `at=` (Obj's
+bbox centre without it), z = the first surface of Obj straight below at's z, or Obj's top when `at=` has no z
+(`add part=books w=0.6 on=Bookshelf at=1.85,2.44,1.0` stands on the board below 1.0 m). `inspect what=parts
+sel=sofa,books` describes several parts in one call.
 
 ## Later: MCP and the `part:` mesh source
 - **MCP.** `add_part` is already one transaction on a `Scene`, so MCP exposure is a thin wrapper. `edit add
