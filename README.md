@@ -41,7 +41,7 @@ Then ask your agent for a picture or a film. Needs Rust 1.99+, ffmpeg, and Linux
 
 ## Coming next
 
-Test pictures from the version we are building now. This code is **not in the download yet**.
+Tests from the version we are building now. This code is **not in the download yet**.
 
 **Falcon hunt**, a film we are making
 
@@ -49,7 +49,7 @@ Test pictures from the version we are building now. This code is **not in the do
 
 **The big wave**
 
-![A turquoise wave curls over, with an island behind it](docs/img/next_wave.jpg)
+<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/sea.mp4"><img src="docs/img/sea_loop.webp" alt="A turquoise wave curls over, with an island behind it" width="100%"></a>
 
 *Falcon: our remake of a video by [@camperaigg](https://x.com/camperaigg/status/2135112396972949754). Wave: after a browser game by [@Leo_Elory](https://x.com/Leo_Elory/status/2135137966590984366). Models are ours; the falcon's sky, bark and ground are [CC0](docs/CREDITS.md).*
 
@@ -61,7 +61,7 @@ Best quality (`pt` with [Open Image Denoise](docs/START.md#1-install)) unless it
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/img/physics_pt.jpg" alt="A throw over a sofa, fallen books, a ball and a curtain"></td>
+    <td width="50%"><a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/physics.mp4"><img src="docs/img/physics_loop.webp" alt="A throw lands on a sofa, books fall over, a ball bounces"></a></td>
     <td width="50%"><img src="docs/img/particles_pt.jpg" alt="Embers, smoke, dust, glitter and light ribbons in a dark room"></td>
   </tr>
 </table>
