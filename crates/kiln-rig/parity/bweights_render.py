@@ -43,7 +43,7 @@ if mode in ("auto", "json"):
             for name, x in vw:
                 groups[name].add([vi], x, "REPLACE")
 sc.frame_set(frame)
-if sc.render.engine == "CYCLES":  # GPU only on the box
+if sc.render.engine == "CYCLES":  # GPU only
     pr = bpy.context.preferences.addons["cycles"].preferences
     for kind in ("OPTIX", "CUDA"):
         try:

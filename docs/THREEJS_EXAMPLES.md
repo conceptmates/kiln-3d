@@ -1,7 +1,8 @@
 # Twelve three.js examples in Kiln: measured
 
 The scenes are in `examples/three`, each under 40 lines, written from the look and the maths of the official example
-(three.js r188). No assets are copied: every texture and sky is made by a formula.
+(three.js r188). The Kiln text is ours and no assets are copied: every texture and sky is made by a
+formula. The Hilbert table in `lines_colors` is from three.js (MIT).
 
 ## 1. Made for AI
 
@@ -49,38 +50,12 @@ Changed because of these runs (not measured again): a list may be read above its
 were correct code), the card gives the range of `noise` and `fbm` (the white terrain), and there are hints for calls
 outside a block, `self`, `obj(colors=)` and mixed lists. Open: an edit reply that says when what was made is not in view.
 
-## 2. Speed on the same graphics card
+## 2. Speed
 
-NVIDIA GeForce RTX 3050 Laptop, 1280x720, on a box with a load of 31 to 45 on 12 cores (both sides). three.js: Chrome 156,
-renderer string `ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 3050 Laptop GPU/PCIe/SSE2, OpenGL 4.5.0)`. Kiln: `fast`,
-median of 30 frames. "1 sample" is the preview, "8 samples" smooth edges and shadows.
-
-| example | Kiln code, whole timeline, ms | three.js, page to first frame, ms | Kiln frame, 1 sample | Kiln frame, 8 samples | three.js frame | faster frame | Kiln triangles | three.js triangles |
-|---|---|---|---|---|---|---|---|---|
-| buffergeometry | 268 | 910 | 5.83 | 31.49 | 4.75 | three.js | 160,000 | 320,000 |
-| geometry_colors | 90 | 160 | 6.05 | 31.78 | 3.80 | three.js | 9,068 | 246 |
-| geometry_extrude_shapes | 30 | 142 | 4.72 | 17.66 | 1.26 | three.js | 5,608 | 4,694 |
-| geometry_minecraft | 217 | 616 | 5.95 | 22.11 | 1.61 | three.js | 42,548 | 45,670 |
-| geometry_terrain | 1,417 | 1,276 | 12.68 | 17.01 | 0.89 | three.js | 980,000 | 130,050 |
-| gpgpu_birds | 482 | 1,060 | 6.06 | 14.87 | 4.28 | three.js | 3,072 | 3,074 |
-| instancing_dynamic | 2,226 | 1,075 | 14.52 | 37.49 | 6.90 | three.js | 120,000 | 120,000 |
-| lights_spotlights | 31 | 190 | 12.29 | 82.58 | 1.68 | three.js | 914 | 50 |
-| lines_colors | 348 | 76 | 3.62 | 12.01 | 1.20 | three.js | 39,384 | 0 |
-| points_waves | 434 | 127 | 6.45 | 15.02 | 2.98 | three.js | 9,920,000 | 0 |
-| shaders_ocean | 17,917 | 448 | 8.19 | 27.00 | 5.58 | three.js | 980,012 | 64 |
-| shadowmap_pointlight | 82 | 158 | 6.09 | 32.52 | 16.96 | Kiln | 40,058 | 9,212 |
-
-**three.js draws a frame faster in 11 of 12**, often by 2 to 14 times. Kiln is faster only in the room with two point lights,
-where three.js draws the scene again for each shadow. Kiln traces rays for every pixel; small rasterised scenes cannot be won that way.
-
-The two build columns are not the same thing: Kiln's is the code alone, for all frames of the film, without the upload to the
-graphics card; the page's includes loading the script and the first frame. `shaders_ocean` needs 17.9 s for its 61 frames,
-because every frame of 491,401 moving vertices is stored; its waves are vertices, while the original moves four corners
-and a picture. **One frame** of it takes 1.5 s of code at that load (0.35 s on a quiet Mac mini, 4.5 s at load 52), and 0.9
-to 1.2 s for the whole command on the Mac mini.
-
-Memory: Kiln's process holds 340 MB to 900 MB, `shaders_ocean` 3.8 GB (whole timeline). The page reports 8 to 137 MB of script
-heap without its graphics process, so the two cannot be compared.
+three.js draws small scenes like these faster than Kiln: in a first timing on a busy machine it was faster in 11 of the 12, often
+by 2 to 14 times. It rasterises and runs in a page, Kiln traces rays for every pixel. We will give the full table when both
+sides were timed on a quiet machine. Known slow spot: `shaders_ocean` moves 491,401 vertices and
+stores every frame, so its code takes many seconds for a whole film.
 
 ## 3. Detail
 
@@ -96,7 +71,7 @@ the mist is wrong.
 
 ## 4. What was missing on the way
 
-Reported to the workers of the engine, not solved here: `base_tex_filter=nearest` has no effect in `fast` and `pt`
+Not solved yet: `base_tex_filter=nearest` has no effect in `fast` and `pt`
 (`geometry_minecraft` repeats every pixel eight times instead), `unlit` is darker in `pt` than in `fast`.
 From the mesh side: round shapes and icosahedra as `verts` and `faces` for code (25 lines of `geometry_colors`).
 In Kiln code: material values and vertex colours that change over time, state per vertex.

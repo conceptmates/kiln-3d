@@ -1,5 +1,5 @@
 //! Warm-session round trip against a real Blender (GPU): `cargo test -p kiln-bridge -- --ignored`,
-//! run through timed.sh. Skips (passes) when Blender is not installed.
+//! Skips (passes) when Blender is not installed.
 use kiln_bridge::session::{find_blender, BlenderSession, SessionCfg};
 use std::path::Path;
 
@@ -16,7 +16,7 @@ cam Cam lens=35 pos=0,-6,1.5 rot=80,0,0
 "#;
 
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn load_apply_render() {
     if find_blender(None).is_err() {
         kiln_skip::skip("no Blender");
@@ -56,7 +56,7 @@ fn load_apply_render() {
 /// `run` snippets (agent test v2: `cam = ...`, `del os`, `K.x = ...`) never break the runtime:
 /// each runs in its own namespace and rebound runtime globals are restored, so the next load works.
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn run_snippets_cannot_break_the_runtime() {
     if find_blender(None).is_err() {
         kiln_skip::skip("no Blender");
@@ -115,7 +115,7 @@ fn run_snippets_cannot_break_the_runtime() {
 /// so the F-curve is the IR's Hermite spline (glTF CUBICSPLINE, tangents per second), as kiln-io's glTF export and
 /// the native renderer play it. Before, Blender auto-clamped the handles: the middle key's tangent was ignored.
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn cubic_track_keeps_ir_tangents() {
     if find_blender(None).is_err() {
         kiln_skip::skip("no Blender");
@@ -176,7 +176,7 @@ track move A.pos cubic 0:0,0,0/0,0,0/12,0,0 10:5,1,0/2,0,1/-3,0,2 30:0,0,0/4,-1,
 /// rest pose (or the asset's own clip) in Blender while the native renderers played the scene's keys. The importer turns
 /// bones away from their joints, so the test compares what no such turn changes: the angle between two poses.
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn joint_tracks_key_pose_bones() {
     use kiln_ir::*;
     if find_blender(None).is_err() {

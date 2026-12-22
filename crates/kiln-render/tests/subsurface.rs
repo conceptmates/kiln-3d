@@ -1,5 +1,5 @@
 //! Subsurface scattering (`mat subsurface=`). Needs a GPU (skips without one unless `KILN_REQUIRE_GPU=1`); run it
-//! through the GPU lock (`timed.sh`).
+//! on an otherwise idle GPU.
 
 use kiln_render::{Assets, Denoise, Frame, RenderRequest, Session};
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # metarig_ssim.sh <metarig.json> <outdir>: Blender check (weights, posed vertices) and posed EEVEE
-# renders of Blender's deformation vs kiln's posed vertices vs the rigid control; run via timed.sh.
+# renders of Blender's deformation vs kiln's posed vertices vs the rigid control.
 set -e
 J=$1; O=$2
 B=~/sdk/blender-5.3.1-linux-x64/blender

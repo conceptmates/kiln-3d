@@ -1,6 +1,6 @@
 //! `kiln-parts-sheet`: GPU contact sheets of the parts catalog and fast frames of `.kiln` scenes, rendered
 //! with kiln-render in fast mode (one resident session, one shot per cell). Build with `--features render`.
-//! Every run touches the GPU: wrap it in `timed.sh <worker> <label> 1 -- ...`.
+//! Every run touches the GPU: run it alone.
 use kiln_ir::{Camera, Id, Light, LightKind, Material, ObjKind, Object, Scene, Transform};
 use kiln_parts::params::split_kv;
 use kiln_parts::{add_part, catalog, make, AddOpts};

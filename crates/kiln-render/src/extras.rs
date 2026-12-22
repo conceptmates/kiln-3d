@@ -1,5 +1,5 @@
 //! Phase 0 `extras.json` (Blender-only scene data) -> Jolteon's glTF extras schema, and GLB container I/O.
-//! Port of `kiln-phase0/port/kiln_scene.py::inject_extras` minus the per-frame pose bake (animation is now
+//! Port of the first Python port's `inject_extras` minus the per-frame pose bake (animation is now
 //! played back by the resident session instead). `kiln-io` owns this mapping once `kiln-ir` lands.
 
 use crate::error::{load_err, Result};
@@ -611,7 +611,7 @@ fn npr_materials(json: &mut Value, ex: &Value) {
         }
         // Kiln `mat bevel=` (kept by kiln-io in kiln.ir.mat): Blender's Bevel node radius -> jolteon's port of Cycles'
         // svm_bevel (k75; pt only, like Cycles; EEVEE and fast ignore it). jolteon's own probe bevel is not used:
-        // it moved pt away from Cycles (bevel_cubes .9973 -> .9855, p2-render8).
+        // it moved pt away from Cycles (bevel_cubes .9973 -> .9855).
         let bevel = ir_mat("bevel").and_then(Value::as_f64).filter(|r| *r > 0.0);
         if let Some(r) = bevel {
             let extras = o.entry("extras").or_insert_with(|| json!({}));

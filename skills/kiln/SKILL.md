@@ -1,0 +1,56 @@
+---
+name: kiln
+description: Make 3D pictures and films with Kiln, from a short text file and a few shell commands. Use when the user wants a 3D scene, a render, a product shot, an animation, a physics or particle shot, a title, or a 3D video, and the `kiln` command is installed.
+---
+
+# Kiln
+
+A scene is one `.kiln` text file. You write lines, Kiln checks them and renders a PNG or an MP4. No Blender needed.
+
+Not for: 3D that runs live in a web page, flat charts, or changing real photos.
+
+## Before you start
+
+1. `kiln doctor` says what works on this machine and how to fix the rest. No `kiln`? See the README to install it.
+2. Ask the user once: **best quality or fast?** Best = `render mode=pt` (seconds to a minute a frame). Fast =
+   `render mode=fast` (well under a second). No answer: stills in `pt`, long films in `fast`, and say so.
+3. If `kiln --help` lists `guide`, run `kiln guide`: one page, "you want this, use that". Otherwise read the files in
+   `docs/` named below.
+
+If the `kiln` MCP tools are connected, use those instead of the shell: they check more and answer in fewer words.
+
+## The loop
+
+```sh
+kiln parts list                                   # ready objects: table, chair, bottle, mug, ...
+kiln parts add shot.kiln mug --name Mug --at 0,0,0.75
+kiln check shot.kiln                              # errors with line, column and a hint; must say ok
+kiln render shot.kiln --mode fast --stills 0,24,47   # quick look at three frames, PNGs in renders/
+kiln render shot.kiln -o final.png                # final still, in the scene's own mode
+kiln render shot.kiln --frames 0..47 -o final.mp4 # final film
+```
+
+Write the file yourself, starting from lines like these (metres, Z is up, degrees, colours linear or `#hex`):
+
+```text
+kiln 1
+scene shot
+timeline fps=24 frames=0..47
+render mode=pt res=1920x1080
+world color=0.6,0.7,0.85 strength=0.5
+light Sun sun strength=3 temp=5000 angle=2 rot=-50,0,30
+cam Cam pos=0,-3.4,1.5 rot=77,0,0 lens=40
+```
+
+## Rules
+
+- **Look at a picture before you say it is done.** Open the PNG. For a film look at the first, middle and last frame.
+  Check: is the subject in view, does it stand on something, is it too dark or too bright?
+- Change one thing, `kiln check`, look again. Read the whole error: the hint usually holds the fix.
+- Use real sizes: a mug is 0.1 m, a table 0.75 m high.
+- Preview small and fast; render the final once. Say the path of the final file at the end.
+
+## Where to read more (`docs/`)
+
+shapes and motion by code `CODE.md` · parts `PARTS.md` · materials and light `LOOKS.md` · camera `CAMERAS.md` · falling
+things and cloth `PHYSICS.md` · rain, smoke, sparks `PARTICLES.md` · bones `RIG.md` · every command `CLI.md`

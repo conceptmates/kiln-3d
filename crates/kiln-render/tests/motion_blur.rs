@@ -1,5 +1,5 @@
 //! Motion blur against the ground truth: the mean of many sharp frames across the shutter. Needs a GPU (skips without
-//! one unless `KILN_REQUIRE_GPU=1`). Run it through the GPU lock (`timed.sh`).
+//! one unless `KILN_REQUIRE_GPU=1`). Run it on an otherwise idle GPU.
 
 use kiln_render::{Assets, Denoise, Frame, RenderRequest, Session};
 

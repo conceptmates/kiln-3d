@@ -1,0 +1,41 @@
+# Credits
+
+**Code**
+- [Jolteon](https://github.com/wrong-nebula/jolteon) (renderer, MIT) and [Sculta](https://github.com/wrong-nebula/sculta)
+  (modelling, GPL-3.0-or-later) are in `vendor/` with our changes listed in `KILN_PATCHES.md`.
+- Parts of the renderer are ports from Blender (GPL-2.0-or-later), Cycles (Apache-2.0, BSD-3-Clause) and OpenEXR
+  (BSD-3-Clause). Texts and places: [LICENSES](../LICENSES/README.md). Blender is also what we measure against.
+- [Rapier](https://github.com/dimforge/rapier) (Apache-2.0) moves the solid bodies.
+- [Open Image Denoise](https://github.com/RenderKit/oidn) (Intel, Apache-2.0) is loaded when you install it; it is not
+  included.
+
+**Pictures.** All third-party assets are [CC0 from Poly Haven](https://polyhaven.com/license) and are not in this repository:
+
+| Asset | By | Seen in |
+|---|---|---|
+| [Vintage Microscope](https://polyhaven.com/a/vintage_microscope) | Luis José Fernández Rodríguez | microscope |
+| [Studio Small 03 (sky)](https://polyhaven.com/a/studio_small_03) | Greg Zaal | microscope |
+| [Sofa 02](https://polyhaven.com/a/sofa_02) | Kirill Sannikov | room, physics, particles |
+| [Modern Arm Chair 01](https://polyhaven.com/a/modern_arm_chair_01) | Vibrant Nordic | room |
+| [Modern Coffee Table 01](https://polyhaven.com/a/modern_coffee_table_01) | Amin | room, physics |
+| [Potted Plant 01](https://polyhaven.com/a/potted_plant_01), [02](https://polyhaven.com/a/potted_plant_02) | Rico Cilliers | room |
+| [Potted Plant 04](https://polyhaven.com/a/potted_plant_04) | James Ray Cock | room |
+| [Throw Pillows 01](https://polyhaven.com/a/throw_pillows_01) | Serhii Khromov | room |
+| [Ceramic Vase 01](https://polyhaven.com/a/ceramic_vase_01) | James Ray Cock | room |
+| [Wooden Bowl 01](https://polyhaven.com/a/wooden_bowl_01) | Oliver Harries | room |
+| [Wall Clock](https://polyhaven.com/a/wall_clock) | PierreB3D | room |
+| [Book Encyclopedia Set 01](https://polyhaven.com/a/book_encyclopedia_set_01) | John Malcolm | room |
+| [Residential Garden (sky)](https://polyhaven.com/a/residential_garden) | Greg Zaal, Rico Cilliers | room, physics |
+| [Wood Floor](https://polyhaven.com/a/wood_floor) | Dimitrios Savva | room, physics, particles |
+| [Painted Plaster Wall](https://polyhaven.com/a/painted_plaster_wall) | Amal Kumar | room, physics, particles |
+| [Clay Plaster](https://polyhaven.com/a/clay_plaster) | Amal Kumar | room |
+| [Oak Veneer 01](https://polyhaven.com/a/oak_veneer_01), [Black Walnut Veneer 01](https://polyhaven.com/a/black_walnut_veneer_01) | Jenelle van Heerden | room |
+| [Brown Leather](https://polyhaven.com/a/brown_leather) | Rob Tuytel | room |
+| [Ground Grey](https://polyhaven.com/a/ground_grey) | Rob Tuytel | agent test |
+| [Poly Wool Herringbone](https://polyhaven.com/a/poly_wool_herringbone), [Rough Linen](https://polyhaven.com/a/rough_linen), [Knitted Fleece](https://polyhaven.com/a/knitted_fleece), [Wool Boucle](https://polyhaven.com/a/wool_boucle) | colormass, Rico Cilliers | room, physics |
+| [Kloppenheim 06 Pure Sky](https://polyhaven.com/a/kloppenheim_06_puresky) | Greg Zaal, Jarod Guest | falcon |
+| [Withered Grass](https://polyhaven.com/a/withered_grass) | Charlotte Baglioni | falcon |
+| [Forest Leaves 03](https://polyhaven.com/a/forest_leaves_03) | Rob Tuytel, Dimitrios Savva | falcon |
+| [Bark Brown 02](https://polyhaven.com/a/bark_brown_02) | Rob Tuytel | falcon |
+
+Everything else in the pictures is ours. Label font: DejaVu Sans.

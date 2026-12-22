@@ -1,6 +1,6 @@
 //! GPU integration test of the resident session. Needs a Vulkan ray-query GPU and the Phase 0 generic scenes
 //! (`KILN_TEST_SCENES`: holds `character_anim/`, `product_pbr/`, ...). Skips when either is missing,
-//! unless `KILN_REQUIRE_GPU=1`. Run it through the GPU lock (`timed.sh`).
+//! unless `KILN_REQUIRE_GPU=1`. Run it on an otherwise idle GPU.
 
 use kiln_render::{
     extras::ExtrasOptions, Cut, ErrorKind, FrameDeltas, GltfOptions, GltfScene, Mode, Mp4Writer,
@@ -464,7 +464,7 @@ fn object_shadow_and_camera_visibility() {
 }
 
 /// kiln k67: `obj ... hide=true` (Blender `hide_render`, kiln-io extras `hidden_in_scene`) is not rendered by
-/// K-native: a hidden mesh is seen by no camera, shadow or bounce ray (p2-room: the hidden Window was drawn), a hidden
+/// K-native: a hidden mesh is seen by no camera, shadow or bounce ray, a hidden
 /// light lights nothing, and the image equals the scene without them. Unhiding re-uploads the shot; hiding a shown
 /// object stays in place.
 #[test]
@@ -891,7 +891,7 @@ fn inked_cube_scene(ink: bool) -> kiln_ir::Scene {
 
 /// jolteon k61: outline ink is camera-only. A bounce ray leaving an inked object meets the object's own hull from
 /// inside, where the reversed hull is front-facing, and saw unlit black, so inked objects got no world (or any
-/// indirect) light in the path tracer (p2-shorts bus-ark: pt SSIM .894 -> .966 vs Blender's EEVEE). The top face
+/// indirect) light in the path tracer (a 2D-card short: pt SSIM .894 -> .966 vs Blender's EEVEE). The top face
 /// must be as bright with the outline as without, and the camera must still see the hull's rim.
 #[test]
 fn inked_cube_is_lit_by_the_world_in_pt() {
@@ -1431,7 +1431,7 @@ fn fog_scene(fog: u8) -> kiln_ir::Scene {
     s
 }
 
-/// k72 fog box (p2-render8 had no GPU test): a sun outside the box lights the fog in it through clear air (fast and
+/// k72 fog box: a sun outside the box lights the fog in it through clear air (fast and
 /// pt), the clear part of the view keeps the world colour, and the same fog filling the world stays dark (Blender's
 /// world volume absorbs the sun; Kiln reaches 60 m into it).
 #[test]

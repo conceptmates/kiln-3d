@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # weights_ssim.sh <scene.blend> <mesh> <armature> <frame> <kiln_weights.json> <outdir> [pct]
 # Posed render with Blender's automatic weights vs the same with kiln's weights injected, plus a
-# control with rigid (argmax) weights. EEVEE/Cycles on the GPU; run through timed.sh.
+# control with rigid (argmax) weights. EEVEE/Cycles on the GPU.
 set -e
 S=$1; M=$2; A=$3; F=$4; W=$5; O=$6; PCT=${7:-50}
 B=~/sdk/blender-5.3.1-linux-x64/blender

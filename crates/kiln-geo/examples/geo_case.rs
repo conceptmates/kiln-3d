@@ -1,6 +1,6 @@
 //! Parity harness: `geo_case cases.json` evaluates each case and prints one JSON line per case
 //! (counts, bounds, positions, ids, instance transforms, ms). `geo_case --catalog` prints the
-//! node catalog. The Blender side is `py/parity.py` in the worker directory.
+//! node catalog. The Blender side is `py/parity.py`.
 use kiln_geo::eval::{eval, Env};
 use kiln_geo::geom::*;
 use serde_json::{json, Value};

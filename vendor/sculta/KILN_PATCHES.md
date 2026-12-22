@@ -1,9 +1,9 @@
 # vendor/sculta: Kiln-owned Sculta copy (geometry kernel for `crates/kiln-parts`)
 
 Source copy of upstream Sculta at **bdf85539a2b4** (`bdf8553`, 2026-12-15; the commit Phase 0 verified in
-`kiln-phase0/geometry/REPORT.md`: 556 tests pass). GPL-3.0-or-later like Kiln; `LICENSE` kept unchanged.
+556 tests pass). GPL-3.0-or-later like Kiln; `LICENSE` kept unchanged.
 
-    git -C kiln-phase0/geometry/src/sculta archive bdf8553 \
+    git -C sculta archive bdf8553 \
         LICENSE README.md Cargo.toml Cargo.lock clippy.toml crates/sculta-core docs/reference/cli.md
 
 Copied: `sculta-core` only (the polyhedral kernel: primitives, strict-manifold CSG, bevel, shell, subsurf, loft,

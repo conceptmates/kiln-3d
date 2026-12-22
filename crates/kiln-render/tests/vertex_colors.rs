@@ -1,5 +1,5 @@
 //! Vertex colours (`mat vcol=true`, patch c01) next to particles (k90): both keep data in the same vertex words.
-//! Needs a GPU (skips without one unless `KILN_REQUIRE_GPU=1`); run it through the GPU lock (`timed.sh`).
+//! Needs a GPU (skips without one unless `KILN_REQUIRE_GPU=1`); run it on an otherwise idle GPU.
 
 use kiln_render::{Assets, Denoise, Frame, RenderRequest, Session};
 

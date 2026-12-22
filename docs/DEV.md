@@ -26,7 +26,7 @@ The test scenes are `<name>/scene.glb` + `extras.json`, exported from Blender 5.
 | `TIKTOKEN_CACHE_DIR` | tiktoken's cache (optional; else tiktoken's default) | kiln-mcp `token_budget` |
 | `KILN_AGX_SAMPLES` | a text file of PyOpenColorIO AgX / Standard samples | kiln-cycles `agx_matches_ocio` |
 | `KILN_CYCLES` | a standalone Cycles build's `install/cycles` | standalone Cycles (runtime, `kiln doctor`, bridge tests) |
-| `KILN_OIDN` | an Open Image Denoise 2.x release folder (see the README) | kiln-render `pt_denoise_modes` and jolteon-gpu `oidn_smooths_a_noisy_flat_image_when_available` run OIDN (else they check the fallback) |
+| `KILN_OIDN` | an Open Image Denoise 2.x release folder (see [START.md](START.md#1-install)) | kiln-render `pt_denoise_modes` and jolteon-gpu `oidn_smooths_a_noisy_flat_image_when_available` run OIDN (else they check the fallback) |
 | `KILN_REQUIRE_GPU` | `1` on a GPU machine | GPU suites fail instead of skipping when the GPU or scenes are missing |
 | `KILN_OUT` | optional, default `target/kiln-scenes` | kiln-io `real_scenes_roundtrip` output |
 | `KILN_BLESS` | set to rewrite goldens | kiln-mcp golden tests |
@@ -40,7 +40,7 @@ Scripts (manual tools, not run by `cargo test`):
 | `KILN_PARTS_E2E` | none (or pass the output dir as `$1`; it is wiped) | `crates/kiln-parts/examples/product_scene.sh` |
 
 Runtime variables (`KILN_BLENDER`, `KILN_OCIO`, `KILN_HOME`, `KILN_PYTHON`, `KILN_MCP_LOCKS`, ...) are in the
-[README](../README.md#environment).
+[CLI.md](CLI.md#environment).
 
 ## Skipped tests
 
@@ -57,11 +57,11 @@ of a test did not run. Tests marked `#[ignore]` show up in the runner's own `ign
 
 ## GPU suites
 
-Run them on an otherwise idle GPU, with `KILN_REQUIRE_GPU=1` and the scene variables set, for example:
+The `bridge` suite needs Blender 5.3. Run them on an otherwise idle GPU, with `KILN_REQUIRE_GPU=1` and the scene variables set, for example:
 
 ```sh
 KILN_REQUIRE_GPU=1 cargo test --release -p kiln-render --features oidn --test gpu_session --test oidn_off
-cargo test -p kiln-mcp --features bridge --test bridge -- --ignored      # needs Blender 5.3
+cargo test -p kiln-mcp --features bridge --test bridge -- --ignored
 (cd vendor/jolteon && JOLTEON_REQUIRE_GPU=1 cargo test --release -p jolteon-gpu)
 ```
 

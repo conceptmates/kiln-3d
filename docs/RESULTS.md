@@ -1,8 +1,29 @@
 # Measured results (alpha)
 
-The numbers quoted in the README, with hardware and method. Everything below ran on one **laptop NVIDIA GeForce
+The numbers quoted in the README, with hardware and method. Unless a row says Mac, everything below ran on one **laptop NVIDIA GeForce
 RTX 3050 (4 GB)**, Linux, Vulkan (Kiln) and OptiX (Cycles), Blender 5.3.1, with no other GPU job running during a
 timed run. Times are medians of warm frames; the first frame (load, shader compile) is excluded.
+
+## At a glance
+
+One laptop: NVIDIA RTX 3050 (4 GB), Linux, Blender 5.3.1. Method and all tables: below.
+
+| Test | Blender | Kiln | Likeness |
+|---|---:|---:|---|
+| Room, one 1080p frame. Cycles 128 samples, `pt` 96 samples, both denoised | 41.5 s | **10.45 s** | SSIM 0.971 |
+| Microscope, 1024². Cycles 128 samples, `pt` 96 samples, both denoised | 7.4 s | **1.9 s** | SSIM 0.990 |
+| Microscope, 1024². EEVEE, `fast` with 48 samples | 748 ms | **185 ms** | SSIM 0.981 |
+| Claude makes 4 short videos: Blender Python, Kiln (median of 8 runs) | 672k tokens, $1.23, 1 failed | **267k tokens, $0.33, 0 failed** | judge: 7.73 and 7.43 of 10 |
+
+Notes: the sample counts differ, so the room and microscope rows are not equal work; SSIM says how close the pictures are
+(1 = the same). The room: median of 49 Cycles frames (OptiX denoiser) and 68 Kiln frames (Open Image Denoise), with the graphics card to
+itself, but other programs were using the processor.
+The tokens and marks are for videos drawn by Kiln's own renderer, not through Blender. The microscope on the front page has
+256 Kiln samples; the timed one has 96. Building a whole room took more tokens with Kiln: 2.2 to 5.2 million in five runs,
+against 1.8 and 2.1 million in two runs with Blender Python.
+
+We also wrote [12 official three.js examples](THREEJS_EXAMPLES.md) again as Kiln scenes, without copying
+assets: 7,010 tokens against 18,531. three.js runs live in a web page, Kiln does not.
 
 ## Renderer: hero frame
 
@@ -23,8 +44,8 @@ Kiln `pt` sample sweep on the same frame (ms / SSIM vs Cycles): 4 spp 246 / 0.94
 16: 431 / 0.969, 32: 663 / 0.973, 64: 1,166 / 0.979, 96: 1,663 / 0.982, 128: 2,143 / 0.983. So Kiln reaches 0.95
 at 8 spp (23× faster than Cycles) and 0.98 at 96 spp (4.5× faster).
 
-Wide 1920×1080 frame 45 (the README image): Cycles 13,779 ms / 1,762 MiB vs Kiln `pt` 96 spp 3,150 ms / 293 MiB,
-SSIM 0.987 (with Open Image Denoise, now the README image: 3,373 ms, SSIM 0.992; see below). A 90-frame 1920×1080 clip: EEVEE median 990 ms vs Kiln `fast` final 380 ms, per-frame SSIM vs EEVEE
+Wide 1920×1080 frame 45 : Cycles 13,779 ms / 1,762 MiB vs Kiln `pt` 96 spp 3,150 ms / 293 MiB,
+SSIM 0.987 (with Open Image Denoise: 3,373 ms, SSIM 0.992; see below). A 90-frame 1920×1080 clip: EEVEE median 990 ms vs Kiln `fast` final 380 ms, per-frame SSIM vs EEVEE
 0.986 minimum, no frame below 0.98.
 
 Remaining `pt` gap: fine object detail and Kiln 2–3% darker in shadows and chrome. The denoiser gap (5×5 à-trous
@@ -45,10 +66,10 @@ the full frame and on a crop of the main soft shadow (hero: the microscope's sha
 wide: 700×180; `product_pbr`: the floor and table shadows, 1740×440; `character_anim`: the shadow under the feet,
 750×210). Cycles is Blender 5.3.1, 128 spp + OIDN on OptiX, from the runs above. Cycles is a different renderer, so
 its score also counts the engines' (small) differences, not only noise; the "vs Cycles" column is the README metric.
-Kiln times are medians of warm frames (3–4 per row), under the GPU lock with the GPU otherwise idle, but on a box
-whose CPU another user kept at load ~30 during these runs (the Kiln-denoiser row is 1,805 ms here vs 1,663 ms in
-the table above), so the CPU-side numbers (OIDN on the CPU) are pessimistic. The README gallery tile (Kiln `pt` 96 + OIDN, 1.49 s) was rendered
-with k41's raw aux on an idle box.
+Kiln times are medians of warm frames (3–4 per row), with the GPU otherwise idle, but on a machine
+whose CPU was busy with other work (load ~30) during these runs (the Kiln-denoiser row is 1,805 ms here vs 1,663 ms in
+the table above), so the CPU-side numbers (OIDN on the CPU) are pessimistic. The hero run further down (Kiln `pt` 96 + OIDN, 1.49 s) was rendered
+with k41's raw aux on an idle machine.
 
 SSIM / PSNR (dB) vs the 4,096-spp reference, full frame | shadow crop; ms = frame time; last column SSIM vs Cycles:
 
@@ -92,8 +113,8 @@ Denoise time per frame (ms; OIDN's own share of the frame time):
 | RTX 3050, OIDN CUDA, raw aux | 44 | 81–91 |
 | 12-core box CPU (loaded, see above), OIDN CPU, prefiltered aux | 9,234 | 8,744–17,567 |
 | RTX 3050, Kiln's denoiser (GPU; its frame time minus the no-denoiser frame) | 161 | 167–247 |
-| Apple M6 Mac mini, OIDN Metal, raw aux | 74 | 134 (`product_pbr`) |
-| Apple M6 Mac mini, OIDN CPU, raw aux | 621 | 1,678 (`product_pbr`) |
+| Apple M6 Mac, OIDN Metal, raw aux | 74 | 134 (`product_pbr`) |
+| Apple M6 Mac, OIDN CPU, raw aux | 621 | 1,678 (`product_pbr`) |
 
 On the Mac (Metal) the hero frame at 96 spp takes 1,914 ms with OIDN vs 1,736 ms with Kiln's denoiser; the first
 OIDN frame of a process pays a one-time GPU kernel compile (a few seconds on Metal and CUDA).
@@ -110,6 +131,9 @@ Images: [shadow crop, Kiln's denoiser vs OIDN](img/oidn_shadow_crop.jpg) and
   reflections and shading alignment.
 
 ## Agent test
+
+This is the first, older test; its Kiln videos were drawn by Blender through Kiln. The
+[second round](#agent-test-second-round) also measures Kiln's own renderer, and is the one in the README.
 
 Claude Code makes the same 4 short videos two ways, starting from the same prepared scenes:
 
@@ -144,11 +168,13 @@ Without product the means are 7.64 vs 7.82; the 0.18 gap is inside twice the jud
 - [RIG.md](RIG.md): skinning and automatic-weights speed and parity with Blender.
 - [SHORTS.md](SHORTS.md): 10 real shorts rendered natively against Blender, and what blocks 0.98.
 
-## README gallery
+## README gallery of 2026-12-21
+
+The first README showed these pictures; of them, [the four engines](img/engines_2x2.jpg) is still here.
 
 Rendered 2026-12-21 at commit fe4384b with `kiln-render-bench --ir` (the renderer's benchmark binary, which loads a
 `.kiln` scene the way `kiln mcp` does and keeps one resident session), on the same laptop RTX 3050, load average
-below 4 at the start, under the GPU lock. Times are the median of warm frames (first frame excluded: 5 warm frames
+below 4 at the start, one GPU job at a time. Times are the median of warm frames (first frame excluded: 5 warm frames
 for `pt`, 9 for `fast`, 89 for the orbit). The image is the frame the run saved. The `pt` denoiser is Intel Open
 Image Denoise, loaded at run time ([KILN_PATCHES.md](../vendor/jolteon/KILN_PATCHES.md), k41). Blender references:
 Blender 5.3.1 headless, same frame and resolution, EEVEE with each file's own settings, Cycles OptiX 128 spp +
@@ -194,7 +220,7 @@ The start scenes alone scored 6.03 / 7.30 / 6.83 / 5.83. The native route's medi
 motion-graphics runs (806k and 1.1M); without them its median is 170k (Blender Python 784k). The native toon
 videos lost most: that build dropped the toon ramp (flat colour) and drew thin outlines.
 
-The README's "Agents made these" image shows, for each video, the run with the highest judge mean among the 16 Kiln
+The image [agents_made_these.jpg](img/agents_made_these.jpg) shows, for each video, the run with the highest judge mean among the 16 Kiln
 runs (both Kiln routes), frame 45 of 60: motion graphics 8.40, character 7.70, product 7.65, toon 7.53. All four
 are "Kiln MCP, Blender finals" runs (rendered by EEVEE through Kiln's bridge). The best native runs scored 8.15,
 7.65, 7.33 and 6.88. For motion graphics and toon the highest-scoring video overall was a Blender Python run (8.53,
@@ -207,6 +233,9 @@ are "Kiln MCP, Blender finals" runs (rendered by EEVEE through Kiln's bridge). T
 finals of frames 0, 30 and 59 at 1920×1080, wall time including process start: native `fast` final 2.0–11.0 s
 vs `blender` mode 10.5–36.6 s per scene (start scenes: toon 2.0 vs 10.5 s, product 3.9 vs 32.8 s, motion
 graphics 11.0 vs 15.9 s, character 2.3 vs 11.9 s).
+
+The processor was busy with other jobs in 10 of the 12 runs (load 19 to 43 on 12 cores; the graphics card was free), so read these
+times as rough.
 
 Correction (2026-12-22): this section used to call all 12 `blender` mode times "Blender bridge". Eight were Blender
 itself, including toon and motion graphics. Four (product, character and one agent-edited version of each) had run

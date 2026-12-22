@@ -29,7 +29,7 @@ for name, flat in verts.items():
     ob.modifiers.clear()
     ob.data = me
     ob.shape_key_clear() if ob.data.shape_keys else None
-if sc.render.engine == "CYCLES":  # GPU only on the box
+if sc.render.engine == "CYCLES":  # GPU only
     pr = bpy.context.preferences.addons["cycles"].preferences
     for kind in ("OPTIX", "CUDA"):
         try:

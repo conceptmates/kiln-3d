@@ -1,0 +1,43 @@
+kiln 1
+scene product
+timeline fps=24 frames=0..0
+render mode=pt res=1920x1080 view=AgX look=contrast
+world color=0.75,0.8,0.9 strength=0.35
+mat Wall base=0.62,0.3,0.2 rough=0.9
+mat Podium base=0.7,0.38,0.27 rough=0.8
+mat Cream base=0.86,0.8,0.7 rough=0.28 clearcoat=0.5 clearcoat_rough=0.08
+mat Green base=0.03,0.11,0.085 rough=0.35 clearcoat=1 clearcoat_rough=0.04
+mat Gold base=#ffc97a metal=1 rough=0.16
+mat Leaf base=0.05,0.16,0.05 rough=0.5
+code Set {
+  plane(size=8, pos=[0, 0, 0], mat=Podium)
+  box(WallBack, size=[8, 0.1, 5], pos=[0, 0.95, 2.4], mat=Wall)
+  fn disc(r, h) { return lathe([[0.001, 0], [r, 0], [r, h - 0.006], [r - 0.006, h], [0.001, h]], 160) }
+  obj(P1, mesh=disc(0.3, 0.12), mat=Podium, pos=[-0.18, 0.1, 0])
+  obj(P2, mesh=disc(0.17, 0.24), mat=Podium, pos=[0.27, 0.28, 0])
+  # tall bottle: body, gold collar, cap
+  obj(Bottle, mesh=lathe([[0.001, 0], [0.07, 0], [0.076, 0.006], [0.076, 0.25], [0.071, 0.265], [0.058, 0.275], [0.03, 0.28], [0.03, 0.295], [0.001, 0.295]], 160), mat=Green, pos=[-0.24, 0.1, 0.12])
+  obj(Collar, mesh=lathe([[0.001, 0], [0.036, 0], [0.036, 0.02], [0.001, 0.02]], 120), mat=Gold, pos=[-0.24, 0.1, 0.404])
+  obj(Cap, mesh=lathe([[0.001, 0], [0.034, 0], [0.034, 0.075], [0.031, 0.079], [0.001, 0.079]], 120), mat=Cream, pos=[-0.24, 0.1, 0.424])
+  # label band
+  obj(Band, mesh=lathe([[0.0764, 0], [0.0768, 0], [0.0768, 0.008], [0.0764, 0.008]], 160), mat=Gold, pos=[-0.24, 0.1, 0.17])
+  # jar with a gold lid
+  obj(Jar, mesh=lathe([[0.001, 0], [0.062, 0], [0.07, 0.008], [0.07, 0.06], [0.064, 0.066], [0.001, 0.066]], 160), mat=Cream, pos=[-0.03, -0.02, 0.12])
+  obj(Lid, mesh=lathe([[0.001, 0], [0.071, 0], [0.071, 0.03], [0.068, 0.034], [0.001, 0.034]], 160), mat=Gold, pos=[-0.03, -0.02, 0.188])
+  # small bottle on the high stand
+  obj(Drop, mesh=lathe([[0.001, 0], [0.05, 0], [0.055, 0.006], [0.055, 0.11], [0.045, 0.125], [0.02, 0.13], [0.02, 0.14], [0.001, 0.14]], 160), mat=Cream, pos=[0.27, 0.28, 0.24])
+  obj(DropCap, mesh=lathe([[0.001, 0], [0.024, 0], [0.024, 0.05], [0.02, 0.055], [0.001, 0.055]], 120), mat=Gold, pos=[0.27, 0.28, 0.378])
+  sphere(Pearl, r=0.055, pos=[0.17, -0.16, 0.055], mat=Gold)
+  sphere(Bead, r=0.03, pos=[0.27, -0.2, 0.03], mat=Cream)
+  # leaves outside the picture: only their shadow is seen
+  for i in 0..26 {
+    a = (i - 13)*0.115
+    s = i % 2 == 0 ? 1 : -1
+    l = 0.5*cos(a*0.9) + 0.06
+    c = [-1.55 + a*0.75, -1.15 + 0.12*a, 2.0 + a*0.55]
+    obj(mesh=mesh(verts=[c, c + [0.05*s + 0.03, 0, 0.45*l*s], c + [0.16*s + 0.05, 0, l*s], c + [0.09*s + 0.09, 0, 0.45*l*s]], faces=[[0, 1, 2, 3], [3, 2, 1, 0]]), mat=Leaf)
+  }
+}
+light Sun sun strength=5 temp=4600 angle=1.2 rot=52,0,-38
+light Fill area power=14 size=1.6,1.2 color=1,0.9,0.8 pos=1.6,-1.6,1.4 rot=60,0,45
+cam Cam pos=0.03,-2.3,0.5 rot=85.8,0,0 lens=62 fstop=4 focus=2.35

@@ -1,6 +1,6 @@
 //! GPU integration test: a tiny scene in a resident session; render, orbit, timeline, live edits (in place,
 //! parse error, forced reload), pt, and a headless script run. Passes with a note when there is no GPU, unless
-//! `KILN_REQUIRE_GPU=1`. Run it through the GPU lock (`timed.sh`).
+//! `KILN_REQUIRE_GPU=1`. Run it on an otherwise idle GPU.
 
 use kiln_render::Mode;
 use kiln_viewer::viewer::edit_file;

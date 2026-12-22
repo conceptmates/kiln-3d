@@ -36,7 +36,7 @@ pub const TOOLS_JSON: &str = concat!(
 /// Server instructions (sent once at `initialize`).
 pub const INSTRUCTIONS: &str = "Kiln builds 3D scenes and videos as text. Loop: scene open=<file> (read once) -> edit .kiln lines (check=blender to see the look) -> inspect for numbers -> render for finals (no mode = the scene's) -> wait. New scenes render pt (best quality): ask the user once at the start whether best or fast (10-40x quicker) is needed; nobody to ask: go on with best; already said: do that. Z up, metres, degrees. Colour numbers are linear, #rrggbb is sRGB; view AgX (default) turns bright saturated colour pastel, render view=Standard keeps it vivid. After context compaction read PROJECT.kiln.md next to the scene, then scene since=<rev>. Video edits (shots, titles, images, music): strip/sound lines, inspect what=seq.";
 
-/// Samples per pixel of a `render mode=fast` final (`RenderRequest::fast_final`). The render worker
+/// Samples per pixel of a `render mode=fast` final (`RenderRequest::fast_final`). We
 /// measured fast vs EEVEE at 32: toon .985, motion .993, character .988 (1 sample: .954-.989).
 pub const FAST_FINAL_SPP: u32 = 32;
 
@@ -130,7 +130,7 @@ pub fn statement_keys(kw: &str) -> Option<String> {
     let es = kiln_lang::seq::parse_doc(&probe).err()?;
     let e = es.iter().find(|e| e.msg.contains("zz_probe"))?;
     let h = e.hint.split("valid: ").nth(1)?;
-    // keys the renderer worker is still adding (not offered to agents yet)
+    // keys the renderer is still getting (not offered to agents yet)
     let soon = |k: &&str| !(*k == "bevel" || *k == "fog" || k.starts_with("fog_"));
     let h = h.split("; x=").next().unwrap_or(h).trim();
     Some(h.split(' ').filter(soon).collect::<Vec<_>>().join(" "))

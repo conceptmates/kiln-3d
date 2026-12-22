@@ -1,10 +1,13 @@
 # Kiln docs
 
 ## Using Kiln
-- [README](../README.md): alpha status, quickstart (install, `kiln doctor`, a scene, render, view, Claude Code over MCP), environment variables, credits.
+- [README](../README.md): what Kiln is, in pictures.
+- [START.md](START.md): install, first scene, render, connect an agent.
+- [FEATURES.md](FEATURES.md): what works and what doesn't yet.
+- [CREDITS.md](CREDITS.md): code and CC0 pictures we use, with names and links.
 - [CONTRIBUTING.md](../CONTRIBUTING.md): build, test, clippy, pull requests, reporting bugs and render differences.
 - [DEV.md](DEV.md): building and testing Kiln, test-only environment variables, GPU suites.
-- [CLI.md](CLI.md): every `kiln` command, the features, `kiln render` and `kiln doctor` in detail.
+- [CLI.md](CLI.md): every `kiln` command, the video editor, `kiln doctor`, Blender (optional), environment variables.
 - [PARTS.md](PARTS.md): the standard parts catalog (`kiln parts`, MCP `edit add part=`): parameters, slots, conventions.
 - [PLUGINS.md](PLUGINS.md): writing WASM and Python plugins and scripts (`kiln plugin`, MCP `run code=plugin:`).
 - [COMP.md](COMP.md): the native GPU compositor (`comp` lines): nodes, keys, API, Blender parity.
@@ -14,6 +17,7 @@
 - [CAMERAS.md](CAMERAS.md): lenses and sensors, panoramas, stereo pairs, your own rays, and camera moves (`move` lines).
 - [PARTICLES.md](PARTICLES.md): particle systems (`particles`, `force`, `rule` lines), what they can look like, presets, and particles driven by your own code.
 - [RIG.md](RIG.md): rigging (`bone`, `pose`, `ik`, `con` lines): armatures, constraints, IK, shape keys, skinning, automatic weights, glTF skins to bones, metarigs, Blender parity.
+- [THREEJS.md](THREEJS.md): what three.js offers and the Kiln text that does the same; [THREEJS_EXAMPLES.md](THREEJS_EXAMPLES.md): 12 official examples written again.
 - [LOOKS.md](LOOKS.md): realistic and toon terms (AO, DOF, toon ramp, outline, ...): job, where in a scene, the `.kiln` line, status; the MCP look presets (`render look=realistic|cinematic|toon|none`).
 - [VIEWER.md](VIEWER.md): `kiln view`: the live window, headless stills and scripts, controls, the HUD.
 

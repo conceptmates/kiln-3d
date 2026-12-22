@@ -1,6 +1,6 @@
 //! GPU tests: compositor pixels, and a 3-strip / 2-sound 2 s edit rendered to MP4 and checked
 //! with ffprobe. They run only with `KILN_REQUIRE_GPU=1` (then a missing GPU fails); run them
-//! through the GPU lock (`timed.sh`).
+//! on an otherwise idle GPU.
 use kiln_ir::seq::{Blend, WipeDir};
 use kiln_seq::gpu::{yuv_pixel, Gpu, Op, Src};
 use kiln_seq::timeline::Wipe;
@@ -10,7 +10,7 @@ use std::process::Command;
 fn required() -> bool {
     let r = std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1");
     if !r {
-        kiln_skip::skip("set KILN_REQUIRE_GPU=1 (and run through timed.sh)");
+        kiln_skip::skip("set KILN_REQUIRE_GPU=1");
     }
     r
 }

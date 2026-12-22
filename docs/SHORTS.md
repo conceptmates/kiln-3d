@@ -29,16 +29,16 @@ camera-only in `pt` (so inked objects get world light). Mean SSIM of the 3 frame
 
 | short | fast before | fast after | pt before | pt after |
 |---|---|---|---|---|
-| bus-ark | 0.668 | 0.957 | 0.620 | 0.953 |
-| chipcourt | 0.627 | 0.970 | 0.566 | 0.971 |
-| conchwar | 0.634 | 0.959 | 0.610 | 0.959 |
-| mallden | 0.546 | 0.954 | 0.484 | 0.894 |
-| mirror-private | 0.546 | 0.957 | 0.526 | 0.957 |
-| ratlawyer | 0.526 | 0.979 | 0.540 | 0.973 |
-| shoecomputer | 0.588 | 0.973 | 0.574 | 0.970 |
-| swordfine | 0.493 | 0.968 | 0.488 | 0.963 |
-| uston | 0.495 | 0.963 | 0.480 | 0.961 |
-| wardrobe | 0.617 | 0.955 | 0.564 | 0.924 |
+| short 1 | 0.668 | 0.957 | 0.620 | 0.953 |
+| short 2 | 0.627 | 0.970 | 0.566 | 0.971 |
+| short 3 | 0.634 | 0.959 | 0.610 | 0.959 |
+| short 4 | 0.546 | 0.954 | 0.484 | 0.894 |
+| short 5 | 0.546 | 0.957 | 0.526 | 0.957 |
+| short 6 | 0.526 | 0.979 | 0.540 | 0.973 |
+| short 7 | 0.588 | 0.973 | 0.574 | 0.970 |
+| short 8 | 0.493 | 0.968 | 0.488 | 0.963 |
+| short 9 | 0.495 | 0.963 | 0.480 | 0.961 |
+| short 10 | 0.617 | 0.955 | 0.564 | 0.924 |
 | **mean** | **0.574** | **0.964** | **0.545** | **0.953** |
 
 "Before" is the second pass without probes. Still open for 0.98: depth of field and EEVEE contact shadows / AO.
@@ -51,20 +51,20 @@ text edit (blocker 2, lens × 36 / sensor_height on `fit=vertical` cameras).
 
 | short | SSIM fast | SSIM pt | fast, cam fit | pt, cam fit | `blender import` ms | fast / pt ms |
 |---|---|---|---|---|---|---|
-| bus-ark | 0.668 | 0.620 | 0.959 | 0.854 | 1309 | 1017 / 1343 |
-| chipcourt | 0.627 | 0.566 | 0.943 | 0.815 | 1326 | 1020 / 1438 |
-| conchwar | 0.634 | 0.610 | 0.951 | 0.898 | 4139 | 2375 / 2774 |
-| mallden | 0.546 | 0.484 | 0.949 | 0.797 | 5679 | 2954 / 2976 |
-| mirror-private | 0.546 | 0.526 | 0.955 | 0.894 | 8724 | 5064 / 5445 |
-| ratlawyer | 0.526 | 0.540 | 0.826 | 0.825 | 3648 | 2384 / 3016 |
-| shoecomputer | 0.588 | 0.574 | 0.863 | 0.804 | 5927 | 3933 / 4755 |
-| swordfine | 0.493 | 0.488 | 0.907 | 0.837 | 2319 | 1890 / 1555 |
-| uston | 0.495 | 0.480 | 0.895 | 0.838 | 1664 | 1164 / 1516 |
-| wardrobe | 0.617 | 0.564 | 0.955 | 0.829 | 2404 | 1995 / 1524 |
+| short 1 | 0.668 | 0.620 | 0.959 | 0.854 | 1309 | 1017 / 1343 |
+| short 2 | 0.627 | 0.566 | 0.943 | 0.815 | 1326 | 1020 / 1438 |
+| short 3 | 0.634 | 0.610 | 0.951 | 0.898 | 4139 | 2375 / 2774 |
+| short 4 | 0.546 | 0.484 | 0.949 | 0.797 | 5679 | 2954 / 2976 |
+| short 5 | 0.546 | 0.526 | 0.955 | 0.894 | 8724 | 5064 / 5445 |
+| short 6 | 0.526 | 0.540 | 0.826 | 0.825 | 3648 | 2384 / 3016 |
+| short 7 | 0.588 | 0.574 | 0.863 | 0.804 | 5927 | 3933 / 4755 |
+| short 8 | 0.493 | 0.488 | 0.907 | 0.837 | 2319 | 1890 / 1555 |
+| short 9 | 0.495 | 0.480 | 0.895 | 0.838 | 1664 | 1164 / 1516 |
+| short 10 | 0.617 | 0.564 | 0.955 | 0.829 | 2404 | 1995 / 1524 |
 | **mean** | **0.574** | **0.545** | **0.920** | **0.839** | 3714 | 2380 / 2634 |
 
 Against the first pass (means): fast 0.417 → 0.574, pt 0.162 → 0.545, and fast with only the camera probe
-0.920 (first pass, camera + card probes: 0.906). Wall times are one cold process per frame with the box
+0.920 (first pass, camera + card probes: 0.906). Wall times are one cold process per frame with the machine
 shared with other jobs (load 4–40), so compare them only within a row. The import's only drops are
 the texture-coordinate ones below; everything else that used to need a hand fix is now carried:
 
@@ -82,16 +82,16 @@ Tools: `tools/native2_short.sh`, `camfit.py`, `table2.py`, results in `results2.
 
 | short | SSIM fast | SSIM pt | fast, cam + card fixed | native fast / pt ms | Blender EEVEE ms warm (cold) |
 |---|---|---|---|---|---|
-| bus-ark | 0.633 | 0.229 | 0.932 | 962 / 1133 | 806 (4071) |
-| chipcourt | 0.451 | 0.034 | 0.937 | 759 / 1033 | 365 (3734) |
-| conchwar | 0.432 | 0.217 | 0.915 | 895 / 1167 | 887 (3785) |
-| mallden | 0.494 | 0.192 | 0.919 | 1614 / 933 | 835 (7371) |
-| mirror-private | 0.294 | 0.123 | 0.881 | 518 / 800 | 424 (2016) |
-| ratlawyer | 0.465 | 0.039 | 0.895 | 746 / 967 | 342 (1812) |
-| shoecomputer | 0.366 | 0.131 | 0.892 | 538 / 800 | 282 (2027) |
-| swordfine | 0.321 | 0.069 | 0.926 | 579 / 867 | 369 (1956) |
-| uston | 0.345 | 0.188 | 0.879 | 532 / 767 | 287 (1785) |
-| wardrobe | 0.572 | 0.374 | 0.880 | 588 / 867 | 446 (3292) |
+| short 1 | 0.633 | 0.229 | 0.932 | 962 / 1133 | 806 (4071) |
+| short 2 | 0.451 | 0.034 | 0.937 | 759 / 1033 | 365 (3734) |
+| short 3 | 0.432 | 0.217 | 0.915 | 895 / 1167 | 887 (3785) |
+| short 4 | 0.494 | 0.192 | 0.919 | 1614 / 933 | 835 (7371) |
+| short 5 | 0.294 | 0.123 | 0.881 | 518 / 800 | 424 (2016) |
+| short 6 | 0.465 | 0.039 | 0.895 | 746 / 967 | 342 (1812) |
+| short 7 | 0.366 | 0.131 | 0.892 | 538 / 800 | 282 (2027) |
+| short 8 | 0.321 | 0.069 | 0.926 | 579 / 867 | 369 (1956) |
+| short 9 | 0.345 | 0.188 | 0.879 | 532 / 767 | 287 (1785) |
+| short 10 | 0.572 | 0.374 | 0.880 | 588 / 867 | 446 (3292) |
 
 SSIM is the mean of the 3 frames. Native times are kiln's own per-frame render lines (one cold
 process per frame); Blender warm is the mean of the mid and last frames in one session, cold the
@@ -117,7 +117,7 @@ Owner is the crate or area that has to change.
 Nothing in kiln-rig, kiln-comp, kiln-seq or kiln-parts blocks the frame render: the shorts have no
 armatures (2D card rigs) and no Blender compositor or sequencer.
 
-## Finishing in Kiln instead of ffmpeg (bus-ark, all 1637 frames)
+## Finishing in Kiln instead of ffmpeg (short 1, all 1637 frames)
 
 Each short ends with ffmpeg in `RENDER.sh`: face glow (`curves=all='0/0 0.5/0 1/1',gblur=sigma=20`,
 screen-blended at 0.4), ASS captions, the mix, NVENC. In Kiln that is one command:
@@ -136,7 +136,7 @@ kiln seq render finish.kiln kiln.mp4 --comp glow.kiln --cq 18
 ```
 
 Input: the short's Blender frames rendered exactly as `RENDER.sh` does (Blender 4.2 EEVEE, JPEG 95). The
-voice track `mix.py` needs is not on the box, so `mix.wav` is a stand-in (mix.py's music and bird cues) given
+voice track `mix.py` needs is not on the test machine, so `mix.wav` is a stand-in (mix.py's music and bird cues) given
 to both sides. SSIM per frame on RGB, each file decoded with its own matrix (ffmpeg's untagged
 `format=yuv420p` is BT.601; kiln-seq writes and tags BT.709):
 

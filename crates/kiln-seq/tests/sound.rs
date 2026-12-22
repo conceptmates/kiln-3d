@@ -276,7 +276,7 @@ fn a_part_is_as_loud_as_in_the_whole() {
 #[test]
 fn export_meets_loudness_and_peak() {
     if !std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") {
-        return kiln_skip::skip("set KILN_REQUIRE_GPU=1 (and run through timed.sh)");
+        return kiln_skip::skip("set KILN_REQUIRE_GPU=1");
     }
     let d = dir("loud");
     // without the top octaves, which the codecs drop

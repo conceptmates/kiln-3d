@@ -2,7 +2,7 @@
 //! exact AgX instead of an analytic fit. The matrix is scene-linear Rec.709 -> Linear FilmLight E-Gamut from
 //! Blender 5.3.1's OCIO config; the table is that config's `luts/AgX_Base_sRGB.cube` (57^3, AgX by Troy Sobotka,
 //! Blender version by Eary Chow; Blender data, GPL-2.0-or-later) quantised to u16. A numpy model of the GPU path
-//! matched OCIO's own processor within 0.005/255 (`kiln-phase1/p1-render/tools/agx_bake.py`).
+//! matched OCIO's own processor within 0.005/255.
 
 /// Where the AgX data starts in the tonemap table: right after the 1602-entry Filmic LUT. `shaders.metal`
 /// (`kiln_agx_exact`) hard-codes this offset.

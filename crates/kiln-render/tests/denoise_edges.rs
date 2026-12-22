@@ -1,5 +1,5 @@
 //! Outlines in `mode=pt` with Kiln's own denoiser (what `pt` uses where the OIDN library is missing). Needs a GPU (skips
-//! without one unless `KILN_REQUIRE_GPU=1`); run it through the GPU lock (`timed.sh`).
+//! without one unless `KILN_REQUIRE_GPU=1`); run it on an otherwise idle GPU.
 
 use kiln_render::{Assets, Denoise, RenderRequest, Session};
 

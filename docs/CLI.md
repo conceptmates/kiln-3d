@@ -21,7 +21,7 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 | `kiln blender render\|script\|bench\|check <scene.kiln> ...` | kiln-bridge | Blender-identical mode; one JSON object on stdout |
 | `kiln blender geo-import <file.blend>` | kiln-bridge | its Geometry Nodes modifiers as `geo` lines (or what kiln-geo lacks); JSON ([GEO.md](GEO.md)) |
 | `kiln blender import <file.blend> -o <scene.kiln> [--frame N]` | kiln-bridge + kiln-io | Blender exports the scene (glTF + extras; card materials get alpha, Backfacing→Transparent becomes back-face cull), kiln-io imports it; writes `scene.kiln`, `scene.glb`, `scene.extras.json`; JSON with every drop and why ([SHORTS.md](SHORTS.md)) |
-| `kiln mcp [--project scene.kiln]` | kiln-mcp | stdio MCP server (setup in the [README](../README.md#5-connect-claude-code-mcp)) |
+| `kiln mcp [--project scene.kiln]` | kiln-mcp | stdio MCP server (setup in [START.md](START.md#4-let-an-agent-do-it)) |
 | `kiln doctor [--json]` | kiln-cli | what works on this machine, with fixes |
 | `kiln --version` | kiln-cli | version and built-in features |
 
@@ -143,3 +143,43 @@ warn display  no DISPLAY or WAYLAND_DISPLAY: kiln view runs headless only; fix: 
 
 `--json` prints `{"ok": bool, "checks": [{"name", "status", "detail", "hint"}]}`. Exit 1 when any check fails.
 The doctor writes nothing except a probe file in an existing `KILN_HOME`, which it removes at once.
+
+## Smaller builds
+
+Without Blender, viewer and plugins:
+
+```sh
+cargo install --path crates/kiln-cli --no-default-features --features render
+```
+
+## Blender (optional)
+
+Kiln does not need Blender. Install Blender 5.3 only for:
+
+- `--mode blender` (and MCP `render mode=blender`): the same scene rendered by Blender's EEVEE or Cycles through a
+  warm bridge process (`kiln-bridge`), for Blender-identical finals and parity checks;
+- `kiln blender import file.blend`: Blender exports a `.blend` and Kiln imports it.
+
+For Cycles jobs, a **standalone Cycles build** (the "Cycles pack", Apache-2.0) can render instead of
+Blender: build Cycles, point `KILN_CYCLES` at its `install/cycles` binary and `KILN_OCIO` at Blender's
+`config.ocio`, then ask for it by name: `--engine kiln-cycles`, or `engine=kiln-cycles` in the MCP `render` tool. It
+fails with the reason when the build is missing or a scene needs something it lacks. `engine=cycles` is always
+Blender's Cycles, whether `KILN_CYCLES` is set or not.
+
+## Environment
+
+| Variable | Default | What |
+|---|---|---|
+| `KILN_BLENDER` | `~/sdk/blender-5.3.1-linux-x64/blender`, then `blender` on `PATH` | Blender for `--mode blender` |
+| `KILN_CYCLES` | none | standalone Cycles binary, used only by `engine=kiln-cycles` |
+| `KILN_OCIO` | Blender's `config.ocio` under `~/sdk/blender-5.3.1-linux-x64` | colour config for standalone Cycles |
+| `KILN_OIDN` | none (`pt` uses Kiln's own denoiser) | Open Image Denoise 2.x folder (the unpacked release; or its `lib` dir or library file); `off` disables it |
+| `KILN_OIDN_DEVICE` | `auto` (a GPU when the library has one, else CPU) | `cuda`, `metal`, `hip`, `sycl` or `cpu` |
+| `KILN_OIDN_MAX_MB` | `1024` | most graphics memory Open Image Denoise may take per step; use `256` on a 4 GB card |
+| `KILN_ASSETS_DIR` | `~/.cache/kiln/assets` | where Poly Haven downloads are kept; `KILN_ASSETS_NET=off` stops downloads |
+| `KILN_HOME` | `~/.kiln` | user plugins (`plugins/`), WASM cache |
+| `KILN_PYTHON` | `python3` | interpreter for Python plugins and scripts |
+| `KILN_MCP_LOCKS` | none | `a.lock:b.lock` held around each GPU job (shared GPU boxes) |
+| `KILN_MCP_LOCK_WAIT` | `120` | seconds an inline check waits for those locks before `E_BUSY` |
+
+Test-only variables are in [DEV.md](DEV.md).

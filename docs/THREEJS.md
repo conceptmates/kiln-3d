@@ -6,7 +6,7 @@ Every row marked *native* or *code* holds text that a test runs (`threejs_rows_r
 
 - **native**: a plain `.kiln` line.
 - **code**: with a `code` block ([CODE.md](CODE.md)).
-- **missing**: not there yet, and who builds it.
+- **missing**: not there yet.
 - **live web only**: needs a page that reacts to a person; Kiln renders images and films.
 
 z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers watts.
@@ -29,21 +29,21 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 | ExtrudeGeometry, bevel | `mat Edge base=1,0.5,0 bevel=0.02`<br>`code A { obj(mesh=extrude([[0, 0], [1, 0], [1, 0.3], [0.3, 0.3], [0.3, 1], [0, 1]], 0.2), mat=Edge) }` | code |
 | ExtrudeGeometry along a path | `code A { obj(mesh=sweep([[0, 0], [0.2, 0], [0.1, 0.2]], curve([[0, 0, 0], [1, 1, 0], [2, 0, 1]]))) }` | code |
 | ShapeGeometry (flat outline) | `code A { s = [[0, 0, 0], [2, 0, 0], [2, 1, 0], [1, 0.4, 0], [0, 1, 0]]; obj(mesh={verts=s, faces=fill(s)}) }` | code |
-| Shape with holes | cut it with a boolean modifier in Blender | missing (geometry nodes) |
+| Shape with holes | cut it with a boolean modifier in Blender | missing |
 | ParametricGeometry, NURBS surface | `code A { fn f(u, v) { return [cos(tau*u)*(2 + v), sin(tau*u)*(2 + v), u*3] }; obj(mesh=surface(f, 128, 8)) }` | code |
 | BufferGeometry from arrays | `code A { obj(mesh={verts=[[0, 0, 0], [1, 0, 0], [0, 1, 0]], faces=[[0, 1, 2]]}) }` | code |
 | Polyhedron (tetra, octa, dodeca) | `code A { obj(mesh={verts=[[1, 1, 1], [-1, -1, 1], [-1, 1, -1], [1, -1, -1]], faces=[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]], smooth=0}) }` | code |
-| ConvexGeometry | none | missing (geometry nodes) |
+| ConvexGeometry | none | missing |
 | EdgesGeometry, WireframeGeometry | `lineart L source=Ball` | native |
-| TextGeometry, FontLoader, troika text | titles in the video sequencer only, no text mesh | missing (p2-mesh) |
-| Subdivision (LoopSubdivision) | none | missing (p2-mesh) |
-| TessellateModifier, SimplifyModifier | none | missing (p2-mesh) |
+| TextGeometry, FontLoader, troika text | titles in the video sequencer only, no text mesh | missing |
+| Subdivision (LoopSubdivision) | none | missing |
+| TessellateModifier, SimplifyModifier | none | missing |
 | mergeGeometries | `code A { obj(mesh=join(grid(1), moved(grid(1), pos=[0, 0, 1]))) }` | code |
 | Terrain from noise | `code A { fn f(u, v) { p = [u*20, v*20, 0]; return p + [0, 0, 3*fbm(p*0.2, 5)] }; obj(mesh=surface(f, 200, 200)) }` | code |
 | Voxels (minecraft) | see `examples/three/geometry_minecraft.kiln` | code |
-| MarchingCubes, metaballs | could be written in code; no helper | missing (kiln-code) |
-| CSG (union, subtract) | none | missing (geometry nodes) |
-| DecalGeometry | none | missing (p2-mat) |
+| MarchingCubes, metaballs | could be written in code; no helper | missing |
+| CSG (union, subtract) | none | missing |
+| DecalGeometry | none | missing |
 
 ## Curves
 
@@ -63,7 +63,7 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 | InstancedMesh | `code A { for i in 0..1000 { box(pos=rand([-9, -9, 0], [9, 9, 5]), size=0.2) } }` | code |
 | BatchedMesh | `code A { for i in 0..300 { if i % 2 == 0 { sphere(r=0.2, pos=[i, 0, 0]) } else { box(size=0.3, pos=[i, 0, 0]) } } }` | code |
 | Instances on a surface | `mesh G plane size=10`<br>`obj Ground mesh=G`<br>`geo Trees scatter on=Ground inst=Ball density=0.5 seed=3` | native |
-| LOD | none, every mesh is drawn in full | missing (p2-mesh) |
+| LOD | none, every mesh is drawn in full | missing |
 | Sprite, SpriteMaterial | a plane turned to the camera: `code A { p = plane(Card, size=1, pos=[0, 0, 1], rot=[90, 0, 0]) }` | code |
 | Line, LineSegments, LineLoop, Line2 (fat) | `code A { obj(mesh=tube([[0, 0, 0], [1, 1, 0], [2, 0, 1]], r=0.01, n=6)) }` | code |
 | LineDashedMaterial | `code A { for i in 0..10 { obj(mesh=tube([[i*0.2, 0, 0], [i*0.2 + 0.1, 0, 0]], r=0.01, n=6)) } }` | code |
@@ -71,7 +71,7 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 | SkinnedMesh, Skeleton, Bone, IK | `bone`, `pose`, `ik` lines ([RIG.md](RIG.md)) | native, no row test |
 | Reflector, Refractor | `mat Mirror base=0.9,0.9,0.9 metal=1 rough=0` | native |
 | Water, Water2 | `mat Water base=0.01,0.05,0.07 rough=0.05`<br>`code A { obj(Sea, mesh=grid(40, 200, 200), mat=Water) }`<br>`code W verts on=Sea { pos.z += 0.2*fbm(pos*0.5 + [0, 0, time*0.4], 5) }` | code |
-| Sky (analytic) | a colour, or an environment image | missing (p2-render) |
+| Sky (analytic) | a colour, or an environment image | missing |
 | Lensflare | `comp glare type=ghosts` ([COMP.md](COMP.md)) | native, no row test |
 | Helpers (axes, grid, box) | drawn by the viewer, not in renders | live web only |
 | CSS2D, CSS3D, HTML labels | none | live web only |
@@ -82,20 +82,20 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 |---|---|---|
 | MeshStandardMaterial | `mat Gold base=1,0.76,0.34 metal=1 rough=0.3` | native |
 | MeshPhysicalMaterial: clearcoat, transmission, anisotropy | `mat Glass base=1,1,1 rough=0 transmission=1 ior=1.5`<br>`mat Paint base=0.6,0,0 clearcoat=1`<br>`mat Brushed metal=1 aniso=0.8` | native |
-| MeshPhysicalMaterial: sheen, iridescence, dispersion | none | missing (p2-mat) |
+| MeshPhysicalMaterial: sheen, iridescence, dispersion | none | missing |
 | MeshBasicMaterial | `mat Flat base=1,0,0 unlit=true` | native |
 | MeshToonMaterial | `ramp Two constant 0:0.3,0.3,0.4 0.5:1,1,1`<br>`mat Toon base=1,0.4,0.2 toon=Two` | native |
 | MeshLambertMaterial, MeshPhongMaterial | `mat Dull base=0.5,0.5,0.5 rough=1` | native |
-| MeshMatcapMaterial, MeshNormalMaterial, MeshDepthMaterial | none | missing (p2-mat) |
-| ShadowMaterial | none | missing (p2-render) |
+| MeshMatcapMaterial, MeshNormalMaterial, MeshDepthMaterial | none | missing |
+| ShadowMaterial | none | missing |
 | Vertex colours | `mat Paint vcol=true`<br>`code V { g = grid(4, 40, 40); c = []; for v in g.verts { c.push(hsv(v.x/4 + 0.5, 0.7, 0.9)) }; obj(Sheet, mesh={verts=g.verts, faces=g.faces, colors=c}, mat=Paint) }` | code |
 | Alpha map, alphaTest, transparent | `mat Leaf base=0.2,0.5,0.1 alpha=mask cutoff=0.5` | native |
 | Displacement map | `code D verts on=Ball { pos += normal*0.1*noise(pos*4) }` | code |
 | Wireframe | `lineart L source=Ball` | native |
-| Clipping planes, stencil | none | missing (p2-render) |
-| ShaderMaterial, onBeforeCompile, TSL nodes (surface) | node graphs as text (branch p2/mat1) | missing here (p2-mat) |
+| Clipping planes, stencil | none | missing |
+| ShaderMaterial, onBeforeCompile, TSL nodes (surface) | none | missing |
 | ShaderMaterial (vertex part) | `code W verts on=Ball { pos.x += 0.2*sin(pos.z*4 + time*3) }` | code |
-| Material values over time | none | missing (kiln-code) |
+| Material values over time | none | missing |
 
 ## Textures
 
@@ -104,10 +104,10 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 | TextureLoader, map, normalMap, roughnessMap | `mat Wood base_tex="wood.jpg" normal_tex="wood_n.jpg"` | native, needs files |
 | CanvasTexture | `code I { px = []; for y in 0..64 { for x in 0..64 { px.push([x/64, y/64, 0.5]) } }; image(Pic, 64, px); mat(Shown, base_tex=Pic) }` | code |
 | DataTexture | `code D { px = []; for i in 0..256 { px.push(hsv(i/256, 0.8, 0.9)) }; image(Data, 16, px); mat(Shown, base_tex=Data, base_tex_filter=nearest) }` | code |
-| VideoTexture | scene strips in the sequencer | missing (p2-comp) |
+| VideoTexture | none (films play in the sequencer) | missing |
 | CubeTexture, equirectangular | `world hdri="sky.hdr" rot=90` | native, needs files |
-| Compressed textures (KTX2) | none | missing (kiln-io) |
-| Data3DTexture, volumes, clouds | none | missing (p2-render) |
+| Compressed textures (KTX2) | none | missing |
+| Data3DTexture, volumes, clouds | none | missing |
 
 ## Lights and shadows
 
@@ -121,7 +121,7 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 | LightProbe, baked light maps | `render mode=pt` works light out instead of baking it | native |
 | Shadow maps, soft and contact shadows | `light Sun sun strength=3 angle=3` | native |
 | obj.castShadow = false | `obj Ghost mesh=Cube shadow=false` | native |
-| IES profile, projected picture | none | missing (p2-render) |
+| IES profile, projected picture | none | missing |
 | Lights that move or change | `code L frame { Key.power = 100 + 80*sin(time*5); Key.pos.x = 3*cos(time) }` | code |
 
 ## Scene, camera and fog
@@ -146,13 +146,13 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 | Morph targets | `code M verts on=Ball { pos.z *= 1 + 0.5*sin(time*4) }` | code |
 | AnimationMixer, blended clips | `clip` lines play and mix imported motion | native, no row test |
 | Birds, flocks (GPGPU) | `code A { for i in 0..50 { box(size=0.1, pos=rand([-3, -3, 0], [3, 3, 3])) } }`<br>`code F sim on=A { state v = [0, 0, 0]; v += (curl(pos*0.3) - pos*0.1)*dt; pos += v*dt }` | code |
-| Particles, rain, snow | particle lines (branch p2/phys2) | missing here (p2-phys) |
+| Particles, rain, snow | `particles` lines ([PARTICLES.md](PARTICLES.md)) | native, no row test |
 | Rigid bodies (Rapier, Ammo, Jolt) | `mesh G plane size=10`<br>`obj Floor mesh=G pos=0,0,-2`<br>`body Floor passive`<br>`body Ball active mass=1` | native |
 | Cloth, rope | `cloth` lines ([PHYSICS.md](PHYSICS.md)) | native, no row test |
-| Water ripples (GPGPU) | needs state per vertex | missing (kiln-code) |
-| Fluid | none | missing (p2-phys) |
+| Water ripples (GPGPU) | needs state per vertex | missing |
+| Fluid | none | missing |
 | Things made or removed while it runs | `code A frame { Ball.visible = time > 0.5 }`<br>(the number of things is fixed; they hide and show) | code |
-| Audio, positional audio | sound in the sequencer, not from places in the scene | missing (p2-comp) |
+| Audio, positional audio | sound in the sequencer; it can follow an object's speed, height and distance ([CLI.md](CLI.md#kiln-seq)) | native, no row test |
 
 ## Picture effects
 
@@ -164,9 +164,9 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 | Film grain, RGB shift, vignette, sobel, LUT-like colour | `comp` lines ([COMP.md](COMP.md)) | native, no row test |
 | SSAO, GTAO, SSR, SSGI | `render mode=pt` traces the real thing | native |
 | FXAA, SMAA, TAA, SSAA | `render spp=128` | native |
-| God rays | none | missing (p2-comp) |
-| Glitch, halftone, ASCII, pixel, afterimage | none | missing (p2-comp) |
-| Selective bloom, masks, render layers | none | missing (p2-comp) |
+| God rays | a fog box: `world color=0.3,0.4,0.6 fog=0.07 fog_min=-9,-9,0 fog_max=9,9,7` | native |
+| Glitch, halftone, ASCII, pixel, afterimage | none | missing |
+| Selective bloom, masks, render layers | none | missing |
 
 ## Files
 
@@ -175,11 +175,11 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 | GLTFLoader, Draco, Meshopt | `kiln import scene.glb` | native, no row test |
 | GLTFExporter | `kiln export` | native, no row test |
 | FBX, OBJ, PLY, STL, USDZ, Collada, 3MF loaders | through Blender: `kiln blender import` | native, no row test |
-| SVGLoader | none | missing (kiln-io) |
-| Gaussian splats, point clouds, VDB, MaterialX | none | missing (kiln-io) |
+| SVGLoader | none | missing |
+| Gaussian splats, point clouds, VDB, MaterialX | none | missing |
 
 ## Which side is ahead
 
 three.js runs in a page and reacts to people; Kiln does not. It also has surface shaders in full, text, CSG, marching
 cubes, volumes and many picture effects that Kiln still lacks (rows above). Kiln has traced light and shadow, physics,
-rigs and scene text that one edit call checks and runs. Twelve official examples written again are in `examples/three`, measured in [THREEJS_EXAMPLES.md](THREEJS_EXAMPLES.md).
+rigs and scene text that one edit call checks and runs. Twelve official examples written again are in `examples/three`, counted in [THREEJS_EXAMPLES.md](THREEJS_EXAMPLES.md).

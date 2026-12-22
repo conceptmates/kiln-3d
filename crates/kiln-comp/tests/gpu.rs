@@ -1,4 +1,4 @@
-//! GPU tests. They run when `KILN_REQUIRE_GPU=1` (through timed.sh on the box) and are skipped otherwise.
+//! GPU tests. They run when `KILN_REQUIRE_GPU=1` (on a free GPU) and are skipped otherwise.
 //! Blender parity (SSIM per node) lives in the harness under crates/kiln-comp/parity.
 
 use kiln_comp::{Comp, FlareLight, Glare, Graph, Shot};

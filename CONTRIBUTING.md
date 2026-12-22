@@ -32,7 +32,7 @@ target/release/kiln render my_scene.kiln --mode fast -o preview.png
 - Renderer or parity changes: include before/after numbers (ms per frame, SSIM against Blender) with the method,
   the same way [docs/RESULTS.md](docs/RESULTS.md) does. Don't quote a number you didn't measure.
 - Changes to vendored code (`vendor/jolteon`, `vendor/sculta`) are listed in that folder's `KILN_PATCHES.md`.
-- Don't add third-party assets unless their licence allows redistribution (CC0 is easiest); credit them in the README.
+- Don't add third-party assets unless their licence allows redistribution (CC0 is easiest); credit them in [docs/CREDITS.md](docs/CREDITS.md).
 - By contributing you agree that your contribution is licensed under GPL-3.0-or-later, like the rest of Kiln
   (vendored code keeps its own licence).
 

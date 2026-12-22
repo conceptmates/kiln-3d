@@ -60,8 +60,10 @@ sel=Trees.*` lists the instances with bbox and contacts.
 ## Importing from `.blend`
 
 ```sh
-kiln blender geo-import file.blend     # JSON: each GN modifier as `.kiln` geo lines, or what is missing
+kiln blender geo-import file.blend
 ```
+
+It prints JSON: each modifier as `.kiln` `geo` lines, or what is missing.
 
 This runs headless Blender once to dump the node trees, then maps each one onto the catalog. Nodes,
 settings (Poisson scatter, resample by length, ...) or linked inputs that kiln-geo lacks are listed under

@@ -10,7 +10,7 @@ so packages publish as **`kiln-3d`** (free on crates.io and npm, checked 2026-12
 - **Every one of Blender's 2,559 operators is mapped to a plan row** (appendix A). The check added 11 missing rows and extended 5 others (marked "v4" in §3).
 - **Blender's source code was cloned and measured:** 3.76M lines. 19% is permissively licensed libraries
   (Cycles, Mantaflow, Bullet, libmv…) that Kiln can link directly. This adds a middle "library pack" tier.
-- **Performance is now measured on an M6 Mac mini**, not taken from the engine authors' M1 numbers.
+- **Performance is now measured on an M6 Mac**, not taken from the engine authors' M1 numbers.
   Blender on the M6 is faster than those baselines, so the expected gains are smaller, and are stated honestly.
 - **Found:** our own video pipeline already renders with **fastrender** (a custom GPU renderer), not EEVEE.
   Kiln's big win is iteration speed and agent tokens, not final render speed.
@@ -48,7 +48,7 @@ Data files:
 
 ---
 
-## 1. What Blender actually has (read from headless Blender 5.3.1 on the Mac mini)
+## 1. What Blender actually has (read from headless Blender 5.3.1 on an M6 Mac)
 
 | Area | Count | Detail |
 |---|---:|---|
@@ -87,7 +87,7 @@ Data files:
 
 All of these are in §3.
 
-**What our own pipeline uses** (scripts of 8 shorts):
+**What our own pipeline uses** (8 short films):
 - **Scene build:** a three.js/Chromium export, then a Blender build script (`scene.py`, 44–67 KB per short), then a state dump, then **fastrender** (our own OpenGL renderer that copies the EEVEE look), then ffmpeg.
 - **Blender features:** toon materials (emission, transparent, mix, image textures, math/bump/noise), **solidify inverted-hull ink**, subsurf, bevel, boolean, fluid, geometry nodes, keyframes, and Standard view at exposure 0.45.
 - **Engines:** Workbench is used for QA proxies; EEVEE is the fallback.
@@ -95,7 +95,7 @@ All of these are in §3.
 
 ---
 
-## 2. Blender's source code (v5.3.1, cloned on the Mac mini)
+## 2. Blender's source code (v5.3.1, cloned on an M6 Mac)
 
 **3,763,394 lines of code** (non-blank C/C++/Python/GLSL; tests, translations, libs and docs excluded).
 
@@ -288,7 +288,7 @@ kiln plugin list / remove / update
   - Data that can't round-trip (for example an unported Geometry Nodes tree) runs as a whole *stage* inside Blender.
   - The same IR→`bpy` compiler powers the parity tests.
 - **Parity tests:** the same scene runs in Blender and in Kiln, and the geometry and images are compared (SSIM). A feature counts as native only when it passes.
-- **Hardware:** wgpu gives Metal (Mac mini), Vulkan (Linux, NVIDIA) and WebGPU (browser).
+- **Hardware:** wgpu gives Metal (Mac), Vulkan (Linux, NVIDIA) and WebGPU (browser).
 
 ### 7.1 Render modes (2026-12-19)
 
@@ -309,7 +309,7 @@ Fast mode must also match Blender (2026-12-20): its `final` tier is held to ≥ 
 
 | Phase | Goal | Effort |
 |---|---|---|
-| **0. Verify** | build the 4 engines on the Mac mini; run **the same benchmark scenes measured on Blender in §9**; port one short (uston, 44.6 KB) and compare image (SSIM vs fastrender), speed, RAM and script size | 3–4 days |
+| **0. Verify** | build the 4 engines on an M6 Mac; run **the same benchmark scenes measured on Blender in §9**; port one short (short 9, 44.6 KB) and compare image (SSIM vs fastrender), speed, RAM and script size | 3–4 days |
 | **1. Core + bridge + plugins + viewer** | language, scene IR, MCP/CLI, router, IR→bpy bridge (all content operators), plugin host, standard parts library, viewer | 4–6 weeks |
 | **2. Generic videos, native** ★ | timeline, shaders→WGSL, toon/ink/Line Art/Workbench, glow/curves compositing, Standard/AgX + exposure, PNG/MP4 output, sequencer + audio mix, Geometry Nodes basics, rigs | 6–8 weeks |
 | **3. Studio + first packs** | Cycles, Bullet, ufbx, OCIO packs; cameras, lights, passes; particles; compositor; NURBS; edit ops; assets; render farm | 10–12 weeks |
@@ -328,7 +328,7 @@ Rough totals, with agent-heavy development and us reviewing:
 
 ## 9. Performance, memory and CPU
 
-### Measured today on the Mac mini (M6, Blender 5.3.1, GPU only, 2026-12-19)
+### Measured on an M6 Mac (Blender 5.3.1, GPU only, 2026-12-19)
 
 | Test | Cold (new process) | Warm (inside a running Blender) | Peak RAM |
 |---|---:|---:|---:|
@@ -439,11 +439,11 @@ Kiln designs these out. Every saving must pass the agent test (§14) with the sa
 | Packs add C++ build complexity and size | optional downloads; prebuilt for macOS arm64 + Linux x86-64 |
 | Toon look must match fastrender/EEVEE | SSIM tests against our current renders |
 | Plugin security | WASM sandbox, declared permissions, CI-checked registry |
-| Mac mini has 16 GB RAM | native path is small; at most 2 bridge processes at once |
+| the test Mac has 16 GB RAM | native path is small; at most 2 bridge processes at once |
 
 ## 13. Where things run
 
-- **macOS (Metal):** an M6 Mac mini with Blender 5.3.1 for builds, tests and parity renders. The Blender 5.3.1
+- **macOS (Metal):** an M6 Mac with Blender 5.3.1 for builds, tests and parity renders. The Blender 5.3.1
   source is used for reference and porting.
 - **Linux (Vulkan):** a laptop RTX 3050 (4 GB) box runs Linux/Vulkan tests and benchmarks; our shorts render there today.
 
@@ -459,7 +459,7 @@ Phase 0 runs on a Linux box (RTX 3050 Laptop GPU, Vulkan/CUDA/OptiX): one work s
 
 1. Build Sculta, Hullyeah, BoneDry and Jolteon (release builds, Vulkan on the NVIDIA GPU).
 2. Run the §9 benchmark scenes through them (a Blender-side bench, not included here), so the comparison is like-for-like.
-3. Port one short (uston) to the engines. Compare it with fastrender on image (SSIM), speed, RAM and script size/tokens.
+3. Port one short (short 9) to the engines. Compare it with fastrender on image (SSIM), speed, RAM and script size/tokens.
 4. Go/no-go report. If the engines fall short, the bridge and packs still deliver the features while we fix or replace an engine.
 
 **Go/no-go bars (2026-12-19).** Kiln is judged on being fast and easy to use for any video anyone makes, not on copying Blender, and it must still reach every Blender feature people use (the 3 tiers in §7).
@@ -469,7 +469,7 @@ Phase 0 runs on a Linux box (RTX 3050 Laptop GPU, Vulkan/CUDA/OptiX): one work s
 | Fast mode (fastrender-class, any scene) | ≤ 33 ms/frame at 1920×1080 on the RTX 3050, on each generic scene |
 | Agent use | Claude makes the same 4 short videos via Blender scripts and via the engines' MCP/CLI; the engine path needs clearly fewer tokens, tool calls and minutes, with no more failures |
 | Multi-scene video | a 3-shot video (sequencer-style cuts) renders in one go, with no stall at the cuts |
-| Several renders at once | 3 renders run together without freezing the box (responsiveness probe) or running out of the 4 GB VRAM |
+| Several renders at once | 3 renders run together without freezing the machine (responsiveness probe) or running out of the 4 GB VRAM |
 | Blender-identical mode (bridge in Phase 0) | SSIM ≥ 0.98 vs Blender's own EEVEE and Cycles frames, on every scene |
 | Jolteon path tracer | SSIM ≥ 0.95 vs Blender Cycles, on every scene it supports |
 | Fast mode quality | SSIM vs EEVEE reported, not a gate |

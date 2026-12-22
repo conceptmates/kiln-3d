@@ -1,0 +1,47 @@
+kiln 1
+scene materials
+timeline fps=24 frames=0..0
+render mode=pt res=1920x1080 view=AgX look=contrast
+world color=0.55,0.62,0.75 strength=0.35
+mat Sweep base=0.04,0.047,0.06 rough=0.6
+mat Gold base=#ffc35a metal=1 rough=0.18
+mat Brushed base=0.72,0.74,0.78 metal=1 rough=0.32 aniso=0.85
+mat Paint base=0.42,0.012,0.02 rough=0.45 clearcoat=1 clearcoat_rough=0.03
+mat Marble base=0.86,0.84,0.8 rough=0.25 subsurface=1 subsurface_radius=0.012,0.009,0.007
+mat Wax base=0.9,0.62,0.3 rough=0.4 subsurface=1 subsurface_radius=0.03,0.012,0.005
+mat Shade base=0.92,0.72,0.45 rough=0.9 translucency=0.55
+mat Rubber base=0.02,0.16,0.2 rough=0.55 bevel=0.012
+mat Glaze base=1,1,1 rough=0.3 vcol=true clearcoat=0.6 clearcoat_rough=0.08
+mat Bulb emit=1,0.7,0.35 emit_strength=30
+code Stage {
+  p = [[-9, 0], [1.2, 0]]
+  for i in 1..=16 { a = pi/2*i/16; p.push([1.2 + 1.6*sin(a), 1.6 - 1.6*cos(a)]) }
+  p.push([2.8, 7])
+  fn sweep_at(u, v) { k = v*(p.count - 1); j = min(floor(k), p.count - 2); q = mix(p[j], p[j+1], k - j); return [u*24 - 12, q.x, q.y] }
+  obj(Backdrop, mesh=surface(sweep_at, 2, 95), mat=Sweep)
+}
+code Things {
+  k = []
+  for i in 0..260 { a = tau*i/260; k.push([(2 + cos(3*a))*cos(2*a), (2 + cos(3*a))*sin(2*a), sin(3*a)]*0.135) }
+  obj(Knot, mesh=tube(k, r=0.062, n=40, closed=true), mat=Gold, pos=[-1.95, 0, 0.5], rot=[78, 0, 20])
+  obj(Vase, mesh=lathe(curve([[0.001, 0], [0.2, 0.0], [0.27, 0.22], [0.3, 0.45], [0.16, 0.72], [0.13, 0.86], [0.2, 0.96], [0.185, 0.965], [0.115, 0.86], [0.14, 0.72], [0.27, 0.45], [0.2, 0.1], [0.001, 0.05]], 14), 160), mat=Marble, pos=[-0.82, 0.05, 0])
+  obj(Candle, mesh=lathe([[0.001, 0], [0.16, 0], [0.165, 0.01], [0.165, 0.5], [0.155, 0.52], [0.12, 0.505], [0.001, 0.49]], 96), mat=Wax, pos=[0.0, -0.75, 0])
+  obj(Flame, mesh=lathe(curve([[0.001, 0], [0.026, 0.035], [0.018, 0.085], [0.001, 0.14]], 10), 32), mat=Bulb, pos=[0.0, -0.75, 0.53])
+  sphere(Ball, r=0.42, pos=[0.62, 0.15, 0.42], mat=Paint)
+  obj(Drum, mesh=lathe([[0.001, 0], [0.3, 0], [0.3, 0.62], [0.27, 0.65], [0.001, 0.65]], 160), mat=Brushed, pos=[1.7, 0.2, 0])
+  fn bowl(u, v) { a = tau*u; r = 0.1 + 0.3*v + 0.03*sin(a*9)*v; return [r*cos(a), r*sin(a), 0.36*v**1.7] }
+  b = surface(bowl, 270, 60)
+  c = []
+  for v in b.verts { h = v.z/0.36; c.push(mix([0.02, 0.16, 0.24], [0.75, 0.42, 0.1], smoothstep(0.15, 1, h + 0.25*fbm(v*7, 4)))) }
+  obj(Bowl, mesh={verts=b.verts, faces=b.faces, colors=c}, mat=Glaze, pos=[1.15, -0.9, 0.0])
+  box(Block, size=[0.34, 0.34, 0.34], pos=[-1.2, -0.95, 0.17], rot=[0, 0, 28], mat=Rubber)
+  obj(Lampshade, mesh=lathe([[0.3, 0], [0.19, 0.42]], 96), mat=Shade, pos=[2.4, -0.1, 0.72])
+  cylinder(Post, r=0.016, h=0.72, pos=[2.4, -0.1, 0.36], mat=Gold)
+  cylinder(Foot, r=0.17, h=0.03, pos=[2.4, -0.1, 0.015], mat=Gold)
+}
+light Glow point power=16 color=1,0.72,0.42 radius=0.04 pos=2.4,-0.1,0.92
+light Flicker point power=2.5 color=1,0.6,0.25 radius=0.02 pos=0,-0.75,0.6
+light Key area power=260 size=2.4,1.6 color=1,0.93,0.84 pos=-3.4,-3.2,3.6 rot=50,0,-44
+light Rim area power=190 size=3,0.8 color=0.75,0.86,1 pos=3.6,0.4,3.9 rot=-34,0,-70
+light Strip area power=70 size=0.4,3 color=1,1,1 pos=0.6,-4.2,2.6 rot=60,0,6
+cam Cam pos=0.2,-7.2,1.9 rot=78,0,0 lens=46 fstop=5.6 focus=7.2

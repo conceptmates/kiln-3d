@@ -1,5 +1,5 @@
 //! Pixel-value checks against a real Blender (GPU): `cargo test -p kiln-bridge --test look --
-//! --include-ignored`, run through timed.sh. Skip (pass) when Blender is not installed.
+//! --include-ignored`. Skip (pass) when Blender is not installed.
 use kiln_bridge::session::{find_blender, BlenderSession, SessionCfg};
 use std::path::{Path, PathBuf};
 
@@ -46,7 +46,7 @@ cam Cam lens=50 pos=0,0,5 rot=0,0,0
 /// Colour path: `emit=#ff4000` (sRGB hex) under `view=standard` (lower case, as agents type it)
 /// renders as #ff4000, the same pixels a plain bpy script gets for that colour.
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn hex_colour_renders_as_asked_and_matches_plain_bpy() {
     let Some((mut ss, work)) = session("hex") else {
         return;
@@ -114,7 +114,7 @@ cam Cam lens=50 pos=0,0,6 rot=0,0,0
 /// Toon outline: the inverted-hull ink never shadows its own object, so a face lit head-on by
 /// the sun renders in the bright band (it rendered in the dark band before: agent test v2 toon).
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn outline_hull_casts_no_shadow_on_its_object() {
     let Some((mut ss, work)) = session("toon") else {
         return;
@@ -156,7 +156,7 @@ cam Cam lens=50 pos=0,-6,0 rot=90,0,0
 /// sRGB-decoded linear value (as Blender's own colour picker stores it), light colour and kelvin
 /// tint, world colour, and the short look name (agent test v4: tints read weak under AgX).
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn colours_reach_blender_unchanged() {
     let Some((mut ss, work)) = session("rt") else {
         return;
@@ -214,7 +214,7 @@ RESULT = {'lin': list(bsdf('lin').inputs['Base Color'].default_value)[:3],
 /// a mesh copy) still shared the wall's bpy mesh, so the emissive sky landed on every wall (:257,
 /// :274). The bridge now gives each IR mesh its own datablock (Blender `ID.copy`).
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn shared_gltf_node_keeps_per_mesh_materials() {
     let Some((mut ss, work)) = session("mesh") else {
         return;

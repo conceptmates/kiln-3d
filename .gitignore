@@ -8,3 +8,5 @@ __pycache__/
 *.pyc
 !docs/img/*.png
 !vendor/jolteon/crates/jolteon-cpu/tests/fixtures/*.exr
+__pycache__/
+*.pyc

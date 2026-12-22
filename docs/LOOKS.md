@@ -64,7 +64,7 @@ whether best or fast is wanted; `edit render mode=fast` is the quick answer (10-
 | Displacement | Real silhouette and shadow, not only shading | Cliffs, bricks, roofs | `geo` lines (set position) | partial |
 | Ambient occlusion (contact AO) | Objects sit on surfaces; cavities darken | Contact lines, under objects, about 0.3 m | `ao_tex=` (baked) | partial (no live AO in fast) |
 | Global illumination | Colour bleeding; shadows never pure black | Interiors, caves, under trees | `render mode=pt`; fast: world light only | pt; fast partial |
-| Volumetric fog / god rays | Atmosphere, depth, light shafts | A volume around the scene, density 0.1 or lower | none | none |
+| Volumetric fog / god rays | Atmosphere, depth, light shafts | A box of fog around the scene, density 0.1 or lower; the sun reaches it from outside | `world fog=0.07 fog_aniso=0.4 fog_min=-9,-6,0 fog_max=9,14,7` | both |
 | Translucency (thin things) | Light glows through leaves, paper, cloth; a backlit leaf is brighter than a front-lit one | Leaves, petals, curtains, lamp shades, lights behind them | `mat Leaf base_tex="leaf.png" alpha=mask translucency=0.5` (0.3-0.6; the light that comes through takes the base colour, or `translucency_color=`). It is Blender's Mix Shader of the material and a Translucent BSDF, so gloss drops as the factor rises; still casts a shadow | both |
 | Subsurface scattering (thick things) | Soft shadow edges on skin, red ears and fingers against the light, waxy depth | Faces, hands, ears, candles, milk, marble | `mat Skin base=0.8,0.5,0.38 rough=0.45 subsurface=1` (skin radius built in); wax: `subsurface_radius=0.012,0.008,0.004` (metres per colour). Needs closed meshes at real size; an oil film is `clearcoat=0.2 clearcoat_rough=0.35` | both: `pt` walks through the shape as Cycles does; `fast` lights one point of the profile per sample and shines through by thickness |
 | Alpha mask (cut-outs) | Cheap leaf, fern and fence silhouettes | Foliage cards, fences, grass | `mat Leaf base_tex="leaf.png" alpha=mask cutoff=0.5` | both |
@@ -75,11 +75,11 @@ whether best or fast is wanted; `edit render mode=fast` is the quick answer (10-
 | Depth of field | One plane sharp; everything sharp reads as CG | Hero shots, close-ups | `cam Cam focus=<obj> fstop=5.6` (3-5.6 portrait, 11 city, 24 landscape) | both |
 | Motion blur | Fast things streak; sharp fast motion strobes | Moving cameras, cars, wings, falling cloth | `render shutter=0.5` (frames the shutter is open, as Blender: 0.5 = 180 degrees, 0 = off) | both: `pt`, and `fast` from 2 samples (one pose per sample) |
 | Bloom / glare | Glow around bright lights and emission | Post | `bloom threshold=0.8 strength=0.5 size=0.5` | both |
-| Bevel | Edges catch highlights | Every hard edge | none | none |
+| Bevel | Edges catch highlights | Every hard edge | `mat Metal bevel=0.01` (metres; rounds the shading, not the shape) | pt and Blender Cycles |
 | Edge wear | Paint chips at edges and sun-facing sides | Planks, painted metal | none | none |
 | Fractal tree | Branching trees | Forests | none | none |
 | Flow-map water | Water that moves along banks | Rivers, falls | none | none |
-| Particles | Spray, dust, fireflies | Waterfalls, forest floor | none | none |
+| Particles | Spray, dust, fireflies | Waterfalls, forest floor | `particles` lines ([PARTICLES.md](PARTICLES.md)) | both |
 
 A low sun leaves a bright gloss on a rough floor (grazing gloss). Kiln `fast` and `pt` follow Cycles there, not EEVEE,
 which leaves it out: measured with the sun at 12 degrees on `rough=0.7`, red 202 (fast), 198 (pt), 205 (Cycles), 138 (EEVEE).
@@ -88,7 +88,7 @@ which leaves it out: measured with the sun at 12 degrees on `rough=0.7`, red 202
 
 | Term | Job | Where in a Kiln scene | Kiln line / setting | Status |
 |---|---|---|---|---|
-| Toon ramp (Shader to RGB) | Cuts diffuse light into hard bands | Every character and background material | `mat X toon=3` (bands fitted to the lights) or `toon=<ramp>`; `ramp R constant 0:... 0.5:1,1,1` | fast and Blender EEVEE; pt shows flat colour |
+| Toon ramp (Shader to RGB) | Cuts diffuse light into hard bands | Every character and background material | `mat X toon=3` (bands fitted to the lights) or `toon=<ramp>`; `ramp R constant 0:... 0.5:1,1,1` | fast, pt and Blender EEVEE |
 | Soft cel edge | A painted edge, not a razor | The shadow border | `ramp R linear` with stops 0.45 / 0.55 of the lit range (toon preset) | fast and Blender EEVEE |
 | Coloured shadow | Tinted shadows, never black or grey | Skin, clothes, ground | Ramp shadow stop in lavender (#E7DDF3 family), as the toon preset | fast and Blender EEVEE |
 | Standard view transform | AgX / Filmic mute flat colour | Scene-wide | `render view=Standard` | both |

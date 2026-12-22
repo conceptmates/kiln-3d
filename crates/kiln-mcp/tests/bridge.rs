@@ -1,6 +1,6 @@
 //! The real `kiln-bridge` backend against Blender (feature `bridge`): warm load, incremental apply,
 //! `run` output, crash + restart, clean shutdown. Needs Blender + GPU, so it is ignored by default:
-//! `timed.sh <worker> mcp_bridge 1 -- cargo test -p kiln-mcp --features bridge --test bridge -- --ignored`.
+//! `cargo test -p kiln-mcp --features bridge --test bridge -- --ignored`.
 #![cfg(feature = "bridge")]
 use kiln_bridge::session::{find_blender, SessionCfg};
 use kiln_mcp::backend::{BlenderBridge, BlenderReq};
@@ -20,7 +20,7 @@ cam Cam lens=35 pos=0,-6,1.5 rot=80,0,0
 "#;
 
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn warm_session() {
     if find_blender(None).is_err() {
         kiln_skip::skip("no Blender");
@@ -154,7 +154,7 @@ fn dark_pixels(
 /// paths (4 glossy bounces) the thick glass has black holes in Cycles; the glass-safe default
 /// (`Scene::bounces`: 16,4,16,16,8 when a material transmits) has none.
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn glass_is_not_black_in_cycles() {
     let src = scenes_root().join("baseline/scenes/product_pbr");
     if find_blender(None).is_err() || !src.join("scene.glb").exists() {
@@ -204,7 +204,7 @@ fn glass_is_not_black_in_cycles() {
 /// the IR (agent test v3 product: leftovers were taken for Kiln bugs). The first changing snippet
 /// says so; a read-only one does not.
 #[test]
-#[ignore = "needs Blender; run through timed.sh"]
+#[ignore = "needs Blender"]
 fn run_changes_reset_at_next_render() {
     if find_blender(None).is_err() {
         kiln_skip::skip("no Blender");
@@ -260,7 +260,7 @@ cam Cam lens=50 pos=0,-4,0 rot=90,0,0
 /// read as a dark outline). The auto `world reflect` gradient makes it read; `reflect=0` is
 /// Blender's plain world. Mean luma of the cube's centre, EEVEE.
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn polished_metal_reads_in_a_dark_world() {
     if find_blender(None).is_err() {
         kiln_skip::skip("no Blender");
@@ -306,7 +306,7 @@ fn polished_metal_reads_in_a_dark_world() {
 /// Agent test v3: `key` tracks (pos, vis) and a moved `add part=` reach Blender. The part's
 /// `pos=` used to be cancelled by the adopt correction (part GLB nodes are all named `body`).
 #[test]
-#[ignore = "needs Blender; run through timed.sh"]
+#[ignore = "needs Blender"]
 fn keys_and_part_moves_reach_blender() {
     if find_blender(None).is_err() {
         kiln_skip::skip("no Blender");
@@ -371,7 +371,7 @@ fn standalone_never_falls_back() {
 /// With `KILN_CYCLES` set, `engine=cycles` still renders in Blender; only `kiln-cycles` runs the
 /// standalone build. Both run the scene's code and physics first.
 #[test]
-#[ignore = "needs Blender + GPU; run through timed.sh"]
+#[ignore = "needs Blender + GPU"]
 fn cycles_is_blender_unless_named() {
     let Some(k) = std::env::var_os("KILN_CYCLES") else {
         kiln_skip::skip("KILN_CYCLES unset");
