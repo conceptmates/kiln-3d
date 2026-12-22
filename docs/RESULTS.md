@@ -134,5 +134,10 @@ are "Kiln MCP, Blender finals" runs (rendered by EEVEE through Kiln's bridge). T
 `kiln render` and the MCP `render` tool render finals natively unless the native renderer would drop something
 ([CLI.md](CLI.md)). On 12 scenes (the 4 start scenes and 8 agent-edited versions of them), all routed native,
 finals of frames 0, 30 and 59 at 1920×1080, wall time including process start: native `fast` final 2.0–11.0 s
-vs the Blender bridge 10.5–36.6 s per scene (start scenes: toon 2.0 vs 10.5 s, product 3.9 vs 32.8 s, motion
+vs `blender` mode 10.5–36.6 s per scene (start scenes: toon 2.0 vs 10.5 s, product 3.9 vs 32.8 s, motion
 graphics 11.0 vs 15.9 s, character 2.3 vs 11.9 s).
+
+Correction (2026-12-22): this section used to call all 12 `blender` mode times "Blender bridge". Eight were Blender
+itself, including toon and motion graphics. Four (product, character and one agent-edited version of each) had run
+on a standalone Cycles build instead, because `KILN_CYCLES` was set on that machine; leave it unset to render in
+Blender. The four scenes are still to be timed again with Blender.

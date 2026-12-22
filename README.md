@@ -49,7 +49,7 @@ laptop RTX 3050, 1920×1080; SSIM 0.987. Scene assets are CC0 from Poly Haven (s
   4.5× faster than Cycles on a laptop RTX 3050 ([method](docs/RESULTS.md#renderer-hero-frame)).
 - **Native finals by default, Blender when you want it.** `kiln render` and MCP `render` use Kiln's own renderer
   unless it would drop part of the scene; on 12 test scenes a 3-frame 1080p final took 2.0–11.0 s natively vs
-  10.5–36.6 s through Blender ([method](docs/RESULTS.md#native-finals-vs-blender-bridge-finals)). With Blender 5.3
+  10.5–36.6 s in `blender` mode (8 of the 12 in Blender itself, 4 in standalone Cycles; [method](docs/RESULTS.md#native-finals-vs-blender-bridge-finals)). With Blender 5.3
   installed, the same scene renders in EEVEE or Cycles through a warm bridge process, for parity checks.
 - **Open.** Rust, Vulkan on Linux, Metal on macOS, GPL-3.0-or-later.
 
@@ -154,7 +154,7 @@ All on one **laptop NVIDIA RTX 3050 (4 GB)**, Linux, Vulkan, Blender 5.3.1; meth
 |---|---:|---:|---|
 | Path-traced final, 1024², Cycles 128 spp + OIDN vs Kiln `pt` 96 spp | 7.4 s | **1.7 s** | SSIM 0.98 |
 | Raster final, 1024², EEVEE vs Kiln `fast` final | 748 ms | **185 ms** | SSIM 0.981 |
-| Final render, 12 test scenes, 3 frames at 1080p (wall time incl. start): Blender bridge vs Kiln native `fast` | 10.5–36.6 s | **2.0–11.0 s** | native by default |
+| Final render, 12 test scenes, 3 frames at 1080p (wall time incl. start): `blender` mode (8 scenes in Blender, 4 in standalone Cycles) vs Kiln native `fast` | 10.5–36.6 s | **2.0–11.0 s** | native by default |
 | Agent test: Claude makes the same 4 videos via Kiln MCP vs by writing Blender Python (medians, 8 runs each) | 675k tokens, $1.22, 2 failed runs | **150k tokens, $0.29, 0 failed runs** | 4.5× fewer tokens, 4.2× cheaper; blind-judged quality within judge noise |
 
 Times are medians of warm frames. More numbers: [COMP.md](docs/COMP.md) (compositor), [RIG.md](docs/RIG.md)
