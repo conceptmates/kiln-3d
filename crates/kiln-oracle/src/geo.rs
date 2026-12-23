@@ -6,7 +6,7 @@ use kiln_ir::math::{self, Mat4};
 use kiln_ir::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Apply a row-major affine matrix to a point.
 ///
@@ -81,6 +81,8 @@ pub struct MeshGeo {
     pub idx: Vec<[u32; 3]>,
     pub prim: Vec<u16>,
     pub verts: Vec<V3>,
+    /// Vertices that no triangle has.
+    pub loose: Vec<u32>,
     pub bvh: Bvh,
     pub bb: Aabb,
     /// Joints and weights per vertex of `verts` (skinned meshes only).
@@ -131,6 +133,9 @@ impl MeshGeo {
                 }
             }
         }
+        let mut used = vec![false; g.verts.len()];
+        g.idx.iter().flatten().for_each(|&i| used[i as usize] = true);
+        g.loose = (0..used.len() as u32).filter(|&i| !used[i as usize]).collect();
         g.bb = Aabb::of(&g.verts);
         let bounds: Vec<Aabb> = g.tris.iter().map(|t| Aabb::of(t)).collect();
         g.bvh = Bvh::build(&bounds);
@@ -154,10 +159,49 @@ impl MeshGeo {
     }
 }
 
+/// Exact world bounds of every instance. One that stands where it stood keeps its box: a wood has thousands of big trees,
+/// and an edit moves one of them.
+fn world_boxes(insts: &mut [Inst], last: &mut HashMap<Id, (Weak<MeshGeo>, Mat4, Aabb)>) {
+    let mut todo: Vec<&mut Inst> = vec![];
+    for i in insts.iter_mut() {
+        match last.get(&i.id) {
+            Some((mesh, m, bb)) if *m == i.m && std::ptr::eq(mesh.as_ptr(), Arc::as_ptr(&i.mesh)) => i.bb = *bb,
+            _ => todo.push(i),
+        }
+    }
+    let measure = |i: &mut Inst| {
+        for v in &i.mesh.verts {
+            i.bb.grow(xform(&i.m, *v));
+        }
+    };
+    let verts: usize = todo.iter().map(|i| i.mesh.verts.len()).sum();
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    if verts < 1_000_000 || cores < 2 {
+        todo.into_iter().for_each(measure);
+    } else {
+        let next = std::sync::Mutex::new(todo.into_iter());
+        std::thread::scope(|s| {
+            for _ in 0..cores {
+                s.spawn(|| loop {
+                    let some: Vec<&mut Inst> = next.lock().unwrap_or_else(|e| e.into_inner()).by_ref().take(16).collect();
+                    if some.is_empty() {
+                        break;
+                    }
+                    some.into_iter().for_each(measure);
+                });
+            }
+        });
+    }
+    last.clear();
+    last.extend(insts.iter().map(|i| (i.id, (Arc::downgrade(&i.mesh), i.m, i.bb))));
+}
+
 /// Mesh data cache keyed by mesh source (asset ref / primitive), shared across revisions.
 pub struct MeshCache {
     pub assets: Assets,
     map: HashMap<String, Arc<MeshGeo>>,
+    /// The box of every object in the last [`Geo::build`], with the mesh and the place it is of.
+    boxes: HashMap<Id, (Weak<MeshGeo>, Mat4, Aabb)>,
 }
 
 impl MeshCache {
@@ -171,6 +215,7 @@ impl MeshCache {
         MeshCache {
             assets: Assets::new(dir),
             map: HashMap::new(),
+            boxes: HashMap::new(),
         }
     }
 
@@ -265,7 +310,7 @@ impl Anim {
                 Err(e) => a.warnings.push(format!("clip {}: {e}", c.name)),
             }
         }
-        if s.has_moves() {
+        if s.has_moves() || s.has_shots() {
             match kiln_io::moves::of_scene(s, assets) {
                 Ok(ts) => {
                     for t in &ts {
@@ -329,6 +374,11 @@ impl Anim {
     /// let mut a = kiln_oracle::Anim::default();
     /// a.tracks.insert(id, vec![Track { target: id, prop: Prop::Pos, interp: Interp::Linear, times: vec![0.0, 10.0], values: vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0] }]);
     /// assert_eq!(a.pose(&s, 5.0)[&id][0][3], 5.0);
+    /// // smooth keys go as the renderer draws them: slowly at first
+    /// let mut keys = vec![0.0; 18];
+    /// keys[12] = 10.0;
+    /// a.tracks.insert(id, vec![Track { target: id, prop: Prop::Pos, interp: Interp::Cubic, times: vec![0.0, 10.0], values: keys }]);
+    /// assert!((a.pose(&s, 2.0)[&id][0][3] - 1.04).abs() < 1e-5);
     /// ```
     pub fn pose(&self, s: &Scene, frame: f32) -> HashMap<Id, Mat4> {
         let mut local: HashMap<Id, Mat4> = HashMap::with_capacity(s.objects.len());
@@ -341,7 +391,11 @@ impl Anim {
                     let mut q = math::euler_to_quat(f(o.xf.rot));
                     let mut sc = f(o.xf.scale);
                     for tr in ts {
-                        let v = kiln_io::extras::sample(tr, frame);
+                        if let Some(turn) = kiln_io::extras::turn_at(tr, frame) {
+                            q = turn;
+                            continue;
+                        }
+                        let v = kiln_io::extras::sample_at(tr, frame, s.timeline.fps);
                         match tr.prop {
                             Prop::Pos if v.len() >= 3 => {
                                 t = [v[0] as f64, v[1] as f64, v[2] as f64]
@@ -410,6 +464,8 @@ pub struct Inst {
     pub clear: Vec<bool>,
     /// Mirroring matrix (negative determinant): winding flips.
     pub flip: bool,
+    /// The camera does not see it (`camera=off`): it only shades, or shows in mirrors.
+    pub unseen: bool,
 }
 
 /// Ray filters.
@@ -421,6 +477,18 @@ pub struct RayOpts {
     pub opaque_only: bool,
     /// Only front faces (surfaces facing the ray origin).
     pub front_only: bool,
+    /// Pass through what the camera does not see (`camera=off`).
+    pub seen_only: bool,
+}
+
+impl RayOpts {
+    /// What a camera sees: all but the things of `camera=off`.
+    pub const SEEN: RayOpts = RayOpts {
+        skip: None,
+        opaque_only: false,
+        front_only: false,
+        seen_only: true,
+    };
 }
 
 impl Inst {
@@ -429,7 +497,7 @@ impl Inst {
     /// ```
     /// # use kiln_oracle::*;
     /// let g = std::sync::Arc::new(MeshGeo::from_data(&kiln_io::prim::build(&kiln_ir::Prim::Cube { size: 2.0 })));
-    /// let i = Inst { id: kiln_ir::Id(1), name: "c".into(), bb: g.bb, mesh: g, m: kiln_ir::math::IDENTITY, inv: kiln_ir::math::IDENTITY, clear: vec![], flip: false };
+    /// let i = Inst { id: kiln_ir::Id(1), name: "c".into(), bb: g.bb, mesh: g, m: kiln_ir::math::IDENTITY, inv: kiln_ir::math::IDENTITY, clear: vec![], flip: false, unseen: false };
     /// assert_eq!(i.world_verts(1).len(), i.mesh.verts.len());
     /// ```
     pub fn world_verts(&self, step: usize) -> Vec<V3> {
@@ -441,13 +509,46 @@ impl Inst {
             .collect()
     }
 
+    /// The vertices of [`Inst::world_verts`] that are in the world box `q`, in the same order, with some around it.
+    /// Quick for a small part of a big mesh.
+    ///
+    /// ```
+    /// # use kiln_oracle::*;
+    /// let s = kiln_lang::parse("kiln 1\nscene s\nmesh b sphere r=1\nobj B mesh=b pos=5,0,0 rot=20,0,30 scale=2\n").unwrap();
+    /// let g = Geo::build(&s, &Anim::default(), &mut MeshCache::new("."), 0);
+    /// let i = &g.insts[0];
+    /// let top = |v: Vec<[f32; 3]>| v.into_iter().filter(|p| p[2] > 1.9).collect::<Vec<_>>();
+    /// let q = Aabb { min: [i.bb.min[0], i.bb.min[1], 1.9], max: i.bb.max };
+    /// assert_eq!(top(i.verts_near(&q)), top(i.world_verts(1)));
+    /// assert!(i.verts_near(&q).len() < i.mesh.verts.len());
+    /// ```
+    pub fn verts_near(&self, q: &Aabb) -> Vec<V3> {
+        if q.is_empty() {
+            return vec![];
+        }
+        let mut here = q.transform(&self.inv);
+        if !here.min.iter().chain(&here.max).all(|x| x.is_finite()) {
+            return self.world_verts(1);
+        }
+        for k in 0..3 {
+            // what rounding does to a far corner
+            let more = 1e-5 * (1.0 + here.min[k].abs().max(here.max[k].abs()));
+            (here.min[k], here.max[k]) = (here.min[k] - more, here.max[k] + more);
+        }
+        let mut at = self.mesh.loose.clone();
+        self.mesh.bvh.query(&here, &mut |t| at.extend(self.mesh.idx[t]));
+        at.sort_unstable();
+        at.dedup();
+        at.iter().map(|&i| xform(&self.m, self.mesh.verts[i as usize])).collect()
+    }
+
     /// Closest hit in world space (`t` along the world ray; `d` need not be unit).
     /// `opts.skip` is ignored here.
     ///
     /// ```
     /// # use kiln_oracle::*;
     /// let g = std::sync::Arc::new(MeshGeo::from_data(&kiln_io::prim::build(&kiln_ir::Prim::Cube { size: 2.0 })));
-    /// let i = Inst { id: kiln_ir::Id(1), name: "c".into(), bb: g.bb, mesh: g, m: kiln_ir::math::IDENTITY, inv: kiln_ir::math::IDENTITY, clear: vec![], flip: false };
+    /// let i = Inst { id: kiln_ir::Id(1), name: "c".into(), bb: g.bb, mesh: g, m: kiln_ir::math::IDENTITY, inv: kiln_ir::math::IDENTITY, clear: vec![], flip: false, unseen: false };
     /// let front = geo::RayOpts { front_only: true, ..Default::default() };
     /// assert_eq!(i.ray([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], 100.0, front), Some(4.0));
     /// assert_eq!(i.ray([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 100.0, front), None);
@@ -508,12 +609,7 @@ impl Geo {
         let mats: HashMap<Id, &Material> = s.materials.iter().map(|m| (m.id, m)).collect();
         for o in &s.objects {
             let ObjKind::Mesh(mi) = &o.kind else { continue };
-            // hidden, or hidden at this frame by a `vis` track
-            if !o.visible
-                || anim
-                    .value(o.id, Prop::Vis, frame as f32)
-                    .is_some_and(|v| v < 0.5)
-            {
+            if !o.shown(anim.value(o.id, Prop::Vis, frame as f32)) {
                 continue;
             }
             let Some(mesh) = s.mesh(mi.mesh) else {
@@ -545,10 +641,6 @@ impl Geo {
                 },
                 _ => (g.clone(), m),
             };
-            let mut bb = Aabb::EMPTY;
-            for v in &geo.verts {
-                bb.grow(xform(&m, *v));
-            }
             let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
                 - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
                 + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
@@ -558,11 +650,13 @@ impl Geo {
                 mesh: geo,
                 m,
                 inv: inverse(&m),
-                bb,
+                bb: Aabb::EMPTY,
                 clear,
                 flip: det < 0.0,
+                unseen: !o.camera || o.backdrop(),
             });
         }
+        world_boxes(&mut insts, &mut cache.boxes);
         let top = Bvh::build(&insts.iter().map(|i| i.bb).collect::<Vec<_>>());
         Geo {
             frame,
@@ -570,6 +664,26 @@ impl Geo {
             world,
             top,
             warnings,
+        }
+    }
+
+    /// Geometry of instances a caller placed itself (`world` stays empty).
+    ///
+    /// ```
+    /// # use kiln_oracle::*;
+    /// let g = std::sync::Arc::new(MeshGeo::from_data(&kiln_io::prim::build(&kiln_ir::Prim::Cube { size: 2.0 })));
+    /// let i = Inst { id: kiln_ir::Id(1), name: "c".into(), bb: g.bb, mesh: g, m: kiln_ir::math::IDENTITY, inv: kiln_ir::math::IDENTITY, clear: vec![], flip: false, unseen: false };
+    /// let geo = Geo::from_insts(0, vec![i]);
+    /// assert_eq!(geo.ray([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], 100.0, RayOpts::default()), Some((0, 4.0)));
+    /// ```
+    pub fn from_insts(frame: i32, insts: Vec<Inst>) -> Geo {
+        let top = Bvh::build(&insts.iter().map(|i| i.bb).collect::<Vec<_>>());
+        Geo {
+            frame,
+            insts,
+            world: HashMap::new(),
+            top,
+            warnings: vec![],
         }
     }
 
@@ -582,7 +696,7 @@ impl Geo {
     pub fn ray(&self, o: V3, d: V3, tmax: f32, opts: RayOpts) -> Option<(usize, f32)> {
         let insts = &self.insts;
         self.top.ray(o, d, tmax, &mut |i, tm| {
-            if Some(i) == opts.skip {
+            if Some(i) == opts.skip || (opts.seen_only && insts[i].unseen) {
                 return None;
             }
             insts[i].ray(o, d, tm, opts)
@@ -646,6 +760,7 @@ fn skinned(
         bb: Aabb::of(&verts),
         prim: g.prim.clone(),
         idx: g.idx.clone(),
+        loose: g.loose.clone(),
         tris,
         verts,
         skin: None,

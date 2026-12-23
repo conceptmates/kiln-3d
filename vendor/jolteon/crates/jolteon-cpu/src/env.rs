@@ -15,6 +15,9 @@ pub struct BakedEnv {
     pub sh_l2: [Vec3; 9],
     /// 5-mip prefiltered specular equirectangular pyramid (`roughness` levels 0.0..1.0).
     pub spec_mips: Vec<(usize, usize, Vec<Vec3>)>,
+    /// Kiln patch m08: `pixels` hold a sun that the world lighting does not see: clamp them to this value for a mirror
+    /// (0 = no sun).
+    pub sun_clamp: f32,
     /// 2D piecewise-constant CDF for importance sampling, weighted by `L · sin_band(y)` where
     /// `sin_band(y)` is the mean of `sin θ` over row `y`. Each texel's weight is then exactly
     /// proportional to its luminance times its solid angle.
@@ -189,12 +192,16 @@ impl BakedEnv {
         });
         let light_pix: &[Vec3] = clamped.as_deref().unwrap_or(&pixels);
 
-        // 1. Build 5-mip GGX prefiltered specular pyramid (base capped at 256x128 for <1 ms bake)
+        // 1. Build the 5-mip prefiltered specular pyramid
         let spec_mips = bake_specular_mips(width, height, light_pix);
 
         // 2. Project onto L2 Spherical Harmonics using specular base (<=256x128, <0.15 ms)
-        let (sh_w, sh_h, ref sh_pix) = spec_mips[0];
-        let sh_l2 = bake_sh_l2(sh_w, sh_h, sh_pix, rotation_rad);
+        let (sh_w, sh_h) = (width.min(256), height.min(128));
+        let small = ((sh_w, sh_h) != (width, height)).then(|| downsample_box(width, height, light_pix, sh_w, sh_h));
+        let mut sh_l2 = bake_sh_l2(sh_w, sh_h, small.as_deref().unwrap_or(light_pix), rotation_rad);
+        if sun_threshold.is_some() {
+            kiln_limit_sh_l1(&mut sh_l2);
+        }
 
         // 3. Build 2D Piecewise-Constant CDF weighted by L * (mean sin(theta) over the row)
         let mut row_cdf = vec![0.0f32; height];
@@ -244,6 +251,7 @@ impl BakedEnv {
                 pixels,
                 sh_l2,
                 spec_mips,
+                sun_clamp: if sun.is_some() { sun_threshold.unwrap_or(0.0) } else { 0.0 },
                 row_cdf,
                 cond_cdf,
                 total_weight,
@@ -568,6 +576,28 @@ fn synthesize_ms_sky(
     pix
 }
 
+/// Kiln patch m14: the most directional light EEVEE's world probe holds. A world lit from one side has an L1 band longer
+/// than 0.75 of its L0; EEVEE then shortens the band, by one factor for all three channels (the one the worst needs).
+/// Measured on spheres under step, cone and gradient skies: the ratio of directed to mean light stops at 0.866.
+///
+/// ```
+/// use jolteon_ir::Vec3;
+/// let mut sh = [Vec3::ZERO; 9];
+/// (sh[0], sh[2]) = (Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.5, 0.5, 0.0));
+/// jolteon_cpu::env::kiln_limit_sh_l1(&mut sh);
+/// assert_eq!(sh[2], Vec3::new(0.75, 0.25, 0.0));
+/// ```
+pub fn kiln_limit_sh_l1(sh: &mut [Vec3; 9]) {
+    let ratio = |l0: f32, a: f32, b: f32, c: f32| if l0 > 0.0 { (a * a + b * b + c * c).sqrt() / l0 } else { 0.0 };
+    let [z, a, b, c] = [sh[0], sh[1], sh[2], sh[3]];
+    let top = ratio(z.x, a.x, b.x, c.x).max(ratio(z.y, a.y, b.y, c.y)).max(ratio(z.z, a.z, b.z, c.z));
+    if top > 0.75 {
+        for v in &mut sh[1..4] {
+            *v *= 0.75 / top;
+        }
+    }
+}
+
 fn bake_sh_l2(w: usize, h: usize, pix: &[Vec3], rot_rad: f32) -> [Vec3; 9] {
     let mut sh = [Vec3::ZERO; 9];
     let d_phi = TAU / w as f32;
@@ -619,49 +649,6 @@ fn downsample_box(w: usize, h: usize, src: &[Vec3], nw: usize, nh: usize) -> Vec
     dst
 }
 
-fn blur_equirect_once(w: usize, h: usize, src: &[Vec3]) -> Vec<Vec3> {
-    let mut tmp = vec![Vec3::ZERO; w * h];
-    let mut dst = vec![Vec3::ZERO; w * h];
-    // Horizontal spherical wrap pass (latitude-compensated stride so poles stay smooth)
-    for y in 0..h {
-        let theta = ((y as f32 + 0.5) / h as f32) * PI;
-        let sin_t = theta.sin().max(0.2);
-        let step_x = (1.0 / sin_t).round().clamp(1.0, (w / 4).max(1) as f32) as i32;
-        let row = y * w;
-        for x in 0..w {
-            let xm = ((x as i32 - step_x).rem_euclid(w as i32)) as usize;
-            let xp = ((x as i32 + step_x).rem_euclid(w as i32)) as usize;
-            tmp[row + x] = (src[row + xm] + src[row + x] * 2.0 + src[row + xp]) * 0.25;
-        }
-    }
-    // Vertical pass
-    for y in 0..h {
-        let ym = y.saturating_sub(1);
-        let yp = (y + 1).min(h - 1);
-        let row = y * w;
-        for x in 0..w {
-            dst[row + x] = (tmp[ym * w + x] + tmp[row + x] * 2.0 + tmp[yp * w + x]) * 0.25;
-        }
-    }
-    dst
-}
-
-/// Kiln patch k18: the perceptual roughness EEVEE filters sphere-probe mip `lod` at (Blender's
-/// `sphere_probe_lod_to_roughness`: 5 mips, the last one at roughness 0.7).
-///
-/// ```
-/// use jolteon_cpu::env::{kiln_probe_lod_roughness, kiln_probe_roughness_lod};
-/// assert!(kiln_probe_lod_roughness(0.0).abs() < 1e-6);
-/// assert!((kiln_probe_lod_roughness(4.0) - 0.7).abs() < 1e-5);
-/// assert!((kiln_probe_roughness_lod(kiln_probe_lod_roughness(2.0)) - 2.0).abs() < 1e-4);
-/// ```
-pub fn kiln_probe_lod_roughness(lod: f32) -> f32 {
-    let a = lod / 4.0;
-    let (b, c) = (0.6f32, 0.4f32);
-    let ratio = (-(4.0 * a * b * c * c + c.powi(4)).sqrt() + 2.0 * a * b + c * c) / (2.0 * b * b);
-    ratio * 0.7
-}
-
 /// Kiln patch k18: EEVEE's `sphere_probe_roughness_to_lod` (Frostbite eq. 53 mixed with linear), 0..4.
 ///
 /// ```
@@ -688,45 +675,110 @@ pub fn kiln_probe_sh_mix(roughness: f32) -> f32 {
     f * f
 }
 
-/// Kiln patch k18: GGX prefilter (split sum, N = V = R, Karis' n.l weighting) of an equirect map into an
-/// `nw x nh` equirect at GGX `alpha`, brute force over every source texel (sources are <= 128 x 64).
-fn kiln_ggx_convolve(sw: usize, sh: usize, src: &[Vec3], nw: usize, nh: usize, alpha: f32) -> Vec<Vec3> {
-    let dir = |x: f32, y: f32, w: usize, h: usize| {
-        let (phi, th) = (x / w as f32 * TAU, y / h as f32 * PI);
-        Vec3::new(th.sin() * phi.cos(), th.sin() * phi.sin(), th.cos())
-    };
-    let mut sd = Vec::with_capacity(sw * sh);
-    let mut sa = Vec::with_capacity(sw * sh);
-    for y in 0..sh {
-        let da = (TAU / sw as f32) * (PI / sh as f32) * ((y as f32 + 0.5) / sh as f32 * PI).sin();
-        for x in 0..sw {
-            sd.push(dir(x as f32 + 0.5, y as f32 + 0.5, sw, sh));
-            sa.push(da);
-        }
+/// Kiln patch m08: the filter EEVEE gives sphere-probe mips 1 to 4, measured on mirror balls under one disc of light:
+/// a cone with weight `(1 - x)^p`, `x = (1 - cos a) / (1 - cos cone)`. `(cone in degrees, p)`.
+const KILN_PROBE_CONES: [(f32, i32); 4] = [(4.4, 6), (28.8, 8), (70.0, 6), (125.0, 4)];
+
+/// Kiln patch m08: filter an equirect map with one of [`KILN_PROBE_CONES`]. Only the texels inside the cone are read.
+///
+/// Kiln patch k139: the weight of a texel depends on its row, the row of the result and the distance between their columns,
+/// so it is worked out once for a row of the result and not for each of its pixels: the same result, to the last bit.
+fn kiln_cone_convolve(sw: usize, sh: usize, src: &[Vec3], nw: usize, nh: usize, (deg, p): (f32, i32)) -> Vec<Vec3> {
+    // with these sizes a distance is a whole number of `1 / fine` texels, without rounding
+    if !(sw.is_power_of_two() && nw.is_power_of_two() && nw >= sw) {
+        return kiln_cone_convolve_any(sw, sh, src, nw, nh, (deg, p));
     }
-    let a2 = alpha * alpha;
+    let fine = 2 * nw / sw;
+    let cone = deg.to_radians();
+    let inv = 1.0 / (1.0 - cone.cos());
+    let rows: Vec<(f32, f32)> = (0..sh).map(|y| ((y as f32 + 0.5) / sh as f32 * PI).sin_cos()).collect();
+    let turn: Vec<f32> = (0..=fine * (sw / 2 + 1)).map(|d| (d as f32 / fine as f32 / sw as f32 * TAU).cos()).collect();
     let mut out = vec![Vec3::ZERO; nw * nh];
-    let rows = nh.div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8));
+    let out_ptr = out.as_mut_ptr() as usize;
+    crate::sampler::parallel_for_chunks(nh, |row| {
+        // SAFETY: each `row` writes its own `[row * nw .. (row + 1) * nw)` of `out`.
+        let line = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut Vec3).add(row * nw), nw) };
+        let th = (row as f32 + 0.5) / nh as f32 * PI;
+        let (sn, cn) = th.sin_cos();
+        let y0 = (((th - cone) / PI * sh as f32 - 0.5).floor().max(0.0)) as usize;
+        let y1 = (((th + cone) / PI * sh as f32 - 0.5).ceil() as usize).min(sh - 1);
+        // for each row of the source: half the width of the cone there, and the weight at each distance (< 0: outside)
+        let weights: Vec<(f32, Vec<f32>)> = (y0..=y1)
+            .map(|y| {
+                let (st, ct) = rows[y];
+                let ss = (st * sn).max(1e-9);
+                let half = ((cone.cos() - ct * cn) / ss).clamp(-1.0, 1.0).acos() / TAU * sw as f32;
+                let most = (((half + 1.0) * fine as f32) as usize + 1).min(turn.len());
+                let weight = |cd: &f32| {
+                    let k = 1.0 - (1.0 - (ct * cn + ss * cd)) * inv;
+                    if k > 0.0 { k.powi(p) * st } else { -1.0 }
+                };
+                (half, turn[..most].iter().map(weight).collect())
+            })
+            .collect();
+        for (i, o) in line.iter_mut().enumerate() {
+            let cx = (i as f32 + 0.5) / nw as f32 * sw as f32 - 0.5;
+            let (mut sum, mut wsum) = (Vec3::ZERO, 0.0f32);
+            for (y, (half, w)) in (y0..).zip(&weights) {
+                let (x0, x1) = ((cx - half).ceil() as i32, (cx + half).floor() as i32);
+                for x in x0..=x1.min(x0 + sw as i32 - 1) {
+                    let w = w[((x as f32 - cx).abs() * fine as f32) as usize];
+                    if w >= 0.0 {
+                        sum += src[y * sw + (x as usize & (sw - 1))] * w;
+                        wsum += w;
+                    }
+                }
+            }
+            *o = if wsum > 0.0 {
+                sum / wsum
+            } else {
+                // a cone smaller than a texel
+                src[((th / PI * sh as f32) as usize).min(sh - 1) * sw + (cx.round() as i32).rem_euclid(sw as i32) as usize]
+            };
+        }
+    });
+    out
+}
+
+/// [`kiln_cone_convolve`] for maps of any size.
+fn kiln_cone_convolve_any(sw: usize, sh: usize, src: &[Vec3], nw: usize, nh: usize, (deg, p): (f32, i32)) -> Vec<Vec3> {
+    let cone = deg.to_radians();
+    let inv = 1.0 / (1.0 - cone.cos());
+    let rows: Vec<(f32, f32)> = (0..sh).map(|y| ((y as f32 + 0.5) / sh as f32 * PI).sin_cos()).collect();
+    let mut out = vec![Vec3::ZERO; nw * nh];
+    let part = nh.div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8));
     std::thread::scope(|s| {
-        for (ci, chunk) in out.chunks_mut(rows * nw).enumerate() {
-            let (sd, sa) = (&sd, &sa);
+        for (ci, chunk) in out.chunks_mut(part * nw).enumerate() {
+            let rows = &rows;
             s.spawn(move || {
                 for (i, o) in chunk.iter_mut().enumerate() {
-                    let idx = ci * rows * nw + i;
-                    let n = dir((idx % nw) as f32 + 0.5, (idx / nw) as f32 + 0.5, nw, nh);
+                    let idx = ci * part * nw + i;
+                    let th = ((idx / nw) as f32 + 0.5) / nh as f32 * PI;
+                    let (sn, cn) = th.sin_cos();
+                    let cx = ((idx % nw) as f32 + 0.5) / nw as f32 * sw as f32 - 0.5;
+                    let y0 = (((th - cone) / PI * sh as f32 - 0.5).floor().max(0.0)) as usize;
+                    let y1 = (((th + cone) / PI * sh as f32 - 0.5).ceil() as usize).min(sh - 1);
                     let (mut sum, mut wsum) = (Vec3::ZERO, 0.0f32);
-                    for k in 0..sd.len() {
-                        let nl = n.dot(sd[k]);
-                        if nl <= 0.0 {
-                            continue;
+                    for (y, &(st, ct)) in rows.iter().enumerate().take(y1 + 1).skip(y0) {
+                        let ss = (st * sn).max(1e-9);
+                        let half = ((cone.cos() - ct * cn) / ss).clamp(-1.0, 1.0).acos() / TAU * sw as f32;
+                        let (x0, x1) = ((cx - half).ceil() as i32, (cx + half).floor() as i32);
+                        for x in x0..=x1.min(x0 + sw as i32 - 1) {
+                            let cd = ((x as f32 - cx) / sw as f32 * TAU).cos();
+                            let k = 1.0 - (1.0 - (ct * cn + ss * cd)) * inv;
+                            if k > 0.0 {
+                                let w = k.powi(p) * st;
+                                sum += src[y * sw + x.rem_euclid(sw as i32) as usize] * w;
+                                wsum += w;
+                            }
                         }
-                        // h = normalize(n + l): (n.h)^2 = (1 + n.l) / 2; D(h) up to its constant a2 / pi.
-                        let d = (1.0 + nl) * 0.5 * (a2 - 1.0) + 1.0;
-                        let wgt = nl * sa[k] / (d * d);
-                        sum += src[k] * wgt;
-                        wsum += wgt;
                     }
-                    *o = if wsum > 0.0 { sum / wsum } else { Vec3::ZERO };
+                    *o = if wsum > 0.0 {
+                        sum / wsum
+                    } else {
+                        // a cone smaller than a texel
+                        src[((th / PI * sh as f32) as usize).min(sh - 1) * sw + (cx.round() as i32).rem_euclid(sw as i32) as usize]
+                    };
                 }
             });
         }
@@ -734,55 +786,18 @@ fn kiln_ggx_convolve(sw: usize, sh: usize, src: &[Vec3], nw: usize, nh: usize, a
     out
 }
 
+/// The map at up to 1024 x 512, and four mips of half the size each, filtered as EEVEE's sphere probe (k18, m08).
 fn bake_specular_mips(w: usize, h: usize, base: &[Vec3]) -> Vec<(usize, usize, Vec<Vec3>)> {
+    let (w0, h0) = if w > 1024 { (1024, h.min(512)) } else { (w, h) };
     let mut mips = Vec::with_capacity(5);
-    let (mut cw, mut ch, base_mip) = if w > 256 || h > 128 {
-        let nw = w.min(256);
-        let nh = h.min(128);
-        (nw, nh, downsample_box(w, h, base, nw, nh))
-    } else {
-        (w, h, base.to_vec())
-    };
-    mips.push((cw, ch, base_mip));
-    let (w0, h0) = (cw, ch);
-    for level in 1..5 {
-        let nw = (cw / 2).max(8);
-        let nh = (ch / 2).max(4);
-        if level >= 2 {
-            // kiln patch k18: mips 2..4 are GGX-prefiltered at the roughness EEVEE gives each sphere-probe mip
-            // (mip 1, roughness 0.11, stays the box chain: its lobe is below a texel).
-            let (sw, sh) = ((nw * 2).min(w0), (nh * 2).min(h0));
-            let src = if (sw, sh) == (w0, h0) { mips[0].2.clone() } else { downsample_box(w0, h0, &mips[0].2, sw, sh) };
-            let r = kiln_probe_lod_roughness(level as f32);
-            let next = kiln_ggx_convolve(sw, sh, &src, nw, nh, r * r);
-            mips.push((nw, nh, next));
-            cw = nw;
-            ch = nh;
-            continue;
-        }
-        let prev = &mips[level - 1].2;
-        let mut next = vec![Vec3::ZERO; nw * nh];
-        // Separable spherical box-Gaussian downsample + smoothing pass for clean GGX rough reflections & bg_blur
-        for y in 0..nh {
-            for x in 0..nw {
-                let mut sum = Vec3::ZERO;
-                let mut wsum = 0.0f32;
-                for dy in -1i32..=1 {
-                    for dx in -1i32..=1 {
-                        let sx = ((x as i32 * 2 + dx).rem_euclid(cw as i32)) as usize;
-                        let sy = (y as i32 * 2 + dy).clamp(0, ch as i32 - 1) as usize;
-                        let kw = if dx == 0 && dy == 0 { 4.0 } else if dx == 0 || dy == 0 { 2.0 } else { 1.0 };
-                        sum += prev[sy * cw + sx] * kw;
-                        wsum += kw;
-                    }
-                }
-                next[y * nw + x] = sum / wsum;
-            }
-        }
-        next = blur_equirect_once(nw, nh, &next);
-        mips.push((nw, nh, next));
-        cw = nw;
-        ch = nh;
+    mips.push((w0, h0, if (w0, h0) == (w, h) { base.to_vec() } else { downsample_box(w, h, base, w0, h0) }));
+    let (mut cw, mut ch) = (w0, h0);
+    for (i, cone) in KILN_PROBE_CONES.into_iter().enumerate() {
+        (cw, ch) = ((cw / 2).max(8), (ch / 2).max(4));
+        // each cone still spans several texels of its source
+        let (sw, sh) = ((cw >> i.min(1)).max(8).min(w0), (ch >> i.min(1)).max(4).min(h0));
+        let next = kiln_cone_convolve(sw, sh, &downsample_box(w0, h0, &mips[0].2, sw, sh), cw, ch, cone);
+        mips.push((cw, ch, next));
     }
     mips
 }
@@ -1349,6 +1364,25 @@ pub fn is_env_image_path(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// The weights by the row are those by the pixel, for every cone and size a map gets.
+    #[test]
+    fn cones_by_the_row_are_the_same_to_the_last_bit() {
+        for (sw, sh, nw, nh) in [(64, 32, 64, 32), (128, 64, 256, 128), (32, 16, 64, 32), (16, 8, 16, 8), (8, 4, 8, 4), (64, 40, 128, 40)] {
+            let mut n = 7u32;
+            let mut some = || {
+                n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (n >> 8) as f32 / 16_777_216.0
+            };
+            let src: Vec<Vec3> = (0..sw * sh).map(|_| Vec3::new(some(), some() * 40.0, some() * some())).collect();
+            for cone in KILN_PROBE_CONES {
+                let bits = |v: Vec<Vec3>| v.iter().map(|c| [c.x, c.y, c.z].map(f32::to_bits)).collect::<Vec<_>>();
+                let (fast, slow) = (kiln_cone_convolve(sw, sh, &src, nw, nh, cone), kiln_cone_convolve_any(sw, sh, &src, nw, nh, cone));
+                assert!(bits(fast) == bits(slow), "{sw}x{sh} to {nw}x{nh}, {cone:?}");
+            }
+        }
+    }
+
+
     fn f32_to_f16_test(val: f32) -> u16 {
         let bits = val.to_bits();
         let sign = ((bits >> 16) & 0x8000) as u16;
@@ -1606,21 +1640,21 @@ mod tests {
     }
 
     #[test]
-    fn kiln_ggx_convolve_keeps_constant_and_widens_with_alpha() {
+    fn kiln_probe_cones_keep_constant_and_widen_mip_by_mip() {
         let (w, h) = (64usize, 32usize);
         let flat = vec![Vec3::splat(2.0); w * h];
-        for v in kiln_ggx_convolve(w, h, &flat, 32, 16, 0.25) {
+        for v in KILN_PROBE_CONES.iter().flat_map(|&c| kiln_cone_convolve(w, h, &flat, 32, 16, c)) {
             assert!((v.x - 2.0).abs() < 1e-3 && (v.y - 2.0).abs() < 1e-3 && (v.z - 2.0).abs() < 1e-3, "{v:?}");
         }
-        // One bright row near the north pole: a wider lobe spreads more of it to mid latitudes.
+        // One bright row at the north pole: every mip has less of it there than the one before, and more far from it.
         let mut pole = vec![Vec3::ZERO; w * h];
-        for x in 0..w {
-            pole[x] = Vec3::splat(100.0);
+        pole[..w].fill(Vec3::splat(100.0));
+        let mips = KILN_PROBE_CONES.map(|c| kiln_cone_convolve(w, h, &pole, 32, 16, c));
+        for m in mips.windows(2) {
+            assert!(m[0][0].x > m[1][0].x, "peak {} then {}", m[0][0].x, m[1][0].x);
         }
-        let narrow = kiln_ggx_convolve(w, h, &pole, 32, 16, 0.08);
-        let wide = kiln_ggx_convolve(w, h, &pole, 32, 16, 0.49);
-        let eq = 4 * 32; // ~50 degrees from the pole
-        assert!(narrow[0].x > wide[0].x, "peak {} vs {}", narrow[0].x, wide[0].x);
-        assert!(wide[eq].x > narrow[eq].x, "mid {} vs {}", wide[eq].x, narrow[eq].x);
+        let far = 7 * 32; // 84 degrees from the pole: only the widest cone (125 degrees) reaches it
+        assert_eq!(mips[2][far].x, 0.0);
+        assert!(mips[3][far].x > 0.0);
     }
 }

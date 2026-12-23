@@ -210,6 +210,22 @@ fn animated_pushes_and_release_keeps_speed() {
     assert!((s.pos("Ball", 6.0)[0] - 0.5).abs() < 1e-5);
 }
 
+/// `at=` and `axis=` of a joint are places and directions of the world where the bodies start, also when the body is moved and
+/// turned: this one swings round the world's x axis through `at`, half a metre from its middle.
+#[test]
+fn a_joint_is_given_in_the_world() {
+    let s = sim("timeline fps=24 frames=0..48\nmesh c cube size=1\n\
+        obj Arm mesh=c pos=2,0,1 rot=0,0,90 scale=0.2\nbody Arm active damping=0,0\njoint Arm hinge at=2,0.5,1 axis=1,0,0\n");
+    let mut low = 1.0f64;
+    for f in 0..=48 {
+        let p = s.pos("Arm", f as f32).map(f64::from);
+        let far = (p[1] - 0.5).hypot(p[2] - 1.0);
+        assert!((p[0] - 2.0).abs() < 2e-3 && (far - 0.5).abs() < 3e-3, "frame {f}: {p:?}");
+        low = low.min(p[2]);
+    }
+    assert!(low < 0.6, "it swings: {low}");
+}
+
 #[test]
 fn joints_hold() {
     let s = sim("timeline fps=24 frames=0..96\nmesh c cube size=1\n\

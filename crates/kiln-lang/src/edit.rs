@@ -19,6 +19,19 @@ pub fn tokens(line: &str) -> Vec<Tok> {
     scan(line, 1, true).unwrap_or_default()
 }
 
+/// Where the comment of a line begins (the byte of its `#`), as the parser sees it.
+///
+/// ```
+/// use kiln_lang::edit::comment;
+/// assert_eq!(comment("obj A\t# note # two"), Some(6));
+/// assert_eq!(comment("mat a base=#ff0000"), None);
+/// assert_eq!(comment("extra n {\"a\": \" # no\"}"), None);
+/// ```
+pub fn comment(line: &str) -> Option<usize> {
+    let at = crate::lex::comment(line)?;
+    line.char_indices().nth(at).map(|x| x.0)
+}
+
 /// Split `key=value` at the first `=` outside quotes and brackets.
 ///
 /// ```
@@ -146,6 +159,16 @@ pub fn canon_key(kw: &str, key: &str) -> Option<String> {
     sc.ty(k).map(|_| k.to_string())
 }
 
+/// A name as it stands in a line: in quotes when it is not one plain word.
+///
+/// ```
+/// assert_eq!(kiln_lang::edit::name("Cam 1"), "\"Cam 1\"");
+/// assert_eq!(kiln_lang::edit::name("Cam"), "Cam");
+/// ```
+pub fn name(s: &str) -> String {
+    crate::print::name(s)
+}
+
 /// Shortest decimal for an edited number (6 places max, no `-0`).
 ///
 /// ```
@@ -169,10 +192,26 @@ fn nums(v: &str) -> Option<Vec<f64>> {
         .collect()
 }
 
+/// The name of an edit line belongs to `old`, a thing of another kind (objects, lights and cameras
+/// share their names, strips and sounds too).
+fn clash(kw: &str, old: &[Tok]) -> String {
+    let name = old.get(1).map_or("", |t| &t.text);
+    let (is, rm) = match kw {
+        "obj" => ("an object", "rm"),
+        "light" => ("a light", "rm"),
+        "cam" => ("a camera", "rm"),
+        "strip" => ("a strip", "rm strip"),
+        "sound" => ("a sound", "rm sound"),
+        _ => ("something else", "rm"),
+    };
+    format!("{name} is {is}: use another name, or `{rm} {name}` first; to change it write `{kw} {name} ...`")
+}
+
 /// Merge an edit line into an existing entity line with the same name (last key wins, aliases
 /// resolved through the schema). Positional words (type, `from` source) are replaced when the
 /// edit gives any beyond the name; `key+=v` adds to the current value (pos/rot/pose default to
-/// 0, scale to 1). A different keyword replaces the whole line.
+/// 0, scale to 1). Another kind of thing under this name is an error: replacing the line would lose
+/// the old one without a word.
 ///
 /// ```
 /// use kiln_lang::edit::patch_line;
@@ -180,6 +219,7 @@ fn nums(v: &str) -> Option<Vec<f64>> {
 /// assert_eq!(patch_line(old, "obj Bottle pos+=-0.1,0,0").unwrap(), "obj Bottle mesh=Bottle rot=0,0,25 pos=-0.45,0.55,0.9");
 /// assert_eq!(patch_line(old, "obj Bottle location=0,0,1").unwrap(), "obj Bottle mesh=Bottle rot=0,0,25 pos=0,0,1");
 /// assert!(patch_line(old, "obj Bottle lens+=1").is_err());
+/// assert!(patch_line(old, "light Bottle area").unwrap_err().contains("Bottle is an object"));
 /// ```
 pub fn patch_line(old: &str, edit: &str) -> Result<String, String> {
     let o = tokens(old);
@@ -194,7 +234,7 @@ pub fn patch_line(old: &str, edit: &str) -> Result<String, String> {
     };
     let kw = kw_of(&o[0]);
     if kw != kw_of(&e[0]) {
-        return Ok(edit.trim().to_string());
+        return Err(clash(&kw, &o));
     }
     let canon = |k: &str| canon_key(&kw, k).unwrap_or_else(|| k.to_string());
     let split = |t: &[Tok]| {

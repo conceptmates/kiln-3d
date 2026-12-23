@@ -1,5 +1,6 @@
 //! Sound from motion, loudness and true peak: against exact values and against ffmpeg's EBU R128 meter. No GPU, except
 //! the export test.
+use kiln_mcp::gpu::EditScenes;
 use kiln_ir::seq::{Drive, Motion};
 use kiln_seq::{audio, master, motion};
 use std::path::{Path, PathBuf};
@@ -266,8 +267,8 @@ fn a_part_is_as_loud_as_in_the_whole() {
     .unwrap();
     let ff = Path::new("ffmpeg");
     let l = motion::Links::default();
-    let whole = audio::mix_files(ff, &d, &doc.seq, [1, 180], 30.0, &l).unwrap();
-    let part = audio::mix_files(ff, &d, &doc.seq, [16, 45], 30.0, &l).unwrap();
+    let whole = audio::mix_files(ff, &d, None, &doc.seq, [1, 180], 30.0, &l).unwrap();
+    let part = audio::mix_files(ff, &d, None, &doc.seq, [16, 45], 30.0, &l).unwrap();
     assert_eq!(part.frames(), 48_000);
     assert_eq!(part.samples[..], whole.samples[2 * 24_000..2 * 72_000]);
 }
@@ -293,7 +294,7 @@ fn export_meets_loudness_and_peak() {
             audio: codec,
             ..Default::default()
         };
-        let r = kiln_seq::render(&doc, &d, &d.join(name), &o).unwrap();
+        let r = kiln_seq::render(&doc, &d, &d.join(name), &o, &mut EditScenes::default()).unwrap();
         let m = ffmpeg_r128(&d.join(name));
         eprintln!(
             "{name}: {}; the file by ffmpeg {m:?}; audio {:.0} ms",
@@ -302,5 +303,83 @@ fn export_meets_loudness_and_peak() {
         );
         assert!((m.lufs + 9.0).abs() < 0.3, "{m:?}");
         assert!(m.peak <= -0.99, "{m:?}");
+    }
+}
+
+/// A sound at a place is heard from the camera: side, distance, a cut to another camera, the other way round behind it.
+#[test]
+fn a_sound_comes_from_its_place() {
+    let run = |edit: &str| {
+        let d = doc(edit);
+        let l = motion::links(&d.seq, d.scene.as_ref(), Path::new("."), 30.0).unwrap();
+        let src = vec![tone(500.0, 0.4, 3.0); d.seq.sounds.len()];
+        audio::mix(&d.seq, &src, [0, 60], 30.0, &l).samples
+    };
+    let sides = |x: &[f32], t: f64| {
+        let other: Vec<f32> = x.iter().skip(1).chain([&0.0]).copied().collect();
+        [level(x, 500.0, t, t + 0.1), level(&other, 500.0, t, t + 0.1)]
+    };
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 0.012, "{a} instead of {b}");
+    let edit = "strip s scene=main cam=Near frames=0..60 ch=1\n";
+    // straight ahead at 4 m, full level within 2 m: half
+    let x = run(&format!("{edit}sound a file=a.wav frames=0..60 at=0,0,1\n"));
+    let [l, r] = sides(&x, 0.5);
+    near(l, 0.2);
+    near(r, 0.2);
+    // to the right, 5 m away; near=5 brings it back to full level
+    let place = |p: &str, near: &str| sides(&run(&format!("{edit}sound a file=a.wav frames=0..60 at={p}{near}\n")), 0.5);
+    let ([l, r], (gl, gr)) = (place("3,0,1", ""), audio::pan_gains(0.6));
+    near(l, 0.4 * 0.4 * gl as f64);
+    near(r, 0.4 * 0.4 * gr as f64);
+    assert!(r > 1.5 * l, "{l} {r}");
+    near(place("3,0,1", " near=5")[1], 0.4 * gr as f64);
+    let [a, b] = place("-3,0,1", "");
+    near(a, r);
+    near(b, l);
+    // the car drives off to the right
+    let x = run(&format!("{edit}sound a file=a.wav frames=0..60 at=Car\n"));
+    assert!(sides(&x, 0.02)[0] > 0.18 && sides(&x, 0.9)[0] < sides(&x, 0.9)[1] / 1.5);
+    // a cut to the camera 40 m away
+    let x = run(&format!("{edit}strip t scene=main cam=Far frames=30..60 ch=2\nsound a file=a.wav frames=0..60 at=0,0,1\n"));
+    near(sides(&x, 0.5)[0], 0.2);
+    near(sides(&x, 1.5)[0], 0.4 / 20.0);
+}
+
+/// A ball dropped from 1 m: the first hit falls where the fall says, at its speed; slow motion spreads the hits; the
+/// built sound starts with the hit.
+#[test]
+fn physics_hits_are_heard() {
+    use kiln_seq::hits;
+    let d = dir("hits");
+    let drop = "kiln 1\nscene drop\ntimeline fps=30 frames=0..60\nmat Steel metal=1\nmesh ball sphere r=0.1 mat=Steel\n\
+        mesh slab cube size=1\nobj Ball mesh=ball pos=0,0,1.1\nobj Floor mesh=slab pos=0,0,-0.5 scale=8,8,1\n\
+        cam C lens=35 pos=0,-4,1 rot=90,0,0\nbody Ball active shape=sphere bounce=0.5\nbody Floor passive\n";
+    let run = |edit: &str| {
+        let doc = kiln_lang::seq::parse_doc(&format!("{drop}seq fps=30\n{edit}")).unwrap();
+        let s = &doc.seq.sounds[0];
+        (hits::strikes(&doc.seq, s, doc.scene.as_ref(), &d), doc)
+    };
+    let (v, doc) = run("strip s scene=drop frames=0..60\nsound k hits=Ball frames=0..60\n");
+    let v = v.unwrap();
+    println!("{v:?}");
+    // 1 m of fall: 0.4515 s, 4.43 m/s
+    assert!((v[0].at - 13.55).abs() < 0.3 && (v[0].speed - 4.43).abs() < 0.15, "{:?}", v[0]);
+    assert!(v[0].kind == "metal" && (v[0].gain[0] / v[0].gain[1] - 1.0).abs() < 0.05);
+    // bounce=0.5: half the speed the second time, after 0.4515 s
+    assert!((v[1].at - 27.1).abs() < 0.6 && (v[1].speed - 2.2).abs() < 0.25, "{:?}", v[1]);
+    assert!(v.len() < 12 && v.windows(2).all(|w| w[0].at < w[1].at));
+    let x = hits::sound(&doc.seq, &doc.seq.sounds[0], doc.scene.as_ref(), &d, 30.0, None).unwrap();
+    let first = x.iter().position(|v| v.abs() > 0.01).unwrap() as f64 / 2.0 / RATE * 30.0;
+    assert!((first - v[0].at).abs() < 0.05, "{first}");
+    let (slow, _) = run("strip s scene=drop frames=0..120 speed=0.5\nsound k hits=* kind=wood frames=0..120\n");
+    let slow = slow.unwrap();
+    assert!((slow[0].at - 2.0 * v[0].at).abs() < 0.05 && slow[0].kind == "wood", "{:?}", slow[0]);
+    for (edit, want) in [
+        ("strip s scene=drop frames=0..60\nsound k hits=Bal frames=0..60\n", "no body 'Bal'"),
+        ("strip s scene=drop frames=0..60\nsound k hits=Ball frames=0..9\n", "hits nothing"),
+        ("strip s color=#000 frames=0..60\nsound k hits=Ball frames=0..60\n", "no scene strip"),
+    ] {
+        let e = run(edit).0.unwrap_err();
+        assert!(e.msg.contains(want), "{}", e.msg);
     }
 }

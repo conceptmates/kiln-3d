@@ -504,6 +504,35 @@ impl Strip {
     }
 }
 
+/// What the hits of a `sound hits=` can sound like without a file.
+pub const HIT_KINDS: [&str; 8] = [
+    "auto", "wood", "metal", "glass", "stone", "plastic", "rubber", "soft",
+];
+
+fn near() -> f32 {
+    2.0
+}
+
+fn is_near(v: &f32) -> bool {
+    *v == near()
+}
+
+/// `x,y,z` as a point; a name is none.
+///
+/// ```
+/// use kiln_ir::seq::point;
+/// assert_eq!(point("3,0,-1.5"), Some([3.0, 0.0, -1.5]));
+/// assert!(point("Car").is_none() && point("1,2").is_none() && point("1,2,nan").is_none());
+/// ```
+pub fn point(s: &str) -> Option<[f64; 3]> {
+    let v: Vec<f64> = s
+        .split(',')
+        .map(|x| x.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    let p: [f64; 3] = v.try_into().ok()?;
+    p.iter().all(|x| x.is_finite()).then_some(p)
+}
+
 /// What a sound can take from an object of the scene on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -514,10 +543,12 @@ pub enum Motion {
     Height,
     /// Distance from the camera, m.
     Dist,
+    /// Where the camera hears it: -1 fully left, 0 ahead, behind or above, 1 fully right.
+    Side,
 }
 
 impl Motion {
-    pub const NAMES: [&'static str; 3] = ["speed", "height", "dist"];
+    pub const NAMES: [&'static str; 4] = ["speed", "height", "dist", "side"];
     pub fn name(self) -> &'static str {
         Self::NAMES[self as usize]
     }
@@ -526,6 +557,7 @@ impl Motion {
             "speed" => Motion::Speed,
             "height" => Motion::Height,
             "dist" | "distance" => Motion::Dist,
+            "side" => Motion::Side,
             _ => return None,
         })
     }
@@ -606,6 +638,20 @@ pub struct Sound {
     pub pitch_from: Option<Drive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lowpass_from: Option<Drive>,
+    /// The place it comes from, heard from the camera: an object (or camera) of the scene on screen, or `x,y,z`. It
+    /// pans, and gets quieter with the distance beyond `near`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// Plays once for every hit of these physics bodies (`Ball,Box*`), at its moment and place, as loud as it is fast.
+    /// `file` is the hit; without one it is built from `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hits: Option<String>,
+    /// What a built hit sounds like, one of [`HIT_KINDS`]; `None` = by the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Metres within which a sound with `at` or `hits` has its full level; at twice that it is half as loud (-6 dB).
+    #[serde(default = "near", skip_serializing_if = "is_near")]
+    pub near: f32,
     /// Volume (linear gain), constant or keyed.
     pub vol: Keyed,
     /// Pan -1 (left) .. 1 (right), constant or keyed.
@@ -633,6 +679,10 @@ impl Sound {
             vol_from: None,
             pitch_from: None,
             lowpass_from: None,
+            at: None,
+            hits: None,
+            kind: None,
+            near: near(),
             vol: Keyed::Const(1.0),
             pan: Keyed::Const(0.0),
             fade_in: 0,

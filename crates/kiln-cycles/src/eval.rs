@@ -1,7 +1,7 @@
 //! Scene state at a frame: object transforms (clips applied, world matrices), morph weights, and
 //! animated light / camera values. Blender semantics: channels are interpolated per component
 //! (quaternions are normalised afterwards), evaluated at integer frames.
-use kiln_io::extras::sample;
+use kiln_io::extras::sample_at;
 use kiln_io::glb::Assets;
 use kiln_ir::math::{euler_to_quat, mat4_mul, quat_normalize, trs_to_mat4, Mat4, IDENTITY};
 use kiln_ir::{Camera, Id, Light, LightKind, ObjKind, Prop, Scene, Track};
@@ -32,8 +32,8 @@ pub struct Pose {
     pub morph: HashMap<Id, Vec<f32>>,
     pub lights: HashMap<Id, Light>,
     pub cams: HashMap<Id, Camera>,
-    /// Objects a `vis` track hides at this frame.
-    pub hidden: std::collections::HashSet<Id>,
+    /// What a `vis` track says at this frame (see `Object::shown`).
+    pub vis: HashMap<Id, f32>,
 }
 
 /// Evaluate `tracks` on `s` at frame `f`.
@@ -69,17 +69,16 @@ pub fn pose(s: &Scene, tracks: &[Track], f: f32) -> Pose {
             _ => {}
         }
     }
+    let fps = s.timeline.fps;
     for t in tracks {
         if t.prop == Prop::Vis {
-            if sample(t, f).first().is_some_and(|v| *v < 0.5) {
-                p.hidden.insert(t.target);
-            }
+            p.vis.extend(sample_at(t, f, fps).first().map(|v| (t.target, *v)));
             continue;
         }
         let Some(e) = trs.get_mut(&t.target) else {
             continue;
         };
-        let v = sample(t, f);
+        let v = sample_at(t, f, fps);
         let g = |i: usize| v.get(i).copied().unwrap_or(0.0) as f64;
         match t.prop {
             Prop::Pos => e.0 = [g(0), g(1), g(2)],
@@ -106,17 +105,12 @@ pub fn pose(s: &Scene, tracks: &[Track], f: f32) -> Pose {
                     }
                 }
             }
-            Prop::Power => {
+            _ if t.prop.is_light() => {
                 if let Some(l) = p.lights.get_mut(&t.target) {
-                    l.power = v[0];
+                    l.set(t.prop, &v);
                 }
             }
-            Prop::Color => {
-                if let Some(l) = p.lights.get_mut(&t.target) {
-                    l.color = [v[0], v[1], v[2]];
-                }
-            }
-            Prop::Vis => {} // handled above
+            _ => {} // `vis`: handled above
         }
     }
     for o in &s.objects {

@@ -100,6 +100,8 @@ pub struct Shot {
     pub frame: f32,
     /// The light of each flare node without `at=`, by node name.
     pub flares: Vec<(String, FlareLight)>,
+    /// Picture layers by name, RGBA f32 as large as the frame.
+    pub layers: Vec<(String, std::sync::Arc<Vec<[f32; 4]>>)>,
 }
 
 /// Lens dirt: smudges and specks on the front glass that light up in the bloom of bright things.

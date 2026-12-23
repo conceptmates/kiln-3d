@@ -44,6 +44,7 @@ fn warm_session() {
         video: false,
         inline,
         stills: vec![],
+        layers: vec![],
     };
     let mut n = 0;
     let d = b
@@ -135,6 +136,7 @@ fn dark_pixels(
         video: false,
         inline: false,
         stills: vec![],
+        layers: vec![],
     };
     b.render(&s, dir, &req, &mut |_| {}).unwrap();
     let png = std::fs::read(dir.join(format!("{tag}.png"))).unwrap();
@@ -237,6 +239,7 @@ fn run_changes_reset_at_next_render() {
         video: false,
         inline: false,
         stills: vec![],
+        layers: vec![],
     };
     b.render(&s, &dir, &req, &mut |_| {}).unwrap();
     assert!(b.last_sync.contains("(after run)"), "{}", b.last_sync);
@@ -284,6 +287,7 @@ fn polished_metal_reads_in_a_dark_world() {
             video: false,
             inline: false,
             stills: vec![],
+            layers: vec![],
         };
         b.render(&s, &dir, &req, &mut |_| {}).unwrap();
         let im = kiln_mcp::preview::decode_png(&std::fs::read(&req.out).unwrap()).unwrap();
@@ -360,6 +364,7 @@ fn standalone_never_falls_back() {
             video: false,
             inline: false,
             stills: vec![],
+            layers: vec![],
         };
         let e = b.render(&s, &dir, &req, &mut |_| {}).unwrap_err();
         assert!(["E_NO_CYCLES", "E_UNSUPPORTED"].contains(&e.code), "{e:?}");
@@ -400,6 +405,7 @@ fn cycles_is_blender_unless_named() {
             video: false,
             inline: false,
             stills: vec![],
+            layers: vec![],
         };
         let d = b.render(&s, &dir, &req, &mut |_| {}).unwrap();
         assert!(d.note.starts_with(label), "{}", d.note);

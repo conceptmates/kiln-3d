@@ -34,7 +34,7 @@ pub fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((w, h, buf))
 }
 
-fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = vec![];
     let mut e = png::Encoder::new(&mut out, w, h);
     e.set_color(png::ColorType::Rgba);

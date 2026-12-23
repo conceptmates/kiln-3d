@@ -238,23 +238,48 @@ fn diff_list<T: PartialEq>(
 /// ```
 pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     let mut out = vec![];
-    if a.name != b.name || a.extras != b.extras || a.code != b.code {
+    // every field by name, so that a new one cannot be forgotten here
+    let Scene {
+        name,
+        rev: _,
+        next_id: _,
+        timeline:
+            crate::Timeline {
+                fps,
+                start,
+                end,
+                shots,
+            },
+        render,
+        world,
+        ramps,
+        materials,
+        meshes,
+        objects,
+        skins,
+        clips,
+        lineart,
+        textures,
+        physics,
+        code,
+        extras,
+        mat_defs,
+    } = a;
+    if (name, extras, code, mat_defs) != (&b.name, &b.extras, &b.code, &b.mat_defs) {
         out.push(Change::Scene);
     }
-    if (a.timeline.fps, a.timeline.start, a.timeline.end)
-        != (b.timeline.fps, b.timeline.start, b.timeline.end)
-    {
+    if (fps, start, end) != (&b.timeline.fps, &b.timeline.start, &b.timeline.end) {
         out.push(Change::Timeline);
     }
-    if a.render != b.render {
+    if *render != b.render {
         out.push(Change::Render);
     }
-    if a.world != b.world || a.physics != b.physics {
+    if *world != b.world || *physics != b.physics {
         out.push(Change::World);
     }
     diff_list(
         Kind::Ramp,
-        &a.ramps,
+        ramps,
         &b.ramps,
         |e| e.id,
         &mut out,
@@ -262,7 +287,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     );
     diff_list(
         Kind::Material,
-        &a.materials,
+        materials,
         &b.materials,
         |e| e.id,
         &mut out,
@@ -270,7 +295,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     );
     diff_list(
         Kind::Mesh,
-        &a.meshes,
+        meshes,
         &b.meshes,
         |e| e.id,
         &mut out,
@@ -278,7 +303,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     );
     diff_list(
         Kind::Object,
-        &a.objects,
+        objects,
         &b.objects,
         |e| e.id,
         &mut out,
@@ -286,22 +311,17 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
             if p.xf != n.xf {
                 o.push(Change::Transform(n.id));
             }
-            let structural = p.name != n.name
-                || p.parent != n.parent
-                || p.visible != n.visible
-                || p.shadow != n.shadow
-                || p.camera != n.camera
-                || p.tags != n.tags
-                || p.extras != n.extras
-                || p.geo != n.geo
-                || p.rig != n.rig
-                || p.cons != n.cons
-                || p.phys != n.phys
-                || p.armature != n.armature
-                || p.parent_bone != n.parent_bone;
+            // anything but the place and the light or camera itself, whatever fields an object has
+            let mut q = p.clone();
+            q.xf = n.xf;
+            q.kind = n.kind.clone();
+            if matches!(n.kind, ObjKind::Camera(_)) {
+                q.moves = n.moves.clone(); // the moves of a camera are told as a camera change below
+            }
+            let structural = q != *n;
             match (&p.kind, &n.kind) {
                 (ObjKind::Light(x), ObjKind::Light(y)) if x != y => o.push(Change::Light(n.id)),
-                (ObjKind::Camera(x), ObjKind::Camera(y)) if x != y => o.push(Change::Camera(n.id)),
+                (ObjKind::Camera(x), ObjKind::Camera(y)) if x != y || p.moves != n.moves => o.push(Change::Camera(n.id)),
                 (x, y) if x != y || structural => o.push(Change::Object(n.id)),
                 _ => {}
             }
@@ -312,7 +332,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     );
     diff_list(
         Kind::Skin,
-        &a.skins,
+        skins,
         &b.skins,
         |e| e.id,
         &mut out,
@@ -320,7 +340,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     );
     diff_list(
         Kind::Clip,
-        &a.clips,
+        clips,
         &b.clips,
         |e| e.id,
         &mut out,
@@ -328,7 +348,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     );
     diff_list(
         Kind::Shot,
-        &a.timeline.shots,
+        shots,
         &b.timeline.shots,
         |e| e.id,
         &mut out,
@@ -336,7 +356,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     );
     diff_list(
         Kind::LineArt,
-        &a.lineart,
+        lineart,
         &b.lineart,
         |e| e.id,
         &mut out,
@@ -344,7 +364,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     );
     diff_list(
         Kind::Texture,
-        &a.textures,
+        textures,
         &b.textures,
         |e| e.id,
         &mut out,
@@ -506,7 +526,7 @@ impl Scene {
         }
     }
 
-    /// Every reference in the scene as `(owner, target, field)`.
+    /// Every reference in the scene as `(owner, target, field)`; the world is owner 0.
     ///
     /// ```
     /// use kiln_ir::*;
@@ -540,6 +560,13 @@ impl Scene {
                         .iter()
                         .filter_map(|j| Some((o.id, j.to?, "joint to"))),
                 );
+                if let Some(x) = &p.smoke {
+                    r.extend(x.of().map(|t| (o.id, t, "smoke from")));
+                }
+                if let Some(x) = &p.liquid {
+                    r.extend(x.of().map(|t| (o.id, t, "liquid in")));
+                    r.extend(x.mat.map(|t| (o.id, t, "liquid mat")));
+                }
                 if let Some(p) = &p.particles {
                     r.extend(p.from.of().map(|t| (o.id, t, "particles from")));
                     r.extend(p.inst.iter().map(|t| (o.id, *t, "particles inst")));
@@ -551,7 +578,15 @@ impl Scene {
                     );
                 }
             }
+            r.extend(o.strands.iter().filter_map(|s| Some((o.id, s.mat?, "mat"))));
             r.extend(o.mats.iter().map(|&t| (o.id, t, "mat")));
+            for m in &o.moves {
+                r.extend(m.of.map(|f| (o.id, f, "move of")));
+                r.extend(m.via.iter().filter_map(|v| match v {
+                    crate::moves::Via::Obj(f) => Some((o.id, *f, "move via")),
+                    _ => None,
+                }));
+            }
             match &o.kind {
                 ObjKind::Mesh(mi) => {
                     r.push((o.id, mi.mesh, "mesh"));
@@ -562,16 +597,17 @@ impl Scene {
                         r.push((o.id, ink, "ink"));
                     }
                 }
+                ObjKind::Light(l) => r.extend(l.only.iter().map(|&t| (o.id, t, "only"))),
                 ObjKind::Camera(c) => {
                     if let Some(f) = c.dof.as_ref().and_then(|d| d.focus_obj) {
                         r.push((o.id, f, "focus_obj"));
                     }
-                    for m in &c.moves {
-                        r.extend(m.of.map(|f| (o.id, f, "move of")));
-                        r.extend(m.via.iter().filter_map(|v| match v {
-                            crate::moves::Via::Obj(f) => Some((o.id, *f, "move via")),
-                            _ => None,
-                        }));
+                    if let Some(crate::shot::Sharp::On(f)) = c.sharp {
+                        r.push((o.id, f, "sharp"));
+                    }
+                    if let Some(t) = &c.shot {
+                        r.extend(t.of.iter().map(|f| (o.id, *f, "shot of")));
+                        r.extend(t.over.map(|f| (o.id, f, "shot over")));
                     }
                 }
                 _ => {}
@@ -592,6 +628,7 @@ impl Scene {
                 r.push((s.id, c, "cam"));
             }
         }
+        r.extend(self.world.fog_over.iter().map(|t| (Id(0), *t, "fog_over")));
         r
     }
 
@@ -643,7 +680,7 @@ impl Scene {
         }
         let want = |field: &str| match field {
             "toon" => Kind::Ramp,
-            "mat" | "ink" | "particles mat" => Kind::Material,
+            "mat" | "ink" | "particles mat" | "liquid mat" => Kind::Material,
             "mesh" => Kind::Mesh,
             "skin" => Kind::Skin,
             _ => Kind::Object,
@@ -658,7 +695,7 @@ impl Scene {
                         .map(|e| e.1)
                         .unwrap_or("?")
                 ),
-                None => String::new(),
+                None => "world".into(),
             };
             match idx.by_id.get(&target) {
                 None => out.push(Issue::new(
@@ -903,7 +940,7 @@ impl<'a> Tx<'a> {
             .map(|r| {
                 format!(
                     "{} ({})",
-                    self.scene.name_of(r.0).map(|x| x.1).unwrap_or("?"),
+                    self.scene.name_of(r.0).map(|x| x.1).unwrap_or("world"),
                     r.2
                 )
             })
@@ -1304,6 +1341,18 @@ mod tests {
         tx.remove(o).unwrap();
         let cs = tx.commit().unwrap();
         assert_eq!(cs.changes, vec![Change::Remove(Kind::Object, o)]);
+    }
+
+    #[test]
+    fn a_material_or_pose_of_its_own_is_a_change() {
+        let mut s = Scene::new("t");
+        let id = s.add_object(Object::new(Id(0), "Mug"));
+        let mut b = s.clone();
+        b.objects[0].mats = vec![Id(9)];
+        assert_eq!(diff(&s, &b).changes, vec![Change::Object(id)]);
+        let mut b = s.clone();
+        b.objects[0].pose = Some(Transform::default());
+        assert_eq!(diff(&s, &b).changes, vec![Change::Object(id)]);
     }
 
     #[test]

@@ -28,6 +28,10 @@ use std::path::Path;
 pub enum Op {
     Fit(String),
     Bind(Vec<String>, String),
+    /// `rm move Hero keep=true` ([`crate::keep`]).
+    Keep(String),
+    /// `import "walk.bvh" onto=Rig` ([`crate::filein`]).
+    Motion(crate::filein::Ask),
 }
 
 fn usage(kw: &str) -> &'static str {
@@ -80,6 +84,8 @@ fn issues(v: Vec<Issue>) -> ToolError {
 pub fn apply(s: &mut Scene, dir: &Path, op: &Op) -> Result<String, ToolError> {
     match op {
         Op::Fit(r) => fit(s, r),
+        Op::Keep(n) => crate::keep::apply(s, dir, n),
+        Op::Motion(a) => crate::filein::motion(s, dir, a),
         Op::Bind(objs, r) => {
             let mut out = vec![];
             for o in objs {

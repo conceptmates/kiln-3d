@@ -27,7 +27,9 @@ fn install_list_run_and_script() {
     let home = d.join("home");
     let proj = d.join("proj");
     std::fs::create_dir_all(&proj).unwrap();
-    std::fs::write(proj.join("scene.kiln"), SCENE).unwrap();
+    // the user's notes, and a line spelt their way
+    let mine = format!("# do not touch\n{SCENE}# spare\nmat   Mine base=#ff6600\t# brand\n");
+    std::fs::write(proj.join("scene.kiln"), &mine).unwrap();
     let ex = examples();
 
     // Install array (user) and the script (project); scatter stays out.
@@ -73,7 +75,7 @@ fn install_list_run_and_script() {
     assert_eq!(list.lines().count(), 2, "{list}");
     assert!(list.starts_with("align_to_floor sel z:num=0 |"), "{list}");
 
-    // run writes in place: rev 0 -> 1, three new objects.
+    // run writes in place: rev 0 -> 1, three new objects, and not a byte else.
     let o = cli(
         &home,
         &proj,
@@ -96,7 +98,10 @@ fn install_list_run_and_script() {
         text(&o)
     );
     let s = kiln_lang::parse(&std::fs::read_to_string(proj.join("scene.kiln")).unwrap()).unwrap();
-    assert_eq!((s.rev, s.objects.len()), (1, 8));
+    assert_eq!(s.objects.len(), 8);
+    let now = std::fs::read_to_string(proj.join("scene.kiln")).unwrap();
+    let old: Vec<&str> = now.lines().filter(|l| !l.contains("Box.00")).collect();
+    assert_eq!(old, mine.lines().collect::<Vec<_>>(), "{now}");
 
     // The installed project script by name, then -o leaves the input alone.
     let o = cli(
@@ -113,11 +118,12 @@ fn install_list_run_and_script() {
         ],
     );
     assert!(o.status.success(), "{:?}", text(&o));
-    let out = kiln_lang::parse(&std::fs::read_to_string(proj.join("out.kiln")).unwrap()).unwrap();
-    assert_eq!(out.rev, 2);
-    let same =
-        kiln_lang::parse(&std::fs::read_to_string(proj.join("scene.kiln")).unwrap()).unwrap();
-    assert_eq!(same.rev, 1);
+    let out = std::fs::read_to_string(proj.join("out.kiln")).unwrap();
+    assert!(out != now && out.contains("# do not touch\n") && out.contains("#ff6600\t# brand\n"));
+    assert_eq!(
+        std::fs::read_to_string(proj.join("scene.kiln")).unwrap(),
+        now
+    );
 
     // run-script straight from a file; dry-run writes nothing.
     let script = ex.join("align_to_floor.py");
@@ -136,7 +142,7 @@ fn install_list_run_and_script() {
     assert!(text(&o).0.starts_with("dry-run: 4 edits"), "{:?}", text(&o));
     assert_eq!(
         std::fs::read_to_string(proj.join("scene.kiln")).unwrap(),
-        kiln_lang::print(&same)
+        now
     );
 
     // Structured errors, exit 1.

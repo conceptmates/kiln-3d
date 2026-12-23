@@ -30,6 +30,8 @@ pub struct Imported {
     /// What could not be represented, as `area.key` paths (sorted, unique), most with a
     /// `(reason)`; [`Imported::reasons`] splits them.
     pub dropped: Vec<String>,
+    /// Kiln wrote the file, or its extras came with it: every number in it is meant.
+    pub own: bool,
 }
 
 /// One dropped item: what (`area.key` path) and why it was not kept.
@@ -80,7 +82,7 @@ impl Imported {
     /// Every dropped item with its reason.
     ///
     /// ```
-    /// let i = kiln_io::import::Imported { scene: kiln_ir::Scene::new("s"), dropped: vec!["gltf.scenes (only the default scene)".into()] };
+    /// let i = kiln_io::import::Imported { scene: kiln_ir::Scene::new("s"), dropped: vec!["gltf.scenes (only the default scene)".into()], own: false };
     /// assert_eq!(i.reasons()[0].why, "only the default scene");
     /// ```
     pub fn reasons(&self) -> Vec<Dropped> {
@@ -149,7 +151,7 @@ pub(crate) fn raw_extras(r: &Option<Box<serde_json::value::RawValue>>) -> Extras
 }
 
 /// Vertex attributes that survive export (others stay readable through the asset reference).
-const KEPT_ATTR: [&str; 8] = [
+const KEPT_ATTR: [&str; 10] = [
     "POSITION",
     "NORMAL",
     "TANGENT",
@@ -158,6 +160,8 @@ const KEPT_ATTR: [&str; 8] = [
     "COLOR_0",
     "JOINTS_0",
     "WEIGHTS_0",
+    "_PIVOT",
+    "_SWAY",
 ];
 
 const SUPPORTED_EXT: [&str; 12] = [
@@ -351,6 +355,7 @@ pub fn import_doc(doc: &Document, opts: &ImportOpts) -> Result<Imported, Error> 
                         file: cx.asset_ref.clone(),
                         frag: frag_for("", n.index(), &node_names),
                     };
+                    mx.remove("kiln_splats"); // read from the file when it is drawn
                     // procedural meshes written by kiln export come back as primitives
                     let src = match mx.remove("kiln_prim").map(serde_json::from_value::<Prim>) {
                         Some(Ok(p)) => MeshSrc::Prim(p),
@@ -483,9 +488,13 @@ pub fn import_doc(doc: &Document, opts: &ImportOpts) -> Result<Imported, Error> 
             msg.join("; ")
         )));
     }
+    if !root.asset.generator.as_deref().is_some_and(|g| g.starts_with("kiln ")) {
+        crate::views::keep_near(&mut s, &mut crate::glb::Assets::quick(cx.base.clone().unwrap_or_default()));
+    }
     Ok(Imported {
         scene: s,
         dropped: cx.dropped.into_iter().collect(),
+        own: opts.extras.is_some() || root.asset.generator.as_deref().is_some_and(|g| g.starts_with("kiln ")),
     })
 }
 
@@ -502,6 +511,7 @@ pub(crate) fn camera(c: &gltf::Camera, aspect: f32) -> Camera {
             cam.clip = [o.znear(), o.zfar()];
         }
     }
+    cam.clip_set = cam.clip != Camera::default().clip;
     cam
 }
 
@@ -747,9 +757,15 @@ pub(crate) fn material(cx: &mut Cx, m: &gltf::Material, id: Id, name: &str) -> M
         mat.translucency = f(dt, "diffuseTransmissionFactor", 0.0);
         let mut c = [1.0f32; 3];
         for (i, x) in c.iter_mut().enumerate() {
-            *x = dt["diffuseTransmissionColorFactor"][i].as_f64().unwrap_or(1.0) as f32;
+            *x = dt["diffuseTransmissionColorFactor"][i]
+                .as_f64()
+                .unwrap_or(1.0) as f32;
         }
-        let ct = tex_json(cx, TexSlot::TranslucencyColor, &dt["diffuseTransmissionColorTexture"]);
+        let ct = tex_json(
+            cx,
+            TexSlot::TranslucencyColor,
+            &dt["diffuseTransmissionColorTexture"],
+        );
         // the base colour and its texture again: "the base colour comes through"
         let base = tex.iter().find(|t| t.slot == TexSlot::Base);
         let same = match (&ct, base) {
@@ -762,7 +778,11 @@ pub(crate) fn material(cx: &mut Cx, m: &gltf::Material, id: Id, name: &str) -> M
             mat.translucency_color = Some(c);
             tex.extend(ct);
         }
-        tex.extend(tex_json(cx, TexSlot::Translucency, &dt["diffuseTransmissionTexture"]));
+        tex.extend(tex_json(
+            cx,
+            TexSlot::Translucency,
+            &dt["diffuseTransmissionTexture"],
+        ));
     }
     tex.sort_by_key(|t| t.slot);
     mat.tex = tex;

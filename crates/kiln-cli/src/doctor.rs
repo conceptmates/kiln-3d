@@ -221,7 +221,7 @@ fn gpu() -> Check {
     )
 }
 
-/// Open Image Denoise for `pt` renders (library from `KILN_OIDN`, loaded at run time).
+/// Open Image Denoise for `pt` renders (library from `KILN_OIDN` or a usual place, loaded at run time).
 #[cfg(feature = "oidn")]
 fn oidn() -> Check {
     match kiln_render::oidn_status() {
@@ -229,7 +229,7 @@ fn oidn() -> Check {
         Err(e) => Check::warn(
             "oidn",
             format!("pt uses Kiln's own denoiser: {e}"),
-            "download Open Image Denoise 2.x (github.com/RenderKit/oidn releases) and set KILN_OIDN to its folder",
+            "KILN_OIDN=<folder> also points at an unpacked release (github.com/RenderKit/oidn/releases)",
         ),
     }
 }
@@ -363,7 +363,7 @@ fn ffmpeg() -> Check {
         _ => {
             return Check::fail(
                 "ffmpeg",
-                "ffmpeg not found on PATH (MP4 output off)",
+                "ffmpeg not found on PATH or in Homebrew's folders (MP4 output off)",
                 "install ffmpeg with NVENC (Linux + NVIDIA) or VideoToolbox (macOS)",
             )
         }

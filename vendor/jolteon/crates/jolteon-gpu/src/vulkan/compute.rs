@@ -19,6 +19,13 @@ pub(crate) struct ComputePipeline {
     bindings: vk::DescriptorSetLayout,
     count: usize,
     rays: bool,
+    /// kiln patch m02: work units per pixel, and the first workgroup of the next dispatch.
+    pub(crate) load: Cell<f64>,
+    pub(crate) tiles: std::cell::RefCell<Vec<[usize; 4]>>,
+    /// kiln patch k143: made to start at an offset, whatever its name.
+    pub(crate) based: Cell<bool>,
+    /// kiln patch m03: `kernel_realtime` only, see `kiln_mat::with_graphs`.
+    pub(crate) before: std::cell::RefCell<Option<crate::imp::kiln_mat::Before>>,
 }
 
 #[path = "../../vulkan/spv/kernels.rs"]
@@ -67,6 +74,10 @@ impl Device {
             bindings: set,
             count,
             rays,
+            load: Cell::new(0.0),
+            tiles: Default::default(),
+            based: Default::default(),
+            before: Default::default(),
         };
         let layouts = [set];
         unsafe {
@@ -86,24 +97,124 @@ impl Device {
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
         let pool =
             unsafe { self.0.raw.create_command_pool(&info, None) }.map_err(|e| e.to_string())?;
+        let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(STAMPS);
+        // SAFETY: plain object creation on this live device; destroyed with the queue.
+        let stamps = unsafe { self.0.raw.create_query_pool(&info, None) }.map_err(|e| {
+            unsafe { self.0.raw.destroy_command_pool(pool, None) };
+            e.to_string()
+        })?;
         Ok(CommandQueue {
             ctx: self.0.clone(),
             pool,
+            stamps,
+            gpu_ms: Cell::new([0.0; 4]),
+            running: Default::default(),
+            pace: Default::default(),
         })
     }
 }
 
 impl ComputePipeline {
-    fn handle(&self) -> Result<vk::Pipeline, String> {
+    pub(crate) fn handle(&self) -> Result<vk::Pipeline, String> {
+        self.build(vk::PipelineCreateFlags::empty())
+    }
+
+    /// kiln patch m02: compile now instead of at the first dispatch; `quick` asks the driver not to optimise.
+    pub(crate) fn warm(&self, quick: bool) -> Result<(), String> {
+        let flag = if quick { vk::PipelineCreateFlags::DISABLE_OPTIMIZATION } else { vk::PipelineCreateFlags::empty() };
+        self.build(flag).map(|_| ())
+    }
+
+    fn build(&self, extra: vk::PipelineCreateFlags) -> Result<vk::Pipeline, String> {
         let pipeline = self.raw.get();
         if pipeline != vk::Pipeline::null() {
             return Ok(pipeline);
         }
+        let extra = if self.based.get() { extra | vk::PipelineCreateFlags::DISPATCH_BASE } else { extra };
         // Compile only kernels used by this process. The Rc-owned device and
         // its command queue are confined to one thread.
-        let name = self.name;
-        let dev = &self.ctx.raw;
-        let words = ash::util::read_spv(&mut Cursor::new(self.code)).map_err(|e| e.to_string())?;
+        let pipeline = crate::imp::kiln_warm::noticed(|| compile(self.ctx.shared, self.layout, self.code, self.name, extra))?;
+        self.raw.set(pipeline);
+        Ok(pipeline)
+    }
+}
+
+/// kiln patch m04: compile many pipelines on a few threads (the driver uses one per pipeline).
+pub(crate) fn compile_all(jobs: &[ComputePipeline], progress: &mut dyn FnMut(usize, usize, &str, f32)) -> Result<(), String> {
+    let todo: Vec<_> = jobs.iter().map(|j| (j.ctx.shared, j.layout, j.code, j.name)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 6));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut result = Ok(());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let (tx, todo, next) = (tx.clone(), &todo, &next);
+            s.spawn(move || {
+                while let Some((gpu, layout, code, name)) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let t = std::time::Instant::now();
+                    let made = compile(gpu, *layout, code, name, vk::PipelineCreateFlags::empty());
+                    // SAFETY: nothing else has seen the pipeline; `Kept` has the result on disk
+                    let made = made.map(|p| unsafe { gpu.raw.destroy_pipeline(p, None) });
+                    let _ = tx.send((*name, t.elapsed().as_secs_f32(), made));
+                }
+            });
+        }
+        drop(tx);
+        for (i, (name, secs, made)) in rx.iter().enumerate() {
+            progress(i + 1, jobs.len(), name, secs);
+            if result.is_ok() {
+                result = made;
+            }
+        }
+    });
+    result
+}
+
+/// kiln patch m05: a compiled kernel on disk, for every program on this machine: the NVIDIA driver's own cache goes by the
+/// name of the program, so `kiln warm` would not help `kiln-mcp`. Eight bytes of checksum, then the driver's data.
+struct Kept(Option<std::path::PathBuf>);
+
+impl Kept {
+    fn of(gpu: &super::Shared, code: &[u8], flags: vk::PipelineCreateFlags) -> Self {
+        Self(gpu.kernel_cache.as_ref().map(|(dir, device)| {
+            let key = device ^ jolteon_ir::fnv1a_64(code).rotate_left(1) ^ u64::from(flags.as_raw()).rotate_left(32);
+            dir.join(format!("vulkan_v1_{key:016x}.bin"))
+        }))
+    }
+
+    fn read(&self) -> Option<Vec<u8>> {
+        let mut data = std::fs::read(self.0.as_ref()?).ok()?;
+        let sum = data.get(..8)?.try_into().ok().map(u64::from_le_bytes)?;
+        data.drain(..8);
+        (jolteon_ir::fnv1a_64(&data) == sum).then_some(data)
+    }
+
+    /// Best effort: without a file the next program compiles again.
+    fn write(&self, data: &[u8]) {
+        let Some(path) = &self.0 else { return };
+        let part = path.with_extension(format!("{}.part", std::process::id()));
+        let all = [&jolteon_ir::fnv1a_64(data).to_le_bytes()[..], data].concat();
+        let _ = path.parent().map(std::fs::create_dir_all);
+        if std::fs::write(&part, all).and_then(|()| std::fs::rename(&part, path)).is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+    }
+}
+
+fn compile(
+    gpu: &super::Shared,
+    layout: vk::PipelineLayout,
+    code: &'static [u8],
+    name: &str,
+    extra: vk::PipelineCreateFlags,
+) -> Result<vk::Pipeline, String> {
+        let dev = &gpu.raw;
+        // kernels that run in tiles
+        let base = name.starts_with("kernel_pathtrace");
+        let flags = extra | if base || name.contains("_mat") || name.ends_with("_pause") { vk::PipelineCreateFlags::DISPATCH_BASE } else { vk::PipelineCreateFlags::empty() };
+        let kept = Kept::of(gpu, code, flags);
+        let data = kept.read();
+        let words = ash::util::read_spv(&mut Cursor::new(code)).map_err(|e| e.to_string())?;
         // SAFETY: The live device owns the layout. Shader code comes from the
         // embedded SPIR-V, and the temporary module lives through pipeline creation.
         unsafe {
@@ -114,27 +225,35 @@ impl ComputePipeline {
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main");
+            // the driver checks the data against its own version and device
+            let cache = dev
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(data.as_deref().unwrap_or(&[])), None)
+                .unwrap_or(vk::PipelineCache::null());
             let compiled = dev.create_compute_pipelines(
-                vk::PipelineCache::null(),
+                cache,
                 &[vk::ComputePipelineCreateInfo::default()
                     .stage(stage)
-                    .layout(self.layout)],
+                    .flags(flags)
+                    .layout(layout)],
                 None,
             );
             dev.destroy_shader_module(module, None);
-            let pipeline = match compiled {
-                Ok(pipelines) => pipelines[0],
+            if data.is_none() && compiled.is_ok() && cache != vk::PipelineCache::null() {
+                if let Ok(new) = dev.get_pipeline_cache_data(cache) {
+                    kept.write(&new);
+                }
+            }
+            dev.destroy_pipeline_cache(cache, None);
+            match compiled {
+                Ok(pipelines) => Ok(pipelines[0]),
                 Err((partial, error)) => {
                     for p in partial {
                         dev.destroy_pipeline(p, None);
                     }
-                    return Err(format!("compile {name}: {error}"));
+                    Err(format!("compile {name}: {error}"))
                 }
-            };
-            self.raw.set(pipeline);
-            Ok(pipeline)
+            }
         }
-    }
 }
 
 impl Drop for ComputePipeline {
@@ -152,13 +271,28 @@ impl Drop for ComputePipeline {
 pub(crate) struct CommandQueue {
     ctx: Rc<Context>,
     pool: vk::CommandPool,
+    /// kiln patch k95: timestamps of the running submission (start, end, and two marks inside a scene update) and the
+    /// GPU time of the submissions since [`CommandQueue::take_gpu_ms`]: all, deform passes, BLAS refits, TLAS build.
+    stamps: vk::QueryPool,
+    gpu_ms: Cell<[f64; 4]>,
+    /// kiln patch m21: the kernels of the running submission, for the message when the device is lost.
+    running: std::cell::RefCell<Vec<&'static str>>,
+    /// kiln patch m02: how much graph work fits a submission.
+    pub(crate) pace: crate::imp::kiln_mat::Pace,
 }
+
+/// kiln patch k95: number of timestamps of a submission.
+const STAMPS: u32 = 4;
 
 impl CommandQueue {
     pub(super) fn submit(
         &self,
         encode: impl FnOnce(vk::CommandBuffer) -> Result<(), String>,
     ) -> Result<(), String> {
+        if let Some(why) = self.ctx.lost.get() {
+            return Err(why.clone());
+        }
+        self.running.borrow_mut().clear();
         let dev = &self.ctx.raw;
         let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.pool)
@@ -170,8 +304,14 @@ impl CommandQueue {
             let info = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             unsafe { dev.begin_command_buffer(cmd, &info) }.map_err(|e| e.to_string())?;
+            // kiln patch k95: GPU time of the submission.
+            unsafe {
+                dev.cmd_reset_query_pool(cmd, self.stamps, 0, STAMPS);
+                dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.stamps, 0);
+            }
             encode(cmd)?;
             unsafe {
+                dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 1);
                 dev.end_command_buffer(cmd).map_err(|e| e.to_string())?;
                 // kiln patch k33: the queue is shared by every session in the process.
                 let _queue = self.ctx.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -180,15 +320,52 @@ impl CommandQueue {
                     &[vk::SubmitInfo::default().command_buffers(&cmds)],
                     vk::Fence::null(),
                 )
-                .map_err(|e| format!("submit Vulkan commands: {e}"))?;
+                .map_err(|e| self.failed("submit", e))?;
                 dev.queue_wait_idle(self.ctx.queue)
-                    .map_err(|e| format!("wait for Vulkan commands: {e}"))
+                    .map_err(|e| self.failed("wait for", e))
             }
         })();
         unsafe {
             dev.free_command_buffers(self.pool, &cmds);
         }
+        if result.is_ok() {
+            let mut ms = self.gpu_ms.get();
+            ms[0] += self.stamp_ms(0, 1);
+            self.gpu_ms.set(ms);
+        }
         result
+    }
+
+    /// kiln patch m21: a lost device names its kernels, and whatever comes after it in this process says so.
+    fn failed(&self, what: &str, e: vk::Result) -> String {
+        if e != vk::Result::ERROR_DEVICE_LOST {
+            return format!("{what} Vulkan commands: {e}");
+        }
+        let at = match self.running.borrow().join(", ") {
+            k if k.is_empty() => "a scene upload or update".to_string(),
+            k => k,
+        };
+        let _ = self.ctx.lost.set(format!("the graphics device was lost earlier in this process, in {at}; start the program again"));
+        format!("the graphics device was lost in {at} ({what} Vulkan commands: {e})")
+    }
+
+    /// kiln patch k95: milliseconds between two timestamps of the last submission (0 when one was not written).
+    fn stamp_ms(&self, a: u32, b: u32) -> f64 {
+        let read = |i: u32| {
+            let mut t = [0u64; 1];
+            // SAFETY: the submission has finished; without WAIT an unwritten query returns NOT_READY.
+            unsafe { self.ctx.raw.get_query_pool_results(self.stamps, i, &mut t, vk::QueryResultFlags::TYPE_64) }.ok().map(|_| t[0])
+        };
+        match (read(a), read(b)) {
+            (Some(a), Some(b)) => b.saturating_sub(a) as f64 * f64::from(self.ctx.limits.timestamp_period) * 1e-6,
+            _ => 0.0,
+        }
+    }
+
+    /// kiln patch k95: GPU milliseconds since the last call: every submission, and inside scene updates the deform
+    /// passes, the BLAS refits and the TLAS build.
+    pub(crate) fn take_gpu_ms(&self) -> [f64; 4] {
+        self.gpu_ms.take()
     }
 
     /// kiln-phase0 patch 10: one DMA copy of a GPU-only buffer into a host-cached readback buffer.
@@ -229,8 +406,33 @@ impl CommandQueue {
         &self,
         passes: &[(&ComputePipeline, &[Arg<'_>], usize, usize)],
     ) -> Result<(), String> {
+        crate::imp::kiln_mat::with_graphs(passes, |p| self.dispatch_2d_chain(p)) // kiln patch m03
+    }
+
+    /// kiln patch k142: Metal does not wait here.
+    pub(crate) fn dispatch_2d_chain_later(&self, passes: &[(&ComputePipeline, &[Arg<'_>], usize, usize)]) -> Result<(), String> {
+        self.dispatch_2d_chain_sync(passes)
+    }
+
+    fn dispatch_2d_chain(&self, passes: &[(&ComputePipeline, &[Arg<'_>], usize, usize)]) -> Result<(), String> {
         if passes.is_empty() {
             return Ok(());
+        }
+        // kiln patch m02: heavy material graphs go out in several submissions, far below the driver's timeout
+        if passes.iter().any(|p| p.0.load.get() > 0.0) {
+            for p in passes {
+                p.0.handle()?; // the pace is about the GPU, not about compiling
+            }
+            let sizes: Vec<_> = passes.iter().map(|p| (p.0.load.get(), p.2, p.3)).collect();
+            return self.pace.run(&sizes, &mut |at, n, tiles| {
+                let part = &passes[at..at + n];
+                passes[at].0.tiles.replace(tiles);
+                let pool = self.descriptor_pool(part)?;
+                let result = self.submit(|cmd| self.encode_passes(cmd, pool, part));
+                passes[at].0.tiles.take();
+                unsafe { self.ctx.raw.destroy_descriptor_pool(pool, None) };
+                result
+            });
         }
         let pool = self.descriptor_pool(passes)?;
         let result = self.submit(|cmd| self.encode_passes(cmd, pool, passes));
@@ -241,20 +443,30 @@ impl CommandQueue {
     }
 
     /// kiln patch k02: one submission for a resident-scene update: `passes` (GPU skinning / morph targets
-    /// rewriting vertices), then refits of the `refit` BLASes and a rebuild of `accel`'s TLAS.
+    /// rewriting vertices), then refits of the `refit` BLASes (new builds of those that are also in `anew`) and a rebuild of `accel`'s TLAS.
     pub(crate) fn update_resident_sync(
         &self,
         passes: &[(&ComputePipeline, &[Arg<'_>], usize, usize)],
         accel: &mut AccelerationStructure,
         refit: &[u32],
+        anew: &[u32],
     ) -> Result<(), String> {
         let pool = if passes.is_empty() { vk::DescriptorPool::null() } else { self.descriptor_pool(passes)? };
         let result = self.submit(|cmd| {
             if !passes.is_empty() {
                 self.encode_passes(cmd, pool, passes)?;
             }
-            accel.encode_refit(cmd, refit)
+            // kiln patch k95: marks after the deform passes and (in `encode_refit`) after the BLAS refits.
+            unsafe { self.ctx.raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 2) };
+            accel.encode_refit(cmd, refit, anew, (self.stamps, 3))
         });
+        if result.is_ok() {
+            let mut ms = self.gpu_ms.get();
+            for (m, (a, b)) in ms[1..].iter_mut().zip([(0, 2), (2, 3), (3, 1)]) {
+                *m += self.stamp_ms(a, b);
+            }
+            self.gpu_ms.set(ms);
+        }
         if pool != vk::DescriptorPool::null() {
             unsafe {
                 self.ctx.raw.destroy_descriptor_pool(pool, None);
@@ -297,6 +509,7 @@ impl CommandQueue {
         pool: vk::DescriptorPool,
         passes: &[(&ComputePipeline, &[Arg<'_>], usize, usize)],
     ) -> Result<(), String> {
+        self.running.borrow_mut().extend(passes.iter().map(|p| p.0.name));
         let dev = &self.ctx.raw;
         for &(pso, args, w, h) in passes {
             if args.len() != pso.count || !Rc::ptr_eq(&pso.ctx, &self.ctx) {
@@ -376,7 +589,13 @@ impl CommandQueue {
                     &sets,
                     &[],
                 );
-                dev.cmd_dispatch(cmd, groups[0] as u32, groups[1] as u32, 1);
+                let tiles = pso.tiles.borrow(); // kiln patch m02
+                if tiles.is_empty() {
+                    dev.cmd_dispatch(cmd, groups[0] as u32, groups[1] as u32, 1);
+                }
+                for [x, y, w, h] in tiles.iter().map(|t| t.map(|v| v.div_ceil(8) as u32)) {
+                    dev.cmd_dispatch_base(cmd, x, y, 0, w, h, 1);
+                }
                 let barrier = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(
@@ -402,7 +621,31 @@ impl CommandQueue {
 impl Drop for CommandQueue {
     fn drop(&mut self) {
         unsafe {
+            self.ctx.raw.destroy_query_pool(self.stamps, None);
             self.ctx.raw.destroy_command_pool(self.pool, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::Kept;
+
+    #[test]
+    fn a_kept_kernel_comes_back_and_a_broken_file_does_not() {
+        let dir = std::env::temp_dir().join(format!("jolteon-kept-{}", std::process::id()));
+        let kept = Kept(Some(dir.join("a/k.bin")));
+        assert!(kept.read().is_none());
+        kept.write(b"compiled");
+        assert_eq!(kept.read().as_deref(), Some(&b"compiled"[..]));
+        for broken in [&b""[..], b"short", b"12345678compiled"] {
+            std::fs::write(dir.join("a/k.bin"), broken).expect("write");
+            assert!(kept.read().is_none(), "{broken:?}");
+        }
+        kept.write(b"again"); // what a render does after compiling
+        assert_eq!(kept.read().as_deref(), Some(&b"again"[..]));
+        assert_eq!(std::fs::read_dir(dir.join("a")).expect("dir").count(), 1, "a part file stayed behind");
+        Kept(None).write(b"nowhere");
+        std::fs::remove_dir_all(dir).expect("clean up");
     }
 }

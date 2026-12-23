@@ -273,6 +273,8 @@ pub struct Mesh {
     pub edges: Vec<[u32; 2]>,
     /// Smooth shading (vertex normals); false = flat (face normals), the GN primitive default.
     pub smooth: bool,
+    /// Values of the faces.
+    pub face_attrs: Attrs,
     /// Per-corner normals when known (meshes from assets): used instead of face/vertex normals.
     pub corner_normals: Option<Vec<V3>>,
     /// Point-domain attributes (e.g. `id`).
@@ -410,6 +412,8 @@ impl Mesh {
     pub fn join(&mut self, o: &Mesh) {
         let base = self.pos.len() as u32;
         let (na, nb) = (self.pos.len(), o.pos.len());
+        let nf = self.faces();
+        join_attrs(&mut self.face_attrs, nf, &o.face_attrs, o.faces());
         let had_faces = self.faces() > 0;
         if self.corner_normals.is_some() || o.corner_normals.is_some() {
             let own = self

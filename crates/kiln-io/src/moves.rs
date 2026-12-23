@@ -1,14 +1,15 @@
-//! Camera moves ([`kiln_ir::moves`]) as plain keys. Every frame of the timeline is computed from the scene alone, in
+//! Moves ([`kiln_ir::moves`]) as plain keys: of things ([`things`]) before the physics, of cameras after it. Every frame of the timeline is computed from the scene alone, in
 //! order from its first frame, so the same text gives the same bytes and a frame drawn alone equals the one in a film.
 use kiln_ir::math::{self, Mat4, Quat};
 use kiln_ir::moves::{Ease, Move, MoveKind, Via};
-use kiln_ir::{Clip, Id, Interp, ObjKind, Prop, Scene, Track};
+use kiln_ir::{Clip, Id, Interp, ObjKind, Object, Prop, Scene, Track};
 use kiln_phys::setup::Hier;
 use std::borrow::Cow;
+use std::collections::HashMap;
 
-type V = [f64; 3];
+pub(crate) type V = [f64; 3];
 
-/// A camera at one frame, in the world.
+/// A camera at one frame, in the world. A thing travels as the camera that looks along its front (-y), its top up.
 #[derive(Clone, Copy, Debug)]
 struct Pose {
     p: V,
@@ -17,31 +18,36 @@ struct Pose {
     focus: f64,
 }
 
-fn add(a: V, b: V) -> V {
+pub(crate) fn add(a: V, b: V) -> V {
     std::array::from_fn(|i| a[i] + b[i])
 }
-fn sub(a: V, b: V) -> V {
+pub(crate) fn sub(a: V, b: V) -> V {
     std::array::from_fn(|i| a[i] - b[i])
 }
-fn mul(a: V, k: f64) -> V {
+pub(crate) fn mul(a: V, k: f64) -> V {
     a.map(|v| v * k)
 }
-fn dot(a: V, b: V) -> f64 {
+pub(crate) fn cross(a: V, b: V) -> V {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+pub(crate) fn dot(a: V, b: V) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn len(a: V) -> f64 {
+pub(crate) fn len(a: V) -> f64 {
     dot(a, a).sqrt()
 }
-fn turn(q: Quat, v: V) -> V {
+pub(crate) fn turn(q: Quat, v: V) -> V {
     let m = math::quat_to_mat3(q);
     std::array::from_fn(|i| dot(m[i], v))
 }
-fn about(axis: V, a: f64) -> Quat {
+pub(crate) fn about(axis: V, a: f64) -> Quat {
     let (s, c) = (a * 0.5).sin_cos();
     let l = len(axis).max(1e-12);
     [axis[0] / l * s, axis[1] / l * s, axis[2] / l * s, c]
 }
-const UP: V = [0.0, 0.0, 1.0];
+pub(crate) const UP: V = [0.0, 0.0, 1.0];
+/// The axes of a thing in those of a camera that looks along its -y: rot=90,0,180.
+const FRONT: Quat = [0.0, std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2, 0.0];
 
 /// Heading (from +y towards -x, as a camera pans left) and height angle of a direction.
 fn angles(d: V) -> [f64; 2] {
@@ -67,7 +73,7 @@ fn keep(q: Quat, from: V, to: V) -> Quat {
     let right = [b[0].cos(), b[0].sin(), 0.0];
     math::quat_mul(about(right, b[1] - a[1]), math::quat_mul(about(UP, wrap(b[0] - a[0])), q))
 }
-fn slerp(a: Quat, b: Quat, t: f64) -> Quat {
+pub(crate) fn slerp(a: Quat, b: Quat, t: f64) -> Quat {
     let d: f64 = (0..4).map(|i| a[i] * b[i]).sum();
     let s = if d < 0.0 { -1.0 } else { 1.0 };
     let w = (d * s).min(1.0).acos();
@@ -122,7 +128,7 @@ fn layered(seed: u32, lane: u32, t: f64) -> f64 {
 }
 
 /// A smooth line through points: centripetal Catmull-Rom, which has no loops or overshoots between them.
-fn curve(pts: &[V], n: usize) -> Vec<V> {
+pub(crate) fn curve(pts: &[V], n: usize) -> Vec<V> {
     let k = pts.len();
     let at = |i: isize| -> V {
         if i < 0 {
@@ -176,6 +182,31 @@ struct Bake<'a> {
     first: i32,
     dt: f64,
     mid: &'a dyn Fn(Id) -> V,
+    /// The one that moves is not a camera.
+    thing: bool,
+    ground: Option<&'a Ground<'a>>,
+}
+
+/// What figures walk on: everything that stands still, as it is drawn on the first frame.
+struct Ground<'a> {
+    world: crate::shots::World<'a>,
+    /// It moves, or something it hangs on does.
+    moves: std::collections::HashSet<Id>,
+}
+impl Ground<'_> {
+    fn new<'a>(s: &'a Scene, tracks: &'a [Track], assets: &mut crate::glb::Assets) -> Option<Ground<'a>> {
+        let world = crate::shots::World::new(s, tracks, f64::from(s.timeline.start), assets).ok()?;
+        let place = |p: Prop| matches!(p, Prop::Pos | Prop::Rot | Prop::Quat | Prop::Scale);
+        let mut goes: Vec<Id> = tracks.iter().filter(|t| place(t.prop) && t.times.len() > 1).map(|t| t.target).collect();
+        for o in &s.objects {
+            let falls = o.phys.as_ref().is_some_and(|p| p.cloth.is_some() || p.body.as_ref().is_some_and(|b| b.kind.falls()));
+            if falls || !o.moves.is_empty() || !o.rig.is_empty() || !o.cons.is_empty() || o.armature.is_some() {
+                goes.push(o.id);
+            }
+        }
+        let moves = world.family(&goes).into_iter().collect();
+        Some(Ground { world, moves })
+    }
 }
 
 impl Bake<'_> {
@@ -360,7 +391,8 @@ impl Bake<'_> {
             }
             Path | Drone => {
                 let drone = m.kind == Drone;
-                let ahead = f64::from(m.ahead.unwrap_or(0.5)) / (self.dt * (b - a).max(1) as f64);
+                // a camera looks ahead, a car points along its way
+                let ahead = f64::from(m.ahead.unwrap_or(if self.thing { 0.0 } else { 0.5 })) / (self.dt * (b - a).max(1) as f64);
                 let fixed = m.via.iter().all(|v| matches!(v, Via::At(_)));
                 let line = |i: usize| {
                     let pts: Vec<V> = m
@@ -435,7 +467,48 @@ impl Bake<'_> {
                 hold(cam, b);
             }
             Bank => self.bank(&mut cam[a..=b], amount),
+            // all lines of a figure at once: [`Bake::legs`]
+            Walk | Run | Idle | Flap => {}
         }
+    }
+
+    /// The lines of `o` for its legs, all at once: they go into its place and heading, and into the keys of its bones.
+    fn legs(&self, o: &Object, axes: &[Quat], cam: &mut [Pose]) -> Result<crate::gait::Walk, String> {
+        let size = math::mat4_decompose(&self.world(o.id, 0)).2;
+        let k = size.iter().map(|v| v.abs()).sum::<f64>() / 3.0;
+        if k < 1e-9 || size.iter().any(|v| (v.abs() / k - 1.0).abs() > 0.02) {
+            return Err(format!("its scale {} is not the same all ways", size.map(|v| format!("{v:.2}")).join(",")));
+        }
+        let [x, y, z, w] = FRONT;
+        let tilt = math::quat_mul([-x, -y, -z, w], axes[0]);
+        let mut place: Vec<(V, f64)> = cam.iter().map(|c| (c.p, view(c.q))).map(|(p, d)| (p, d[0].atan2(-d[1]))).collect();
+        let via = |m: &Move, i: usize| -> Vec<V> {
+            let at = |v: &Via| match v {
+                Via::At(p) => p.map(f64::from),
+                // to where it stands, not into the air
+                Via::Obj(id) => {
+                    let p = self.place(*id, i);
+                    [p[0], p[1], cam[i].p[2]]
+                }
+            };
+            m.via.iter().map(at).collect()
+        };
+        let lines: Vec<&Move> = o.moves.iter().filter(|m| m.kind.legs()).collect();
+        // `on=` is the only ground there is, else whatever stands still and is not a pebble
+        let named: Vec<Id> = lines.iter().filter_map(|m| m.of).collect();
+        let only = self.ground.map(|g| g.world.of(&named));
+        let small = |i: Id| self.ground.and_then(|g| g.world.bodies.iter().find(|b| b.id == i)).is_some_and(|b| (0..3).all(|c| b.hi[c] - b.lo[c] < 0.09 * k));
+        let meets = |a: V, b: V| {
+            let g = self.ground?;
+            let skip = |i: Id| if named.is_empty() { g.moves.contains(&i) || small(i) } else { !only.as_ref().is_some_and(|f| f(i)) || g.world.under(i, o.id) };
+            g.world.hit(a, b, &skip)
+        };
+        let ask = crate::gait::Ask { s: self.s, o, lines, k, tilt, first: self.first, fps: 1.0 / self.dt, via: &via, meets: &meets };
+        let out = crate::gait::walk(&ask, &mut place)?;
+        for (c, (p, yaw)) in cam.iter_mut().zip(place) {
+            (c.p, c.q) = (p, aimed(angles([yaw.sin(), -yaw.cos(), 0.0])));
+        }
+        Ok(out)
     }
 
     fn spring(&self, cam: &mut [Pose], lag: f64) {
@@ -493,79 +566,205 @@ fn shaken(c: &mut Pose, r: V, d: V) {
     c.q = math::quat_normalize(math::quat_mul(c.q, q));
 }
 
-/// The keys the moves of `s` amount to: place, turn, and where they change lens and focus. `tracks`: the animation of
-/// `s`, `mid`: the middle of an object in its own axes.
+/// The keys the moves of the cameras of `s` amount to: place, turn, and where they change lens and focus. `tracks`: the
+/// animation of `s`, `mid`: the middle of an object in its own axes.
 pub fn tracks(s: &Scene, tracks: &[Track], mid: &dyn Fn(Id) -> V) -> Vec<Track> {
-    let tl = &s.timeline;
-    let n = (tl.end - tl.start).max(0) as usize + 1;
-    let times: Vec<f32> = (0..n).map(|i| (tl.start + i as i32) as f32).collect();
-    let mut out = vec![];
-    for o in &s.objects {
-        let ObjKind::Camera(c) = &o.kind else { continue };
-        if c.moves.is_empty() {
-            continue;
-        }
-        let b = Bake {
-            s,
-            h: Hier::new(s, tracks, &crate::extras::sample),
-            first: tl.start,
-            dt: 1.0 / f64::from(tl.fps.max(1e-3)),
-            mid,
-        };
-        let own = |p: Prop| tracks.iter().find(|t| t.target == o.id && t.prop == p);
-        let num = |p: Prop, f: f32, d: f32| own(p).map_or(d, |t| crate::extras::sample(t, f)[0]);
-        let focus = |i: usize| match c.dof.as_ref() {
-            Some(d) => match d.focus_obj {
-                Some(id) => {
-                    let (m, w) = (b.world(id, i), b.world(o.id, i));
-                    len(std::array::from_fn(|k| m[k][3] - w[k][3])) as f32
-                }
-                None => num(Prop::Focus, times[i], d.focus),
-            },
-            None => 10.0,
-        };
-        let mut cam: Vec<Pose> = (0..n)
-            .map(|i| {
-                let (p, q, _) = math::mat4_decompose(&b.world(o.id, i));
-                Pose { p, q, lens: f64::from(num(Prop::Lens, times[i], c.lens)), focus: f64::from(focus(i)) }
-            })
-            .collect();
-        c.moves.iter().filter(|m| m.complete()).for_each(|m| b.apply(m, &mut cam));
+    let cam = |o: &&Object| matches!(o.kind, ObjKind::Camera(_));
+    s.objects.iter().filter(cam).flat_map(|o| keys(s, o, tracks, mid, None).0).collect()
+}
 
-        let (mut pos, mut quat) = (Vec::with_capacity(3 * n), Vec::with_capacity(4 * n));
-        let mut last: Option<Quat> = None;
-        for (i, c) in cam.iter().enumerate() {
-            let w = math::trs_to_mat4(c.p, c.q, [1.0; 3]);
-            let up = b.s.object(o.id).and_then(|o| o.parent).and_then(|p| math::mat4_affine_inverse(&b.world(p, i)));
-            let (p, mut q, _) = math::mat4_decompose(&up.map_or(w, |u| math::mat4_mul(&u, &w)));
-            if last.is_some_and(|l| (0..4).map(|k| l[k] * q[k]).sum::<f64>() < 0.0) {
-                q = q.map(|v| -v);
+/// `s` with the moves of its things as keys. They are made in the order they need each other; the parser refuses circles.
+pub(crate) fn things<'a>(s: Cow<'a, Scene>, assets: &mut crate::glb::Assets) -> Cow<'a, Scene> {
+    things_told(s, assets).0
+}
+
+/// [`things`], and what there is to say about figures.
+pub(crate) fn things_told<'a>(s: Cow<'a, Scene>, assets: &mut crate::glb::Assets) -> (Cow<'a, Scene>, Vec<String>) {
+    if !s.things_move() {
+        return (s, vec![]);
+    }
+    // clips and meshes that cannot be read are reported by the export
+    let clips = s.clips.iter().flat_map(|c| crate::load::clip_tracks(&s, c, assets).map_or(vec![], |t| t.0));
+    let mut all: Vec<Track> = clips.collect();
+    let mids = crate::phys::mids(&s, assets).unwrap_or_default();
+    let (mut made, mut told, mut walks) = (vec![], vec![], vec![]);
+    // the ground can be made by a geo graph
+    let legs = s.objects.iter().any(|o| o.moves.iter().any(|m| m.kind.legs()));
+    let (grown, still) = (legs.then(|| crate::stage::graphs(Cow::Borrowed(&*s), assets)), all.clone());
+    let ground = grown.as_ref().and_then(|g| Ground::new(g, &still, assets));
+    for id in order(&s) {
+        let Some(o) = s.object(id) else { continue };
+        let (new, walk) = keys(&s, o, &all, &|i| mids.get(&i).copied().unwrap_or_default(), ground.as_ref());
+        match walk {
+            Some(Ok(mut w)) => {
+                told.append(&mut w.told);
+                walks.push((id, w));
             }
-            last = Some(q);
-            pos.extend(p.map(|v| v as f32));
-            quat.extend(q.map(|v| v as f32));
+            Some(Err(e)) => told.push(format!("! {} does not walk: {e}", o.name)),
+            None => {}
         }
-        let mut key = |prop, values: Vec<f32>| out.push(Track { target: o.id, prop, interp: Interp::Linear, times: times.clone(), values });
-        key(Prop::Pos, pos);
-        key(Prop::Quat, quat);
-        let does = |k: &[MoveKind]| c.moves.iter().any(|m| k.contains(&m.kind));
-        if does(&[MoveKind::Zoom, MoveKind::Dollyzoom]) {
-            key(Prop::Lens, cam.iter().map(|c| c.lens as f32).collect());
+        crate::stage::over(&mut all, &new);
+        if let Some((k, tilt)) = wings(o) {
+            match crate::flap::flap(&s, o, k, tilt, o.moves.iter().any(|m| m.kind.legs())) {
+                Ok(w) => {
+                    told.extend(w.told.iter().cloned());
+                    walks.push((id, w));
+                }
+                Err(e) => told.push(format!("! {} does not flap: {e}", o.name)),
+            }
         }
-        if c.dof.is_some() && does(&[MoveKind::Focus, MoveKind::Dollyzoom]) {
-            key(Prop::Focus, cam.iter().map(|c| c.focus.max(1e-3) as f32).collect());
+        if o.moves.iter().any(|m| m.bone.is_some()) {
+            // the bones as they are after the walk and the wings, then what hangs on them
+            let mut o = o.clone();
+            walks.iter().filter(|w| w.0 == id).for_each(|w| w.1.put(&mut o.rig));
+            match crate::swing::swing(&s, &o, &all) {
+                Ok(w) => {
+                    told.extend(w.told.iter().cloned());
+                    walks.push((id, w));
+                }
+                Err(e) => told.push(format!("! {}: nothing swings: {e}", o.name)),
+            }
+        }
+        made.extend(new);
+    }
+    drop(ground);
+    drop(grown);
+    let mut s = with_keys(s.into_owned(), made, false);
+    for (id, w) in walks {
+        let Some(o) = s.objects.iter_mut().find(|o| o.id == id) else { continue };
+        w.put(&mut o.rig);
+    }
+    (Cow::Owned(s), told)
+}
+
+/// For a thing whose wings beat: metres in a unit of its armature, and its turn without the heading.
+fn wings(o: &Object) -> Option<(f64, Quat)> {
+    o.moves.iter().find(|m| m.kind == MoveKind::Flap)?;
+    let r = o.xf.rot.map(f64::from);
+    Some((o.xf.scale.iter().map(|v| f64::from(v.abs())).sum::<f64>() / 3.0, math::euler_to_quat([r[0], r[1], 0.0])))
+}
+
+/// The things of `s` with moves, those that others hang on or name first.
+fn order(s: &Scene) -> Vec<Id> {
+    fn visit(id: Id, at: &HashMap<Id, &Object>, seen: &mut std::collections::HashSet<Id>, out: &mut Vec<Id>) {
+        let Some(o) = at.get(&id).filter(|_| seen.insert(id)) else { return };
+        for i in o.parent.into_iter().chain(o.moves.iter().flat_map(|m| m.names())) {
+            visit(i, at, seen, out);
+        }
+        if !o.moves.is_empty() && !matches!(o.kind, ObjKind::Camera(_)) {
+            out.push(id);
         }
     }
+    let at = s.objects.iter().map(|o| (o.id, o)).collect();
+    let (mut seen, mut out) = (Default::default(), vec![]);
+    s.objects.iter().filter(|o| !o.moves.is_empty()).for_each(|o| visit(o.id, &at, &mut seen, &mut out));
     out
 }
 
-/// `s` with its moves as keys in a clip of their own; borrowed when it has none.
-pub fn keyed<'a>(s: Cow<'a, Scene>, all: &[Track], mid: &dyn Fn(Id) -> V) -> Cow<'a, Scene> {
+/// How a figure walked, or why it cannot.
+type Walked = Option<Result<crate::gait::Walk, String>>;
+
+/// The keys the moves of `o` amount to, and those of its bones when it walks.
+fn keys(s: &Scene, o: &Object, tracks: &[Track], mid: &dyn Fn(Id) -> V, ground: Option<&Ground<'_>>) -> (Vec<Track>, Walked) {
+    let tl = &s.timeline;
+    let n = (tl.end - tl.start).max(0) as usize + 1;
+    let times: Vec<f32> = (0..n).map(|i| (tl.start + i as i32) as f32).collect();
+    let sample = |t: &Track, f: f32| crate::extras::sample_at(t, f, tl.fps);
+    let mut out = vec![];
+    let film = match &o.kind {
+        ObjKind::Camera(c) => Some(c),
+        _ => None,
+    };
+    // what only its bones do leaves its own place alone
+    if o.moves.iter().all(|m| m.bone.is_some() || m.kind == MoveKind::Flap) {
+        return (out, None);
+    }
+    let b = Bake {
+        thing: film.is_none(),
+        ground,
+        s,
+        h: Hier::new(s, tracks, &sample),
+        first: tl.start,
+        dt: 1.0 / f64::from(tl.fps.max(1e-3)),
+        mid,
+    };
+    let own = |p: Prop| tracks.iter().find(|t| t.target == o.id && t.prop == p);
+    let num = |p: Prop, f: f32, d: f32| own(p).map_or(d, |t| sample(t, f)[0]);
+    let focus = |i: usize| match film.and_then(|c| c.dof.as_ref()) {
+        Some(d) => match d.focus_obj {
+            Some(id) => {
+                let (m, w) = (b.world(id, i), b.world(o.id, i));
+                len(std::array::from_fn(|k| m[k][3] - w[k][3])) as f32
+            }
+            None => num(Prop::Focus, times[i], d.focus),
+        },
+        None => 10.0,
+    };
+    // from the axes of the one that moves to those of a camera: a thing keeps its tilt (rot= x and y) under them
+    let axes = |i: usize| -> Quat {
+        if film.is_some() {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
+        let mut r = o.xf.rot.map(f64::from);
+        for t in tracks.iter().filter(|t| t.target == o.id && !t.times.is_empty()) {
+            let v = || sample(t, times[i]);
+            match t.prop {
+                Prop::Rot => r = std::array::from_fn(|k| f64::from(v()[k])),
+                Prop::Quat => r = math::quat_to_euler(std::array::from_fn(|k| f64::from(v()[k]))),
+                _ => {}
+            }
+        }
+        math::quat_mul(FRONT, math::euler_to_quat([r[0], r[1], 0.0]))
+    };
+    let axes: Vec<Quat> = (0..n).map(axes).collect();
+    let mut cam: Vec<Pose> = (0..n)
+        .map(|i| {
+            let (p, q, _) = math::mat4_decompose(&b.world(o.id, i));
+            let [x, y, z, w] = axes[i];
+            let q = math::quat_mul(q, [-x, -y, -z, w]);
+            Pose { p, q, lens: f64::from(num(Prop::Lens, times[i], film.map_or(35.0, |c| c.lens))), focus: f64::from(focus(i)) }
+        })
+        .collect();
+    let mut walk: Walked = None;
+    for m in o.moves.iter().filter(|m| m.complete() && m.bone.is_none()) {
+        if m.kind.legs() && walk.is_none() {
+            walk = Some(b.legs(o, &axes, &mut cam));
+        }
+        b.apply(m, &mut cam);
+    }
+
+    let (mut pos, mut quat) = (Vec::with_capacity(3 * n), Vec::with_capacity(4 * n));
+    let mut last: Option<Quat> = None;
+    for (i, c) in cam.iter().enumerate() {
+        let w = math::trs_to_mat4(c.p, math::quat_mul(c.q, axes[i]), [1.0; 3]);
+        let up = b.s.object(o.id).and_then(|o| o.parent).and_then(|p| math::mat4_affine_inverse(&b.world(p, i)));
+        let (p, mut q, _) = math::mat4_decompose(&up.map_or(w, |u| math::mat4_mul(&u, &w)));
+        if last.is_some_and(|l| (0..4).map(|k| l[k] * q[k]).sum::<f64>() < 0.0) {
+            q = q.map(|v| -v);
+        }
+        last = Some(q);
+        pos.extend(p.map(|v| v as f32));
+        quat.extend(q.map(|v| v as f32));
+    }
+    let mut key = |prop, values: Vec<f32>| out.push(Track { target: o.id, prop, interp: Interp::Linear, times: times.clone(), values });
+    key(Prop::Pos, pos);
+    key(Prop::Quat, quat);
+    let does = |k: &[MoveKind]| o.moves.iter().any(|m| k.contains(&m.kind));
+    if does(&[MoveKind::Zoom, MoveKind::Dollyzoom]) {
+        key(Prop::Lens, cam.iter().map(|c| c.lens as f32).collect());
+    }
+    if film.is_some_and(|c| c.dof.is_some()) && does(&[MoveKind::Focus, MoveKind::Dollyzoom]) {
+        key(Prop::Focus, cam.iter().map(|c| c.focus.max(1e-3) as f32).collect());
+    }
+    (out, walk)
+}
+
+/// `s` with its moves as the keys `new` in a clip of their own: those of the cameras ([`tracks`]) or of the things.
+pub(crate) fn with_keys(mut s: Scene, new: Vec<Track>, cams: bool) -> Scene {
     if !s.has_moves() {
         return s;
     }
-    let new = tracks(&s, all, mid);
-    let mut s = s.into_owned();
+    s.render.shutter = s.shutter();
     let over = |t: &Track| {
         new.iter().any(|n| {
             n.target == t.target && (n.prop == t.prop || (n.prop == Prop::Quat && t.prop == Prop::Rot))
@@ -573,21 +772,29 @@ pub fn keyed<'a>(s: Cow<'a, Scene>, all: &[Track], mid: &dyn Fn(Id) -> V) -> Cow
     };
     s.clips.iter_mut().for_each(|c| c.tracks.retain(|t| !over(t)));
     for o in &mut s.objects {
+        if matches!(o.kind, ObjKind::Camera(_)) != cams {
+            continue;
+        }
+        let moves = std::mem::take(&mut o.moves);
         if let ObjKind::Camera(c) = &mut o.kind {
-            let pulled = c.moves.iter().any(|m| matches!(m.kind, MoveKind::Focus | MoveKind::Dollyzoom));
-            c.moves.clear();
+            let pulled = moves.iter().any(|m| matches!(m.kind, MoveKind::Focus | MoveKind::Dollyzoom));
             if let Some(d) = c.dof.as_mut().filter(|_| pulled) {
                 d.focus_obj = None;
             }
         }
     }
     let id = s.alloc_id();
-    s.clips.push(Clip { id, name: "camera moves".into(), src: None, bind: vec![], tracks: new, extras: Default::default() });
-    Cow::Owned(s)
+    s.clips.push(Clip { id, name: if cams { "camera moves" } else { "thing moves" }.into(), src: None, bind: vec![], tracks: new, extras: Default::default() });
+    s
 }
 
-/// The keys the moves of a scene amount to, with its animation as it is written (nothing simulated).
+/// The keys the moves and shots of a scene amount to, as it is drawn.
 pub fn of_scene(s: &Scene, assets: &mut crate::glb::Assets) -> Result<Vec<Track>, crate::Error> {
-    let (all, mids) = crate::phys::targets(s, assets)?;
-    Ok(tracks(s, &all, &|id| mids.get(&id).copied().unwrap_or_default()))
+    if !s.has_moves() && !s.has_shots() {
+        return Ok(vec![]);
+    }
+    let f = crate::stage::Film::new(s, assets)?;
+    let things = |t: &&Track| s.object(t.target).is_some_and(|o| !o.moves.is_empty() && !matches!(o.kind, ObjKind::Camera(_)));
+    let place = |t: &&Track| matches!(t.prop, Prop::Pos | Prop::Quat);
+    Ok(f.stage.tracks.iter().filter(things).filter(place).cloned().chain(f.cameras()).collect())
 }

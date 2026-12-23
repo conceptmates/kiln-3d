@@ -25,7 +25,7 @@ obj Spine parent=Hips pos=0,0,0.2
 light Spot1 spot power=800 cone=30 blend=0.2 range=12 parent=Rig
 obj Ball mesh=ball morph=0,0.5 hide=true outline=0.02 ink=ink outline_baked=true
 obj Body mesh=box skin=Arm
-light Key area power=250 color=1,0.93,0.85 radius=0 shape=rectangle size=1.2,0.8 pos=-1.8,-1,2.4 rot=58,0,-41.6
+light Key area power=250 color=1,0.93,0.85 radius=0 shape=rectangle size=1.2,0.8 spread=90 soft=0.4 pos=-1.8,-1,2.4 rot=58,0,-41.6
 light Sun sun strength=4 angle=1.5 x={"note":1}
 cam Camera lens=35 clip=0.05..500 fstop=2 focus=4.3 blades=6 pos=0,-6,1.6 rot=85,0,0
 cam Top ortho=8 lens=50
@@ -101,7 +101,7 @@ fn errors_point_at_the_problem() {
     );
     assert_eq!(
         e("objct A"),
-        vec!["1:1: unknown statement 'objct' (did you mean 'obj'? statements: kiln scene timeline render bloom world extra ramp mat mesh obj light cam skin clip track shot lineart tex geo comp bone pose ik con physics body cloth joint particles force rule move code)"]
+        vec!["1:1: unknown statement 'objct' (did you mean 'obj'? statements: kiln scene timeline render bloom world extra ramp shader mat mesh obj light cam skin clip track shot lineart tex geo comp bone pose ik con physics body cloth joint strands smoke liquid paint particles force rule move code)"]
     );
     assert_eq!(
         e("light S sun power=3"),
@@ -208,6 +208,81 @@ cam C lens=35 sensor_height=20
     // defaults are not printed
     let plain = print(&parse("kiln 1\nscene d\nlight L point\ncam C\n").unwrap());
     assert!(!plain.contains("soft_falloff") && !plain.contains("sensor_height"));
+}
+
+/// `world sky=true` and `light ... sky=true`; a sky and a picture of one cannot both be there.
+#[test]
+fn a_real_sky_roundtrips() {
+    let src = "kiln 1\nscene s\nworld strength=1.5 sky=true sky_dust=4\nlight Sun sun strength=1 sky=true\nlight L point sky=true\n";
+    let s = parse(src).unwrap();
+    assert_eq!(s.world.sky, Some(kiln_ir::Sky { dust: 4.0, ..Default::default() }));
+    let text = print(&s);
+    assert!(text.contains(" sky=true sky_dust=4"), "{text}");
+    assert_eq!(text.matches("sky=true").count(), 2, "a point lamp has no sky: {text}");
+    assert!(Grammar::parse(GRAMMAR).unwrap().matches("root", &text), "{text}");
+    assert_eq!(parse(&text).unwrap(), s);
+    assert!(parse(&src.replace(" sky=true sky_dust=4", "")).unwrap().world.sky.is_none());
+    let e = |w: &str| parse(&src.replace("strength=1.5 sky=true", w)).unwrap_err()[0].to_string();
+    assert!(e("hdri=\"a.hdr\" sky=true").contains("both make the sky"));
+    assert!(e("strength=2").contains("sky_dust= needs sky="));
+}
+
+/// `world sky=true clouds=`: a word or the share of the sky, with what belongs to it.
+#[test]
+fn clouds_roundtrip() {
+    let src = "kiln 1\nscene s\nworld sky=true clouds=few clouds_height=1200 clouds_wind=-4,2 clouds_seed=7\n";
+    let s = parse(src).unwrap();
+    let c = s.world.sky.unwrap().clouds.unwrap();
+    assert_eq!(c, kiln_ir::Clouds { cover: 0.25, height: 1200.0, wind: [-4.0, 2.0], seed: 7 });
+    let text = print(&s);
+    assert!(text.contains(" sky=true clouds=few clouds_height=1200 clouds_wind=-4,2 clouds_seed=7"), "{text}");
+    assert!(Grammar::parse(GRAMMAR).unwrap().matches("root", &text), "{text}");
+    assert_eq!(parse(&text).unwrap(), s);
+    let of = |w: &str| parse(&src.replace("clouds=few clouds_height=1200 clouds_wind=-4,2 clouds_seed=7", w));
+    assert_eq!(of("clouds=0.35").unwrap().world.sky.unwrap().clouds.unwrap().cover, 0.35);
+    assert!(print(&of("clouds=0.35").unwrap()).contains(" clouds=0.35\n"));
+    assert!(of("clouds=none").unwrap().world.sky.unwrap().clouds.is_none());
+    assert!(of("clouds=many").unwrap_err()[0].to_string().contains("clouds=broken"));
+    assert!(of("clouds_height=900").unwrap_err()[0].to_string().contains("clouds_height= needs clouds="));
+    assert!(parse("kiln 1\nscene s\nworld clouds=few\n").unwrap_err()[0].to_string().contains("clouds= needs sky="));
+}
+
+/// `world fog_over=A,B`: haze over the ground; the objects come later, and one in use is not removed.
+#[test]
+fn haze_over_the_ground_roundtrips() {
+    let src = "kiln 1\nscene s\nworld fog=0.001 fog_height=40 fog_base=5 fog_over=Land,\"The Hill\"\nmesh g plane size=9\n\
+               obj Land mesh=g\nobj \"The Hill\"\nobj Top mesh=g parent=\"The Hill\"\n";
+    let mut s = parse(src).unwrap();
+    let text = print(&s);
+    assert!(text.contains(" fog_base=5 fog_over=Land,\"The Hill\""), "{text}");
+    assert!(Grammar::parse(GRAMMAR).unwrap().matches("root", &text), "{text}");
+    assert_eq!(parse(&text).unwrap(), s);
+    let names: Vec<_> = s.below(&s.world.fog_over).iter().map(|i| s.object(*i).unwrap().name.as_str()).collect();
+    assert_eq!(names, ["Land", "Top"]);
+    let land = s.objects[0].id;
+    let e = s.begin().remove(land).unwrap_err();
+    assert!(e.to_string().contains("used by world (fog_over)"), "{e}");
+    assert!(parse(&src.replace("fog_height=40 fog_base=5 ", "")).unwrap_err()[0].to_string().contains("fog_over= needs fog_height="));
+    assert!(parse(&src.replace("=Land", "=Sea")).is_err());
+    assert!(parse(&src.replace("fog_height=40", "fog_height=0")).unwrap().world.fog_over.is_empty());
+}
+
+/// `light X only=A,B`: the objects may come later, a rename follows, one that is not there is an error.
+#[test]
+fn lights_for_some_objects_roundtrip() {
+    let src = "kiln 1\nscene s\nmesh b cube size=1\nlight Rim area power=10 only=Cat,\"The Hat\"\nobj Cat\nobj Ear mesh=b parent=Cat\n\
+               obj \"The Hat\" mesh=b\nobj Floor mesh=b\n";
+    let mut s = parse(src).unwrap();
+    let names = |s: &kiln_ir::Scene| s.lit_only()[0].1.iter().map(|i| s.object(*i).unwrap().name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&s), ["Ear", "The Hat"]);
+    let text = print(&s);
+    assert!(text.contains(" only=Cat,\"The Hat\""), "{text}");
+    assert!(Grammar::parse(GRAMMAR).unwrap().matches("root", &text), "{text}");
+    assert_eq!(parse(&text).unwrap(), s);
+    s.objects.iter_mut().find(|o| o.name == "Cat").unwrap().name = "Dog".into();
+    assert!(print(&s).contains(" only=Dog,"));
+    assert!(parse(&src.replace("only=Cat", "only=Cow")).is_err());
+    assert!(parse(&src.replace("only=Cat,\"The Hat\"", "only=none")).unwrap().lit_only().is_empty());
 }
 
 /// Per-object material overrides (`obj ... mat=a,b`) round-trip, resolve, and need a mesh.
@@ -568,11 +643,20 @@ fn material_translucency_parse_print() {
     let t = "kiln 1\nscene s\nmat leaf base=0.2,0.5,0.1 translucency=0.5\n\
              mat lamp translucency=0.4 translucency_color=1,0.8,0.6 translucency_tex=\"a.png\" translucency_color_tex=\"b.png\"\n";
     let s = kiln_lang::parse(t).unwrap();
-    assert_eq!((s.materials[0].translucency, s.materials[0].translucency_color), (0.5, None));
+    assert_eq!(
+        (
+            s.materials[0].translucency,
+            s.materials[0].translucency_color
+        ),
+        (0.5, None)
+    );
     assert_eq!(s.materials[1].translucency_color, Some([1.0, 0.8, 0.6]));
     assert_eq!(s.materials[1].tex.len(), 2);
     let printed = kiln_lang::print(&s);
-    assert!(printed.contains("translucency=0.4") && printed.contains("translucency_color=1,0.8,0.6"), "{printed}");
+    assert!(
+        printed.contains("translucency=0.4") && printed.contains("translucency_color=1,0.8,0.6"),
+        "{printed}"
+    );
     assert_eq!(kiln_lang::parse(&printed).unwrap(), s);
 }
 
@@ -580,11 +664,113 @@ fn material_translucency_parse_print() {
 fn material_subsurface_parse_print() {
     let t = "kiln 1\nscene s\nmat skin subsurface=1\nmat wax subsurface=0.8 subsurface_radius=0.02,0.012,0.006 subsurface_anisotropy=0.5\n";
     let s = kiln_lang::parse(t).unwrap();
-    assert_eq!((s.materials[0].subsurface, s.materials[0].subsurface_radius), (1.0, kiln_ir::SKIN_RADIUS));
-    assert_eq!((s.materials[1].subsurface_radius, s.materials[1].subsurface_anisotropy), ([0.02, 0.012, 0.006], 0.5));
+    assert_eq!(
+        (s.materials[0].subsurface, s.materials[0].subsurface_radius),
+        (1.0, kiln_ir::SKIN_RADIUS)
+    );
+    assert_eq!(
+        (
+            s.materials[1].subsurface_radius,
+            s.materials[1].subsurface_anisotropy
+        ),
+        ([0.02, 0.012, 0.006], 0.5)
+    );
     let printed = kiln_lang::print(&s);
-    assert_eq!(printed.matches("subsurface_radius=").count(), 1, "{printed}");
+    assert_eq!(
+        printed.matches("subsurface_radius=").count(),
+        1,
+        "{printed}"
+    );
     assert_eq!(kiln_lang::parse(&printed).unwrap(), s);
+}
+
+/// `mat volume=` makes a body of fog; `world fog=` with height, noise, drift and bounces.
+#[test]
+fn volume_and_height_fog_parse_print() {
+    let t = "kiln 1\nscene s\nworld fog=0.05 fog_height=4 fog_base=0.5 fog_noise=0.7 fog_noise_size=3 fog_wind=0.5,0,0 fog_bounces=4\n\
+             mat mist volume=0.4 volume_color=0.9,0.95,1 volume_aniso=0.5 volume_soft=0.3 volume_noise=1 volume_noise_size=0.8 volume_wind=0,0.2,0\n\
+             mat plain rough=0.4\n";
+    let s = parse(t).unwrap();
+    let fg = s.world.fog.unwrap();
+    assert_eq!((fg.height, fg.base, fg.noise.amount, fg.noise.size, fg.noise.wind), (4.0, 0.5, 0.7, 3.0, [0.5, 0.0, 0.0]));
+    assert_eq!(s.world.fog_bounces, 4);
+    let v = s.materials[0].volume.unwrap();
+    assert_eq!((v.density, v.anisotropy, v.soft, v.noise.amount), (0.4, 0.5, 0.3, 1.0));
+    assert!(s.materials[1].volume.is_none());
+    let printed = kiln_lang::print(&s);
+    let again = parse(&printed).unwrap();
+    assert_eq!((again.world.clone(), again.materials.clone()), (s.world.clone(), s.materials.clone()), "{printed}");
+    // the old short form stays short
+    let old = kiln_lang::print(&parse("kiln 1\nscene s\nworld fog=0.05\n").unwrap());
+    assert!(old.contains("fog=0.05") && !old.contains("fog_"), "{old}");
+}
+
+#[test]
+fn subsurf_and_crease() {
+    let base = "mesh c cube\n";
+    for (line, l, a, w) in [
+        ("obj a mesh=c subsurf=2", 2, 180.0, 1.0),
+        ("obj a mesh=c subsurf=3 crease=30", 3, 30.0, 1.0),
+        ("obj a mesh=c subsurf=1 crease=40,0.5", 1, 40.0, 0.5),
+    ] {
+        let s = parse(&format!("{base}{line}\n")).expect(line);
+        let u = s.objects[0].subsurf.expect("subsurf");
+        assert_eq!((u.levels, u.angle, u.crease), (l, a, w));
+        assert!(print(&s).contains(line), "{}", print(&s));
+    }
+    assert!(parse("mesh c cube\nobj a mesh=c subsurf=0\n")
+        .expect("off")
+        .objects[0]
+        .subsurf
+        .is_none());
+    for (line, say) in [
+        ("subsurf=9", "0 to 6"),
+        ("crease=30", "subsurf=2 crease=30"),
+        ("subsurf=2 crease=200", "crease=30"),
+        ("subsurf=2 crease=30,0.5,1", "crease=30"),
+    ] {
+        let e = parse(&format!("{base}obj a mesh=c {line}\n")).expect_err(line);
+        assert!(e[0].hint.contains(say), "{line}: {:?}", e[0]);
+    }
+}
+
+#[test]
+fn uv_keys() {
+    use kiln_ir::UvMap::{Auto, Box};
+    for (line, want) in [("uv=box", Box(1.0)), ("uv=box,2.5", Box(2.5)), ("uv=auto", Auto)] {
+        let line = format!("obj a mesh=c {line}");
+        let s = parse(&format!("mesh c cube\n{line}\n")).expect(&line);
+        assert_eq!(s.objects[0].uv, Some(want));
+        assert!(print(&s).contains(&line), "{}", print(&s));
+    }
+    for line in ["uv=box,0", "uv=smart", "uv=auto,2"] {
+        let e = parse(&format!("mesh c cube\nobj a mesh=c {line}\n")).expect_err(line);
+        assert!(e[0].hint.contains("uv=auto"), "{line}: {:?}", e[0]);
+    }
+}
+
+#[test]
+fn disp_keys() {
+    let base = "mesh c cube\n";
+    let line = "obj a mesh=c disp=\"rock.png\" height=0.1,0.5 dice=2";
+    let s = parse(&format!("{base}{line}\n")).expect(line);
+    let d = s.objects[0].disp.as_ref().expect("disp");
+    assert_eq!(
+        (d.src.as_str(), d.height, d.mid, d.dice),
+        ("rock.png", 0.1, 0.5, 2.0)
+    );
+    assert!(print(&s).contains(line), "{}", print(&s));
+    let line = "obj a mesh=c disp=bump";
+    let s = parse(&format!("{base}{line}\n")).expect(line);
+    assert_eq!(s.objects[0].disp.as_ref().map(|d| d.height), Some(1.0));
+    assert!(print(&s).contains(line), "{}", print(&s));
+    for (line, say) in [
+        ("height=0.1", "disp="),
+        ("disp=\"a.png\" dice=0", "0.5 to 64"),
+    ] {
+        let e = parse(&format!("{base}obj a mesh=c {line}\n")).expect_err(line);
+        assert!(e[0].hint.contains(say), "{line}: {:?}", e[0]);
+    }
 }
 
 #[test]
@@ -616,4 +802,244 @@ fn camera_kinds_roundtrip() {
     assert!(bad("lens=giant").contains("portrait"), "{}", bad("lens=giant"));
     assert!(bad("pano=poly k=1,2").contains("k needs 5 numbers"), "{}", bad("pano=poly k=1,2"));
     assert!(bad("ray=\"pos = vec3(1, 0, 0)\"").contains("dir"), "{}", bad("ray=\"pos = vec3(1, 0, 0)\""));
+}
+
+/// Glass without `base=` is clear; a colour that is written wins, and print writes what the scene holds.
+#[test]
+fn glass_without_a_base_is_clear() {
+    let base = |l: &str| {
+        let s = parse(&format!("kiln 1\nscene s\nmat m {l}\n")).unwrap_or_else(|e| panic!("{l}: {e:?}"));
+        assert_eq!(parse(&print(&s)).unwrap(), s, "{l}");
+        s.materials[0].base
+    };
+    let grey = kiln_ir::Material::new(kiln_ir::Id(1), "m").base;
+    assert_eq!(base("transmission=1"), [1.0; 4]);
+    assert_eq!(base("rough=0.1 transmission=0.5"), [1.0; 4]);
+    assert_eq!(base("{ transmission = 0.9 }"), [1.0; 4]);
+    assert_eq!(base("transmission=1 base=0.8,0.8,0.8"), grey, "a grey that is written stays");
+    assert_eq!(base("base=0.1,0.3,0.1 transmission=1"), [0.1, 0.3, 0.1, 1.0]);
+    assert_eq!(base("transmission=0"), grey);
+    assert_eq!(base("{ transmission = 0 }"), grey);
+    assert_eq!(base("rough=0.4"), grey);
+}
+
+/// `render round=`: by size, a radius, or off.
+#[test]
+fn rounded_edges_parse_print() {
+    let round = |v: &str| parse(&format!("kiln 1\nscene s\nrender res=64x64 {v}\n")).map(|s| (s.render.round, print(&s)));
+    assert_eq!(round("").unwrap().0, None);
+    assert_eq!(round("round=off").unwrap().0, None);
+    let (auto, text) = round("round=auto").unwrap();
+    assert!(auto == Some(0.0) && text.contains(" round=auto"), "{text}");
+    assert_eq!(parse(&text).unwrap().render.round, Some(0.0));
+    let (four, text) = round("round=0.004").unwrap();
+    assert!(four == Some(0.004) && text.contains(" round=0.004"), "{text}");
+    assert!(round("round=soft").is_err());
+}
+
+/// `render far=`: the nearest that is right, metres, or off.
+#[test]
+fn the_far_picture_parses_and_prints() {
+    let far = |v: &str| parse(&format!("kiln 1\nscene s\nrender res=64x64 {v}\n")).map(|s| (s.render.far, print(&s)));
+    assert_eq!(far("far=off").unwrap().0, None);
+    let (auto, text) = far("far=auto").unwrap();
+    assert!(auto == Some(0.0) && text.contains(" far=auto"), "{text}");
+    let (some, text) = far("far=120").unwrap();
+    assert!(some == Some(120.0) && text.contains(" far=120"), "{text}");
+    assert!(far("far=away").is_err());
+}
+
+/// `base=gold` is written back as its numbers; keys on the line win over the metal's own roughness.
+#[test]
+fn metals_by_name_and_uneven_gloss() {
+    let mat = |l: &str| parse(&format!("kiln 1\nscene s\nmat m {l}\n"));
+    for (name, base, rough) in kiln_ir::METALS {
+        let s = mat(&format!("base={name}")).unwrap();
+        let m = &s.materials[0];
+        assert_eq!((m.base, m.metal, m.rough), ([base[0], base[1], base[2], 1.0], 1.0, rough), "{name}");
+        assert_eq!(parse(&print(&s)).unwrap(), s, "{name}");
+    }
+    let own = mat("rough=0.6 base=gold vary=0.5").unwrap();
+    assert_eq!((own.materials[0].rough, own.materials[0].metal, own.materials[0].vary), (0.6, 1.0, 0.5));
+    assert!(print(&own).contains(" vary=0.5"), "{}", print(&own));
+    assert!(!print(&mat("base=gold vary=0").unwrap()).contains("vary"), "0 is the default");
+    // the shadow of glass (k118)
+    let pane = mat("transmission=1 shadow=clear").unwrap();
+    assert!(pane.materials[0].clear_shadow && print(&pane).contains(" shadow=clear"), "{}", print(&pane));
+    assert_eq!(parse(&print(&pane)).unwrap(), pane);
+    assert!(!print(&mat("transmission=1 shadow=full").unwrap()).contains("shadow"), "full is the default");
+    assert!(mat("transmission=1 shadow=off").unwrap_err()[0].to_string().contains("clear"));
+    let e = mat("base=golden").unwrap_err();
+    assert!(e[0].to_string().contains("gold brass copper chrome"), "{}", e[0]);
+}
+
+/// Every error of a text, as printed.
+fn errs_of(src: &str) -> Vec<String> {
+    parse(src).unwrap_err().iter().map(|e| e.to_string()).collect()
+}
+
+#[test]
+fn strands_may_come_before_their_object() {
+    let a = parse("kiln 1\nscene s\nstrands Body count=1000 length=0.1\nmesh b sphere\nobj Body mesh=b\nstrands Body count=24\n").unwrap();
+    let n: Vec<u32> = a.objects[0].strands.iter().map(|x| x.count).collect();
+    assert_eq!(n, [1000, 24], "in the order of the file");
+    let t = print(&a);
+    assert!(t.contains("\nstrands Body count=1000 length=0.1\n"), "{t}");
+    assert_eq!(parse(&t).unwrap(), a);
+    // what cannot carry fur says so, wherever its line stands
+    let dust = "particles Dust from=point rate=20 life=2\n";
+    for src in [format!("strands Dust count=9\n{dust}"), format!("{dust}strands Dust count=9\n")] {
+        let e = errs_of(&format!("kiln 1\nscene s\n{src}"));
+        assert!(e.len() == 1 && e[0].contains("strands grow on a mesh, 'Dust' has none"), "{e:?}");
+    }
+    // a broken obj line is one error, not two
+    let e = errs_of("kiln 1\nscene s\nstrands Body count=9\nmesh b sphere\nobj Body mesh=b pos=1,2\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+}
+
+#[test]
+fn keys_that_would_do_nothing_are_errors() {
+    let one = |line: &str, want: &str| {
+        let e = errs_of(&format!("kiln 1\nscene s\nmesh b sphere\nobj Body mesh=b\n{line}\n"));
+        assert!(e.len() == 1 && e[0].starts_with("5:") && e[0].contains(want), "{line}: {e:?}");
+    };
+    one("world fog_height=3", "fog_height= needs fog=");
+    one("world fog_wind=1,0,0 fog_color=1,1,1", "fog_color= needs fog=");
+    one("world fog=-1", "fog=-1 is below 0");
+    one("world fog=0.1 fog_base=1", "fog_base= needs fog_height=");
+    one("world fog=0.1 fog_min=0,0,0", "fog_min= needs fog_max=");
+    one("mat n volume_soft=0.4", "volume_soft= needs volume=");
+    one("mat n volume=-2", "volume=-2 is below 0");
+    one("strands Body count=0", "count=0 is out of range (count is 1..2500000)");
+    one("strands Body count=9000000", "count=9000000 is out of range");
+    one("strands Body segs=16", "segs=16 is out of range (segs is 2..15)");
+    one("strands Body near=0,0,0", "metres from the object's origin");
+    let smoke = parse("kiln 1\nscene s\nmat v volume=6\nparticles P from=point rate=20 life=2 draw=fog mat=v\n").unwrap();
+    assert!(print(&smoke).contains(" draw=fog") && parse(&print(&smoke)).unwrap() == smoke);
+    // fog=0 turns the fog off and may leave its other keys on the line (`edit world fog=0`)
+    let off = parse("kiln 1\nscene s\nworld fog=0 fog_height=3 fog_base=1 fog_bounces=2\nmat n volume=0 volume_soft=0.4\n").unwrap();
+    assert!(off.world.fog.is_none() && off.materials[0].volume.is_none());
+    // one budget for all strands of the scene; a line that takes some away is not counted
+    let two = |more: &str| format!("kiln 1\nscene s\nmesh b sphere\nobj Body mesh=b\nstrands Body count=2000000\nstrands Body count=2000000 {more}\n");
+    let e = errs_of(&two("segs=15"));
+    assert!(e.len() == 1 && e[0].starts_with("6:") && e[0].contains("need about 10.1 GB of GPU memory, 3 GB is the most"), "{e:?}");
+    parse(&two("near=0,0,0,0.1")).unwrap();
+}
+
+/// `toon=none` takes the bands off again; a ramp of that name is still a ramp.
+#[test]
+fn toon_none_is_no_toon() {
+    let toon = |ramp: &str, v: &str| {
+        let s = parse(&format!("kiln 1\nscene s\nramp {ramp} constant 0:0,0,0 0.5:1,1,1\nmat X base=1,0,0 toon={v}\n")).unwrap();
+        (s.materials[0].toon.is_some(), kiln_lang::print(&s).contains("toon="))
+    };
+    assert_eq!(toon("bands", "none"), (false, false));
+    assert_eq!(toon("bands", "bands"), (true, true));
+    assert_eq!(toon("none", "none"), (true, true));
+    // a wrong name is still a mistake
+    let e = parse("kiln 1\nscene s\nmat X toon=nome\n").unwrap_err();
+    assert!(e[0].to_string().contains("unknown ramp 'nome'"), "{e:?}");
+}
+
+/// The copyable lines of the looks guide are accepted by the parser.
+#[test]
+fn the_lines_of_looks_md_parse() {
+    let doc = include_str!("../../../docs/LOOKS.md");
+    let before = "kiln 1\nscene s\nmat fur\nmesh b sphere\nobj Body mesh=b\nobj Ground mesh=b\nobj X mesh=b\n";
+    const KW: [&str; 14] = ["render", "bloom", "world", "ramp", "mat", "mesh", "obj", "light", "cam", "strands", "particles", "geo", "comp", "lineart"];
+    let (mut n, mut bad) = (0, vec![]);
+    for (i, l) in doc.lines().enumerate() {
+        for code in l.split('`').skip(1).step_by(2) {
+            let kw = code.split(' ').next().unwrap_or("");
+            let whole = KW.contains(&kw) && code.contains('=');
+            // shapes of a line, not lines: `obj X focus=<obj>`, `light ... rot=...`, `world reflect=`
+            let shape = code.contains("...") || code.contains(['<', '|']) || code.split(' ').any(|w| w.ends_with('='));
+            // over MCP only: `edit` turns a number of bands into a ramp
+            if !whole || shape || code == "mat X toon=3" {
+                continue;
+            }
+            n += 1;
+            // the line replaces the one of the same name
+            let head: Vec<&str> = code.split(' ').take(2).collect();
+            let rest: Vec<&str> = before.lines().filter(|b| head[0] == "strands" || !b.starts_with(&format!("{} ", head.join(" ")))).collect();
+            if let Err(e) = parse(&format!("{}\n{code}\n", rest.join("\n"))) {
+                bad.push(format!("LOOKS.md:{}: {code}\n    {}", i + 1, e[0]));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert!(n > 20, "only {n} lines found: the filter is too strict");
+}
+
+#[test]
+fn particles_do_not_copy_strands() {
+    let src = |obj: &str| {
+        format!("kiln 1\nscene s\nmesh b sphere\nobj Cat mesh=b\nobj Bare mesh=b\nparticles P from=point rate=20 life=2 inst={obj}\nstrands Cat count=9\n")
+    };
+    let e = errs_of(&src("Cat"));
+    assert!(e.len() == 1 && e[0].starts_with("6:1: inst 'Cat' has strands, and particles are drawn without them"), "{e:?}");
+    parse(&src("Bare")).unwrap();
+}
+
+#[test]
+fn shots() {
+    let on = |l: &str| format!("kiln 1\nscene t\nmesh c cube size=1\nobj Fox mesh=c\nobj Rabbit mesh=c\ncam C {l}\n");
+    for (given, kept) in [
+        ("shot=cu of=Rabbit angle=low side=left lens=85", "shot=closeup of=Rabbit angle=low side=left"),
+        ("shot=two-shot of=Fox/Rabbit side=front", "shot=two_shot of=Fox/Rabbit side=front"),
+        ("shot=two-shot of=Fox,Rabbit side=front", "shot=two_shot of=Fox/Rabbit side=front"),
+        ("shot=portrait of=Fox", "shot=portrait of=Fox"),
+        ("shot=landscape lens=20 blur=soft", "shot=landscape blur=soft lens=20"),
+        ("shot=pov of=Fox,Rabbit fstop=2 focus=3", "shot=pov of=Fox/Rabbit fstop=2 focus=3"),
+        ("lens=85 blur=strong sharp=Rabbit", "blur=strong sharp=Rabbit lens=85"),
+        ("sharp=2.5 blades=6", "sharp=2.5"),
+        ("shot=ots of=Rabbit over=Fox", "shot=over_shoulder of=Rabbit over=Fox"),
+        ("shot=wide of=Rabbit side=-30 dutch=8 place=left when=12", "shot=wide of=Rabbit side=-30 dutch=8 place=left when=12"),
+    ] {
+        let s = kiln_lang::parse(&on(given)).unwrap();
+        let t = kiln_lang::print(&s);
+        assert!(t.contains(kept), "{given}: {t}");
+        assert_eq!(kiln_lang::parse(&t).unwrap().objects, s.objects);
+    }
+    // names with a comma, a slash or a space
+    let t = on("shot=two_shot of=\"Fox, old\"/\"a/b\"").replace("obj Fox ", "obj \"Fox, old\" ").replace("obj Rabbit ", "obj \"a/b\" ");
+    let s = kiln_lang::parse(&t).unwrap();
+    let s2 = kiln_lang::parse(&kiln_lang::print(&s)).unwrap();
+    assert_eq!(s2.objects, s.objects);
+    assert_eq!(kiln_lang::parse(&t.replace("\"/\"", "\",\"")).unwrap().objects, s.objects);
+    let bad = |l: &str| format!("{:?}", kiln_lang::parse(&on(l)).unwrap_err());
+    assert!(bad("shot=closeup").contains("needs of="));
+    assert!(bad("shot=two_shot of=Fox").contains("Fox/Rabbit"));
+    assert!(bad("shot=over_shoulder of=Fox").contains("over=Fox"));
+    assert!(bad("shot=huge of=Fox").contains("extreme_wide"));
+    assert!(bad("shot=wide of=Fox side=up").contains("front_left"));
+    assert!(bad("shot=wide of=Wolf").contains("Wolf"));
+}
+
+/// No word of a camera line is read and forgotten.
+#[test]
+fn camera_words_that_were_dropped() {
+    let head = "kiln 1\nscene s\nmesh m cube size=1\nobj Man mesh=m\n";
+    let print = |l: &str| kiln_lang::print(&kiln_lang::parse(&format!("{head}{l}\n")).unwrap_or_else(|e| panic!("{l}: {e:?}")));
+    assert!(print("cam C shot=full of=Man fov=90").contains(" lens=18"));
+    assert!(!print("cam C fstop=2 sharp=none focus_obj=none").contains("none"));
+    let e = kiln_lang::parse(&format!("{head}cam C side=left of=Man\n")).unwrap_err();
+    assert!(e[0].to_string().contains("of= does nothing without shot="), "{e:?}");
+}
+
+#[test]
+fn render_view_and_lut() {
+    let on = |l: &str| kiln_lang::parse(&format!("kiln 1\nscene s\nrender {l}\n"));
+    let s = on("view=aces lut=\"my film.cube\" lut_mix=0.6").unwrap();
+    assert_eq!(s.render.view, "ACES 1.3");
+    let t = kiln_lang::print(&s);
+    assert!(t.contains("view=\"ACES 1.3\"") && t.contains("lut=\"my film.cube\" lut_mix=0.6"), "{t}");
+    assert_eq!(kiln_lang::parse(&t).unwrap().render, s.render);
+    assert_eq!(on("view=khronos").unwrap().render.view, "Khronos PBR Neutral");
+    let s = on("lut=film.cube").unwrap();
+    assert_eq!(s.render.lut.as_deref(), Some("film.cube"));
+    assert!(!kiln_lang::print(&s).contains("lut_mix"));
+    assert_eq!(on("lut=none").unwrap().render.lut, None);
+    let e = on("view=acess").unwrap_err()[0].to_string();
+    assert!(e.contains("no view 'acess'") && e.contains("AgX") && e.contains("\"ACES 1.3\"") && e.starts_with("3:13"), "{e}");
 }

@@ -241,7 +241,7 @@ impl Manifest {
             let msg = e.message().to_string();
             bad(
                 format!("kiln-plugin.toml: {msg}"),
-                "fields: name version kind entry capabilities assets limits [[op]] (see docs/PLUGINS.md)",
+                "fields: name version kind entry capabilities assets limits [[op]]",
             )
         })?;
         if !valid_name(&raw.name) {
@@ -347,7 +347,7 @@ impl Manifest {
             schema::check_schema(&args).map_err(|m| {
                 bad(
                     format!("op '{}': args schema: {m}", o.name),
-                    "see docs/PLUGINS.md (schema subset)",
+                    "a JSON schema with type properties required items minItems maxItems minimum maximum enum default description",
                 )
             })?;
             ops.push(OpSpec {

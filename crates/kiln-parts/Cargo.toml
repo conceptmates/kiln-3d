@@ -25,6 +25,10 @@ sculta-core = { path = "../../vendor/sculta/crates/sculta-core" }
 kiln-ir = { path = "../kiln-ir" }
 kiln-lang = { path = "../kiln-lang" }
 kiln-io = { path = "../kiln-io" }
+kiln-geo = { path = "../kiln-geo" }
+# where the camera is in each frame
+kiln-oracle = { path = "../kiln-oracle" }
 kiln-rig = { path = "../kiln-rig" }
 kiln-render = { path = "../kiln-render", optional = true }
 serde_json = "1"
+png = "0.18"

@@ -264,3 +264,66 @@ cam Cam lens=35 pos=0,-12,0 rot=90,0,0
     ss.close().unwrap();
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// A material graph that says what the plain material says draws the same picture: the material's own values, emission,
+/// cut-outs, unlit, toon and translucent materials, one file as colour and as numbers.
+#[test]
+#[ignore = "needs Blender + GPU; run it alone on the graphics card"]
+fn graphs_draw_what_the_plain_material_draws_in_eevee() {
+    graphs_draw_what_the_plain_material_draws("eevee");
+}
+#[test]
+#[ignore = "needs Blender + GPU; run it alone on the graphics card"]
+fn graphs_draw_what_the_plain_material_draws_in_cycles() {
+    graphs_draw_what_the_plain_material_draws("cycles");
+}
+fn graphs_draw_what_the_plain_material_draws(engine: &str) {
+    let Some((mut ss, work)) = session(&format!("graphs-{engine}")) else {
+        return;
+    };
+    // a 4 x 4 picture with greys and colours
+    let mut bmp = b"BM\x66\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x04\0\0\0\x04\0\0\0\x01\0\x18\0\0\0\0\0\x30\0\0\0".to_vec();
+    bmp.resize(54, 0);
+    bmp.extend((0..48u32).map(|i| (40 + i * 37 % 200) as u8));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("a.bmp"), bmp).unwrap();
+    let scene = |mat: &str| {
+        let t = format!(
+            "kiln 1\nscene g\ntimeline fps=24 frames=1..1\nrender mode=blender res=96x96 view=standard\nworld color=0.4,0.45,0.5\n\
+             ramp R constant 0:#404040 0.4:#ffffff\nmat {mat}\nmat back base=0.1,0.5,0.2 rough=1\nmesh S sphere r=0.7 mat=m\nmesh W cube size=1 mat=back\n\
+             obj S mesh=S pos=0,0,0\nobj W mesh=W pos=0,2,0 scale=6,0.1,1.2\ncam Cam lens=50 pos=0,-4,0.5 rot=83,0,0\nlight Key sun strength=3 rot=50,0,-30\n"
+        );
+        kiln_lang::parse(&t).unwrap_or_else(|e| panic!("{e:?}\n{t}"))
+    };
+    let own = "base=0.8,0.3,0.1,0.6 metal=0.4 rough=0.35 emit=0.05,0.1,0.2 emit_strength=2 alpha=blend";
+    let mut bad = vec![];
+    for (what, graph, plain) in [
+        ("own values", format!("m {{ base = base+obj*0; metal = metal+obj.x*0; rough = rough+obj.x*0; alpha = alpha+obj.x*0; emit = emit+obj*0 }} {own}"), format!("m {own}")),
+        ("strength alone", "m { emit_strength = 2+obj.x*0 } emit=0.05,0.1,0.2 emit_strength=9".into(), "m emit=0.05,0.1,0.2 emit_strength=2".into()),
+        ("emission in one branch", "m { if obj.x > 9 { emit = #ff0000 } } base=0.8,0.3,0.1".into(), "m base=0.8,0.3,0.1".into()),
+        ("cutoff", "m { alpha = obj.x+0.5 } alpha=mask cutoff=0.3".into(), "m { alpha = obj.x > -0.2 } alpha=mask".into()),
+        ("unlit", "m { base = vec(0.8,0.3,0.1)+obj*0 } unlit=true".into(), "m base=0.8,0.3,0.1 unlit=true".into()),
+        ("toon", "m { base = vec(0.8,0.3,0.1)+obj*0 } toon=R".into(), "m base=0.8,0.3,0.1 toon=R".into()),
+        ("translucent", "m { base = vec(0.8,0.3,0.1)+obj*0 } translucency=0.6".into(), "m base=0.8,0.3,0.1 translucency=0.6".into()),
+        ("one file twice", "m { base = image(\"a.bmp\"); rough = 0.5+image(\"a.bmp\", space=data).x*0 }".into(), "m { base = image(\"a.bmp\") } rough=0.5".into()),
+    ] {
+        let mut shots = vec![];
+        for (k, m) in [&graph, &plain].into_iter().enumerate() {
+            let l = ss.load(&scene(m), &work).unwrap();
+            assert!(l.warn.is_empty(), "{what}: {:?}", l.warn);
+            shots.push(ss.render(&[1], engine, 16, &work.join(format!("{engine}{k}"))).unwrap().files[0].clone());
+        }
+        let code = format!(
+            "import numpy as np\ndef px(f):\n    im = D.images.load(f); im.colorspace_settings.name = 'Non-Color'\n    a = np.empty(len(im.pixels), 'f'); im.pixels.foreach_get(a); D.images.remove(im); return a\nRESULT = float(np.abs(px(r'{}') - px(r'{}')).mean() * 255)",
+            shots[0].display(),
+            shots[1].display()
+        );
+        let d = ss.run_bpy(&code).unwrap()["result"].as_f64().unwrap();
+        eprintln!("{what} {engine}: {d:.3}");
+        if d > 0.4 {
+            bad.push(format!("{what} {engine}: {d:.3}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    assert!(bad.is_empty(), "{bad:?}");
+}

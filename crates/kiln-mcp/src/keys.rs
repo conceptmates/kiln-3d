@@ -9,7 +9,7 @@
 use crate::out::ToolError;
 use crate::text::{self, Tok};
 use kiln_ir::math::quat_to_euler;
-use kiln_ir::{Clip, Extras, Interp, Kind, Prop, Scene, Track};
+use kiln_ir::{Clip, Extras, Interp, Kind, LightKind, ObjKind, Prop, Scene, Track};
 use kiln_oracle::Anim;
 
 const HINT: &str = "key <obj> frame=N pos=x,y,z rot=rx,ry,rz scale=s vis=on|off interp=linear|step|cubic clear=true";
@@ -23,6 +23,8 @@ pub struct KeyLine {
     pub vals: Vec<(Prop, Vec<f32>)>,
     pub interp: Option<Interp>,
     pub clear: bool,
+    /// The power is `strength=`: W/m2 for a sun.
+    pub strength: bool,
 }
 
 fn nums(v: &str) -> Option<Vec<f32>> {
@@ -48,6 +50,7 @@ pub fn parse(toks: &[Tok]) -> Result<KeyLine, ToolError> {
         vals: vec![],
         interp: None,
         clear: false,
+        strength: false,
     };
     for t in toks {
         let Some((key, v)) = text::kv(&t.text) else {
@@ -92,20 +95,28 @@ pub fn parse(toks: &[Tok]) -> Result<KeyLine, ToolError> {
                 continue;
             }
             "lens" => (Prop::Lens, 1),
-            "power" | "strength" | "energy" => (Prop::Power, 1),
+            "power" | "energy" => (Prop::Power, 1),
+            "strength" => {
+                k.strength = true;
+                (Prop::Power, 1)
+            }
+            "radius" => (Prop::Radius, 1),
+            "angle" => (Prop::Angle, 1),
+            "cone" => (Prop::Cone, 1),
+            "size" => (Prop::Size, 2),
             "color" | "colour" => (Prop::Color, 3),
             "focus" => (Prop::Focus, 1),
             "fstop" => (Prop::Fstop, 1),
             _ => {
                 return Err(err(
-                    format!("unknown key '{key}' for key; valid: frame pos rot scale vis interp clear lens power color focus fstop"),
+                    format!("unknown key '{key}' for key; valid: frame pos rot scale vis interp clear lens focus fstop power strength color radius angle cone size"),
                     t.col,
                 ))
             }
         };
         let mut x = nums(v).ok_or_else(bad)?;
-        if prop == Prop::Scale && x.len() == 1 {
-            x = vec![x[0]; 3];
+        if matches!(prop, Prop::Scale | Prop::Size) && x.len() == 1 {
+            x = vec![x[0]; w];
         }
         if x.len() != w {
             return Err(err(
@@ -113,7 +124,7 @@ pub fn parse(toks: &[Tok]) -> Result<KeyLine, ToolError> {
                 t.col,
             ));
         }
-        if prop == Prop::Rot {
+        if prop == Prop::Rot || prop.is_angle() {
             x.iter_mut().for_each(|a| *a = a.to_radians());
         }
         k.vals.push((prop, x));
@@ -150,7 +161,7 @@ fn uncubic(t: &mut Track) {
 }
 
 /// Quaternion keys -> Euler keys, unwrapped key to key (so a spin keeps its turns).
-fn quat_to_rot(t: &mut Track) {
+pub(crate) fn quat_to_rot(t: &mut Track) {
     uncubic(t);
     let mut prev: Option<[f64; 3]> = None;
     let mut out = vec![];
@@ -215,8 +226,11 @@ pub fn apply(s: &mut Scene, anim: &Anim, k: &KeyLine) -> Result<String, ToolErro
             "key <existing obj> frame=N ...",
         ));
     };
+    let sun = s.object(id).is_some_and(|o| matches!(&o.kind, ObjKind::Light(l) if l.kind == LightKind::Sun));
     let mut done = vec![];
     for (prop, v) in &k.vals {
+        let lux = (*prop == Prop::Power && k.strength && sun).then(|| vec![v[0] * 683.0]);
+        let v = lux.as_ref().unwrap_or(v);
         let g = prop.group();
         // the inline track of this channel, else a copy of the file clip's
         let at = s.clips.iter().enumerate().find_map(|(ci, c)| {

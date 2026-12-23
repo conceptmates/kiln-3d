@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="#coming-next">Coming next</a> ·
+  <a href="#new-in-this-version">New</a> ·
   <a href="#gallery">Gallery</a> ·
   <a href="#try-it">Try it</a> ·
   <a href="docs/FEATURES.md">Features and limits</a> ·
@@ -17,7 +17,7 @@
 
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/squirrel.mp4"><img src="docs/img/squirrel_loop.webp" alt="A leap through a misty forest onto a mossy branch, seen through the eyes of a squirrel, rendered by Kiln" width="100%"></a>
 
-*Our remake of a video by [@DanielZambrini](https://x.com/danielzambrini/status/2135352552531108343). Every frame is path traced: around 12 s a picture, around 3 h for the 30 s film, on a Mac mini (M6). Made with the version we are building now, **not in the download yet**. Trees, squirrel, skies and sound are made by our own scripts; textures and the clover are [CC0](docs/CREDITS.md).*
+*Our remake of a video by [@DanielZambrini](https://x.com/danielzambrini/status/2135352552531108343). Every frame is path traced: around 12 s a picture, around 3 h for the 30 s film, on a Mac mini (M6). Drawn with a test build of this version. Trees, squirrel, skies and sound are made by our own scripts; textures and the clover are [CC0](docs/CREDITS.md).*
 
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/room_film.mp4"><img src="docs/img/room_loop.webp" alt="Camera move through a living room, rendered by Kiln" width="100%"></a>
 
@@ -43,23 +43,34 @@ Then ask your agent for a picture or a film. Needs Rust 1.99+, ffmpeg, and Linux
 
 ![Vintage microscope: Blender Cycles left, Kiln right](docs/img/microscope_pair.jpg)
 
-## Coming next
+## New in this version
 
-Tests from the version we are building now. This code is **not in the download yet**.
+24 December 2026, over 800 changes since the last one.
+
+- **Water and fire:** [liquids](docs/LIQUID.md) that pour and fill a glass, [smoke and flames](docs/SMOKE.md) with a camp fire ready to use.
+- **Nature:** trees, bushes, ferns, moss, stones and forest floor as [ready parts](docs/PARTS.md), [land](docs/GEO.md#land-terrain), [fur, hair and grass](docs/LOOKS.md), feathers.
+- **Surfaces:** [materials you write as text](docs/MATERIALS.md), [paint strokes and dirt](docs/PAINT.md), [photos and 360° places](docs/PICTURES.md) from a link or a file.
+- **Shots:** say what the [camera](docs/CAMERAS.md) should show, or take the camera from a [real clip](docs/TRACK.md).
+- **Help for the agent:** Kiln says [what looks fake](docs/CHECK.md) and gives the line that fixes it. 12 [looks](looks) to start from.
+- **And:** soft bodies in [physics](docs/PHYSICS.md), [picture layers](docs/LAYERS.md) as EXR, import of FBX, OBJ, STL, PLY and BVH, a [viewer](docs/VIEWER.md) where you click and move things.
+
+## Coming next
 
 **Falcon hunt**, a film we are making
 
 ![Seen from a falcon: wings and talons over a meadow, and a rabbit between the talons](docs/img/next_falcon.jpg)
 
-**The big wave**
-
-<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/sea.mp4"><img src="docs/img/sea_loop.webp" alt="A turquoise wave curls over, with an island behind it" width="100%"></a>
-
-*Falcon: our remake of a video by [@camperaigg](https://x.com/camperaigg/status/2135112396972949754). Wave: after a browser game by [@Leo_Elory](https://x.com/Leo_Elory/status/2135137966590984366). Models are ours; the falcon's sky, bark and ground are [CC0](docs/CREDITS.md).*
+*Our remake of a video by [@camperaigg](https://x.com/camperaigg/status/2135112396972949754). Models are ours; sky, bark and ground are [CC0](docs/CREDITS.md).*
 
 ## Gallery
 
 Best quality (`pt` with [Open Image Denoise](docs/START.md#1-install)) unless it says otherwise.
+
+### Water
+
+<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/sea.mp4"><img src="docs/img/sea_loop.webp" alt="A turquoise wave curls over, with an island behind it" width="100%"></a>
+
+*After a browser game by [@Leo_Elory](https://x.com/Leo_Elory/status/2135137966590984366). The models are ours.*
 
 ### Physics and particles
 
@@ -115,9 +126,9 @@ Best quality (`pt` with [Open Image Denoise](docs/START.md#1-install)) unless it
 
 - **Six tools, answers in text.** Does the mug stand on the table? Is it too dark? The answer is a number, often with the line that fixes it.
 - **Two modes.** `pt` for best quality, `fast` for previews in milliseconds.
-- **All written as text:** [materials](docs/LOOKS.md), [cameras](docs/CAMERAS.md), [physics](docs/PHYSICS.md), [particles](docs/PARTICLES.md), [rigs](docs/RIG.md), [your own code](docs/CODE.md), [37 ready parts](docs/PARTS.md), [film editing](docs/CLI.md#kiln-seq).
+- **All written as text:** [materials](docs/LOOKS.md), [cameras](docs/CAMERAS.md), [physics](docs/PHYSICS.md), [liquids](docs/LIQUID.md), [particles](docs/PARTICLES.md), [rigs](docs/RIG.md), [your own code](docs/CODE.md), [44 ready parts](docs/PARTS.md), [film editing](docs/CLI.md#kiln-seq).
 
-**Not there yet:** no editor window, no fluids or sculpting, glass can be too dark, a whole room costs more tokens than with Blender Python, Windows is untested. [The full list](docs/FEATURES.md#what-doesnt-work-yet)
+**Not there yet:** no full editor, no sculpting, glass can be too dark, a whole room costs more tokens than with Blender Python, Windows is untested. [The full list](docs/FEATURES.md#what-doesnt-work-yet)
 
 ## Try it
 

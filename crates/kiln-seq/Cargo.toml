@@ -9,6 +9,10 @@ rust-version.workspace = true
 [dependencies]
 kiln-ir = { path = "../kiln-ir" }
 kiln-lang = { path = "../kiln-lang" }
+# the finished frames of a long film, kept in parts
+kiln-io = { path = "../kiln-io" }
+# hits of the rigid bodies
+kiln-phys = { path = "../kiln-phys" }
 # Scene strips render through the resident GPU session (Jolteon fork).
 kiln-render = { path = "../kiln-render" }
 # Finishing graphs on the edit (same wgpu device).
@@ -25,5 +29,8 @@ ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
+# renders the scene strips in the tests (it depends on kiln-seq; only the test targets see it)
+kiln-mcp = { path = "../kiln-mcp", default-features = false, features = ["render"] }
+kiln-oracle = { path = "../kiln-oracle" }
 kiln-skip = { path = "../kiln-skip" }
 serde_json = "1"

@@ -85,8 +85,19 @@ pub struct ClothSet {
     /// World positions of the simulated points at the start frame.
     pub x: Vec<V3>,
     pub pins: Vec<(u32, Follow)>,
+    /// Frame index it is let go; until then it stays as it is.
+    pub release: usize,
 }
 
+pub struct SoftSet {
+    /// Its mesh, as a cloth without cloth's own values.
+    pub base: ClothSet,
+    pub body: Body,
+    /// Frame index it is let go.
+    pub release: usize,
+}
+
+/// Everything a simulation reads.
 pub struct Setup {
     pub fps: f64,
     pub start: i32,
@@ -95,6 +106,7 @@ pub struct Setup {
     pub bodies: Vec<BodySet>,
     pub joints: Vec<JointSet>,
     pub cloths: Vec<ClothSet>,
+    pub softs: Vec<SoftSet>,
     pub notes: Vec<String>,
 }
 
@@ -297,7 +309,14 @@ impl Setup {
             h.f64s(&j.at2.to_array());
         }
         h.u64(self.cloths.len() as u64);
-        for c in &self.cloths {
+        // a scene without soft bodies keeps the key it had
+        for s in &self.softs {
+            h.text("soft");
+            js(h, serde_json::to_string(&s.body).unwrap_or_default());
+            h.u64(s.release as u64);
+        }
+        for c in self.cloths.iter().chain(self.softs.iter().map(|s| &s.base)) {
+            h.u64(c.release as u64);
             h.text(&c.name);
             js(h, serde_json::to_string(&c.cloth).unwrap_or_default());
             h.u64(c.x.len() as u64);
@@ -484,6 +503,16 @@ fn hull(p: Vec<V3>) -> Geo {
     }
 }
 
+/// A mug, a bowl, a ring, a table: less than half of its hull is there. A hull would close what is open.
+fn hollow(pts: &[V3], tris: &[[u32; 3]], hull: &[V3]) -> bool {
+    let six = |t: &[u32; 3]| {
+        let q = t.map(|i| pts[i as usize]);
+        q[0].dot(q[1].cross(q[2]))
+    };
+    let own = tris.iter().map(six).sum::<f64>() / 6.0;
+    SharedShape::convex_hull(hull).is_some_and(|s| own < 0.5 * s.mass_properties(1.0).mass())
+}
+
 impl Geo {
     /// The parry shape with its pose in the body frame.
     pub fn shape(&self) -> (Pose, SharedShape) {
@@ -577,7 +606,18 @@ fn body_geo(
         let active = b.kind == BodyKind::Active;
         match b.shape {
             BodyShape::Hull => geo.push(hull(p)),
-            BodyShape::Auto if active => geo.push(hull(p)),
+            BodyShape::Auto if active => {
+                let (pts, tris, closed) = weld(&p, &t);
+                geo.push(match hull(p) {
+                    Geo::Hull { pts: h } if closed && hollow(&pts, &tris, &h) => Geo::Mesh {
+                        pts,
+                        tris,
+                        closed,
+                        parts: true,
+                    },
+                    g => g,
+                });
+            }
             BodyShape::Auto | BodyShape::Mesh => {
                 let (pts, tris, closed) = weld(&p, &t);
                 if tris.is_empty() {
@@ -605,10 +645,236 @@ fn body_geo(
     Ok(geo)
 }
 
+/// Seconds a cloth has to settle before the film when `physics frames=` is not there.
+pub const SETTLE: f32 = 1.5;
+
+/// First and last simulated frame: `physics frames=`, or the film, and [`SETTLE`] before it when a cloth has to hang or
+/// lie already: one with a pin, and any cloth of a single picture. In a film a cloth without a pin falls: that is the shot.
+pub fn span(s: &Scene) -> [i32; 2] {
+    let film = [s.timeline.start, s.timeline.end];
+    let still = film[0] == film[1];
+    let settles = |o: &kiln_ir::Object| {
+        let c = o.phys.as_ref().and_then(|p| p.cloth.as_ref());
+        c.is_some_and(|c| still || !c.pin.is_empty())
+    };
+    match s.physics.as_ref().and_then(|p| p.frames) {
+        Some(f) => f,
+        None if s.objects.iter().any(settles) => {
+            [film[0] - (SETTLE * s.timeline.fps).ceil() as i32, film[1]]
+        }
+        None => film,
+    }
+}
+
+/// Which cloth settles before the film and which one falls in it, and how to get the other.
+fn cloth_notes(s: &Scene, [start, end]: [i32; 2]) -> Vec<String> {
+    let film = [s.timeline.start, s.timeline.end];
+    if s.physics.as_ref().is_some_and(|p| p.frames.is_some()) {
+        return vec![];
+    }
+    let still = film[0] == film[1];
+    let cloths = s
+        .objects
+        .iter()
+        .filter_map(|o| Some((o, o.phys.as_ref()?.cloth.as_ref()?)));
+    let (early, falls): (Vec<_>, Vec<_>) = cloths.partition(|(_, c)| still || !c.pin.is_empty());
+    let names = |v: &[(&kiln_ir::Object, &kiln_ir::phys::Cloth)]| {
+        let n: Vec<&str> = v.iter().map(|x| x.0.name.as_str()).collect();
+        n.join(", ")
+    };
+    let mut out = vec![];
+    if !early.is_empty() {
+        out.push(format!(
+            "cloth {}: settles from frame {start}, before the film (`physics frames={}..{end}`: starts with it)",
+            names(&early),
+            film[0]
+        ));
+    }
+    if !falls.is_empty() {
+        let before = film[0] - (SETTLE * s.timeline.fps).ceil() as i32;
+        out.push(format!(
+            "cloth {}: falls from frame {}, no pin (`physics frames={before}..{end}`: lies there already)",
+            names(&falls),
+            film[0]
+        ));
+    }
+    out
+}
+
+/// Lowest and highest corner of the visible meshes of `id` and of what hangs on it.
+fn reach(s: &Scene, host: &mut Host, id: Id, world: &dyn Fn(Id) -> Mat4) -> Option<[V3; 2]> {
+    let mut ids = vec![];
+    collect(s, id, true, &mut ids);
+    let mut r: Option<[V3; 2]> = None;
+    for i in ids {
+        let Some(ObjKind::Mesh(mi)) = s.object(i).map(|o| &o.kind) else {
+            continue;
+        };
+        // a mesh that cannot be read is told where it is needed
+        let Some(d) = s.mesh(mi.mesh).and_then(|m| (host.mesh)(m).ok()) else {
+            continue;
+        };
+        let w = world(i);
+        for p in d.prims.iter().flat_map(|p| &p.positions) {
+            let q = vec(math::mat4_point(&w, p.map(f64::from)));
+            let [lo, hi] = r.unwrap_or([q, q]);
+            r = Some([lo.min(q), hi.max(q)]);
+        }
+    }
+    r
+}
+
+/// The largest flat thing under something that falls, when no body lies under it: what it was meant to land on.
+fn ground(
+    s: &Scene,
+    host: &mut Host,
+    h: &Hier,
+    at0: &dyn Fn(Id) -> Mat4,
+    down: f64,
+) -> Option<(Id, String)> {
+    let kind = |o: &kiln_ir::Object| Some(o.phys.as_ref()?.body.as_ref()?.kind);
+    let falls = |o: &&kiln_ir::Object| {
+        let loose = |p: &kiln_ir::phys::Phys| p.cloth.as_ref().is_some_and(|c| c.pin.is_empty());
+        kind(o).is_some_and(|k| k.falls()) || o.phys.as_deref().is_some_and(loose)
+    };
+    if down >= 0.0 {
+        return None;
+    }
+    let mut fallers = vec![];
+    for o in s.objects.iter().filter(falls) {
+        fallers.extend(reach(s, host, o.id, at0).map(|r| (o, r)));
+    }
+    let under = |top: &[V3; 2], b: &[V3; 2]| {
+        let c = (top[0] + top[1]) / 2.0;
+        b[0].x <= c.x && c.x <= b[1].x && b[0].y <= c.y && c.y <= b[1].y && b[0].z < top[0].z
+    };
+    for o in &s.objects {
+        if fallers.is_empty() {
+            return None;
+        }
+        if kind(o).is_some_and(|k| !k.falls()) {
+            if let Some(b) = reach(s, host, o.id, at0) {
+                fallers.retain(|f| !under(&f.1, &b));
+            }
+        }
+    }
+    let mut best: Option<(f64, Id, String)> = None;
+    for o in &s.objects {
+        let plain = o.phys.is_none() && o.armature.is_none() && o.parent_bone.is_none();
+        let still = plain && o.cons.is_empty() && o.rig.is_empty() && !h.moves(o.id, &|_| false);
+        if !still || fallers.is_empty() || !o.visible || !matches!(o.kind, ObjKind::Mesh(_)) {
+            continue;
+        }
+        let Some(b) = reach(s, host, o.id, at0) else {
+            continue;
+        };
+        let e = b[1] - b[0];
+        // flat, and not above the foot of what falls (which may stand in it by a little)
+        let flat = e.z <= 0.1 * e.x.min(e.y);
+        let on = |f: &&(&kiln_ir::Object, [V3; 2])| {
+            under(&f.1, &b) && b[1].z <= f.1[0].z + 0.1 * (f.1[1].z - f.1[0].z)
+        };
+        let area = e.x * e.y;
+        if flat && best.as_ref().is_none_or(|x| area > x.0) {
+            if let Some((f, _)) = fallers.iter().find(on) {
+                let note = format!(
+                    "{0} holds {1} up: the largest flat thing below it, and no body is there (`body {0} passive` to set its friction)",
+                    o.name, f.name
+                );
+                best = Some((area, o.id, note));
+            }
+        }
+    }
+    best.map(|(_, id, note)| (id, note))
+}
+
+/// Cloths without a pin that meet no body: nothing is below them, or a thing on their way lets them through.
+fn loose(
+    s: &Scene,
+    host: &mut Host,
+    at0: &dyn Fn(Id) -> Mat4,
+    world: &Physics,
+    floor: Option<Id>,
+) -> Vec<String> {
+    let blown = world.wind.iter().any(|w| *w != 0.0);
+    let free = |o: &&kiln_ir::Object| {
+        let c = o.phys.as_ref().and_then(|p| p.cloth.as_ref());
+        c.is_some_and(|c| c.pin.is_empty())
+    };
+    let mut out = vec![];
+    if world.gravity[2] >= 0.0 {
+        return out;
+    }
+    // held by a body: itself, or what it hangs on
+    let solid = |o: &kiln_ir::Object| {
+        let mut at = Some(o);
+        for _ in 0..64 {
+            let Some(o) = at else { return false };
+            if Some(o.id) == floor || o.phys.as_ref().is_some_and(|p| p.body.is_some()) {
+                return true;
+            }
+            at = o.parent.and_then(|p| s.object(p));
+        }
+        false
+    };
+    for o in s.objects.iter().filter(free) {
+        let Some(top) = reach(s, host, o.id, at0) else {
+            continue;
+        };
+        let c = (top[0] + top[1]) / 2.0;
+        let (mut held, mut open) = (None::<f64>, None::<(f64, &str)>);
+        for b in &s.objects {
+            let mesh = matches!(b.kind, ObjKind::Mesh(_)) && b.visible && b.id != o.id;
+            if !mesh || b.phys.as_ref().is_some_and(|p| p.cloth.is_some()) {
+                continue;
+            }
+            let Some([lo, hi]) = reach(s, host, b.id, at0) else {
+                continue;
+            };
+            let under = lo.x <= c.x && c.x <= hi.x && lo.y <= c.y && c.y <= hi.y && lo.z < top[0].z;
+            if under && solid(b) {
+                held = Some(held.map_or(hi.z, |z| z.max(hi.z)));
+            } else if under && open.is_none_or(|x| hi.z > x.0) {
+                open = Some((hi.z, &b.name));
+            }
+        }
+        // above a floor only what stands clear on it and below the cloth: no room around both
+        let foot = top[0].z + 0.1 * (top[1].z - top[0].z) + 1e-3;
+        let meets = open.filter(|x| held.is_none_or(|z| x.0 > z + 0.02 && x.0 <= foot));
+        match (meets, held) {
+            (Some((_, n)), _) => out.push(format!(
+                "! cloth {} falls through {n}, no body is there: `body {n} passive shape=mesh`",
+                o.name
+            )),
+            (None, None) if !blown => {
+                // on a sheet that lies flat every point is a top one
+                let e = top[1] - top[0];
+                let pin = if e.z > 0.1 * e.x.max(e.y) {
+                    "top"
+                } else {
+                    "corners"
+                };
+                out.push(format!(
+                    "! cloth {0} has no pin and no body below, it falls out of the picture: `cloth {0} pin={pin}`",
+                    o.name
+                ));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Read everything the simulation needs out of the scene.
 pub fn prepare(s: &Scene, host: &mut Host) -> Result<Setup, PhysError> {
     let world = s.physics.clone().unwrap_or_default();
-    let [start, end] = world.frames.unwrap_or([s.timeline.start, s.timeline.end]);
+    let [start, end] = span(s);
+    // things without start= fall when the film begins, also when a cloth settles before it
+    let begin = if world.frames.is_some() {
+        start
+    } else {
+        s.timeline.start
+    };
     let fps = (s.timeline.fps as f64).max(1e-3);
     let tracks = std::mem::take(&mut host.tracks);
     let sample = host.sample;
@@ -623,13 +889,38 @@ pub fn prepare(s: &Scene, host: &mut Host) -> Result<Setup, PhysError> {
         bodies: vec![],
         joints: vec![],
         cloths: vec![],
+        softs: vec![],
         notes: vec![],
     };
     let nf = set.frames();
     let ns = set.world.substeps.max(1) as usize;
     let mut out = Ok(());
+    set.notes.extend(cloth_notes(s, [start, end]));
+    let floor = ground(s, host, &h, &at0, f64::from(set.world.gravity[2]));
+    set.notes.extend(loose(
+        s,
+        host,
+        &at0,
+        &set.world,
+        floor.as_ref().map(|f| f.0),
+    ));
+    let own = floor.as_ref().map(|(_, note)| {
+        set.notes.push(note.clone());
+        kiln_ir::phys::Phys {
+            body: Some(Body {
+                kind: BodyKind::Passive,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    });
     for o in &s.objects {
-        let Some(p) = &o.phys else { continue };
+        let floor = own
+            .as_ref()
+            .filter(|_| floor.as_ref().is_some_and(|f| f.0 == o.id));
+        let Some(p) = o.phys.as_deref().or(floor) else {
+            continue;
+        };
         if o.armature.is_some()
             || o.parent_bone.is_some()
             || !o.cons.is_empty()
@@ -644,7 +935,9 @@ pub fn prepare(s: &Scene, host: &mut Host) -> Result<Setup, PhysError> {
             ));
             break;
         }
-        let Some(b) = &p.body else { continue };
+        let Some(b) = p.body.as_ref().filter(|b| b.kind != BodyKind::Soft) else {
+            continue;
+        };
         let m = at0(o.id);
         let (at, scale) = split(&m);
         if b.kind == BodyKind::Active && !is_diag(&scale) {
@@ -665,9 +958,7 @@ pub fn prepare(s: &Scene, host: &mut Host) -> Result<Setup, PhysError> {
         };
         let moves = h.moves(o.id, &|_| false);
         let release = match b.kind {
-            BodyKind::Active => b
-                .start
-                .map_or(0, |f| (f - start).clamp(0, nf as i32) as usize),
+            BodyKind::Active => (b.start.unwrap_or(begin) - start).clamp(0, nf as i32) as usize,
             _ => nf,
         };
         let mut path = vec![];

@@ -26,9 +26,12 @@ bridge = ["dep:kiln-bridge", "dep:kiln-cycles"]
 kiln-ir = { path = "../kiln-ir" }
 kiln-lang = { path = "../kiln-lang" }
 kiln-io = { path = "../kiln-io" }
+# `inspect frames=` reads the particles of a bake
+kiln-phys = { path = "../kiln-phys" }
 kiln-oracle = { path = "../kiln-oracle" }
 # `geo` lines: Geometry Nodes graphs, evaluated on the CPU and lowered to plain IR
 kiln-geo = { path = "../kiln-geo" }
+kiln-mat = { path = "../kiln-mat" }
 # `code` blocks
 kiln-code = { path = "../kiln-code" }
 # `bone`/`pose`/`ik`/`con` lines: armatures posed on the CPU, skinned meshes lowered to plain IR
@@ -39,6 +42,8 @@ kiln-comp = { path = "../kiln-comp", default-features = false }
 kiln-plugin = { path = "../kiln-plugin", optional = true }
 # parts catalog: `edit add part=<name> k=v at=x,y,z` (docs/PARTS.md)
 kiln-parts = { path = "../kiln-parts" }
+# inspect what=realism / what=looks, edit fix= ignore= add look= (docs/CHECK.md)
+kiln-check = { path = "../kiln-check" }
 kiln-render = { path = "../kiln-render", optional = true }
 kiln-seq = { path = "../kiln-seq", optional = true }
 kiln-bridge = { path = "../kiln-bridge", optional = true }

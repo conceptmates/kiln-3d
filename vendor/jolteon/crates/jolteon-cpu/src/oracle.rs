@@ -51,6 +51,33 @@ pub struct RenderAudit {
 }
 
 impl RenderAudit {
+    /// kiln patch k95: the audit of a frame that was not audited (`strict_pass` is false, nothing was measured).
+    pub fn skipped(elapsed_ms: f64) -> Self {
+        Self {
+            strict_pass: false,
+            failures: vec!["not audited".into()],
+            hash: 0,
+            cam_clear_m: 0.0,
+            cam_inside: false,
+            nan_count: 0,
+            clip_border_px: 0,
+            y_p05: 0.0,
+            y_p50: 0.0,
+            y_p95: 0.0,
+            stdev: 0.0,
+            black_pct: 0.0,
+            blown_pct: 0.0,
+            furnace_range: (0.0, 0.0),
+            noise_p95: 0.0,
+            converged_pct: 0.0,
+            objects: Vec::new(),
+            light_shares: Vec::new(),
+            env_share: 0.0,
+            shadow_cov_pct: 0.0,
+            elapsed_ms,
+        }
+    }
+
     /// Format compact ~95-token photometric & spatial `inspect()` summary.
     pub fn format_summary(&self, scene: &Scene, cfg: &RenderConfig) -> String {
         let mut s = String::with_capacity(512);

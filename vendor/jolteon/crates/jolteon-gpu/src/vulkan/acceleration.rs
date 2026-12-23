@@ -439,8 +439,9 @@ impl AccelerationStructure {
     pub(crate) fn set_instance_transform(&mut self, idx: usize, m: &Mat4) -> Result<(), String> {
         let r = self.resident_mut()?;
         let inst = r.instances.get_mut(idx).ok_or("TLAS instance index out of range")?;
-        inst.transform = vk_transform(m);
-        r.dirty = true;
+        let to = vk_transform(m);
+        r.dirty |= inst.transform.matrix != to.matrix; // kiln patch k142
+        inst.transform = to;
         Ok(())
     }
 
@@ -450,8 +451,8 @@ impl AccelerationStructure {
         let mask = if visible { *r.masks.get(idx).ok_or("TLAS instance index out of range")? } else { 0 };
         let inst = r.instances.get_mut(idx).ok_or("TLAS instance index out of range")?;
         let custom = inst.instance_custom_index_and_mask.low_24();
+        r.dirty |= inst.instance_custom_index_and_mask.high_8() != mask; // kiln patch k142
         inst.instance_custom_index_and_mask = vk::Packed24_8::new(custom, mask);
-        r.dirty = true;
         Ok(())
     }
 
@@ -503,7 +504,7 @@ impl AccelerationStructure {
 
     /// kiln patch k02: record refits of the `refit` BLASes (their vertices were rewritten earlier in `cmd`)
     /// and a rebuild of the TLAS from the current instance transforms. The caller submits and waits.
-    pub(super) fn encode_refit(&mut self, cmd: vk::CommandBuffer, refit: &[u32]) -> Result<(), String> {
+    pub(super) fn encode_refit(&mut self, cmd: vk::CommandBuffer, refit: &[u32], anew: &[u32], mark: (vk::QueryPool, u32)) -> Result<(), String> {
         let ctx = self.top.backing.ctx.clone();
         let top_raw = self.top.raw;
         let bottoms: Vec<vk::AccelerationStructureKHR> = refit
@@ -524,11 +525,13 @@ impl AccelerationStructure {
                 }
                 geoms.push([triangles_geometry(g)]);
             }
+            // kiln patch k126: `anew`: a refit keeps the tree of the pose it was built in, see pose.rs
+            let builds = |b: u32, g: &BlasGeo| anew.contains(&b) || g.live.is_some();
             // kiln patch k90: scratch of the BLASes built anew
             let mut built = vec![0u64; refit.len()];
             let mut total = 0u64;
             for ((&b, g), at) in refit.iter().zip(&geoms).zip(&mut built) {
-                if r.geos[b as usize].live.is_none() {
+                if !builds(b, &r.geos[b as usize]) {
                     continue;
                 }
                 let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
@@ -567,9 +570,10 @@ impl AccelerationStructure {
                 .zip(&built)
                 .map(|(((&b, g), &raw), &at)| {
                     let geo = &r.geos[b as usize];
-                    let (mode, src, scratch) = match geo.live {
-                        Some(_) => (vk::BuildAccelerationStructureModeKHR::BUILD, vk::AccelerationStructureKHR::null(), build_base + at),
-                        None => (vk::BuildAccelerationStructureModeKHR::UPDATE, raw, base + geo.scratch_offset),
+                    let (mode, src, scratch) = if builds(b, geo) {
+                        (vk::BuildAccelerationStructureModeKHR::BUILD, vk::AccelerationStructureKHR::null(), build_base + at)
+                    } else {
+                        (vk::BuildAccelerationStructureModeKHR::UPDATE, raw, base + geo.scratch_offset)
                     };
                     vk::AccelerationStructureBuildGeometryInfoKHR::default()
                         .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
@@ -621,6 +625,8 @@ impl AccelerationStructure {
                 );
             }
         }
+        // SAFETY: kiln patch k95: the command buffer is recording and the query was reset at its start.
+        unsafe { dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, mark.0, mark.1) };
         if refit.is_empty() && !r.dirty {
             return Ok(());
         }

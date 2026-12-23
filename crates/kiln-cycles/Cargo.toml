@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 kiln-ir = { path = "../kiln-ir" }
+kiln-mat = { path = "../kiln-mat" }
 kiln-io = { path = "../kiln-io" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

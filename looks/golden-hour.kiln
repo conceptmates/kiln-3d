@@ -1,0 +1,68 @@
+# look golden-hour: low warm sun from behind at the side, long shadows, cool sky in the shade
+# find: sunset sunrise golden hour evening warm outdoor landscape field farm long shadows summer romantic
+# keep: sun 6 to 12 degrees high and beside or behind the subject; blue shade; warm haze
+# change: place, sun side, how deep the haze is
+# check: f1: shadows longer than the things that cast them, bright rims on the sun side, blue shade
+# risk: sun in the back of the camera: everything turns flat and orange; keep it at 60 degrees or more to the side
+# without: light LookSun rot=20,0,30 temp=6500; world color=0.5,0.55,0.62 fog=0
+# lamps: hide
+kiln 1
+scene look_golden_hour
+timeline fps=24 frames=1..1
+extra style "golden-hour"
+mat grass base=0.16,0.15,0.045 rough=0.9 x={"jolteon_shader":"base=base*(0.55+0.5*noise(pos*0.6)+0.5*noise(pos*18))"}
+mat bark base=0.12,0.075,0.045 rough=0.9 x={"jolteon_shader":"base=base*(0.6+0.8*noise(pos*9))"}
+mat leaf base=0.09,0.13,0.03 rough=0.7 x={"jolteon_shader":"base=base*(0.4+1.2*noise(pos*3))"}
+mat wood base=0.25,0.17,0.1 rough=0.8 x={"jolteon_shader":"base=base*(0.6+0.8*noise(pos*rgb(20,20,3)))"}
+mat plaster base=0.62,0.56,0.47 rough=0.85 x={"jolteon_shader":"base=base*(0.85+0.3*noise(pos*2))"}
+mat roof base=0.32,0.1,0.05 rough=0.75 x={"jolteon_shader":"base=base*(0.6+0.8*noise(pos*rgb(5,2,14)))"}
+mat pane base=0.05,0.06,0.08 rough=0.1
+mat lamplit base=0.3,0.2,0.1 emit=1,0.5,0.16 emit_strength=1.6
+mat sky unlit=on x={"jolteon_shader":"base=mix(rgb(1,0.5,0.2),rgb(0.24,0.36,0.62),min(z(pos)/26,1))"}
+mesh ground plane size=160
+mesh box cube size=1
+mesh trunk cylinder r=0.13 depth=1.2 verts=32
+mesh crown ico r=1.1 subdiv=5
+mesh gable cone r1=2.6 r2=0.02 depth=1.5 verts=4
+obj Field mesh=ground mat=grass
+obj House mesh=box mat=plaster pos=1.2,9,1.25 rot=0,0,50 scale=3.4,3.4,2.5
+obj Roof mesh=gable mat=roof pos=1.2,9,3.24 rot=0,0,95
+obj Chimney mesh=box mat=plaster pos=2,9.6,3.7 rot=0,0,50 scale=0.4,0.4,1.1
+obj Door mesh=box mat=wood pos=0.11,7.69,0.95 rot=0,0,50 scale=0.08,0.85,1.9
+obj PaneA mesh=box mat=pane pos=0.88,7.05,1.45 rot=0,0,50 scale=0.05,0.6,0.75
+obj PaneB mesh=box mat=pane pos=-0.66,8.33,1.45 rot=0,0,50 scale=0.05,0.6,0.75
+obj Lamplit mesh=box mat=lamplit pos=2.51,7.91,1.45 rot=0,0,50 scale=0.9,0.05,0.8
+obj Sky mesh=ground mat=sky pos=0,70,0 rot=90,0,0 scale=2,1,1
+obj Trunk0 mesh=trunk mat=bark pos=-7,9,0.465 scale=0.93,0.93,0.93
+obj Crown0 mesh=crown mat=leaf pos=-7,9,1.953 rot=0,0,52 scale=0.93,0.86,1.16
+obj Trunk1 mesh=trunk mat=bark pos=-5.2,12,0.598 scale=1.20,1.20,1.20
+obj Crown1 mesh=crown mat=leaf pos=-5.2,12,2.513 rot=0,0,245 scale=1.20,1.10,1.50
+obj Trunk2 mesh=trunk mat=bark pos=-9,14,0.443 scale=0.89,0.89,0.89
+obj Crown2 mesh=crown mat=leaf pos=-9,14,1.859 rot=0,0,34 scale=0.89,0.81,1.11
+obj Trunk3 mesh=trunk mat=bark pos=6.2,13,0.405 scale=0.81,0.81,0.81
+obj Crown3 mesh=crown mat=leaf pos=6.2,13,1.703 rot=0,0,281 scale=0.81,0.75,1.01
+obj Trunk4 mesh=trunk mat=bark pos=8.4,10.5,0.652 scale=1.30,1.30,1.30
+obj Crown4 mesh=crown mat=leaf pos=8.4,10.5,2.740 rot=0,0,30 scale=1.30,1.20,1.63
+obj Trunk5 mesh=trunk mat=bark pos=10.5,15,0.461 scale=0.92,0.92,0.92
+obj Crown5 mesh=crown mat=leaf pos=10.5,15,1.936 rot=0,0,274 scale=0.92,0.85,1.15
+obj Trunk6 mesh=trunk mat=bark pos=3.9,18,0.499 scale=1.00,1.00,1.00
+obj Crown6 mesh=crown mat=leaf pos=3.9,18,2.096 rot=0,0,88 scale=1.00,0.92,1.25
+obj Trunk7 mesh=trunk mat=bark pos=-2.6,19,0.627 scale=1.25,1.25,1.25
+obj Crown7 mesh=crown mat=leaf pos=-2.6,19,2.635 rot=0,0,134 scale=1.25,1.15,1.57
+obj Trunk8 mesh=trunk mat=bark pos=-12,19,0.459 scale=0.92,0.92,0.92
+obj Crown8 mesh=crown mat=leaf pos=-12,19,1.928 rot=0,0,13 scale=0.92,0.84,1.15
+obj Trunk9 mesh=trunk mat=bark pos=13,20,0.628 scale=1.26,1.26,1.26
+obj Crown9 mesh=crown mat=leaf pos=13,20,2.637 rot=0,0,133 scale=1.26,1.16,1.57
+obj Post0 mesh=box mat=wood pos=-3.94,3.34,0.5 scale=0.09,0.09,1.05 rot=0.8,1.4,47
+obj Post1 mesh=box mat=wood pos=-2.93,3.77,0.5 scale=0.09,0.09,1.10 rot=0.0,-1.9,60
+obj Post2 mesh=box mat=wood pos=-1.74,4.19,0.5 scale=0.09,0.09,1.12 rot=2.7,2.0,0
+obj Post3 mesh=box mat=wood pos=-0.47,4.46,0.5 scale=0.09,0.09,1.13 rot=2.1,0.1,52
+obj Post4 mesh=box mat=wood pos=0.58,4.76,0.5 scale=0.09,0.09,1.07 rot=-1.6,-1.4,5
+obj Post5 mesh=box mat=wood pos=1.67,5.14,0.5 scale=0.09,0.09,1.15 rot=0.1,0.9,43
+obj Post6 mesh=box mat=wood pos=2.83,5.53,0.5 scale=0.09,0.09,1.01 rot=2.5,0.8,56
+obj Post7 mesh=box mat=wood pos=4.01,5.82,0.5 scale=0.09,0.09,1.11 rot=-1.1,0.4,41
+cam Cam lens=40 pos=0,-3.5,1.6 rot=88,0,0
+# technique
+render mode=fast
+world color=0.34,0.42,0.68 strength=0.8 fog=0.006 fog_color=1,0.62,0.34
+light LookSun sun strength=16 temp=2700 angle=1 rot=81,0,-92

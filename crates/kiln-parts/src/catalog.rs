@@ -102,6 +102,12 @@ const ALIASES: &[(&str, &str)] = &[
     ("drapes", "curtain"),
     ("curtains", "curtain"),
     ("television", "tv"),
+    ("grass", "tuft"),
+    ("rock", "stone"),
+    ("boulder", "stone"),
+    ("shrub", "bush"),
+    ("pine", "tree"),
+    ("eyeball", "eye"),
 ];
 
 // ------------------------------------------------------------------ colours (display sRGB)
@@ -842,7 +848,7 @@ fn door(p: &Params, b: &mut B) -> R {
 
 const S_WINDOW: &[Slot] = &[
     Slot::new("frame", [0.95, 0.95, 0.94], 0.4),
-    Slot::new("glass", [0.85, 0.92, 0.96], 0.03).glass(),
+    Slot::new("glass", [0.85, 0.92, 0.96], 0.03).pane(),
 ];
 const P_WINDOW: &[ParamSpec] = &[
     len("w", 1.2, 0.2, 6.0, "outer width (X)"),
@@ -1190,6 +1196,11 @@ macro_rules! part {
     };
 }
 
+use crate::eye as E;
+use crate::feather as F;
+use crate::forest as W;
+use crate::gobo as C;
+use crate::plant as G;
 use Kind::{Part as P, Primitive as Pr};
 
 // ------------------------------------------------------------------ room (P2 room test: the
@@ -1292,7 +1303,7 @@ fn sofa(p: &Params, b: &mut B) -> R {
 const S_PLANT: &[Slot] = &[
     Slot::new("pot", [0.78, 0.45, 0.32], 0.8),
     Slot::new("soil", [0.16, 0.11, 0.08], 1.0),
-    Slot::new("leaves", [0.18, 0.42, 0.16], 0.55),
+    Slot::new("leaves", [0.18, 0.42, 0.16], 0.55).thin(0.5),
     Slot::new("stems", [0.3, 0.38, 0.18], 0.7),
 ];
 const P_PLANT: &[ParamSpec] = &[
@@ -1343,7 +1354,7 @@ fn potted_plant(p: &Params, b: &mut B) -> R {
 const S_FLOOR_LAMP: &[Slot] = &[
     Slot::new("base", GRAPHITE, 0.4).metal(1.0),
     Slot::new("pole", [0.72, 0.58, 0.36], 0.3).metal(1.0),
-    Slot::new("shade", [0.93, 0.88, 0.78], 0.9),
+    Slot::new("shade", [0.93, 0.88, 0.78], 0.9).thin(0.5),
     Slot::new("bulb", [1.0, 0.86, 0.66], 0.5).emit(8.0),
 ];
 const P_FLOOR_LAMP: &[ParamSpec] = &[
@@ -1374,7 +1385,7 @@ fn floor_lamp(p: &Params, b: &mut B) -> R {
 
 const S_TABLE_LAMP: &[Slot] = &[
     Slot::new("base", [0.62, 0.7, 0.64], 0.35),
-    Slot::new("shade", [0.93, 0.88, 0.78], 0.9),
+    Slot::new("shade", [0.93, 0.88, 0.78], 0.9).thin(0.5),
     Slot::new("bulb", [1.0, 0.86, 0.66], 0.5).emit(8.0),
 ];
 const P_TABLE_LAMP: &[ParamSpec] = &[
@@ -1430,7 +1441,7 @@ fn books(p: &Params, b: &mut B) -> R {
     Ok(())
 }
 
-const S_CURTAIN: &[Slot] = &[Slot::new("fabric", [0.9, 0.86, 0.78], 0.95)];
+const S_CURTAIN: &[Slot] = &[Slot::new("fabric", [0.9, 0.86, 0.78], 0.95).thin(0.5)];
 const P_CURTAIN: &[ParamSpec] = &[
     len("w", 1.2, 0.2, 6.0, "width (X)"),
     len("h", 2.4, 0.3, 5.0, "height"),
@@ -1699,12 +1710,24 @@ static CATALOG: &[PartDef] = &[
         true,
         sign
     ),
-    part!("sofa", P, "sofa, seat + back cushions, arms", P_SOFA, S_SOFA, 35.0, false, sofa),
-    part!("armchair", P, "armchair (one-seat sofa)", P_ARMCHAIR, S_SOFA, 35.0, false, sofa),
+    part!("sofa", P, "seat + back cushions", P_SOFA, S_SOFA, 35.0, false, sofa),
+    part!("armchair", P, "one-seat sofa", P_ARMCHAIR, S_SOFA, 35.0, false, sofa),
     part!("potted_plant", P, "pot, soil, leaves on stems", P_PLANT, S_PLANT, 60.0, false, potted_plant),
     part!("floor_lamp", P, "pole lamp, drum shade, lit bulb", P_FLOOR_LAMP, S_FLOOR_LAMP, 35.0, false, floor_lamp),
     part!("table_lamp", P, "vase base, drum shade, lit bulb", P_TABLE_LAMP, S_TABLE_LAMP, 35.0, false, table_lamp),
-    part!("books", P, "row of standing books, 4 colours", P_BOOKS, S_BOOKS, 35.0, false, books),
-    part!("curtain", P, "pleated curtain panel", P_CURTAIN, S_CURTAIN, 60.0, false, curtain),
+    part!("books", P, "standing row, 4 colours", P_BOOKS, S_BOOKS, 35.0, false, books),
+    part!("curtain", P, "pleated", P_CURTAIN, S_CURTAIN, 60.0, false, curtain),
     part!("tv", P, "flat TV, stand or wall", P_TV, S_TV, 35.0, false, tv),
+    part!("feather", P, "one feather", F::P_FEATHER, F::SLOTS, 60.0, false, F::feather),
+    part!("wing_fan", P, "open wing of feathers", F::P_FAN, F::SLOTS, 60.0, false, F::fan),
+    part!("eye", P, "cornea, iris, lids, wet line", E::PARAMS, E::SLOTS, 50.0, false, E::eye),
+    part!("tree", P, "oak birch fir", G::P_TREE, G::S_TREE, 80.0, false, G::tree),
+    part!("bush", P, "bush", G::P_BUSH, G::S_TREE, 80.0, false, G::bush),
+    part!("tuft", P, "grass", G::P_TUFT, G::S_TUFT, 80.0, false, G::tuft),
+    part!("fern", P, "fern", G::P_FERN, G::S_FERN, 80.0, false, G::fern),
+    part!("gobo", P, "card in front of a lamp: light .. pattern= makes it", C::PARAMS, C::SLOTS, 1.0, false, C::gobo),
+    part!("stone", P, "stone", G::P_STONE, G::S_STONE, 40.0, false, G::stone),
+    part!("trunk", P, "or log", W::P_TRUNK, W::S_TRUNK, 60.0, false, W::trunk),
+    part!("litter", P, "leaves", W::P_LITTER, W::S_LITTER, 60.0, false, W::litter),
+    part!("moss", P, "moss", W::P_MOSS, W::S_MOSS, 60.0, false, W::moss),
 ];

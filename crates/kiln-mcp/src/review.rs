@@ -57,7 +57,10 @@ pub(crate) fn build(
         .map(|c| look::probes(scene, &geo, c))
         .unwrap_or_default();
     let mut notes = look::glow_note(scene);
-    notes += &look::faint_lines(scene);
+    let now = crate::pattern::Now { low: scene, anim: &anim, geo: &geo, cam: cam.as_ref() };
+    if let Some(t) = crate::meter::shown(scene, &geo, cam.as_ref().map(|c| c.id), &mut pr.cache_mut().assets) {
+        notes += &crate::meter::faint(scene, &geo, &t, &crate::meter::read(&now, &t));
+    }
     notes += &clip_lines(scene, &anim, Some(&geo), stills);
     if notes.contains("\nwalk: ") {
         notes += &contact_line(pr, scene);
@@ -648,7 +651,7 @@ fn glass_behind(s: &Scene, geo: &Geo, cam: &CamView) -> Vec<(String, String)> {
         let d = [c[0] / l, c[1] / l, c[2] / l];
         let (mut p, mut through) = (o, false);
         for _ in 0..16 {
-            let Some((j, t)) = geo.ray(p, d, f32::MAX, RayOpts::default()) else {
+            let Some((j, t)) = geo.ray(p, d, f32::MAX, RayOpts::SEEN) else {
                 break;
             };
             if j == i {
@@ -934,7 +937,7 @@ fn push_line(s: &Scene, anim: &Anim, geo: &Geo) -> String {
         return String::new();
     }
     let f32v = |v: [f64; 3]| [v[0] as f32, v[1] as f32, v[2] as f32];
-    let Some((_, hit)) = geo.ray(f32v(p0), f32v(fwd), f32::MAX, RayOpts::default()) else {
+    let Some((_, hit)) = geo.ray(f32v(p0), f32v(fwd), f32::MAX, RayOpts::SEEN) else {
         return String::new();
     };
     let d0 = hit as f64;
@@ -1209,7 +1212,7 @@ fn dof_line(s: &Scene, geo: &Geo, cam: &CamView) -> String {
     for y in 0..9 {
         for x in 0..16 {
             let (o, dir) = cam.ray((x as f64 + 0.5) / 16.0, (y as f64 + 0.5) / 9.0);
-            if let Some((_, t)) = geo.ray(o, dir, f32::MAX, RayOpts::default()) {
+            if let Some((_, t)) = geo.ray(o, dir, f32::MAX, RayOpts::SEEN) {
                 ts.push(t);
             }
         }

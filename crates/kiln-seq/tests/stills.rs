@@ -1,6 +1,7 @@
 //! `stills` (previews, checks) and `Options::grab` (frames read back from an encode) give the
 //! same composited pixels. GPU + GPU encoder: `#[ignore]`, run with `--include-ignored` through
 //! the GPU lock.
+use kiln_mcp::gpu::EditScenes;
 use std::path::Path;
 
 #[test]
@@ -11,7 +12,7 @@ fn stills_match_the_grabbed_frames() {
     std::fs::create_dir_all(&d).unwrap();
     let src = "kiln 1\nseq res=320x180 fps=30\nstrip bg color=#204060 frames=1..20\nstrip t text=\"KILN\" size=48 color=#ffcc00 frames=5..15 ch=2\n";
     let doc = kiln_lang::seq::parse_doc(src).unwrap();
-    let st = kiln_seq::stills(&doc, &d, &[3, 10], &Default::default()).expect("stills");
+    let st = kiln_seq::stills(&doc, &d, &[3, 10], &Default::default(), &mut EditScenes::default()).expect("stills");
     assert_eq!(st.len(), 2);
     assert_eq!(
         (st[0].w, st[0].h, st[0].rgb.len()),
@@ -39,7 +40,7 @@ fn stills_match_the_grabbed_frames() {
         grab: vec![3, 10],
         ..Default::default()
     };
-    let r = kiln_seq::render(&doc, &d, &d.join("g.mp4"), &o).expect("render");
+    let r = kiln_seq::render(&doc, &d, &d.join("g.mp4"), &o, &mut EditScenes::default()).expect("render");
     assert_eq!(
         r.stills.iter().map(|s| s.frame).collect::<Vec<_>>(),
         vec![3, 10]

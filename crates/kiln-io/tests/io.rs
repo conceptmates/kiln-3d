@@ -287,6 +287,7 @@ fn synth() -> Scene {
         lens: 35.0,
         fit: SensorFit::Horizontal,
         clip: [0.05, 200.0],
+        clip_set: true,
         dof: Some(dof),
         ..Default::default()
     };
@@ -451,6 +452,7 @@ fn synth() -> Scene {
     let m = &mut s.materials[0];
     m.vertex_color = true;
     m.clearcoat_normal_scale = 0.75;
+    m.vary = 0.5;
     m.tex[0].wrap = Wrap::Clamp;
     m.tex[0].filter = Filter::Nearest;
     m.tex[1].wrap = Wrap::Mirror;
@@ -901,10 +903,34 @@ fn blender_world_import_has_no_reflect_gradient() {
     );
 }
 
+/// Glass is traced unless the scene says no (`Scene::traces_glass`): the round trip keeps both, and Blender's own `false`
+/// is a no.
+#[test]
+fn traced_glass_survives_the_glb_round_trip() {
+    let trip = |render: &str, blender: bool| {
+        let t = format!("kiln 1\nscene r\n{render}\nmat glass transmission=1 rough=0\nmesh Box cube size=1 mat=glass\nobj Box mesh=Box\n");
+        let s = kiln_lang::parse(&t).unwrap();
+        let d = tmp("glass");
+        kiln_io::export::export_glb(&s, &mut Assets::new(&d), &d.join("scene.glb")).unwrap();
+        let mut ex: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join("extras.json")).unwrap()).unwrap();
+        if blender {
+            ex["render"]["eevee"]["use_raytracing"] = json!(false);
+        }
+        let opts = kiln_io::import::ImportOpts { asset_ref: "scene.glb".into(), extras: Some(ex), base: Some(d.clone()), name: None };
+        let b = kiln_io::import::import_gltf(&d.join("scene.glb"), &opts).unwrap().scene;
+        (b.traces_glass(), b.render.extras.get("eevee").cloned())
+    };
+    let says = |on: bool| Some(json!({"use_raytracing": on}));
+    assert_eq!(trip("", false), (true, None));
+    assert_eq!(trip("render x={\"eevee\":{\"use_raytracing\":false}}", false), (false, says(false)));
+    assert_eq!(trip("render x={\"eevee\":{\"use_raytracing\":true}}", false), (false, says(true)));
+    assert_eq!(trip("", true), (false, says(false)));
+}
+
 #[test]
 fn world_fog_and_bevel_survive_the_glb_round_trip() {
     let s = kiln_lang::parse(
-        "kiln 1\nscene r\nworld fog=0.04 fog_color=0.9,0.95,1 fog_aniso=0.6 fog_min=-3,-3,0 fog_max=3,3,2.5\nmat edge bevel=0.003\nmat plain\nmesh Box cube size=1 mat=edge\nobj Box mesh=Box\n",
+        "kiln 1\nscene r\nworld fog=0.04 fog_color=0.9,0.95,1 fog_aniso=0.6 fog_min=-3,-3,0 fog_max=3,3,2.5\nmat edge bevel=0.003 transmission=1 shadow=clear\nmat plain\nmesh Box cube size=1 mat=edge\nobj Box mesh=Box\n",
     )
     .unwrap();
     let d = tmp("fogbevel");
@@ -934,6 +960,32 @@ fn world_fog_and_bevel_survive_the_glb_round_trip() {
     assert_eq!(b.world.fog, s.world.fog);
     let bevel = |n: &str| b.materials.iter().find(|m| m.name == n).map(|m| m.bevel);
     assert_eq!((bevel("edge"), bevel("plain")), (Some(0.003), Some(0.0)));
+    let clear = |n: &str| b.materials.iter().find(|m| m.name == n).map(|m| m.clear_shadow);
+    assert_eq!((clear("edge"), clear("plain")), (Some(true), Some(false)));
+}
+
+/// The file has the colour of a warm lamp in one number; ours comes back as it was written, and so do its keys.
+#[test]
+fn a_warm_lamp_survives_the_glb_round_trip() {
+    let text = "kiln 1\nscene r\ntimeline fps=10 frames=0..10\nlight Lamp area power=50 size=1 temp=2700 color=1,0.5,0.25\n\
+        light Bulb point power=50 temp=4000\nlight Plain point power=50 color=1,0.5,0.25\nclip c\ntrack c Lamp.color linear 0:1,0.5,0.25 10:0,1,0\n";
+    let s = kiln_lang::parse(text).unwrap();
+    let d = tmp("warm");
+    kiln_io::export::export_glb(&s, &mut Assets::new(&d), &d.join("scene.glb")).unwrap();
+    let ex = serde_json::from_str(&std::fs::read_to_string(d.join("extras.json")).unwrap()).unwrap();
+    let opts = kiln_io::import::ImportOpts { asset_ref: "scene.glb".into(), extras: Some(ex), base: Some(d.clone()), name: None };
+    let b = kiln_io::import::import_gltf(&d.join("scene.glb"), &opts).unwrap().scene;
+    let lamp = |s: &Scene, n: &str| match &s.objects.iter().find(|o| o.name == n).unwrap().kind {
+        ObjKind::Light(l) => (l.temp, l.color),
+        _ => panic!("{n} is no lamp"),
+    };
+    for n in ["Lamp", "Bulb", "Plain"] {
+        assert_eq!(lamp(&b, n), lamp(&s, n), "{n}");
+    }
+    let keys = |s: &Scene| s.clips.iter().flat_map(|c| &c.tracks).find(|t| t.prop == Prop::Color).unwrap().values.clone();
+    for (x, y) in keys(&b).iter().zip(keys(&s)) {
+        assert!(close(*x, y), "{:?}", keys(&b));
+    }
 }
 
 #[test]
@@ -966,6 +1018,18 @@ fn toon_rim_survives_the_glb_round_trip() {
 }
 
 #[test]
+fn exporting_a_material_graph_says_what_is_lost() {
+    let mut s = synth();
+    s.materials[0].graph = Some(Box::new(MatGraph { src: "rough = 0.5".into(), nodes: vec![], outs: vec![("rough".into(), MatArg::F(0.5))] }));
+    let name = s.materials[0].name.clone();
+    let d = tmp("graph");
+    std::fs::write(d.join("tex.png"), b"\x89PNG fake bytes").unwrap();
+    let mut assets = Assets::new(&d);
+    let out = kiln_io::export::export_glb(&s, &mut assets, &d.join("scene.glb")).unwrap();
+    assert!(out.dropped.iter().any(|d| d.contains("material graph") && d.contains(&name)), "{:?}", out.dropped);
+}
+
+#[test]
 fn translucency_survives_plain_gltf() {
     let s = kiln_lang::parse(
         "kiln 1\nscene r\nmat leaf base=0.2,0.5,0.1 translucency=0.5\nmat lamp base=1,1,1 translucency=0.4 translucency_color=1,0.8,0.6\nmat plain\nmesh Box cube size=1 mat=leaf\nmesh Cap cube size=1 mat=lamp\nmesh Bit cube size=1 mat=plain\nobj Box mesh=Box\nobj Cap mesh=Cap\nobj Bit mesh=Bit\n",
@@ -993,10 +1057,50 @@ fn translucency_survives_plain_gltf() {
     assert_eq!(get("plain"), (0.0, None));
 }
 
-/// glTF has no slot for subsurface scattering: it lives in `kiln.ir.mat`, default values stay out.
+/// `world sky=true` becomes a picture and the light of the sun that asks for it; the scene keeps both keys in a file.
 #[test]
-fn subsurface_survives_the_glb_round_trip() {
+fn a_real_sky_is_a_picture_for_every_renderer() {
+    let d = tmp("sky");
+    let t = "kiln 1\nscene s\nworld sky=true sky_dust=2\nlight Sun sun rot=80,0,-90 strength=2 color=0,1,0 sky=true\n\
+             light Fill sun rot=0,0,0 strength=3 color=0,1,0\nmesh b cube size=1\nobj A mesh=b\n";
+    let s = kiln_lang::parse(t).unwrap();
+    let mut a = Assets::new(&d);
+    let low = kiln_io::phys::lowered(&s, &mut a).unwrap();
+    let file = low.world.hdri.clone().unwrap();
+    assert!(low.world.sky.is_none() && d.join(&file).exists(), "{file}");
+    let lamp = |s: &kiln_ir::Scene, n: &str| match &s.objects.iter().find(|o| o.name == n).unwrap().kind {
+        kiln_ir::ObjKind::Light(l) => l.clone(),
+        _ => panic!(),
+    };
+    let (sun, fill) = (lamp(&low, "Sun"), lamp(&low, "Fill"));
+    // 10 degrees high: orange; as strong as at noon, the picture is scaled by the height of the sun
+    assert!(sun.color[0] == 1.0 && sun.color[1] < 0.8 && sun.color[2] < 0.5 * sun.color[1] + 0.1, "{:?}", sun.color);
+    let (_, one) = kiln_io::sky::sunlight(&s.world.sky.unwrap(), [80f64.to_radians().sin(), 0.0, 80f64.to_radians().cos()]);
+    let lux = 683.0; // of `strength=1`
+    assert!((2.0..5.0).contains(&one) && (sun.power / (2.0 * lux) - one).abs() < 0.01 * one, "{} {one}", sun.power);
+    assert_eq!((fill.color, fill.power), ([0.0, 1.0, 0.0], 3.0 * lux));
+    // the same sky is not computed again, another one gets a file of its own
+    assert_eq!(kiln_io::phys::lowered(&s, &mut a).unwrap().world.hdri.as_ref(), Some(&file));
+    let other = kiln_lang::parse(&t.replace("sky_dust=2", "sky_dust=1")).unwrap();
+    assert_ne!(kiln_io::phys::lowered(&other, &mut a).unwrap().world.hdri, Some(file));
+
+    let path = d.join("scene.glb");
+    kiln_io::export::export_glb(&s, &mut a, &path).unwrap();
+    let ex = serde_json::from_str(&std::fs::read_to_string(d.join("extras.json")).unwrap()).unwrap();
+    let opts = kiln_io::import::ImportOpts { asset_ref: "scene.glb".into(), extras: Some(ex), base: Some(d.clone()), name: None };
+    let b = kiln_io::import::import_gltf(&path, &opts).unwrap().scene;
+    assert_eq!(b.world.sky, s.world.sky);
+    assert!(lamp(&b, "Sun").sky && !lamp(&b, "Fill").sky && b.world.hdri.is_none());
+    let (one, two) = (lamp(&b, "Sun"), lamp(&s, "Sun"));
+    assert_eq!((one.power, one.color), (two.power, two.color), "the sky takes its part of the light once");
+}
+
+/// glTF has no slot for subsurface scattering and fog: they live in `kiln.ir.mat` and `world`, default values stay out.
+#[test]
+fn subsurface_and_fog_survive_the_glb_round_trip() {
     let t = "kiln 1\nscene r\nmat skin subsurface=1\nmat wax subsurface=0.8 subsurface_radius=0.02,0.012,0.006 subsurface_anisotropy=0.5\n\
+             mat mist volume=0.4 volume_color=0.9,0.95,1 volume_aniso=0.5 volume_soft=0.3 volume_noise=0.8 volume_wind=0,0.2,0\nobj M mesh=b mat=mist\n\
+             world fog=0.05 fog_height=4 fog_base=0.5 fog_over=C,A fog_noise=0.7 fog_noise_size=3 fog_wind=0.5,0,0 fog_bounces=4\n\
              mat plain rough=0.4\nmesh b cube size=1\nobj A mesh=b mat=skin\nobj B mesh=b mat=wax\nobj C mesh=b mat=plain\n";
     let a = kiln_lang::parse(t).unwrap();
     let d = tmp("sss");
@@ -1022,5 +1126,27 @@ fn subsurface_survives_the_glb_round_trip() {
             "{}",
             want.name
         );
+        assert_eq!(got.volume, want.volume, "{}", want.name);
     }
+    assert_eq!((b.world.fog, b.world.fog_bounces), (a.world.fog, a.world.fog_bounces));
+    let over = |s: &kiln_ir::Scene| s.world.fog_over.iter().map(|i| s.object(*i).unwrap().name.clone()).collect::<Vec<_>>();
+    assert_eq!((over(&b), over(&a)), (vec!["C".into(), "A".into()], vec!["C".into(), "A".into()]));
+}
+
+/// glTF has no strands: they live in `kiln.ir.obj`, their material by name.
+#[test]
+fn strands_survive_the_glb_round_trip() {
+    let t = "kiln 1\nscene r\nmat skin\nmat fur base=0.4,0.25,0.12\nmesh b cube size=1 mat=skin\nobj Cat mesh=b\n\
+             strands Cat count=300 length=0.03 mat=fur clump=0.6 near=0,0,0.5,0.2\nstrands Cat count=24 blade=true map=\"m.png\"\n";
+    let a = kiln_lang::parse(t).unwrap();
+    let d = tmp("strands");
+    let path = d.join("scene.glb");
+    let r = kiln_io::export::export_glb(&a, &mut Assets::new(&d), &path).unwrap();
+    assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+    let ex = serde_json::from_str(&std::fs::read_to_string(d.join("extras.json")).unwrap()).unwrap();
+    let opts = kiln_io::import::ImportOpts { asset_ref: "scene.glb".into(), extras: Some(ex), base: Some(d.clone()), name: None };
+    let r = kiln_io::import::import_gltf(&path, &opts).unwrap();
+    let text = |s: &kiln_ir::Scene| kiln_lang::print(s).lines().filter(|l| l.starts_with("strands")).map(String::from).collect::<Vec<_>>();
+    assert_eq!(text(&r.scene), text(&a), "{:?}", r.dropped);
+    assert!(text(&a)[0].contains("mat=fur"));
 }

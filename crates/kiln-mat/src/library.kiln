@@ -1,0 +1,205 @@
+# Kiln starter materials. `mat Trunk bark()`: scale=1 is the size of the real thing (docs/MATERIALS.md lists them), 2 is half of it.
+
+shader bark(scale=1, dark=#120b07, light=#8a705a) {
+  p = mapping(obj, scale=(25,25,4.5)*scale)
+  w = (noise(p, scale=0.8, detail=3).color-0.5)*1.1
+  c = voronoi(p+w, scale=1, feature=edge)
+  f = noise(mapping(obj, scale=(93,93,14)*scale), scale=1, detail=6, rough=0.7)
+  crack = map(c+(f-0.5)*0.12, 0.015, 0.2, type=smooth)
+  flake = snap(noise(p+w, scale=1.7, detail=2)*4+f, 0.5)*0.12
+  h = crack*(0.75+flake*0.6)+f*0.18
+  base = mix(dark, ramp(f, 0.25:#3d2a1d, 0.5:#6b5140, 0.75:light), crack)
+  rough = 0.95
+  specular = 0.3
+  bump = h*0.0125/scale
+}
+
+shader moss(scale=1, dark=#0c1804, light=#8fa62c) {
+  n = noise(obj, scale=10*scale, detail=3, rough=0.55)
+  tuft = 1-voronoi(obj+(noise(obj, scale=27*scale).color-0.5)*0.027/scale, scale=33*scale, feature=smooth, smooth=0.4)
+  leaf = 0.6-voronoi(obj, scale=180*scale, feature=smooth, smooth=0.5)
+  fine = noise(obj, scale=420*scale, detail=3, rough=0.7)
+  t = clamp((n-0.35)*0.9+(tuft-0.35)*0.7+leaf*0.35+(fine-0.5)*0.35)
+  base = ramp(t, 0.05:dark, 0.4:#2c4a0c, 0.7:#5b7d17, 1:light)
+  rough = 1
+  specular = 0.2
+  bump = (n*0.053+tuft*0.015+leaf*0.0033+fine*0.0013)/scale
+}
+
+shader marble(scale=1, base_color=#ece9e3, vein=#33373f) {
+  w = noise(obj, scale=1.3*scale, detail=5, rough=0.55).color-0.5
+  p = obj+w*0.55/scale
+  thick = noise(obj, scale=2.2*scale, detail=2)
+  a = abs(noise(p, scale=1.5*scale, detail=3, rough=0.45)-0.5)
+  b = abs(noise(p+w*0.2/scale+(3,7,1), scale=4*scale, detail=4, rough=0.5)-0.5)
+  big = 1-map(a, 0, 0.004+0.03*pow(thick, 3), type=smooth)
+  thin = (1-map(b, 0, 0.012, type=smooth))*map(a, 0.16, 0.02)
+  halo = (1-map(a, 0, 0.12, type=smooth))*0.28
+  cloud = noise(p, scale=2.5*scale, detail=4)
+  base = mix(base_color*mix(1, 0.86, cloud), vein, clamp(big*0.85+thin*0.6+halo))
+  rough = 0.08
+  clearcoat = 0.3
+}
+
+shader planks(scale=1, light=#b07c4a, dark=#5a3418, gap=0.002, blend=0.12) {
+  w = box(blend); base = 0; f = 0; r = 0; h = 0
+  for i in 0..3 {
+    k = i == 0 ? w.x : i == 1 ? w.y : w.z
+    q = (i == 0 ? vec(obj.y, obj.z) : i == 1 ? vec(obj.x, obj.z) : obj)*scale
+    b = brick(q, #000, #fff, #000, scale=1, size=gap, smooth=0.3, width=1.6, height=0.16, offset=0.37)
+    id = b.color.x
+    g = noise(mapping(q, loc=(0,0,1)*(id*7+i), scale=(1.2,14,14)), scale=2, detail=5, rough=0.62, distort=0.6)
+    base += mix(hsv(ramp(g, 0.25:dark, 0.7:light), val=0.7+0.5*id), #1a0f08, b.fac)*k
+    r += g*k
+    h += (g*0.0012-b.fac*0.004)*k
+  }
+  rough = 0.45+0.25*r
+  bump = h/scale
+}
+
+shader bricks(scale=1, a=#8c3b24, b=#5e2517, mortar=#9a948a, blend=0.12) {
+  j = (noise(obj, scale=18*scale, detail=3).color-0.5)*0.012
+  n = noise(obj, scale=45*scale, detail=4)
+  w = box(blend); c = 0; f = 0
+  for i in 0..3 {
+    k = i == 0 ? w.x : i == 1 ? w.y : w.z
+    q = (i == 0 ? vec(obj.y, obj.z) : i == 1 ? vec(obj.x, obj.z) : obj)*scale+j
+    t = brick(q, a, b, mortar, scale=1, size=0.005, smooth=0.25, width=0.22, height=0.075)
+    c += t.color*k
+    f += t.fac*k
+  }
+  base = c*(0.7+0.6*n)
+  rough = 0.85+0.1*f
+  bump = (n*0.0025-f*0.007)/scale
+}
+
+shader rust(scale=1, paint=#1f5e78, amount=0.5) {
+  n = noise(obj, scale=2.2*scale, detail=8, rough=0.62)
+  g = noise(obj, scale=30*scale, detail=4, rough=0.7)
+  m = map(n+(g-0.5)*0.12, 0.62-amount*0.28, 0.66-amount*0.28, type=smooth)
+  base = mix(paint*(0.85+0.3*g), ramp(g, 0.25:#2a0f06, 0.55:#7a3312, 0.8:#b8622a), m)
+  rough = mix(0.28, 0.92, m)
+  clearcoat = 0.5*(1-m)
+  bump = (m*g*0.006 - m*0.002)/scale
+}
+
+shader brushed(scale=1, tint=#c9cbd0) {
+  n = noise(mapping(obj, scale=(9,700,700)*scale), scale=1, detail=4, rough=0.6)
+  base = tint*(0.8+0.3*n)
+  metal = 1
+  rough = 0.22+0.2*n
+  aniso = 0.7
+  bump = n*0.00006/scale
+}
+
+shader weave(scale=1, warp=#27405f, weft=#8fa3b8) {
+  q = uv*60*scale
+  over = checker(vec(q.x, q.y), #fff, #000, scale=1).fac
+  fx = sin(fract(q.x)*pi)
+  fy = sin(fract(q.y)*pi)
+  h = mix(fx*(0.45+0.55*fy), fy*(0.45+0.55*fx), over)
+  s = noise(mapping(q, scale=(1,14,1)), scale=1, detail=2)
+  base = mix(warp, weft, over)*(0.35+0.65*h)*(0.75+0.5*s)
+  rough = 0.95
+  specular = 0.4
+  bump = h*0.0025/scale
+}
+
+shader feather(scale=1, dark=#1c2a4a, light=#5fb0c4) {
+  x = abs(uv.x-0.5)*2
+  s = uv.y - x*0.45
+  n = noise(uv, scale=6*scale, detail=4)
+  barb = 0.5+0.5*sin((s*160+n*5)*scale)
+  shaft = 1-map(x, 0.02, 0.05)
+  base = mix(ramp(s+(n-0.5)*0.3, 0:#d8d2c4, 0.25:dark, 0.75:light, 1:#0a0f1c)*(0.55+0.45*barb), #e8dfca, shaft)
+  rough = 0.5
+  specular_color = mix(#fff, light, 0.6)
+  bump = (barb*0.0006 + shaft*0.004)/scale
+}
+
+shader asphalt(scale=1, wet=0.5) {
+  n = noise(obj, scale=0.9*scale, detail=4)
+  g = noise(obj, scale=350*scale, detail=3, rough=0.7)
+  s = voronoi(obj, scale=110*scale, feature=f1)
+  stone = 1-map(s, 0.25, 0.5, type=smooth)
+  puddle = map(n+wet*0.4-0.2+(g-0.5)*0.03, 0.5, 0.53, type=smooth)
+  damp = map(n+wet*0.4-0.2, 0.4, 0.52, type=smooth)
+  dry = mix(#141416, mix(#2b2b2d, #8d8a84, s.color.x*s.color.y), stone)*(0.7+0.6*g)
+  base = dry*mix(1, 0.4, damp)
+  rough = mix(mix(0.9, 0.45, damp), 0.015, puddle)
+  specular = 1
+  bump = (stone*0.0016+g*0.0008)*(1-puddle)/scale
+}
+
+shader lava(scale=1, speed=0.15, glow=1) {
+  p = obj + vec(0, 0, time*speed*0.3)
+  w = noise(p, scale=2*scale, detail=3, w=time*speed).color*0.5
+  c = voronoi(p+w, scale=2.6*scale, feature=edge)
+  n = noise(p, scale=9*scale, detail=5)
+  heat = 1-map(c+(n-0.5)*0.09, 0.005, 0.15)
+  base = #14100e*(0.5+n)
+  rough = 0.85
+  emit = ramp(heat, 0.1:#000, 0.4:#5a0500, 0.68:#e02800, 0.88:#ff7a00, 1:#ffc21a)
+  emit_strength = glow*(0.4+1.4*heat)
+  bump = ((1-heat)*0.05+n*0.02)/scale
+}
+
+shader hologram(scale=1, tint=#28d7ff, speed=1) {
+  f = facing(0.35)
+  lines = 0.55+0.45*sin((pos.z*90*scale-time*speed*4))
+  sweep = pow(fract(pos.z*0.8*scale-time*speed*0.25), 8)
+  base = #000
+  specular = 0
+  emit = tint*(0.25+1.6*f*lines+2*sweep)
+  alpha = clamp(0.12+0.75*f*lines+0.4*sweep)
+}
+
+# The pictures of the mat line (`tex=`, `base_tex=`, ..) without the pattern of their repeats. Loose things: grass, leaves,
+# soil, gravel, moss, sand. Three copies on hexagons, each turned and moved its own way, the strongest wins.
+shader loose(patches=0.2) {
+  q = tex_uv*3.4641
+  a = vec(q.x - 0.57735*q.y, 1.1547*q.y, 0)
+  b = floor(a); f = fract(a); z = 1 - f.x - f.y
+  s = z < 0 ? 1 : 0; k = 2*s - 1
+  c = 0; r = 0; n = 0; h = 0; t = 0
+  for i in 0..3 {
+    id = b + (i == 0 ? vec(s, s, 0) : i == 1 ? vec(s, 1-s, 0) : vec(1-s, s, 0))
+    w = pow(max(i == 0 ? 0-z*k : i == 1 ? s - f.y*k : s - f.x*k, 0), 7)
+    m = vec(id.x + 0.5*id.y, 0.866025*id.y, 0)/3.4641
+    j = white(id, dim=2).color
+    p = rotate(tex_uv - m, angle=j.x*360) + m + j
+    d = image(normal_tex, p).color
+    c += image(base_tex, p).color*w
+    r += image(mr_tex, p).color*w
+    n += (rotate(vec(d.x - 0.5, d.y - 0.5, 0), angle=0-j.x*360) + vec(0.5, 0.5, d.z))*w
+    h += image(height_tex, p).color.x*w
+    t += w
+  }
+  big = noise(pos, 0.09, detail=2)*0.6 + noise(pos, 0.6, detail=2)*0.4 - 0.5
+  base = hsv(c/t, hue=0.5 + big*0.04, sat=1 + big*patches*2, val=1 + big*patches*4)
+  rough = r.y/t
+  metal = r.z/t
+  normal = normalmap(n/t)
+  relief = h/t
+}
+
+# The same for laid things, which must not be turned: bricks, planks, tiles. Soft patches of colour in metres of the world
+# and a second layer of dirt, so that no copy looks like the one beside it.
+shader laid(patches=0.2, dirt=0.3, soil=#4a4033) {
+  big = noise(pos, 0.09, detail=2)*0.6 + noise(pos, 0.6, detail=2)*0.4 - 0.5
+  m = smoothstep(0.5, 0.75, noise(pos + 31, 0.4, detail=6, rough=0.62))*dirt
+  base = mix(hsv(base, hue=0.5 + big*0.04, sat=1 + big*patches*2, val=1 + big*patches*4), soil, m)
+  rough = mix(rough, 0.95, m)
+}
+
+# One weak layer of dust in metres of the world, over whatever the material has: more on what looks up and at the foot of
+# walls. The same word on every material of a place makes pictures from different cameras belong together.
+shader dust(amount=0.15, tint=#9a8b75) {
+  n = noise(pos, 0.5, detail=5, rough=0.6)
+  top = smoothstep(0.1, 0.9, nrm.z)
+  foot = 1 - smoothstep(0, 0.5, pos.z + (n - 0.5)*0.6)
+  m = clamp(smoothstep(0.35, 0.65, n)*(0.5 + 0.5*top) + foot*0.6)*amount
+  base = mix(base, tint, m)
+  rough = mix(rough, 0.95, m)
+  metal = metal*(1 - m)
+}

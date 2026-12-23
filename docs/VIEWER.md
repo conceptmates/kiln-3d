@@ -2,8 +2,8 @@
 
 `kiln-view scene.kiln` opens a window on a resident kiln-render session: Vulkan on Linux (X11, Wayland
 without client-side decorations), Metal on macOS. You can orbit, scrub and play the scene, and the window
-updates live when an agent or an editor saves the file. It is not an editor. Build it with
-`cargo build --release -p kiln-viewer`.
+updates live when an agent or an editor saves the file. You can also select a thing, move it with the mouse and
+change its light, lens or material with sliders. Build it with `cargo build --release -p kiln-viewer`.
 
 ## Keys and mouse
 | input | action |
@@ -16,12 +16,39 @@ updates live when an agent or an editor saves the file. It is not an editor. Bui
 | space / left, right (shift: x10) / home, end | play and pause at the scene fps / step a frame / jump to the first or last frame |
 | click or drag on the bottom bar | scrub |
 | `1` / `2` / `m` | fast / pt, which refines in 1, 2, 4 … `--spp` passes while idle, until one pass would take over 2 s / switch between the two |
-| `h` / `r` / `s` / `q`, esc | hide the HUD / force a full reload / save a PNG / quit |
+| `h` / `r` / `s` / `q` | hide the HUD / force a full reload / save a PNG / quit |
 
-The HUD has two lines:
+The HUD has two lines, and more when something is selected or was written:
 - mode and size, the median frame time over the last 60 frames (render, readback, blit and present), fps,
   frame, play state, rev and camera;
 - the last live edit.
+
+After a change made here, a line with `!` shows the first thing it brought up, such as a new contact.
+
+## Click and move
+| input | action |
+|---|---|
+| click | select the thing under the cursor; a click on nothing selects nothing |
+| `w` / `e` / `t` | tool: move / turn around the vertical axis / size |
+| drag on the selected thing | use the tool; hold ctrl or alt to move up and down |
+| drag a slider at the right | lamp: power, colour, size; camera: lens, f-stop, focus; other things: colour and surface of their first material |
+| `k` | set a key at this frame for what the tool changes |
+| `z` / shift-`z` | undo / redo |
+| esc | cancel the drag, else select nothing, else quit |
+
+The picture follows the mouse. When you let go, one line of the `.kiln` file changes, for example
+`obj Table pos=1,0.5,0.5`, through the same writer as the MCP server's `edit`: comments and the changes of others
+stay. Undo takes back only what was done in this window. If somebody else changed the same value since, nothing is
+written and the HUD says `E_CHANGED`.
+
+- A thing whose place, turn or size has keys gets a key at the current frame when you drag it. The time bar shows the
+  keys of the selected thing as white marks.
+- A thing with `move` lines and a camera with `shot=` are placed by those and cannot be dragged. When you drag its subject, a
+  `shot=` camera follows once you let go.
+- A volume has no sliders. Of a material with a graph, only the numbers that still count have one.
+- Things made by a `code`, `geo` or parts line cannot be moved with the mouse; the HUD says so.
+- A material can belong to several things: its sliders change all of them.
+- Sliders of values that have keys do not write; change the keys in the file.
 
 ## Live reload
 The viewer watches the file's directory (inotify, FSEvents; rename saves count), plus a 250 ms mtime poll.
@@ -48,6 +75,9 @@ where NN is the line number, and prints one line of text.
 - **timeline:** `frame <n>`, `step <±n>`, `play <frames>`
 - **render:** `mode fast|pt [spp]`, `size <w> <h>`
 - **edit:** `edit "<old text>" "<new text>"` saves the .kiln like an agent and waits for the live reload
+- **click and move:** `click <x> <y>`, `select <name>`, `move <x> <y> <z>` (metres in the world), `turn <degrees>`,
+  `grow <factor>`, `tool move|turn|size`, `drag <x0> <y0> <x1> <y1> [up]`, `set <slider> <value>`, `key`, `undo`,
+  `redo`; the pictures show the selection's box
 - **timing and output:** `wait <ms>`, `shot [name]`, `capture <file>`
 
 Options:
@@ -60,4 +90,5 @@ Options:
   (parse, apply, in place or reloaded, save->pixels).
 - `KILN_ENV_DIRS` or `--env-dir` points at world HDRI copies the renderer can read.
 
-Errors print as `E_CODE: message`: `E_PARSE`, `E_IO`, `E_NO_GPU`, `E_EDIT`, `E_RELOAD`, `E_SCRIPT`, `E_CAPTURE`.
+Errors print as `E_CODE: message`: `E_PARSE`, `E_IO`, `E_NO_GPU`, `E_EDIT`, `E_RELOAD`, `E_SELECT`, `E_CHANGED`, `E_READONLY`,
+`E_SCRIPT`, `E_CAPTURE`.

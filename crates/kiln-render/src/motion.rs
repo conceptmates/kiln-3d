@@ -211,6 +211,67 @@ pub fn screen_motion(
     worst
 }
 
+/// An object as the picture shows it: the box around it, and a number that changes with its place, pose or visibility.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Thing {
+    pub state: u64,
+    /// Left, top, right, bottom, px; `None` = not in the picture.
+    pub rect: Option<[f32; 4]>,
+}
+
+/// Every object over the `states` of one shutter (at least one).
+pub(crate) fn things(scene: &Scene, spec: &DeformSpec, cam: &Camera, states: &[FrameDeltas], w: u32, h: u32) -> Vec<Thing> {
+    use std::hash::{Hash, Hasher};
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    let basis = cam.basis();
+    let place: Vec<std::collections::HashMap<u32, Mat4>> = states.iter().map(|d| d.transforms.iter().copied().collect()).collect();
+    let seen: Vec<std::collections::HashMap<u32, bool>> = states.iter().map(|d| d.visibility.iter().copied().collect()).collect();
+    let bent: std::collections::HashMap<usize, &jolteon_gpu::DeformMesh> = spec.meshes.iter().map(|m| (m.object, m)).collect();
+    let spread = cam.aperture_radius() * h / (cam.fov_y_deg.to_radians() * 0.5).tan().max(1e-3) * 0.5;
+    let one = |(oi, o): (usize, &jolteon_ir::SceneObject)| {
+        let mut key = std::hash::DefaultHasher::new();
+        let mut rect: Option<[f32; 4]> = None;
+        let mesh = scene.meshes.get(o.mesh_idx);
+        let mut add = |p: Vec3| {
+            // what lies in part behind the camera can be anywhere
+            let mut r = [0.0, 0.0, w, h];
+            if let Some([x, y]) = project(cam, &basis, w, h, p) {
+                let z = (p - cam.pos).dot(basis.2).max(cam.z_near.max(1e-3));
+                let blur = spread * (1.0 / z - 1.0 / cam.focus_distance.max(1e-3)).abs();
+                r = [x - blur, y - blur, x + blur, y + blur];
+            }
+            rect = Some(rect.map_or(r, |a| [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])]));
+        };
+        for (d, (place, seen)) in states.iter().zip(place.iter().zip(&seen)) {
+            let m = place.get(&(oi as u32)).copied().unwrap_or(o.transform);
+            let visible = seen.get(&(oi as u32)).copied().unwrap_or(o.visible);
+            visible.hash(&mut key);
+            let Some(mesh) = mesh.filter(|_| visible) else { continue };
+            m.cols.iter().flatten().for_each(|v| v.to_bits().hash(&mut key));
+            let count = mesh.positions.len();
+            for v in (0..count).step_by((count / VERTS_PER_MESH).max(1)) {
+                let p = match bent.get(&oi) {
+                    Some(b) => deformed(spec, b, count, v, d),
+                    None => mesh.positions[v],
+                };
+                p.to_array().iter().for_each(|v| v.to_bits().hash(&mut key));
+                if bent.contains_key(&oi) {
+                    add(m.transform_point(p));
+                }
+            }
+            if !bent.contains_key(&oi) {
+                let (lo, hi) = (mesh.bounds.min, mesh.bounds.max);
+                for k in 0..8 {
+                    let at = |bit: i32, lo: f32, hi: f32| if k & bit == 0 { lo } else { hi };
+                    add(m.transform_point(Vec3::new(at(1, lo.x, hi.x), at(2, lo.y, hi.y), at(4, lo.z, hi.z))));
+                }
+            }
+        }
+        Thing { state: key.finish(), rect }
+    };
+    scene.objects.iter().enumerate().map(one).collect()
+}
+
 /// Whether anything a renderer sees differs between two states.
 pub fn differs(a: &FrameDeltas, b: &FrameDeltas, camera_too: bool) -> bool {
     a.transforms != b.transforms
@@ -226,7 +287,7 @@ pub fn differs(a: &FrameDeltas, b: &FrameDeltas, camera_too: bool) -> bool {
             })
 }
 
-fn same_camera(a: &Camera, b: &Camera) -> bool {
+pub(crate) fn same_camera(a: &Camera, b: &Camera) -> bool {
     a.pos == b.pos
         && a.target == b.target
         && a.up == b.up

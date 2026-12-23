@@ -317,32 +317,32 @@ pub(crate) fn gust(p: V3, t: f64, seed: u32) -> V3 {
 
 /// Contact memory of one sample against one collider, in the collider's frame.
 #[derive(Clone, Copy)]
-struct Near {
+pub(crate) struct Near {
     /// Path the sample may still travel before it has to be looked at again.
-    slack: f64,
-    q: V3,
-    n: V3,
-    d: f64,
+    pub slack: f64,
+    pub q: V3,
+    pub n: V3,
+    pub d: f64,
 }
 
 /// One collision shape of a body.
-struct Col {
-    body: usize,
-    at: Pose,
+pub(crate) struct Col {
+    pub body: usize,
+    pub at: Pose,
     shape: SharedShape,
     /// The shape has an inside.
     solid: bool,
     /// Largest distance of its surface from the body origin.
-    reach: f64,
+    pub reach: f64,
     near: Vec<Near>,
-    fric: f64,
-    now: Pose,
-    prev: Pose,
+    pub fric: f64,
+    pub now: Pose,
+    pub prev: Pose,
     active: bool,
 }
 
 /// Signed distance and outward normal at `q` (shape frame).
-fn surface(c: &Col, q: V3, old: Option<V3>) -> (f64, V3) {
+pub(crate) fn surface(c: &Col, q: V3, old: Option<V3>) -> (f64, V3) {
     let p = c.shape.project_local_point(q, false);
     let e = q - p.point;
     let l = e.length();
@@ -361,8 +361,33 @@ fn surface(c: &Col, q: V3, old: Option<V3>) -> (f64, V3) {
 }
 
 impl Col {
+    /// Shape `shape` of body `body` standing at `pose`; `at`: the shape in the body.
+    pub fn new(
+        body: usize,
+        at: Pose,
+        shape: SharedShape,
+        solid: bool,
+        fric: f64,
+        pose: Pose,
+    ) -> Col {
+        let b = shape.compute_local_aabb();
+        let now = pose * at;
+        Col {
+            body,
+            at,
+            solid,
+            reach: at.translation.length() + b.mins.length().max(b.maxs.length()),
+            shape,
+            near: vec![],
+            fric,
+            now,
+            prev: now,
+            active: true,
+        }
+    }
+
     /// Displacement of the surface point under `x` during this step.
-    fn slip(&self, x: V3) -> V3 {
+    pub fn slip(&self, x: V3) -> V3 {
         x - self
             .prev
             .transform_point(self.now.inverse_transform_point(x))
@@ -718,20 +743,10 @@ pub fn simulate(
                 &set.bodies[b].geo[i],
                 crate::setup::Geo::Mesh { closed: false, .. }
             );
-            let bb = sh.compute_local_aabb();
-            let now = r.pose(b, 0.0) * *at;
-            cols.push(Col {
-                body: b,
-                at: *at,
-                shape: sh.clone(),
-                solid,
-                reach: at.translation.length() + bb.mins.length().max(bb.maxs.length()),
-                near: vec![far; nv + s.tris.len()],
-                fric: set.bodies[b].body.friction as f64,
-                now,
-                prev: now,
-                active: true,
-            });
+            let fric = set.bodies[b].body.friction as f64;
+            let mut c = Col::new(b, *at, sh.clone(), solid, fric, r.pose(b, 0.0));
+            c.near = vec![far; nv + s.tris.len()];
+            cols.push(c);
         }
     }
     // pins and the cloth objects themselves follow the hierarchy, simulated parents included
@@ -805,7 +820,18 @@ pub fn simulate(
     let mut lam = vec![0.0; s.dist.len()];
     let any_self = s.selfc.iter().any(|x| *x);
     let mut depth = vec![0f64; set.cloths.len()];
+    // a cloth that is not let go yet weighs nothing that could move
+    let weight = s.w.clone();
+    for (k, _) in set.cloths.iter().enumerate().filter(|c| c.1.release > 0) {
+        s.w[base[k]..base[k + 1]].fill(0.0);
+    }
     for f in 0..nf - 1 {
+        for (k, c) in set.cloths.iter().enumerate() {
+            if c.release > 0 && c.release == f {
+                let r = base[k]..base[k + 1];
+                s.w[r.clone()].copy_from_slice(&weight[r]);
+            }
+        }
         for k in 0..ns {
             let at = (f * ns + k) as f64;
             // colliders out of reach of the cloth for this rigid step are skipped

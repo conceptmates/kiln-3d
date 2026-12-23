@@ -2,6 +2,7 @@
 
 use crate::cli::Args;
 use crate::hud;
+use crate::over::Over;
 use crate::runner::{Runner, Tick};
 use crate::script;
 use crate::stats::{FrameTimes, Summary};
@@ -60,19 +61,31 @@ impl Log {
     }
 }
 
-/// Write `f` as PNG to `path`, with the HUD burned in when `hud_lines` is non-empty.
-pub fn save_png(f: &Frame, path: &Path, hud_lines: &[String]) -> Result<(), ViewError> {
-    let bytes = if hud_lines.is_empty() {
+/// Write `f` as PNG to `path`, with what is over it burned in.
+pub fn save_png(f: &Frame, path: &Path, over: &Over) -> Result<(), ViewError> {
+    let bytes = if over.is_empty() {
         f.to_png()?
     } else {
         let (w, h) = (f.width as usize, f.height as usize);
         let mut px = vec![0u32; w * h];
         hud::blit_rgba(&f.rgba, w, h, &mut px, w, h);
-        hud::panel(&mut px, w, h, hud::scale_for(h), hud_lines);
+        over.draw(&mut px, w, h);
         kiln_render::encode_png(f.width, f.height, &hud::to_rgba(&px))?
     };
     std::fs::write(path, bytes)
         .map_err(|e| ViewError::new("E_IO", format!("{}: {e}", path.display())))
+}
+
+/// The HUD's lines, and the selection's panels when something is selected.
+fn over(v: &mut Viewer, hud: bool, ms: f64) -> Over {
+    let lines = v.hud(ms, 0.0, false);
+    match (hud, v.selected().is_some()) {
+        (true, false) => Over {
+            lines,
+            ..Over::default()
+        },
+        (hud, _) => v.over(hud.then_some(lines)),
+    }
 }
 
 /// First line printed after a scene opens.
@@ -106,12 +119,7 @@ pub fn headless(args: &Args) -> Result<Summary, ViewError> {
         let t = times(&f, t0);
         sum.frames.push(t);
         log.frame(0, v.frame(), &t);
-        let lines = if args.hud {
-            v.hud(t.total, 0.0, false)
-        } else {
-            vec![]
-        };
-        save_png(&f, &out, &lines)?;
+        save_png(&f, &out, &over(&mut v, args.hud, t.total))?;
         println!("{} frame={} {:.1} ms", out.display(), v.frame(), t.total);
         return Ok(sum);
     }
@@ -142,7 +150,7 @@ pub fn headless(args: &Args) -> Result<Summary, ViewError> {
             }
             Tick::Capture(file) => {
                 let f = v.render()?;
-                save_png(&f, &out.join(&file), &[])?;
+                save_png(&f, &out.join(&file), &v.over(None))?;
                 println!(
                     "{} (headless capture = rendered frame)",
                     out.join(&file).display()
@@ -163,12 +171,7 @@ pub fn headless(args: &Args) -> Result<Summary, ViewError> {
                 }
                 if let Some(name) = dump {
                     let p = out.join(format!("{name}.png"));
-                    let lines = if args.hud {
-                        v.hud(t.total, 0.0, false)
-                    } else {
-                        vec![]
-                    };
-                    save_png(&f, &p, &lines)?;
+                    save_png(&f, &p, &over(&mut v, args.hud, t.total))?;
                     println!(
                         "{} frame={} {}cam {} {:.1} ms",
                         p.display(),

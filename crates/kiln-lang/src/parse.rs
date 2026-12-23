@@ -16,6 +16,7 @@ const KEYWORDS: &[&str] = &[
     "world",
     "extra",
     "ramp",
+    "shader",
     "mat",
     "mesh",
     "obj",
@@ -37,6 +38,10 @@ const KEYWORDS: &[&str] = &[
     "body",
     "cloth",
     "joint",
+    "strands",
+    "smoke",
+    "liquid",
+    "paint",
     "particles",
     "force",
     "rule",
@@ -46,10 +51,20 @@ const KEYWORDS: &[&str] = &[
 
 #[path = "moves.rs"]
 pub(crate) mod moves;
+#[path = "shots.rs"]
+pub(crate) mod shots;
 #[path = "particles.rs"]
 pub(crate) mod particles;
 #[path = "phys.rs"]
 pub(crate) mod phys;
+#[path = "paint.rs"]
+pub(crate) mod paint;
+#[path = "smoke.rs"]
+pub(crate) mod smoke;
+#[path = "liquid.rs"]
+pub(crate) mod liquid;
+#[path = "strands.rs"]
+pub(crate) mod strands;
 
 fn entity_kind(kw: &str) -> Option<Kind> {
     Some(match kw {
@@ -88,16 +103,21 @@ fn lev(a: &str, b: &str) -> usize {
 /// enough to find the right key.
 ///
 /// ```
-/// let e = kiln_lang::parse("mat ink base=0,0,0 shadow=false").unwrap_err();
-/// assert!(e[0].hint.starts_with("'shadow' is a obj/light key"), "{}", e[0].hint);
+/// let e = kiln_lang::parse("mat ink base=0,0,0 parent=A").unwrap_err();
+/// assert!(e[0].hint.starts_with("'parent' is a "), "{}", e[0].hint);
 /// assert!(e[0].hint.contains("emit_strength") && e[0].hint.contains("x={"));
 /// // an alias match still lists every key (the room test probed `obj X foo=1` for the list)
 /// let e = kiln_lang::parse("obj X foo=1").unwrap_err();
 /// assert!(e[0].hint.contains("valid: ") && e[0].hint.contains("parent"), "{}", e[0].hint);
+/// // words from other programs: the Kiln way first
+/// let e = kiln_lang::parse("cam Cam dof=2").unwrap_err();
+/// assert!(e[0].hint.starts_with("fstop=2.8 focus_obj=Ball; valid: "), "{}", e[0].hint);
 /// ```
 pub(crate) fn key_hint(kw: &str, key: &str, keys: &[&str]) -> String {
     let near = suggest(key, keys.iter().copied());
-    let mut h = if near.starts_with("did you mean") {
+    let mut h = if let Some(g) = crate::guess::guess(kw, key) {
+        format!("{g}; ")
+    } else if near.starts_with("did you mean") {
         format!("{near} ")
     } else {
         String::new()
@@ -253,6 +273,12 @@ fn p_vec(t: &Tok, no: usize, n: &[usize], key: &str) -> Result<Vec<f32>, Error> 
             .collect::<Vec<_>>()
             .join(" or ");
         let ex = ["x", "y", "z", "w"][..n[0].min(4)].join(",");
+        let named =
+            parts.len() == 1 && !t.text.starts_with(|c: char| c.is_ascii_digit() || c == '-');
+        let ex = match key {
+            "base" | "color" | "emit" if named => format!("{ex} (linear 0..1) or {key}=#rrggbb"),
+            _ => ex,
+        };
         return Err(Error::new(
             no,
             t.col,
@@ -320,7 +346,7 @@ impl<'a> C<'a> {
                     .iter()
                     .map(|(a, k)| (lev(&key, a), *k))
                     .min()
-                    .filter(|(d, _)| *d <= 2);
+                    .filter(|(d, _)| *d <= 2 && crate::guess::guess(&st.kw, &key).is_none());
                 // the full key list: agents probed `obj X foo=1` for it (P2 room r1/r2: 6 calls
                 // each when the alias match gave only "did you mean 'pos'?")
                 let keys: Vec<&str> = sc.keys.iter().map(|(k, _)| k.as_str()).collect();
@@ -376,6 +402,16 @@ impl<'a> C<'a> {
     fn has(&self, k: &str) -> bool {
         self.kv.contains_key(k)
     }
+    /// `k=` does nothing without `other=`.
+    fn needs(&mut self, k: &str, other: &str, hint: &str) {
+        if self.has(other) {
+            return;
+        }
+        // taken out: said once, with what to write
+        if let Some(t) = self.kv.remove(k) {
+            self.errs.push(Error::new(self.no, t.col, format!("{k}= needs {other}="), hint));
+        }
+    }
     fn num(&mut self, k: &str) -> Option<f32> {
         self.get(k, p_num)
     }
@@ -400,6 +436,20 @@ impl<'a> C<'a> {
     fn col(&mut self, k: &str) -> Option<[f32; 4]> {
         self.get(k, |t, no| {
             p_vec(t, no, &[3, 4], k).map(|v| [v[0], v[1], v[2], *v.get(3).unwrap_or(&1.0)])
+        })
+    }
+    /// `base=`: a colour, or a metal by name with its roughness.
+    fn base(&mut self) -> Option<([f32; 4], Option<f32>)> {
+        self.get("base", |t, no| {
+            let word = t.text.trim_matches('"').to_ascii_lowercase();
+            if let Some((_, c, r)) = kiln_ir::METALS.iter().find(|m| m.0 == word) {
+                return Ok(([c[0], c[1], c[2], 1.0], Some(*r)));
+            }
+            if word.starts_with(|c: char| c.is_ascii_alphabetic()) && !word.contains(',') {
+                let names: Vec<&str> = kiln_ir::METALS.iter().map(|m| m.0).collect();
+                return Err(Error::new(no, t.col, format!("no colour '{word}'"), format!("base=#rrggbb or r,g,b; by name only {}", names.join(" "))));
+            }
+            p_vec(t, no, &[3, 4], "base").map(|v| ([v[0], v[1], v[2], *v.get(3).unwrap_or(&1.0)], None))
         })
     }
     fn ang3(&mut self, k: &str) -> Option<[f32; 3]> {
@@ -449,6 +499,13 @@ impl<'a> C<'a> {
             })
         })
     }
+    /// `<key>=none` is no `<key>`, unless a `kind` has that name.
+    fn off(&mut self, key: &str, kind: Kind) {
+        let none = |t: &Tok| t.text.eq_ignore_ascii_case("none") && C::resolve(self.names, t, self.no, kind, "").is_err();
+        if self.kv.get(key).is_some_and(none) {
+            self.kv.remove(key);
+        }
+    }
     fn resolve(names: &Names, t: &Tok, no: usize, kind: Kind, kw: &str) -> Result<Id, Error> {
         let n = unquote(t, no)?;
         names.get(&(kind, n.clone())).copied().ok_or_else(|| {
@@ -457,7 +514,17 @@ impl<'a> C<'a> {
                 .filter(|(k, _)| *k == kind)
                 .map(|(_, n)| n.as_str())
                 .collect();
-            let hint = if opts.is_empty() {
+            let prim = kind == Kind::Mesh && crate::schema::PRIM_KEYS.iter().any(|p| p.0 == n);
+            let hint = if prim {
+                // drawn outlines are no parts
+                let one = match n.as_str() {
+                    "star" | "poly" | "rrect" => String::new(),
+                    _ => format!("; in an edit also in one: `add part={n} name=Ball at=0,0,1`"),
+                };
+                format!(
+                    "a shape gets a line of its own first: `mesh ball {n}`, then mesh=ball{one}"
+                )
+            } else if opts.is_empty() {
                 format!("declare it first, e.g. `{kw} {n} ...`")
             } else {
                 suggest(&n, opts.iter().copied())
@@ -622,8 +689,10 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
         None => (src, [].as_slice()),
     };
     let mut sts: Vec<St> = vec![];
-    for (i, line) in src.lines().enumerate() {
-        let no = i + 1;
+    let logical = crate::matgraph::lines(src);
+    let mut broken_shaders: Vec<String> = vec![];
+    for l in &logical {
+        let (no, line) = (l.no, l.text.as_str());
         let toks = match tokenize(line, no) {
             Ok(t) => t,
             Err(e) => {
@@ -663,8 +732,12 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     // every statement, not the first 14 (agents probed with fake lines)
                     let s = suggest(&kw, KEYWORDS.iter().copied());
                     let all = format!("statements: {}", KEYWORDS.join(" "));
-                    let call = kwt.text.contains('(') || st_is_shape(&kw);
-                    if call {
+                    if let Some(g) = crate::guess::guess("", &kw) {
+                        g.to_string()
+                    } else if st_is_shape(&kw) && !kwt.text.contains('(') {
+                        let n = if kw == "box" { "cube" } else { &kw };
+                        format!("a shape and a thing: `mesh ball {n}`, then `obj Ball mesh=ball pos=0,0,1`; many of them: calls in a code block")
+                    } else if kwt.text.contains('(') || st_is_shape(&kw) {
                         let n = kwt.text.split('(').next().unwrap_or_default();
                         format!("calls belong in a code block: code Make {{ {n}(...) }}")
                     } else if s.starts_with("did you mean") {
@@ -743,7 +816,7 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
     let mut geo_new: HashSet<String> = HashSet::new();
     for st in sts
         .iter()
-        .filter(|st| st.kw == "geo" || st.kw == "particles")
+        .filter(|st| matches!(st.kw.as_str(), "geo" | "particles" | "smoke" | "liquid"))
     {
         if let Some(n) = st.pos.first().and_then(|t| unquote(t, st.no).ok()) {
             if !n.is_empty() && !names.contains_key(&(Kind::Object, n.clone())) {
@@ -756,10 +829,17 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
     let mut geos: Vec<(Id, crate::geo::Acc)> = vec![];
     let mut comps = crate::comp::Acc::default();
     let mut rigs = crate::rig::Acc::default();
-    let mut cam_moves = vec![];
+    let mut all_moves = vec![];
+    let mut made_names: Vec<(String, Error)> = vec![];
     let mut rig_objs: Vec<(Id, usize)> = vec![];
+    // objects with `mat=` and no `mesh=`: right only when a `geo` line makes the mesh
+    let mut bare: Vec<(Id, usize)> = vec![];
     let mut phys_acc = phys::Acc::default();
     let mut parts = particles::Acc::default();
+    let mut fur = strands::Acc::default();
+    let mut smokes = smoke::Acc::default();
+    let mut liquids = liquid::Acc::default();
+    let mut coats = paint::Acc::default();
     let raw: Vec<&str> = src.lines().collect();
 
     // pass 2: build
@@ -768,6 +848,7 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
     s.next_id = next;
     let mut singles: HashSet<String> = HashSet::new();
     let mut tracks: HashMap<Id, Vec<Track>> = HashMap::new();
+    let mut suns: Vec<(Id, usize, usize)> = vec![];
     for st in &sts {
         if matches!(
             st.kw.as_str(),
@@ -849,7 +930,22 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 if let Some(i) = c.en("denoise", DENOISERS) {
                     r.denoise = kiln_ir::Denoise::ALL[i];
                 }
-                r.shutter = c.num("shutter").map_or(r.shutter, |v| v.max(0.0));
+                r.still = c.en("still", STILL).map_or(r.still, |i| i == 1);
+                let shutter = c.get("shutter", |t, no| match p_num(t, no)? {
+                    // 180, 172.8: a camera's angle
+                    v if v > 10.0 => Err(Error::new(
+                        no,
+                        t.col,
+                        format!("shutter={} is in frames, not degrees", t.text),
+                        format!("shutter={} is {} degrees", crate::num::fmt_f32(v / 360.0), t.text),
+                    )),
+                    v => Ok(v),
+                });
+                if let Some(v) = shutter {
+                    r.shutter = v.max(0.0);
+                    r.shutter_set = r.shutter == 0.0;
+                }
+                r.lod = c.num("lod").map(|v| v.clamp(0.0, 64.0)).or(r.lod);
                 // bounces=N (max, glossy, transmission, transparent = N; diffuse = min(N, 4)) or
                 // max,diffuse,glossy,transmission,transparent
                 let bn = c.get("bounces", |t, no| {
@@ -875,15 +971,45 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     });
                 }
                 r.transparent = c.boolean("transparent").unwrap_or(r.transparent);
-                r.view = c
-                    .text("view")
-                    .map(|v| view_name(&v))
-                    .unwrap_or(r.view.clone());
+                let far = c.get("far", |t, no| match unquote(t, no)?.as_str() {
+                    "auto" | "true" | "on" => Ok(Some(0.0)),
+                    "off" | "false" | "none" => Ok(None),
+                    _ => p_num(t, no).map(|v| (v > 0.0).then_some(v)),
+                });
+                r.far = far.unwrap_or(r.far);
+                let round = c.get("round", |t, no| match unquote(t, no)?.as_str() {
+                    "auto" | "true" | "on" => Ok(Some(0.0)),
+                    "off" | "false" => Ok(None),
+                    _ => p_num(t, no).map(|v| (v > 0.0).then_some(v)),
+                });
+                r.round = round.unwrap_or(r.round);
+                if let Some(v) = c.get("view", |t, no| {
+                    let v = view_name(&unquote(t, no)?);
+                    if crate::num::VIEWS.contains(&v.as_str()) {
+                        return Ok(v);
+                    }
+                    let all = crate::num::VIEWS.map(|v| if v.contains(' ') { format!("\"{v}\"") } else { v.into() });
+                    Err(Error::new(no, t.col, format!("no view '{v}'"), format!("view= is one of {}", all.join(", "))))
+                }) {
+                    r.view = v;
+                }
                 r.look = c
                     .text("look")
                     .map(|v| look_name(&r.view, &v))
                     .unwrap_or(r.look.clone());
-                r.exposure = c.num("exposure").unwrap_or(r.exposure);
+                if let Some(l) = c.text("lut") {
+                    r.lut = (!matches!(l.trim().to_ascii_lowercase().as_str(), "" | "none" | "off" | "false")).then_some(l);
+                }
+                r.lut_mix = c.num("lut_mix").map_or(r.lut_mix, |v| v.clamp(0.0, 1.0));
+                // `auto`: as if it was not written
+                let ev = c.get("exposure", |t, no| match t.text.as_str() {
+                    "auto" => Ok(None),
+                    _ => p_num(t, no).map(Some),
+                });
+                if let Some(v) = ev {
+                    r.exposure = v.unwrap_or(0.0);
+                    r.exposure_set = v == Some(0.0);
+                }
                 r.gamma = c.num("gamma").unwrap_or(r.gamma);
                 r.extras = c.json("x").unwrap_or_default();
                 c.done("");
@@ -915,14 +1041,53 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 w.color = c.v3("color").unwrap_or(w.color);
                 w.strength = c.num("strength").unwrap_or(w.strength);
                 // `hdri=none` / `off` / `""` clear it (agent test v3 product tried all three)
-                w.hdri = c.text("hdri").filter(|h| {
-                    !matches!(
-                        h.trim().to_ascii_lowercase().as_str(),
-                        "" | "none" | "off" | "false"
-                    )
-                });
+                let some = |h: &String| !matches!(h.trim().to_ascii_lowercase().as_str(), "" | "none" | "off" | "false");
+                w.hdri = c.text("hdri").filter(some);
+                for k in ["ground", "dome", "pano_at"] {
+                    c.needs(k, "pano", "pano=place.jpg (a 360 picture: .exr, .hdr, .jpg, .png, or a film: .mp4, p_####.jpg)");
+                }
+                if c.has("pano_at") {
+                    c.needs("pano_at", "ground", "ground=1.6 (how high the camera stood that took it, metres)");
+                }
+                let mut metres = |k: &str| {
+                    let v = c.num(k)?;
+                    if v <= 0.0 {
+                        let e = Error::new(c.no, 0, format!("{k}={v} is not a length"), format!("{k}= in metres, more than 0; leave it out for none"));
+                        c.errs.push(e);
+                    }
+                    Some(v).filter(|v| *v > 0.0)
+                };
+                let (ground, dome) = (metres("ground"), metres("dome"));
+                let at = c.v2("pano_at");
+                w.pano = c.text("pano").filter(some).map(|file| kiln_ir::Pano { file, ground, dome, at });
                 w.rot = c.ang3("rot").unwrap_or([0.0; 3]);
                 w.reflect = c.num("reflect");
+                w.room_light = c.boolean("room_light").unwrap_or(true);
+                for k in ["clouds_height", "clouds_wind", "clouds_seed"] {
+                    c.needs(k, "clouds", "clouds=few (or broken, overcast, or the share of the sky, 0 to 1)");
+                }
+                for k in ["sky_air", "sky_dust", "sky_ozone", "clouds"] {
+                    c.needs(k, "sky", "sky=true (a clear sky for the place of the sun lamp)");
+                }
+                if w.hdri.is_some() && c.has("sky") {
+                    let col = c.kv.get("sky").map_or(0, |t| t.col);
+                    let e = Error::new(c.no, col, "sky= and hdri= both make the sky", "keep one: hdri=none sky=true, or hdri=\"file.exr\" alone");
+                    c.errs.push(e);
+                }
+                let much = |v: Option<f32>| v.unwrap_or(1.0).clamp(0.0, 20.0);
+                let (air, dust, ozone) = (much(c.num("sky_air")), much(c.num("sky_dust")), much(c.num("sky_ozone")));
+                let clouds = clouds(&mut c);
+                w.sky = c.boolean("sky").filter(|on| *on).map(|_| kiln_ir::Sky { air, dust, ozone, clouds });
+                let two = if w.hdri.is_some() { Some(("hdri", "none")) } else { w.sky.map(|_| ("sky", "false")) };
+                if let Some((k, off)) = two.filter(|_| w.pano.is_some()) {
+                    let e = Error::new(c.no, 0, format!("pano= and {k}= both make the sky"), format!("keep one: add {k}={off}, or pano=none"));
+                    c.errs.push(e);
+                }
+                needs_density(&mut c, "fog", &["fog_color", "fog_aniso", "fog_min", "fog_max", "fog_height", "fog_base", "fog_over", "fog_noise", "fog_noise_size", "fog_wind"], "fog=0.05");
+                c.needs("fog_base", "fog_height", "fog_height=2 (metres to 1/e of the density above fog_base)");
+                c.needs("fog_over", "fog_height", "fog_height=40 (metres above the ground to 1/e of the density)");
+                c.needs("fog_min", "fog_max", "a box has both corners: fog_min=-3,-3,0 fog_max=3,3,3");
+                c.needs("fog_max", "fog_min", "a box has both corners: fog_min=-3,-3,0 fog_max=3,3,3");
                 let (fog, fog_color, fog_aniso) =
                     (c.num("fog"), c.v3("fog_color"), c.num("fog_aniso"));
                 let fog_box = match (c.v3("fog_min"), c.v3("fog_max")) {
@@ -932,13 +1097,22 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     ]),
                     _ => None,
                 };
+                let (fog_height, fog_base) = (c.num("fog_height"), c.num("fog_base"));
+                let noise = fog_noise(&mut c, "fog");
+                w.fog_over = c.rfs("fog_over", Kind::Object).filter(|_| fog.is_some_and(|d| d > 0.0) && fog_height.is_some_and(|h| h > 0.0)).unwrap_or_default();
+                w.fog_bounces = c.int("fog_bounces").map_or(w.fog_bounces, |n| n.clamp(0, 64) as u32);
                 w.fog = fog.filter(|d| *d > 0.0).map(|density| {
                     let d = kiln_ir::Fog::default();
+                    let height = fog_height.unwrap_or(d.height).max(0.0);
                     kiln_ir::Fog {
                         density,
                         color: fog_color.unwrap_or(d.color),
                         anisotropy: fog_aniso.unwrap_or(d.anisotropy).clamp(-0.95, 0.95),
                         bounds: fog_box,
+                        height,
+                        // without a height the base does nothing: fog_height=0 clears both
+                        base: fog_base.filter(|_| height > 0.0).unwrap_or(d.base),
+                        noise,
                     }
                 });
                 w.extras = c.json("x").unwrap_or_default();
@@ -1060,23 +1234,47 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     stops,
                 });
             }
+            "shader" => {
+                if let Some(d) = crate::matgraph::def(st.no, st.kw_col, &st.pos, &s, &mut broken_shaders, &mut errs) {
+                    s.mat_defs.push(d);
+                }
+            }
             "mat" => {
                 let Some(mid) = id(Kind::Material) else {
                     continue;
                 };
+                // `mat X { ... }` or `mat X shader(...)`: a graph; `mat X laid() dust()` is one shader after the other
+                let words = st.pos.iter().skip(1).take_while(|t| crate::matgraph::is_graph(&t.text)).count();
+                let words = if st.pos.get(1).is_some_and(|t| t.text.starts_with('{')) { 1 } else { words };
+                let gt = (words > 0).then(|| Tok {
+                    text: st.pos[1..=words].iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join("; "),
+                    ..st.pos[1].clone()
+                });
+                let graph = gt.and_then(|t| crate::matgraph::graph(&t, st.no, &s.mat_defs, &broken_shaders, &mut errs));
                 extra_pos(
                     st,
-                    1,
+                    1 + words,
                     &mut errs,
-                    "mat <name> key=value ... (e.g. base=0.8,0.1,0.1 rough=0.4)",
+                    "mat <name> [{ graph }] key=value ... (e.g. base=0.8,0.1,0.1 rough=0.4)",
                 );
                 let mut c = C::new(st, &names, &mut errs);
                 let mut m = Material::new(mid, &unquote(&st.pos[0], st.no).unwrap_or_default());
-                m.base = c.col("base").unwrap_or(m.base);
+                let own = c.base();
+                if let Some((_, Some(r))) = own {
+                    (m.metal, m.rough) = (1.0, r);
+                }
                 m.metal = c.num("metal").unwrap_or(m.metal);
                 m.rough = c.num("rough").unwrap_or(m.rough);
                 m.ior = c.num("ior").unwrap_or(m.ior);
                 m.transmission = c.num("transmission").unwrap_or(m.transmission);
+                // glass is clear unless a colour is written; the default grey would take a third of the light of a bottle
+                let glass = graph.as_ref().and_then(|g| g.out("transmission"));
+                if m.transmission > 0.0 || glass.is_some_and(|a| !matches!(a, kiln_ir::MatArg::F(x) if *x <= 0.0)) {
+                    m.base = [1.0; 4];
+                }
+                if let Some((base, _)) = own {
+                    m.base = base;
+                }
                 m.clearcoat = c.num("clearcoat").unwrap_or(m.clearcoat);
                 m.clearcoat_rough = c.num("clearcoat_rough").unwrap_or(m.clearcoat_rough);
                 m.specular = c.num("specular").unwrap_or(m.specular);
@@ -1092,14 +1290,18 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 m.cull = c.boolean("cull").unwrap_or(m.cull);
                 m.unlit = c.boolean("unlit").unwrap_or(m.unlit);
                 m.normal_scale = c.num("normal_scale").unwrap_or(m.normal_scale);
+                m.relief = c.num("relief").unwrap_or(m.relief).max(0.0);
                 m.ao = c.num("ao").unwrap_or(m.ao);
                 m.vertex_color = c.boolean("vcol").unwrap_or(m.vertex_color);
                 m.clearcoat_normal_scale = c
                     .num("clearcoat_normal_scale")
                     .unwrap_or(m.clearcoat_normal_scale);
+                c.off("toon", Kind::Ramp);
                 m.toon = c.rf("toon", Kind::Ramp);
                 m.rim = c.num("rim").unwrap_or(m.rim);
                 m.bevel = c.num("bevel").unwrap_or(m.bevel).max(0.0);
+                m.vary = c.num("vary").unwrap_or(m.vary).clamp(0.0, 1.0);
+                m.clear_shadow = c.en("shadow", MAT_SHADOWS).map_or(m.clear_shadow, |i| i == 1);
                 m.translucency = c
                     .num("translucency")
                     .unwrap_or(m.translucency)
@@ -1114,6 +1316,20 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     .num("subsurface_anisotropy")
                     .unwrap_or(m.subsurface_anisotropy)
                     .clamp(-0.99, 0.99);
+                needs_density(&mut c, "volume", &["volume_color", "volume_aniso", "volume_soft", "volume_noise", "volume_noise_size", "volume_wind"], "volume=3");
+                let (vol, vol_color) = (c.num("volume"), c.v3("volume_color"));
+                let (vol_aniso, vol_soft) = (c.num("volume_aniso"), c.num("volume_soft"));
+                let noise = fog_noise(&mut c, "volume");
+                m.volume = vol.filter(|d| *d > 0.0).map(|density| {
+                    let d = kiln_ir::Volume::default();
+                    kiln_ir::Volume {
+                        density,
+                        color: vol_color.unwrap_or(d.color),
+                        anisotropy: vol_aniso.unwrap_or(d.anisotropy).clamp(-0.95, 0.95),
+                        soft: vol_soft.unwrap_or(d.soft).clamp(0.0, 1.0),
+                        noise,
+                    }
+                });
                 for slot in TexSlot::ALL {
                     let k = slot.key();
                     let src = c.text(&format!("{k}_tex"));
@@ -1165,6 +1381,11 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                         None => {}
                     }
                 }
+                // a graph that sets alpha blends, as Blender does, unless `alpha=` says otherwise; toon has no alpha
+                if m.toon.is_none() && graph.as_ref().is_some_and(|g| g.out("alpha").is_some()) && !st.kv.iter().any(|(k, _)| k.text == "alpha") {
+                    m.alpha = AlphaMode::Blend;
+                }
+                m.graph = graph;
                 m.extras = c.json("x").unwrap_or_default();
                 c.done("");
                 s.materials.push(m);
@@ -1374,8 +1595,28 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                             ][i];
                         }
                         l.size = c.v2("size").unwrap_or(l.size);
-                        l.spread = c.ang("spread").unwrap_or(l.spread);
+                        let spread = c.get("spread", |t, no| match p_num(t, no)? {
+                            v if (0.0..=180.0).contains(&v) => Ok(v.to_radians()),
+                            v => Err(Error::new(no, t.col, format!("spread={v} is not between 1 and 180"), "degrees the light opens to; 180 is all of it")),
+                        });
+                        l.spread = spread.unwrap_or(l.spread);
+                        l.soft = c.num("soft").map_or(l.soft, |v| v.clamp(0.0, 1.0));
                         l.shadow = c.boolean("shadow").unwrap_or(l.shadow);
+                        c.off("only", Kind::Object);
+                        // a name that no line has may be one that code makes: known once all blocks are read
+                        for x in c.get("only", |t, no| {
+                            let one = |p: &Tok| Ok((unquote(p, no)?, C::resolve(&names, p, no, Kind::Object, "obj")));
+                            split(t, ',').iter().map(one).collect::<Result<Vec<_>, Error>>()
+                        }).unwrap_or_default() {
+                            match x {
+                                (_, Ok(id)) => l.only.push(id),
+                                (n, Err(e)) => {
+                                    l.only_made.push(n.clone());
+                                    made_names.push((n, e));
+                                }
+                            }
+                        }
+                        l.sky = c.boolean("sky").unwrap_or(l.sky) && l.kind == kiln_ir::LightKind::Sun;
                         l.range = c.num("range");
                         l.soft_falloff = c.boolean("soft_falloff").unwrap_or(l.soft_falloff);
                         // colour temperature, kelvin (tints color)
@@ -1389,18 +1630,28 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                             cam.ortho_scale = v;
                         }
                         // `sensor=super35` is its width and height; `lens=portrait` sees the same on any of them
-                        if let Some(s) = c.get("sensor", |t, no| match kiln_ir::camera::sensor(&unquote(t, no)?) {
-                            Some(s) => Ok([s[0], s[1]]),
-                            None => p_num(t, no)
-                                .map(|v| [v, Camera::default().sensor_height])
-                                .map_err(|e| Error { hint: named(&kiln_ir::camera::SENSORS.map(|s| s.0)), ..e }),
+                        if let Some(s) = c.get("sensor", |t, no| {
+                            match kiln_ir::camera::sensor(&unquote(t, no)?) {
+                                Some(s) => Ok([s[0], s[1]]),
+                                None => p_num(t, no)
+                                    .map(|v| [v, Camera::default().sensor_height])
+                                    .map_err(|e| Error {
+                                        hint: named(&kiln_ir::camera::SENSORS.map(|s| s.0)),
+                                        ..e
+                                    }),
+                            }
                         }) {
                             [cam.sensor, cam.sensor_height] = s;
                         }
                         let (w, d) = (cam.sensor, cam.lens);
-                        let given = c.get("lens", |t, no| match kiln_ir::camera::lens(&unquote(t, no)?, w) {
-                            Some(l) => Ok(l),
-                            None => p_num(t, no).map_err(|e| Error { hint: named(&kiln_ir::camera::LENSES.map(|l| l.0)), ..e }),
+                        let given = c.get("lens", |t, no| {
+                            match kiln_ir::camera::lens(&unquote(t, no)?, w) {
+                                Some(l) => Ok(l),
+                                None => p_num(t, no).map_err(|e| Error {
+                                    hint: named(&kiln_ir::camera::LENSES.map(|l| l.0)),
+                                    ..e
+                                }),
+                            }
                         });
                         cam.lens = given.unwrap_or(d);
                         cam.sensor_height = c.num("sensor_height").unwrap_or(cam.sensor_height);
@@ -1408,9 +1659,28 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                             cam.fit =
                                 [SensorFit::Auto, SensorFit::Horizontal, SensorFit::Vertical][i];
                         }
-                        cam.clip = c.nrange("clip").unwrap_or(cam.clip);
+                        if let Some(v) = c.nrange("clip") {
+                            (cam.clip, cam.clip_set) = (v, true);
+                        }
                         cam.shift = c.v2("shift").unwrap_or(cam.shift);
+                        let own_lens = given.is_some() || c.has("fov");
                         cam_kind(&mut c, &mut cam, given);
+                        cam.shot = shots::keys(&mut c, st);
+                        if let (Some(s), false) = (&cam.shot, own_lens) {
+                            cam.lens = s.lens() * cam.sensor / 36.0;
+                        }
+                        cam.blur = c.en("blur", &kiln_ir::shot::Blur::NAMES).map(|i| kiln_ir::shot::Blur::ALL[i]);
+                        let names = c.names;
+                        // `sharp=none focus_obj=none`: not any more
+                        for k in ["sharp", "focus_obj"] {
+                            c.off(k, Kind::Object);
+                        }
+                        cam.sharp = c.get("sharp", |t, no| match p_num(t, no) {
+                            Ok(v) => Ok(kiln_ir::shot::Sharp::At(v.max(1e-3))),
+                            Err(_) => C::resolve(names, t, no, Kind::Object, "obj").map(kiln_ir::shot::Sharp::On),
+                        });
+                        // what is left to Kiln is 0
+                        let own = cam.shot.is_none() && cam.blur.is_none() && cam.sharp.is_none();
                         // focus=<object>: focus on it (Blender's focus object)
                         if c.kv.get("focus").is_some_and(|t| p_num(t, st.no).is_err()) {
                             if let Some(t) = c.kv.remove("focus") {
@@ -1429,6 +1699,7 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                         .any(|k| c.has(k))
                         {
                             let d = Dof::default();
+                            let d = if own { d } else { Dof { fstop: 0.0, focus: 0.0, ..d } };
                             cam.dof = Some(Dof {
                                 fstop: c.num("fstop").unwrap_or(d.fstop),
                                 focus: c.num("focus").unwrap_or(d.focus),
@@ -1474,12 +1745,20 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 let (parent, xf, vis, tags) = c.xf();
                 (o.parent, o.xf, o.visible, o.tags) = (parent, xf, vis, tags);
                 o.src = c.text("src").map(|s| AssetRef::parse(&s));
-                if st.kw == "obj" && matches!(o.kind, ObjKind::Mesh(_)) {
+                if st.kw == "obj" && matches!(o.kind, ObjKind::Mesh(_) | ObjKind::Empty) {
                     o.mats = c.rfs("mat", Kind::Material).unwrap_or_default();
+                    if o.kind == ObjKind::Empty && !o.mats.is_empty() {
+                        bare.push((o.id, st.no));
+                    }
                 }
                 if st.kw == "obj" {
                     o.shadow = c.boolean("shadow").unwrap_or(true);
                     o.camera = c.boolean("camera").unwrap_or(true);
+                    o.shadow_catcher = c.boolean("shadow_catcher").unwrap_or(false);
+                    o.holdout = c.boolean("holdout").unwrap_or(false);
+                    o.subsurf = subsurf(&mut c, st.no);
+                    o.uv = uv(&mut c, st.no);
+                    o.disp = disp(&mut c, st.no).map(Box::new);
                 }
                 if st.kw == "obj"
                     && ["pose_pos", "pose_rot", "pose_scale"]
@@ -1502,7 +1781,7 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     }
                 }
                 let why = match st.kw.as_str() {
-                    "obj" => "skin/morph/outline/ink/mat need mesh=",
+                    "obj" => "skin/morph/outline/ink need mesh=",
                     "light" => "sun uses strength=/lux=, other lights power=",
                     _ => "",
                 };
@@ -1610,8 +1889,15 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
             }
             "track" => {
                 let hint = "track <clip> <obj>.<prop> linear 0:0,0,0 30:0,0,1";
+                let mut look = false;
                 for (k, _) in &st.kv {
+                    let g = crate::guess::guess("track", &k.text);
+                    look |= g.is_some();
+                    let hint = g.unwrap_or(hint);
                     errs.push(Error::new(st.no, k.col, "track takes no key=value", hint));
+                }
+                if look {
+                    continue;
                 }
                 let (Some(ct), Some(tt)) = (st.pos.first(), st.pos.get(1)) else {
                     errs.push(Error::new(
@@ -1660,7 +1946,9 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                         continue;
                     }
                 };
-                let Some(prop) = Prop::ALL.iter().copied().find(|p| p.key() == pn) else {
+                // a sun's `strength` is its power in other units, as on its own line
+                let sun = pn == "strength";
+                let Some(prop) = Prop::ALL.iter().copied().find(|p| p.key() == pn).or(sun.then_some(Prop::Power)) else {
                     errs.push(Error::new(
                         st.no,
                         pcol,
@@ -1669,6 +1957,9 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     ));
                     continue;
                 };
+                if sun {
+                    suns.push((target, st.no, pcol));
+                }
                 let mut k0 = 2;
                 let mut interp = Interp::Linear;
                 if let Some(t) = st.pos.get(2) {
@@ -1714,12 +2005,18 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                                 text: g.into(),
                                 col: t.col + a.len() + 1,
                             };
+                            let one = vals.len();
                             for p in split(&gt, ',') {
-                                vals.push(if prop == Prop::Rot {
+                                vals.push(if prop.is_angle() {
                                     p_ang(&p, st.no)?
+                                } else if sun {
+                                    sun_to_lux(p_f64(&p, st.no)?)
                                 } else {
                                     p_num(&p, st.no)?
                                 });
+                            }
+                            if prop == Prop::Size && vals.len() == one + 1 {
+                                vals.push(vals[one]);
                             }
                         }
                         Ok::<(f32, Vec<f32>), Error>((time, vals))
@@ -1881,22 +2178,32 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
             "bone" | "pose" | "ik" | "con" => {
                 crate::rig::line(st.no, st.kw_col, &st.kw, &st.pos, &st.kv, &mut rigs)
             }
+            "strands" => strands::line(st, &names, &mut fur, &mut errs),
+            "paint" => paint::line(st, &names, &mut coats, &mut errs),
             "code" => {
                 crate::code::line(st.no, st.kw_col, &st.pos, &st.kv, bodies, &mut s, &mut errs)
             }
             "physics" | "body" | "cloth" | "joint" => {
                 phys::line(st, &names, &mut s, &mut phys_acc, &mut errs)
             }
-            "move" => cam_moves.extend(moves::line(st, &names, &mut errs)),
-            "particles" | "force" | "rule" => {
+            "move" => all_moves.extend(moves::line(st, &names, &mut errs)),
+            "particles" | "force" | "rule" | "smoke" | "liquid" => {
                 let mut made = None;
                 if let Some(n) = st.pos.first().and_then(|t| unquote(t, st.no).ok()) {
-                    if st.kw == "particles" && geo_new.remove(&n) {
+                    if matches!(st.kw.as_str(), "particles" | "smoke" | "liquid") && geo_new.remove(&n) {
                         if let Some(&oid) = names.get(&(Kind::Object, n.clone())) {
                             s.objects.push(Object::new(oid, &n));
                             made = s.objects.last_mut();
                         }
                     }
+                }
+                if st.kw == "smoke" {
+                    smoke::line(st, &names, made, &mut smokes, &mut errs);
+                    continue;
+                }
+                if st.kw == "liquid" {
+                    liquid::line(st, &names, made, &mut liquids, &mut errs);
+                    continue;
                 }
                 let raw = raw[st.no - 1];
                 particles::line(st, raw, &names, made, &mut parts, &mut errs)
@@ -1970,11 +2277,16 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
         s.render.comp = crate::comp::finish(&comps, s.render.bloom.as_ref(), &mut errs);
     }
     crate::rig::finish(&rigs, &mut s, &rig_objs, &mut errs);
-    moves::finish(cam_moves, &mut s, &mut errs);
+    for (id, no, col) in suns {
+        if !matches!(s.object(id).map(|o| &o.kind), Some(ObjKind::Light(l)) if l.kind == LightKind::Sun) {
+            errs.push(Error::new(no, col, "strength keys are for a sun", "other lights: power"));
+        }
+    }
     for (oid, acc) in geos {
         crate::geo::finish(&acc, &mut errs);
         for (no, col, o) in &acc.objs {
-            if !names.contains_key(&(Kind::Object, o.clone())) {
+            // what `code` makes is there before the graph runs
+            if !names.contains_key(&(Kind::Object, o.clone())) && !s.code.iter().any(|c| c.makes(o)) {
                 let objs = names
                     .keys()
                     .filter(|(k, _)| *k == Kind::Object)
@@ -2008,11 +2320,34 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
             }
         }
     }
+    for (id, no) in bare {
+        if s.object(id).is_some_and(|o| o.geo.is_none()) {
+            errs.push(Error::new(
+                no,
+                1,
+                "mat= on an object without a mesh",
+                "give it mesh=, or a geo line that makes one",
+            ));
+        }
+    }
+    errs.extend(made_names.into_iter().filter(|(n, _)| !s.code.iter().any(|c| c.name == *n || c.makes(n))).map(|x| x.1));
     phys::finish(phys_acc, &mut s, &mut errs);
+    // after the bodies: what physics moves has no moves of its own
+    moves::finish(all_moves, &mut s, &mut errs);
+    strands::finish(fur, &mut s, &mut errs);
+    paint::finish(coats, &mut s, &mut errs);
     particles::finish(parts, &mut s, &mut errs);
+    smoke::finish(smokes, &mut s, &mut errs);
+    liquid::finish(liquids, &mut s, &mut errs);
     if errs.is_empty() {
         for i in s.validate() {
             errs.push(Error::new(0, 0, i.msg, i.hint));
+        }
+    }
+    // columns of a block that spans lines
+    for e in &mut errs {
+        if let Some(l) = logical.iter().find(|l| l.no == e.line && l.map.len() > 1) {
+            (e.line, e.col) = l.place(e.col);
         }
     }
     if !errs.is_empty() {
@@ -2033,6 +2368,46 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
         s.canonical_ids();
     }
     Ok(s)
+}
+
+/// The other keys of a fog do nothing without its density `k=`, and a density is not below 0 (0 = no fog).
+fn needs_density(c: &mut C, k: &str, keys: &[&str], example: &str) {
+    if let Some(key) = keys.iter().find(|key| c.has(key)) {
+        c.needs(key, k, &format!("{example} (density per metre)"));
+    }
+    if let Some(t) = c.kv.get(k).filter(|t| p_num(t, c.no).is_ok_and(|v| v < 0.0)) {
+        let e = Error::new(c.no, t.col, format!("{k}={} is below 0", t.text), format!("{example} (density per metre), {k}=0 for none"));
+        c.errs.push(e);
+    }
+}
+
+/// `clouds=` of a `world` line with what belongs to it.
+fn clouds(c: &mut C) -> Option<kiln_ir::Clouds> {
+    let word = c.text("clouds").map(|w| w.to_ascii_lowercase()).filter(|w| !matches!(w.as_str(), "none" | "off" | "false" | "0"))?;
+    let known = kiln_ir::Clouds::NAMES.iter().find(|n| n.0 == word).map(|n| n.1);
+    let Some(cover) = known.or_else(|| word.parse().ok().filter(|x| (0.0..=1.0).contains(x))) else {
+        let col = c.kv.get("clouds").map_or(0, |t| t.col);
+        let e = Error::new(c.no, col, format!("clouds={word} is not known"), "clouds=few, clouds=broken, clouds=overcast, or the share of the sky, 0 to 1");
+        c.errs.push(e);
+        return None;
+    };
+    let d = kiln_ir::Clouds::default();
+    Some(kiln_ir::Clouds {
+        cover,
+        height: c.num("clouds_height").unwrap_or(d.height).clamp(20.0, 20_000.0),
+        wind: c.v2("clouds_wind").unwrap_or(d.wind),
+        seed: c.int("clouds_seed").map_or(d.seed, |n| n.max(0) as u32),
+    })
+}
+
+/// `<p>_noise=`, `<p>_noise_size=`, `<p>_wind=` of `world fog=` and `mat volume=`.
+fn fog_noise(c: &mut C, p: &str) -> kiln_ir::FogNoise {
+    let d = kiln_ir::FogNoise::default();
+    kiln_ir::FogNoise {
+        amount: c.num(&format!("{p}_noise")).unwrap_or(d.amount).clamp(0.0, 1.0),
+        size: c.num(&format!("{p}_noise_size")).unwrap_or(d.size).max(1e-3),
+        wind: c.v3(&format!("{p}_wind")).unwrap_or(d.wind),
+    }
 }
 
 fn named(names: &[&str]) -> String {
@@ -2061,9 +2436,17 @@ fn cam_kind(c: &mut C<'_>, cam: &mut Camera, lens: Option<f32>) {
             Pano::Poly { fov: f, k } => {
                 *f = fov.unwrap_or(*f);
                 let v = c.get("k", |t, no| {
-                    let v: Vec<f32> = split(t, ',').iter().map(|p| p_num(p, no)).collect::<Result<_, _>>()?;
+                    let v: Vec<f32> = split(t, ',')
+                        .iter()
+                        .map(|p| p_num(p, no))
+                        .collect::<Result<_, _>>()?;
                     <[f32; 5]>::try_from(v).map_err(|v| {
-                        Error::new(no, t.col, format!("k needs 5 numbers, got {}", v.len()), "k0,k1,k2,k3,k4 of the lens, r in mm")
+                        Error::new(
+                            no,
+                            t.col,
+                            format!("k needs 5 numbers, got {}", v.len()),
+                            "k0,k1,k2,k3,k4 of the lens, r in mm",
+                        )
                     })
                 });
                 *k = v.unwrap_or(*k);
@@ -2078,7 +2461,11 @@ fn cam_kind(c: &mut C<'_>, cam: &mut Camera, lens: Option<f32>) {
         cam.pano = Some(p);
     } else if let Some(f) = fov {
         // Blender's `angle`: over the side the sensor is fitted to
-        let size = if cam.fit == SensorFit::Vertical { cam.sensor_height } else { cam.sensor };
+        let size = if cam.fit == SensorFit::Vertical {
+            cam.sensor_height
+        } else {
+            cam.sensor
+        };
         cam.lens = camera::fov_to_lens(f, size);
     }
     let ray = c.get("ray", |t, no| {
@@ -2098,7 +2485,9 @@ fn cam_kind(c: &mut C<'_>, cam: &mut Camera, lens: Option<f32>) {
             pivot: c.en("pivot", PIVOTS).map_or(d.pivot, |i| i as i8 - 1),
             spherical: c.boolean("spherical").unwrap_or(d.spherical),
             poles: c.nrange("poles").map(deg),
-            layout: c.en("eyes", LAYOUTS).map_or(d.layout, |i| [Layout::Sbs, Layout::Tb, Layout::Left, Layout::Right][i]),
+            layout: c.en("eyes", LAYOUTS).map_or(d.layout, |i| {
+                [Layout::Sbs, Layout::Tb, Layout::Left, Layout::Right][i]
+            }),
         });
     }
 }
@@ -2107,4 +2496,101 @@ fn cam_kind(c: &mut C<'_>, cam: &mut Camera, lens: Option<f32>) {
 fn st_is_shape(kw: &str) -> bool {
     let more = ["box", "cube", "plane", "for", "copies"];
     more.contains(&kw) || crate::schema::PRIM_KEYS.iter().any(|p| p.0 == kw)
+}
+
+/// `subsurf=2 crease=30,0.5`.
+fn subsurf(c: &mut C, line: usize) -> Option<kiln_ir::Subsurf> {
+    let (n, cr) = (c.int("subsurf"), c.nums("crease"));
+    let mut s = kiln_ir::Subsurf::new(0);
+    match n {
+        Some(n) if (0..=i64::from(kiln_ir::Subsurf::MAX)).contains(&n) => s.levels = n as u8,
+        Some(n) => c.errs.push(Error::new(
+            line,
+            0,
+            format!("subsurf={n}"),
+            "0 to 6: how many times every face is split in four; 2 is smooth, 3 for close-ups",
+        )),
+        None if cr.is_some() => c.errs.push(Error::new(
+            line,
+            0,
+            "crease= without subsurf=".to_string(),
+            "subsurf=2 crease=30 keeps the edges folded more than 30 degrees sharp",
+        )),
+        None => return None,
+    }
+    match cr.as_deref() {
+        None => {}
+        Some(&[a]) if (0.0..=180.0).contains(&a) => s.angle = a,
+        Some(&[a, w]) if (0.0..=180.0).contains(&a) && (0.0..=1.0).contains(&w) => {
+            (s.angle, s.crease) = (a, w)
+        }
+        Some(_) => c.errs.push(Error::new(
+            line,
+            0,
+            "crease= is an angle (0 to 180), then how sharp (0 to 1)".to_string(),
+            "crease=30 keeps folds over 30 degrees sharp, crease=30,0.5 rounds them tightly",
+        )),
+    }
+    (s.levels > 0).then_some(s)
+}
+
+/// `uv=box`, `uv=box,2`, `uv=auto`.
+fn uv(c: &mut C, line: usize) -> Option<kiln_ir::UvMap> {
+    let t = c.text("uv")?;
+    let (kind, size) = t.split_once(',').map_or((&t[..], None), |x| (x.0, Some(x.1)));
+    let size = size.map(|s| s.trim().parse::<f32>().ok().filter(|s| *s > 0.0 && s.is_finite()));
+    match (kind.trim(), size) {
+        ("auto", None) => Some(kiln_ir::UvMap::Auto),
+        ("box", None) => Some(kiln_ir::UvMap::Box(1.0)),
+        ("box", Some(Some(s))) => Some(kiln_ir::UvMap::Box(s)),
+        _ => {
+            c.errs.push(Error::new(
+                line,
+                0,
+                format!("uv={t}"),
+                "uv=box (a picture per metre), uv=box,2 (per 2 metres) or uv=auto (each face its own place in the picture)",
+            ));
+            None
+        }
+    }
+}
+
+/// `disp="rock.png" height=0.05 dice=4`.
+fn disp(c: &mut C, line: usize) -> Option<kiln_ir::Disp> {
+    let (src, h, px) = (c.text("disp"), c.nums("height"), c.num("dice"));
+    let Some(src) = src else {
+        if h.is_some() || px.is_some() {
+            c.errs.push(Error::new(
+                line,
+                0,
+                "height= and dice= belong to disp=".to_string(),
+                "disp=\"assets/rock.png\" height=0.05",
+            ));
+        }
+        return None;
+    };
+    let mut d = kiln_ir::Disp::new(src);
+    match h.as_deref() {
+        None => {}
+        Some(&[h]) => d.height = h,
+        Some(&[h, m]) if (0.0..=1.0).contains(&m) => (d.height, d.mid) = (h, m),
+        Some(_) => c.errs.push(Error::new(
+            line,
+            0,
+            "height= is metres from black to white, then the grey that stays in place (0 to 1)"
+                .to_string(),
+            "height=0.05 only rises, height=0.05,0.5 rises and sinks",
+        )),
+    }
+    match px {
+        None => {}
+        Some(p) if (0.5..=64.0).contains(&p) => d.dice = p,
+        Some(p) => c.errs.push(Error::new(
+            line,
+            0,
+            format!("dice={p}"),
+            "0.5 to 64: the longest triangle edge in pixels; 4 is the default, 1 to 2 for stills",
+        )),
+    }
+    Some(d)
 }

@@ -419,7 +419,7 @@ pub fn lower(s: &Scene, h: &mut Host) -> Result<(Scene, Vec<Stat>), Vec<Error>> 
             let src = text(c, h.dir.as_deref()).map_err(|e| vec![e])?;
             let t = Instant::now();
             let r = match c.kind {
-                CodeKind::Build => build(c, &src, out, &mut made, h.draw),
+                CodeKind::Build => build(c, &src, out, &mut made, h.draw, h.mesh),
                 CodeKind::Frame | CodeKind::Sim => frames(c, &src, out, &made, h, sims),
                 CodeKind::Verts => verts(c, &src, out, &made, h),
             };
@@ -457,7 +457,27 @@ pub fn lower(s: &Scene, h: &mut Host) -> Result<(Scene, Vec<Stat>), Vec<Error>> 
             stats.push(st);
         }
     }
+    lamps(&mut out, &made)?;
     Ok((out, stats))
+}
+
+/// `light X only=Hero` for a Hero that code made, or a block: what it stands for. Without any the lamp would light everything.
+fn lamps(s: &mut Scene, made: &HashMap<String, Vec<Id>>) -> Result<(), Vec<Error>> {
+    let names: HashMap<String, Id> = s.objects.iter().map(|o| (o.name.clone(), o.id)).collect();
+    for o in &mut s.objects {
+        let ObjKind::Light(l) = &mut o.kind else { continue };
+        for n in std::mem::take(&mut l.only_made) {
+            match (names.get(&n), made.get(&n)) {
+                (Some(id), _) => l.only.push(*id),
+                (_, Some(all)) if !all.is_empty() => l.only.extend(all),
+                _ => {
+                    let msg = format!("light {}: only={n}, but no code makes a thing of that name", o.name);
+                    return Err(vec![Error::new(1, 1, msg, "name a thing the block makes, or the block")]);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build(
@@ -466,6 +486,7 @@ fn build(
     out: Scene,
     made: &mut HashMap<String, Vec<Id>>,
     draw: Option<crate::Draw>,
+    load: make::Load,
 ) -> R<(Scene, Stat)> {
     let env = Seen::new(&out, CodeKind::Build, false);
     let (ready, _) = compiled(c, src, &env)?;
@@ -522,7 +543,7 @@ fn build(
         }
     };
     let (no, nm) = (out.objects.len(), out.meshes.len());
-    let (s, log) = Maker::new(&c.name, out, draw).run(&ready.code.sites, &calls)?;
+    let (s, log) = Maker::new(&c.name, out, draw).run(&ready.code.sites, &calls, load)?;
     let new = &s.objects[no..];
     made.insert(c.name.clone(), new.iter().map(|o| o.id).collect());
     let triangles = s.meshes[nm..]
@@ -1007,7 +1028,8 @@ fn verts(
                 uv.len() + p.positions.len() * 2,
                 col.len() + p.positions.len() * 3,
             );
-            uv.extend(p.uv0.iter().flatten());
+            // v up in code, as in Blender; meshes count it from the top
+            uv.extend(p.uv0.iter().flat_map(|t| [t[0], 1.0 - t[1]]));
             uv.resize(e.0, 0.0);
             col.extend(p.colors.iter().flat_map(|c| &c[..3]));
             col.resize(e.1, 1.0);
@@ -1238,7 +1260,8 @@ fn verts(
         for (i, pr) in data.prims.iter_mut().enumerate() {
             let b = a + pr.positions.len();
             if wu {
-                pr.uv0 = col_at(0, 2)[a * 2..b * 2].as_chunks().0.to_vec();
+                let uv = col_at(0, 2)[a * 2..b * 2].as_chunks::<2>().0;
+                pr.uv0 = uv.iter().map(|t| [t[0], 1.0 - t[1]]).collect();
             }
             if wc {
                 pr.colors = three(&col_at(0, 3)[a * 3..b * 3])

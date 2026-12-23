@@ -43,6 +43,7 @@ impl RenderBackend for NoOidn {
         _: &FrameReq,
         _: &Path,
         _: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
+        _: &mut kiln_mcp::backend::Between,
     ) -> Result<(), BackendError> {
         unreachable!("stills only")
     }
@@ -77,9 +78,11 @@ fn a_pt_reply_names_the_denoiser_and_a_missing_oidn() {
             keep_image: false,
             inline: false,
             stills: vec![],
+            layers: None,
             job: Some(id),
             reply: None,
             review: None,
+            probe: None,
         });
         match &jobs.wait(&[id], Duration::from_secs(60))[0].state {
             JobState::Done(t) => t.clone(),
@@ -89,7 +92,7 @@ fn a_pt_reply_names_the_denoiser_and_a_missing_oidn() {
     let t = render(kiln_ir::Denoise::Oidn, "a.png");
     assert_eq!(
         t,
-        "-> a.png; denoise kiln\nwarn: denoised without OIDN: libOIDN not found (set KILN_OIDN)"
+        "-> a.png; denoise kiln\nwarn: Kiln's own denoiser ran, which leaves grain in fur, hair and leaves: libOIDN not found (set KILN_OIDN)"
     );
     // asked for by name: no warning
     assert_eq!(

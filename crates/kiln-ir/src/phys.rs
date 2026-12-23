@@ -46,6 +46,19 @@ pub struct Phys {
     /// Particle system emitted by this object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub particles: Option<Box<crate::particles::Particles>>,
+    /// Smoke or fire that stands on this object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoke: Option<Box<crate::smoke::Smoke>>,
+    /// Liquid that starts here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquid: Option<Box<crate::liquid::Liquid>>,
+}
+
+impl Phys {
+    /// The simulation changes its shape: a cloth or a soft body.
+    pub fn bends(&self) -> bool {
+        self.cloth.is_some() || self.body.as_ref().is_some_and(|b| b.kind == BodyKind::Soft)
+    }
 }
 
 impl Phys {
@@ -62,6 +75,12 @@ impl Phys {
             v.extend(p.mat.as_mut());
             v.extend(p.forces.iter_mut().filter_map(|f| f.to.as_mut()));
         }
+        if let Some(x) = &mut self.smoke {
+            v.extend(x.of_mut());
+        }
+        if let Some(x) = &mut self.liquid {
+            v.extend(x.of_mut());
+        }
         v
     }
 }
@@ -77,16 +96,26 @@ pub enum BodyKind {
     Passive,
     /// Follows its tracks (or its parent's) and pushes active bodies.
     Animated,
+    /// Moved by the simulation, and gives way: jelly, a cushion, a tyre.
+    Soft,
 }
 
 impl BodyKind {
     /// `.kiln` spelling, in enum order.
-    pub const NAMES: [&'static str; 3] = ["active", "passive", "animated"];
+    pub const NAMES: [&'static str; 4] = ["active", "passive", "animated", "soft"];
     /// ```
     /// assert_eq!(kiln_ir::phys::BodyKind::Passive.name(), "passive");
     /// ```
     pub fn name(self) -> &'static str {
         Self::NAMES[self as usize]
+    }
+    /// The simulation says where it goes, not its tracks.
+    /// ```
+    /// use kiln_ir::phys::BodyKind::*;
+    /// assert_eq!([Active, Passive, Animated, Soft].map(|k| k.falls()), [true, false, false, true]);
+    /// ```
+    pub fn falls(self) -> bool {
+        matches!(self, BodyKind::Active | BodyKind::Soft)
     }
 }
 
@@ -143,6 +172,12 @@ pub struct Body {
     pub spin: [f32; 3],
     /// Frame an active body is let go; it follows its tracks until then (`None` = the first simulated frame).
     pub start: Option<i32>,
+    /// Soft: Young's modulus, Pa (jelly 5e3, cushion 2e4, tyre 1e6). `None` = a firm jelly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stiffness: Option<f32>,
+    /// Soft: size of its elastic cells, m (`None` = ten along the longest side).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<f32>,
 }
 
 impl Default for Body {
@@ -158,6 +193,8 @@ impl Default for Body {
             vel: [0.0; 3],
             spin: [0.0; 3],
             start: None,
+            stiffness: None,
+            detail: None,
         }
     }
 }
@@ -348,12 +385,13 @@ impl crate::Scene {
     pub fn has_phys(&self) -> bool {
         self.objects.iter().any(|o| o.phys.is_some())
     }
-    /// Renderers need this scene baked first (`kiln_io::phys::lowered`): it has physics or `code` blocks.
+    /// Renderers need this scene baked first (`kiln_io::phys::lowered`): it has physics, `code` blocks or things with
+    /// `move` lines (cameras get their keys from every reader).
     ///
     /// ```
     /// assert!(!kiln_ir::Scene::new("s").needs_bake());
     /// ```
     pub fn needs_bake(&self) -> bool {
-        self.has_phys() || !self.code.is_empty()
+        self.has_phys() || !self.code.is_empty() || self.things_move()
     }
 }

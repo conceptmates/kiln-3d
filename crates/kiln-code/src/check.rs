@@ -180,6 +180,8 @@ pub struct SiteArg {
     pub key: Option<String>,
     pub at: usize,
     pub shape: Shape,
+    /// Written as a list of two, `[a, b]`: a vector whose z nobody gave.
+    pub pair: bool,
 }
 
 pub struct Prog {
@@ -1157,6 +1159,7 @@ impl<'a> Ck<'a> {
                     key: None,
                     at,
                     shape: Shape::Str,
+                    pair: false,
                 }],
             });
             return nn(K::Emit(self.sites.len() - 1, vec![x]), VOID);
@@ -1320,6 +1323,8 @@ impl<'a> Ck<'a> {
                 self.elem(&v[0], f)?;
                 nn(K::Count(Box::new(v.into_iter().next().unwrap())), NUM)
             }
+            // push(Clay, at=.., r=.., by=..): not a list
+            "push" if self.is_thing(args) => self.emit(f, args, at),
             "push" | "add" | "append" => {
                 let v = self.plain(f, args, 2..=64, "xs.push(x)")?;
                 let el = self.elem(&v[0], "push")?;
@@ -1340,6 +1345,8 @@ impl<'a> Ck<'a> {
                 let el = self.elem(&v[0], f)?;
                 nn(K::Pop(Box::new(v.into_iter().next().unwrap())), el)
             }
+            // cut(Wall, Door): not a list
+            "cut" if self.is_thing(args) => self.emit(f, args, at),
             "cut" => {
                 let v = self.plain(f, args, 2..=2, "xs.cut(n) keeps the first n")?;
                 self.elem(&v[0], f)?;
@@ -1383,6 +1390,21 @@ impl<'a> Ck<'a> {
             }
         }
     }
+    /// The first argument is an object: a name of the scene, or what a call gave back.
+    fn is_thing(&mut self, args: &[Arg]) -> bool {
+        match args.first().map(|a| &a.v.e) {
+            Some(E::Name(n)) => match self.look(n) {
+                Some(v) => {
+                    let t = self.find(self.vt(v));
+                    matches!(self.tys[t], Ty::Thing | Ty::Str)
+                }
+                None => self.def(n).is_none(),
+            },
+            Some(E::Str(..)) => true,
+            Some(E::Call(f, ..)) => self.env.statement(f),
+            _ => false,
+        }
+    }
     /// `obj(...)`, `box(...)`, `light(...)`: a statement.
     fn emit(&mut self, kw: &str, args: &[Arg], at: usize) -> R<N> {
         let mut sa: Vec<SiteArg> = vec![];
@@ -1414,6 +1436,7 @@ impl<'a> Ck<'a> {
                 key,
                 at: self.at(a.v.at),
                 shape,
+                pair: matches!(&a.v.e, E::List(v) if v.len() == 2),
             });
             xs.push(x);
         }
@@ -2128,7 +2151,7 @@ fn typed(
                 if !is_lib && c.defs.iter().any(|d| d.name == *n && !d.lib) {
                     return err(s.at, format!("second function '{n}'"), "names differ");
                 }
-                if !is_lib && env.statement(n) {
+                if !is_lib && env.statement(n) && !crate::make::is_shaping(n) {
                     return err(
                         s.at,
                         format!("'{n}' is already a Kiln function"),

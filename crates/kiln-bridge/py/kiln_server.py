@@ -80,7 +80,7 @@ def handle(req):
             out['n_log'], out['n_warn'] = len(K.S.log), len(K.S.warn)
         elif op == 'render':
             out.update(K.render_frames(req['engine'], int(req['spp']), [int(f) for f in req['frames']],
-                                       req['out'], req.get('pattern', 'frame_%04d.png')))
+                                       req['out'], req.get('pattern', 'frame_%04d.png'), req.get('layers') or ()))
         elif op == 'ping':
             out['blender'] = bpy.app.version_string
             out['pid'] = os.getpid()

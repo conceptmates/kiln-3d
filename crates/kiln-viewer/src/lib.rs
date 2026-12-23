@@ -1,4 +1,4 @@
-//! `kiln-view`: a small native viewer for `.kiln` scenes. It is not an editor.
+//! `kiln-view`: a small native viewer for `.kiln` scenes, with click and move ([`edit`]).
 //!
 //! One resident `kiln-render` [`Session`](kiln_render::Session) shows the scene (fast, or pt refining while
 //! idle). A human orbits, pans, zooms, scrubs and plays; when the `.kiln` file is saved (by an agent or an
@@ -12,11 +12,14 @@
 #![deny(unsafe_code)]
 
 pub mod cli;
+pub mod edit;
 pub mod hud;
 pub mod orbit;
+pub mod over;
 pub mod run;
 pub mod runner;
 pub mod script;
+pub mod sliders;
 pub mod stats;
 pub mod viewer;
 pub mod watch;

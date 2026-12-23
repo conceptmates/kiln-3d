@@ -346,3 +346,100 @@ cloth Cloth cotton detail=0.1
     ss.close().unwrap();
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// Fur in Blender: it bends with a body moved by bones or shape keys, takes the texture under its root, and follows
+/// visibility edits and tracks. Nothing is rendered.
+#[test]
+#[ignore = "needs Blender"]
+fn fur_goes_where_its_body_goes() {
+    use kiln_ir::*;
+    if find_blender(None).is_err() {
+        kiln_skip::skip("no Blender");
+        return;
+    }
+    let work = std::env::temp_dir().join(format!("kiln-bridge-fur-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let cfg = SessionCfg { work: work.clone(), ..SessionCfg::default() };
+    let mut ss = BlenderSession::start(cfg).unwrap();
+    let png = work.join("t.png");
+    ss.run_bpy(&format!(
+        "im = D.images.new('t', 2, 2); im.pixels = [1, 0, 0, 1] * 4; im.filepath_raw = r'{}'; im.file_format = 'PNG'; im.save()",
+        png.display()
+    ))
+    .unwrap();
+    // a strip from z = 1 to 3 that two bones share, and a triangle with a shape key 1 m up
+    let src = "kiln 1\nscene f\ntimeline fps=24 frames=1..10\nmat fur base_tex=\"t.png\" rough=0.4\nmesh strip plane\nmesh tri plane\n\
+        world fog=0.3 fog_min=-3,-3,0 fog_max=3,3,3\nobj Rig pos=1,0,0\nbone Rig.upper head=0,0,1 tail=0,0,2\n\
+        bone Rig.lower head=0,0,2 tail=0,0,3 parent=upper connect\npose Rig.lower frame=1 rot=0,0,0\npose Rig.lower frame=10 rot=80,0,0\n\
+        obj Arm mesh=strip parent=Rig armature=Rig\nobj Tri mesh=tri pos=4,0,0 camera=false\n\
+        strands Arm count=400 length=0.1 mat=fur\nstrands Tri count=30 length=0.1 blade=true mat=fur\n\
+        clip c\ntrack c Tri.vis step 1:1 5:0\n";
+    let mut s = kiln_lang::parse(src).unwrap_or_else(|e| panic!("{e:?}"));
+    let rows = 21u32;
+    let p = PrimData {
+        positions: (0..rows * 2).map(|i| [if i % 2 == 0 { -0.2 } else { 0.2 }, 0.0, 1.0 + (i / 2) as f32 * 0.1]).collect(),
+        joints: vec![[0, 1, 0, 0]; rows as usize * 2],
+        weights: (0..rows * 2).map(|i| { let w = ((i / 2) as f32 * 0.1 - 0.5).clamp(0.0, 1.0); [1.0 - w, w, 0.0, 0.0] }).collect(),
+        indices: (0..rows - 1).flat_map(|r| [0, 1, 3, 0, 3, 2].map(|k| k + 2 * r)).collect(),
+        ..PrimData::default()
+    };
+    let t = PrimData {
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+        targets: vec![MorphData { positions: vec![[0., 0., 1.]; 3], ..MorphData::default() }],
+        ..PrimData::default()
+    };
+    s.meshes[0].src = MeshSrc::Inline(Box::new(MeshData { prims: vec![p] }));
+    s.meshes[0].extras.insert("kiln_joints".into(), serde_json::json!(["upper", "lower"]));
+    s.meshes[1].src = MeshSrc::Inline(Box::new(MeshData { prims: vec![t] }));
+    s.meshes[1].targets = vec!["up".into()];
+    for o in &mut s.objects {
+        if let ObjKind::Mesh(m) = &mut o.kind {
+            if o.name == "Tri" {
+                m.morph = vec![1.0];
+            }
+        }
+    }
+    let l = ss.load(&s, &work).unwrap();
+    assert!(l.warn.is_empty() && l.notes.is_empty(), "{:?} {:?}", l.warn, l.notes);
+    // farthest root from the bent surface, spread of the strand's first piece against the rest, highest root in y
+    let look = "import numpy as np\ndef at(name, body, f, per):\n    C.scene.frame_set(f); dg = C.evaluated_depsgraph_get()\n    \
+        o = D.objects[name].evaluated_get(dg); b = D.objects[body].evaluated_get(dg)\n    \
+        d = o.data; src = d.points if o.type == 'CURVES' else d.vertices\n    \
+        v = np.array([tuple(x.position if o.type == 'CURVES' else x.co) for x in src]).reshape(-1, per, 3)\n    \
+        r = v[:, 0] if o.type == 'CURVES' else (v[:, 0] + v[:, 1]) / 2\n    \
+        far = max(float((b.closest_point_on_mesh(tuple(q))[1] - __import__('mathutils').Vector(q)).length) for q in r)\n    \
+        return far, np.linalg.norm(v[:, 1] - v[:, 0], axis=1), r\n\
+        a, b = at('Arm.strands0', 'Arm', 1, 6), at('Arm.strands0', 'Arm', 10, 6)\n\
+        t = at('Tri.strands0', 'Tri', 1, 11)\nD.objects['Tri'].data.shape_keys.key_blocks[1].value\n\
+        m = D.objects['Arm.strands0'].active_material.node_tree\nhair = next(n for n in m.nodes if n.type == 'BSDF_HAIR_PRINCIPLED')\n\
+        tex = next(n for n in m.nodes if n.type == 'TEX_IMAGE')\n\
+        tri = D.objects['Tri.strands0']\nhid = []\nfor f in (1, 6):\n    C.scene.frame_set(f); hid.append(tri.hide_render)\n\
+        RESULT = [a[0], b[0], float(abs(a[1] - b[1]).max()), float(np.linalg.norm(a[2] - b[2], axis=1).max()), t[0], float(t[2][:, 2].min()), \
+        tex.inputs['Vector'].links[0].from_node.attribute_name, hair.inputs['Color'].is_linked, hid, tri.visible_camera, len(D.objects['Arm.strands0'].data.curves)]";
+    let r = ss.run_bpy(look).unwrap();
+    let r = r["result"].as_array().unwrap_or_else(|| panic!("{r}")).clone();
+    println!("{r:?}");
+    let n = |i: usize| r[i].as_f64().unwrap();
+    assert!(n(0) < 1e-4 && n(1) < 1e-4, "roots stay on the skin: {r:?}");
+    assert!(n(2) < 1e-4, "no strand is stretched: {r:?}");
+    assert!(n(3) > 0.5, "the arm did bend: {r:?}");
+    assert!(n(4) < 1e-4 && n(5) > 0.99, "shape key: {r:?}");
+    assert_eq!((r[6].as_str(), r[7].as_bool()), (Some("kiln_uv"), Some(true)));
+    assert_eq!(r[8], serde_json::json!([false, true]), "hidden with its body");
+    assert_eq!((r[9].as_bool(), r[10].as_i64()), (Some(false), Some(400)));
+
+    // live: hide the arm, take the fog's box away, then the arm itself
+    let mut s2 = s.clone();
+    s2.objects.iter_mut().find(|o| o.name == "Arm").unwrap().visible = false;
+    s2.world.fog = None;
+    assert!(ss.apply(&s2, None).unwrap().reloaded.is_none());
+    let r = ss.run_bpy("RESULT = [D.objects['Arm.strands0'].hide_render, 'KilnFog' in D.objects]").unwrap();
+    assert_eq!(r["result"], serde_json::json!([true, false]));
+    let mut s3 = s2.clone();
+    s3.objects.retain(|o| o.name != "Arm");
+    assert!(ss.apply(&s3, None).unwrap().reloaded.is_none());
+    let r = ss.run_bpy("RESULT = [o.name for o in D.objects if 'Arm' in o.name]").unwrap();
+    assert_eq!(r["result"], serde_json::json!([]));
+    ss.close().unwrap();
+    let _ = std::fs::remove_dir_all(&work);
+}

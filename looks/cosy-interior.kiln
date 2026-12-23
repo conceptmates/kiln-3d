@@ -1,0 +1,72 @@
+# look cosy-interior: evening room, one warm lamp in the picture, blue dusk in the window
+# find: cosy interior room evening home lamp warm living bedroom reading hygge winter night window
+# keep: the lamp you see is the main light, low in the room; window two stops darker and blue; corners fall off
+# change: furniture, lamp place, how dark the corners get
+# check: f1: a warm pool round the lamp that fades across the wall, and a cool window
+# risk: a ceiling light or a bright world fills the room and the mood is gone; lamp power off by ten times: 25 to 60 W
+# without: light LookBulb hide=on; light LookUp hide=on; light LookDusk hide=on; world color=0.7,0.7,0.7
+# lamps: night
+kiln 1
+scene look_cosy_interior
+timeline fps=24 frames=1..1
+extra style "cosy-interior"
+mat wall base=0.42,0.3,0.22 rough=0.9 bevel=0.004 x={"jolteon_shader":"base=base*(0.92+0.16*noise(pos*3))"}
+mat floor base=0.24,0.13,0.07 rough=0.42 x={"jolteon_shader":"base=base*(0.65+0.7*noise(pos*rgb(9,1.2,1)));rough=0.3+0.3*noise(pos*7)"}
+mat wood base=0.2,0.1,0.05 rough=0.45 bevel=0.004 x={"jolteon_shader":"base=base*(0.7+0.6*noise(pos*rgb(3,30,30)));rough=0.35+0.25*noise(pos*20)"}
+mat wool base=0.16,0.2,0.17 rough=0.95 bevel=0.02 x={"jolteon_shader":"base=base*(0.7+0.3*noise(pos*6)+0.3*noise(pos*160))"}
+mat blanket base=0.55,0.2,0.1 rough=0.95 x={"jolteon_shader":"base=base*(0.7+0.3*noise(pos*8)+0.3*noise(pos*160))"}
+mat shade base=0.8,0.68,0.5 rough=0.9 emit=1,0.62,0.3 emit_strength=2.2
+mat brass base=0.75,0.5,0.22 metal=1 rough=0.28
+mat dusk base=0,0,0 rough=1 emit=0.05,0.1,0.26 emit_strength=1
+mat frame base=0.5,0.45,0.38 rough=0.5 bevel=0.004
+mat cup base=0.6,0.55,0.48 rough=0.25
+mat bookA base=0.35,0.07,0.05 rough=0.7 bevel=0.002 x={"jolteon_shader":"base=mix(base*(0.65+0.7*noise(pos*rgb(70,70,25))),rgb(0.45,0.3,0.1),min(max(1.2-abs(fract(z(pos)*11)-0.5)*40,0),1))"}
+mat bookB base=0.07,0.16,0.15 rough=0.7 bevel=0.002 x={"jolteon_shader":"base=mix(base*(0.65+0.7*noise(pos*rgb(70,70,25))),rgb(0.45,0.3,0.1),min(max(1.2-abs(fract(z(pos)*11)-0.5)*40,0),1))"}
+mat bookC base=0.5,0.38,0.2 rough=0.7 bevel=0.002 x={"jolteon_shader":"base=mix(base*(0.65+0.7*noise(pos*rgb(70,70,25))),rgb(0.45,0.3,0.1),min(max(1.2-abs(fract(z(pos)*11)-0.5)*40,0),1))"}
+mat bookD base=0.06,0.07,0.16 rough=0.7 bevel=0.002 x={"jolteon_shader":"base=mix(base*(0.65+0.7*noise(pos*rgb(70,70,25))),rgb(0.45,0.3,0.1),min(max(1.2-abs(fract(z(pos)*11)-0.5)*40,0),1))"}
+mesh box cube size=1
+mesh sheet plane size=1
+mesh pillow sphere r=0.5 seg=96 rings=48
+mesh shade cone r1=0.17 r2=0.11 depth=0.22 verts=128
+mesh rod cylinder r=0.5 depth=1 verts=96
+obj Floor mesh=sheet mat=floor scale=5,5,1
+obj WallBack mesh=box mat=wall pos=-1.45,1.9,1.3 scale=2.5,0.1,2.6
+obj WallTop mesh=box mat=wall pos=0.6,1.9,2.35 scale=1.6,0.1,0.5
+obj WallLow mesh=box mat=wall pos=0.6,1.9,0.45 scale=1.6,0.1,0.9
+obj WallRight mesh=box mat=wall pos=1.95,1.9,1.3 scale=1.1,0.1,2.6
+obj Sky mesh=sheet mat=dusk pos=0.6,2.3,1.5 rot=90,0,0 scale=2.4,1.8,1
+obj FrameV mesh=box mat=frame pos=0.6,1.88,1.5 scale=0.04,0.05,1.2
+obj FrameH mesh=box mat=frame pos=0.6,1.88,1.55 scale=1.6,0.05,0.04
+obj Sill mesh=box mat=frame pos=0.6,1.8,0.9 scale=1.7,0.22,0.04
+obj Shelf mesh=box mat=wood pos=-0.35,1.74,1.4 scale=0.9,0.22,0.03
+obj Book0 mesh=box mat=bookA pos=-0.498,1.72,1.548 rot=0,1.0,0 scale=0.042,0.181,0.267
+obj Book1 mesh=box mat=bookB pos=-0.458,1.72,1.517 rot=0,-1.2,0 scale=0.032,0.169,0.205
+obj Book2 mesh=box mat=bookB pos=-0.423,1.72,1.539 rot=0,-1.5,0 scale=0.032,0.159,0.249
+obj Book3 mesh=box mat=bookD pos=-0.388,1.72,1.556 rot=0,-1.0,0 scale=0.033,0.182,0.282
+obj Book4 mesh=box mat=bookB pos=-0.354,1.72,1.543 rot=0,-1.1,0 scale=0.029,0.189,0.256
+obj Book5 mesh=box mat=bookB pos=-0.324,1.72,1.550 rot=0,1.1,0 scale=0.025,0.162,0.270
+obj Book6 mesh=box mat=bookB pos=-0.283,1.72,1.539 rot=0,-1.0,0 scale=0.051,0.189,0.249
+obj Book7 mesh=box mat=bookD pos=-0.240,1.72,1.558 rot=0,-0.6,0 scale=0.030,0.164,0.287
+obj Book8 mesh=box mat=bookA pos=-0.207,1.72,1.522 rot=0,-0.5,0 scale=0.029,0.183,0.213
+obj Book9 mesh=box mat=bookC pos=-0.169,1.72,1.542 rot=0,-1.3,0 scale=0.041,0.164,0.254
+obj Book10 mesh=box mat=bookB pos=-0.129,1.72,1.546 rot=0,-0.1,0 scale=0.033,0.178,0.263
+obj Seat mesh=box mat=wool pos=-0.35,1.1,0.27 scale=0.9,0.8,0.34
+obj BackRest mesh=box mat=wool pos=-0.35,1.48,0.62 scale=0.9,0.2,0.72 rot=-8,0,0
+obj ArmL mesh=box mat=wool pos=-0.85,1.1,0.4 scale=0.16,0.84,0.6
+obj ArmR mesh=box mat=wool pos=0.15,1.1,0.4 scale=0.16,0.84,0.6
+obj Cushion mesh=pillow mat=blanket pos=-0.42,1.24,0.63 scale=0.46,0.2,0.42 rot=-16,8,0
+obj Table mesh=rod mat=wood pos=0.62,1.15,0.5 scale=0.52,0.52,0.03
+obj Leg mesh=rod mat=brass pos=0.62,1.15,0.245 scale=0.04,0.04,0.48
+obj Foot mesh=rod mat=brass pos=0.62,1.15,0.01 scale=0.3,0.3,0.02
+obj LampFoot mesh=rod mat=brass pos=0.68,1.22,0.525 scale=0.15,0.15,0.02
+obj LampRod mesh=rod mat=brass pos=0.68,1.22,0.67 scale=0.018,0.018,0.3
+obj Shade mesh=shade mat=shade pos=0.68,1.22,0.9 shadow=off
+obj Cup mesh=rod mat=cup pos=0.48,1.05,0.555 scale=0.08,0.08,0.08
+obj Rug mesh=rod mat=blanket pos=0.1,0.75,0.008 scale=1.9,1.3,0.016
+cam Cam lens=32 pos=0.35,-1.6,1.05 rot=86,0,3
+# technique
+render mode=pt
+world color=0.008,0.012,0.028 strength=1
+light LookBulb point power=34 radius=0.05 temp=2500 pos=0.68,1.22,0.88
+light LookUp spot power=30 radius=0.05 temp=2500 cone=100 blend=0.8 pos=0.68,1.22,1.05 rot=180,0,0
+light LookDusk area power=10 shape=rectangle size=1.6,1.2 color=0.3,0.5,1 pos=0.6,1.7,1.5 rot=-90,0,0

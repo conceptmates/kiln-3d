@@ -1,0 +1,400 @@
+//! An edit done in place draws what a fresh load of the edited scene draws. Needs a GPU.
+use kiln_ir::{Kind, Scene};
+use kiln_render::{Assets, Mode, RenderRequest, Session};
+
+const SCENE: &str = "kiln 1\nscene s\ntimeline fps=24 frames=1..5\nrender res=96x64 view=AgX exposure=0\n\
+    world color=0.42,0.55,0.8 strength=0.35\nlight Sun sun strength=5 angle=2 rot=50,0,-60\nlight Lamp point power=60 pos=1,-1,2\n\
+    mat Red base=0.7,0.1,0.05 rough=0.4\nmat Grey base=0.4,0.4,0.42 rough=0.6\nmat Gold base=0.9,0.6,0.2 metal=1 rough=0.3\n\
+    mat Grass base=0.1,0.2,0.04\nmesh ground plane size=8\nmesh box cube size=0.8\nmesh ball sphere r=0.4\n\
+    obj Ground mesh=ground mat=Grey\nobj Hub pos=0.2,0,0.4\nobj Box mesh=box mat=Red parent=Hub\nobj Box2 mesh=box pos=-1.4,0.6,0.4\n\
+    obj Ball mesh=ball mat=Gold pos=1.1,0.2,0.4\nstrands Ground count=400 length=0.15 width=0.01 mat=Grass\ncam C pos=0,-5,1.8 rot=76,0,0 lens=35\n";
+
+/// One test at a time on the card.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The same picture? `pt`: to the last bit. `fast` differs in a few values from itself while the card has other work
+/// (measured on Metal: up to 10 of 24576 values, by up to 11; alone 100 of 100 are the same).
+fn same(a: &[u8], b: &[u8], mode: Mode) -> bool {
+    let off: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).filter(|d| *d > 0).collect();
+    let few = if mode == Mode::Pt { 0 } else { 24 };
+    a.len() == b.len() && off.len() <= few && off.iter().all(|d| *d <= 16)
+}
+
+fn edit(s: &mut Scene, how: &str) {
+    let (what, name) = how.split_once(' ').unwrap();
+    let id = s.find(if what == "paint" { Kind::Material } else { Kind::Object }, name).unwrap();
+    let mut tx = s.begin();
+    match what {
+        "move" | "turn" | "grow" => {
+            let mut xf = tx.object(id).unwrap().xf;
+            match what {
+                "move" => xf.pos = [xf.pos[0] + 0.3, xf.pos[1] - 0.2, xf.pos[2] + 0.1],
+                "turn" => (xf.rot[0], xf.rot[2]) = (xf.rot[0] + 0.2, xf.rot[2] + 0.5),
+                _ => xf.scale = [1.3, 0.9, 1.1],
+            }
+            tx.set_xf(id, xf).unwrap();
+        }
+        "hide" => tx.object(id).unwrap().visible = false,
+        _ => {
+            let m = tx.material(id).unwrap();
+            (m.base, m.rough, m.metal) = ([0.1, 0.5, 0.7, 1.0], 0.55, 0.2);
+        }
+    }
+    tx.commit().unwrap();
+}
+
+#[test]
+fn an_edit_in_place_is_a_fresh_load() {
+    let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("{e}"),
+        Err(e) => return kiln_skip::skip(e),
+    };
+    let base = kiln_lang::parse(SCENE).unwrap();
+    for req in [RenderRequest::fast_final(96, 64, 8), RenderRequest::pt(96, 64, 8)] {
+        let mut wrong = vec![];
+        for how in ["same -", "move Hub", "turn Box2", "grow Ball", "move Ground", "move C", "turn Sun", "move Lamp", "hide Ball", "paint Red", "paint Grey"] {
+            let mut to = base.clone();
+            if how != "same -" {
+                edit(&mut to, how);
+            }
+            let mut assets = Assets::new(".");
+            let id = s.load(&base, &mut assets).unwrap();
+            s.set_frame(1).unwrap();
+            let was = s.render(&req).unwrap().rgba;
+            let r = s.apply(&to, &kiln_ir::diff(&base, &to), &mut assets).unwrap();
+            assert!(!r.reloaded, "{how}: {r:?}");
+            s.reset_history();
+            s.set_frame(1).unwrap();
+            let there = s.render(&req).unwrap().rgba;
+            s.unload(id).unwrap();
+            let id = s.load(&to, &mut Assets::new(".")).unwrap();
+            s.set_frame(1).unwrap();
+            let fresh = s.render(&req).unwrap().rgba;
+            s.unload(id).unwrap();
+            assert_eq!(same(&was, &fresh, req.mode), how == "same -", "{how}: does it show?");
+            let off = there.iter().zip(&fresh).filter(|(a, b)| a != b).count();
+            let most = there.iter().zip(&fresh).map(|(a, b)| a.abs_diff(*b)).max();
+            if !same(&there, &fresh, req.mode) {
+                wrong.push(format!("{how}: {off} values, up to {most:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{:?}: {wrong:#?}", req.mode);
+    }
+}
+
+/// The sky is kept from load to load, but never for another one.
+#[test]
+fn a_kept_sky_is_the_right_one() {
+    let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("{e}"),
+        Err(e) => return kiln_skip::skip(e),
+    };
+    let req = RenderRequest::pt(96, 64, 4);
+    let draw = |s: &mut Session, text: &str| {
+        let id = s.load(&kiln_lang::parse(text).unwrap(), &mut Assets::new(".")).unwrap();
+        s.set_frame(1).unwrap();
+        s.reset_history();
+        let p = s.render(&req).unwrap().rgba;
+        s.unload(id).unwrap();
+        p
+    };
+    let blue = draw(&mut s, SCENE);
+    let mut seen = vec![blue.clone()];
+    for world in ["color=0.42,0.55,0.8 strength=0.9", "color=0.8,0.3,0.2 strength=0.35", "strength=1 sky=true", "strength=1 sky=true sky_dust=4"] {
+        let text = SCENE.replace("color=0.42,0.55,0.8 strength=0.35", world);
+        let kept = draw(&mut s, &text);
+        assert!(!seen.iter().any(|p| same(p, &kept, req.mode)), "{world}: does it show?");
+        assert!(same(&kept, &draw(&mut s, &text), req.mode), "{world}: loaded again");
+        assert!(same(&kept, &draw(&mut Session::new().unwrap(), &text), req.mode), "{world}: another session");
+        seen.push(kept);
+    }
+    assert!(same(&blue, &draw(&mut s, SCENE), req.mode), "back to the first");
+}
+
+/// Cameras placed by a shot or a move and the sky of a sun: they follow the edit, and what does not touch them stays
+/// on the card.
+#[test]
+fn what_is_worked_out_follows_the_edit() {
+    let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("{e}"),
+        Err(e) => return kiln_skip::skip(e),
+    };
+    let sky = SCENE.replace("color=0.42,0.55,0.8 strength=0.35", "strength=1 sky=true").replace("rot=50,0,-60", "rot=50,0,-60 sky=true");
+    let shot = SCENE.replace("cam C pos=0,-5,1.8 rot=76,0,0 lens=35", "cam C shot=medium of=Ball");
+    let orbit = format!("{SCENE}move C orbit of=Ball by=60 frames=1..5\n");
+    let req = RenderRequest::pt(96, 64, 4);
+    let dir = std::env::temp_dir().join(format!("kiln-worked-out-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // the edit, and is the scene loaded again?
+    for (text, how, again) in [
+        (&sky, "turn Sun", true),
+        (&sky, "move Hub", false),
+        (&shot, "move Ball", false),
+        (&shot, "move Lamp", false),
+        (&orbit, "move Ball", true),
+        (&orbit, "move Lamp", false),
+        (&orbit, "paint Red", false),
+    ] {
+        let base = kiln_lang::parse(text).unwrap();
+        let mut to = base.clone();
+        edit(&mut to, how);
+        let mut assets = Assets::new(&dir);
+        let draw = |s: &mut Session| {
+            s.reset_history();
+            s.set_frame(4).unwrap();
+            s.render(&req).unwrap().rgba
+        };
+        let id = s.load(&base, &mut assets).unwrap();
+        let was = draw(&mut s);
+        let r = s.apply(&to, &kiln_ir::diff(&base, &to), &mut assets).unwrap();
+        assert_eq!(r.reloaded, again, "{how}: {r:?}");
+        let there = draw(&mut s);
+        s.unload(id).unwrap();
+        let id = s.load(&to, &mut Assets::new(&dir)).unwrap();
+        let fresh = draw(&mut s);
+        s.unload(id).unwrap();
+        assert!(!same(&was, &fresh, req.mode), "{how}: does it show?");
+        assert!(same(&there, &fresh, req.mode), "{how}: not what a fresh load draws");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The picture of a film for a frame, 128x64: a sky that gets brighter, a mark that wanders, dull ground.
+fn film_picture(to: &std::path::Path, f: u8) {
+    let px: Vec<u8> = (0..128 * 64u32)
+        .flat_map(|i| match (i % 128, i / 128) {
+            (x, y) if y < 32 && x / 16 == u32::from(f) => [230, 40, 30],
+            (_, y) if y < 32 => [30 * f, 30 * f + 20, 90],
+            _ => [90, 80, 70],
+        })
+        .collect();
+    let mut e = png::Encoder::new(std::fs::File::create(to).unwrap(), 128, 64);
+    e.set_color(png::ColorType::Rgb);
+    e.write_header().unwrap().write_image_data(&px).unwrap();
+}
+
+/// A film around the scene (`world pano=p_####.png`): it runs on through an edit, and what changes the place itself is
+/// what a fresh load draws.
+#[test]
+fn a_film_runs_on_through_an_edit() {
+    let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("{e}"),
+        Err(e) => return kiln_skip::skip(e),
+    };
+    let dir = std::env::temp_dir().join(format!("kiln-film-edit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in 1..=5 {
+        film_picture(&dir.join(format!("p_{f:04}.png")), f);
+        film_picture(&dir.join(format!("q_{f:04}.png")), 6 - f);
+    }
+    let world = "strength=1 pano=\"p_####.png\" ground=1.6";
+    let text = SCENE.replace("color=0.42,0.55,0.8 strength=0.35", world).replace("strands Ground", "# strands Ground");
+    let base = kiln_lang::parse(&text).unwrap();
+    let again = |a: &str, b: &str| kiln_lang::parse(&text.replace(a, b)).unwrap();
+    let moved = |how: &str| {
+        let mut to = base.clone();
+        edit(&mut to, how);
+        to
+    };
+    let load = |s: &mut Session, scene: &Scene| s.load(scene, &mut Assets::new(&dir)).unwrap();
+    for req in [RenderRequest::pt(96, 64, 4), RenderRequest::fast_final(96, 64, 4)] {
+        let draw = |s: &mut Session, f: i64| {
+            s.set_frame(f).unwrap();
+            s.reset_history();
+            s.render(&req).unwrap().rgba
+        };
+        for (how, to, stays) in [
+            ("move Ball", moved("move Ball"), Some(true)),
+            ("paint Red", moved("paint Red"), Some(true)),
+            ("move C", moved("move C"), None),
+            ("turn Sun", moved("turn Sun"), None),
+            ("ground=", again("ground=1.6", "ground=1.1"), Some(false)),
+            ("no ground=", again(" ground=1.6", ""), Some(false)),
+            ("pano=", again("p_####", "q_####"), Some(false)),
+        ] {
+            let mut assets = Assets::new(&dir);
+            let id = s.load(&base, &mut assets).unwrap();
+            let was = [2, 3].map(|f| draw(&mut s, f));
+            assert!(!same(&was[0], &was[1], req.mode), "the film runs");
+            let r = s.apply(&to, &kiln_ir::diff(&base, &to), &mut assets).unwrap();
+            assert!(stays.is_none_or(|x| x != r.reloaded), "{how}: {r:?}");
+            assert!(assets.reel.is_none(), "{how}: a film is left over for the next scene");
+            // the picture that is on, the next ones, and one before them
+            let there = [3, 4, 5, 2].map(|f| draw(&mut s, f));
+            s.unload(id).unwrap();
+            let id = load(&mut s, &to);
+            let fresh = [3, 4, 5, 2].map(|f| draw(&mut s, f));
+            s.unload(id).unwrap();
+            // f3 and f2; the third picture is the same in both films
+            assert!(!same(&was[1], &fresh[0], req.mode) || !same(&was[0], &fresh[3], req.mode), "{how}: does it show?");
+            for (i, f) in [3, 4, 5, 2].into_iter().enumerate() {
+                assert!(same(&there[i], &fresh[i], req.mode), "{:?}, {how}: f{f} is not what a fresh load draws", req.mode);
+            }
+        }
+    }
+    // a picture of the film that is written again, and one that is added
+    for (f, new) in [(3, false), (6, true)] {
+        let mut assets = Assets::new(&dir);
+        let mut longer = base.clone();
+        longer.timeline.end = 8;
+        let id = s.load(&longer, &mut assets).unwrap();
+        s.unload(id).unwrap();
+        assert!(assets.unchanged());
+        let file = dir.join(format!("p_{f:04}.png"));
+        assert_eq!(file.exists(), !new);
+        std::fs::write(&file, "other").unwrap();
+        assert!(!assets.unchanged(), "p_{f:04}.png");
+        film_picture(&file, f);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Bodies that fall, particles, smoke and things made by code: an edit they do not feel stays on the card, any other is
+/// what a fresh load draws.
+#[test]
+fn what_is_simulated_stays_when_the_edit_does_not_touch_it() {
+    let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("{e}"),
+        Err(e) => return kiln_skip::skip(e),
+    };
+    let dir = std::env::temp_dir().join(format!("kiln-sim-edit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let head = "kiln 1\nscene s\ntimeline fps=24 frames=1..8\nrender res=96x64 view=AgX exposure=0\nworld color=0.42,0.55,0.8 strength=0.35\n\
+        light Sun sun strength=5 angle=2 rot=50,0,-60\nmat Red base=0.7,0.1,0.05 rough=0.4\nmat Grey base=0.4,0.4,0.42 rough=0.6\n\
+        mesh ground plane size=8\nmesh box cube size=0.8\nmesh ball sphere r=0.4\nobj Ground mesh=ground mat=Grey\n\
+        obj Far mesh=box mat=Red pos=-1.6,1.2,0.4\ncam C pos=0,-6,2 rot=74,0,0 lens=35\n";
+    let body = "obj Ball mesh=ball mat=Grey pos=0.9,0,1.2\nbody Ground passive\nbody Ball active\n";
+    let rain = "particles Rain pos=0.8,0,1.5 from=box area=1,1,0.2 rate=300 warm=0.5 life=1 vel=0,0,-2 draw=dot size=0.05 color=#5cf\n";
+    let chips = "obj Chip mesh=box mat=Red pos=0,0,-5 scale=0.1,0.1,0.1\n\
+        particles Bits pos=0.8,0,1 from=box area=1,1,1 rate=100 warm=0.5 life=1 vel=0,0,0.5 draw=inst inst=Chip size=1\n";
+    let fire = "smoke Fire pos=0.8,0,0 fire=1 radius=0.25 detail=24 size=1,1,1.5 warm=0.5\n";
+    let code = "code Set n=2 {\n  box(size=[0.3*n, 0.5, 1], pos=[0.9, 0, 0.5])\n}\n";
+    let mut wrong = vec![];
+    for (name, more, edits) in [
+        ("body", body, &[("move Far", Some(true)), ("paint Red", Some(true)), ("move C", Some(true)), ("move Ball", Some(false))][..]),
+        ("rain", rain, &[("move Far", Some(true)), ("move Rain", Some(false))]),
+        ("chips", chips, &[("move Far", Some(true)), ("move Bits", None)]),
+        ("fire", fire, &[("move Far", Some(true)), ("move Fire", None), ("move C", None)]),
+        ("code", code, &[("move Far", Some(true)), ("turn Sun", Some(true))]),
+    ] {
+        let base = kiln_lang::parse(&format!("{head}{more}")).unwrap();
+        for req in [RenderRequest::pt(96, 64, 4), RenderRequest::fast_final(96, 64, 4)] {
+            if name == "fire" && req.mode == Mode::Fast {
+                continue; // smoke in fast is another picture each time, without any edit (measured on Metal: 28 of 40)
+            }
+            let draw = |s: &mut Session, f: i64| {
+                s.set_frame(f).unwrap();
+                s.reset_history();
+                s.render(&req).unwrap().rgba
+            };
+            for &(how, stays) in edits {
+                let mut to = base.clone();
+                edit(&mut to, how);
+                let mut assets = Assets::new(&dir);
+                let id = s.load(&base, &mut assets).unwrap();
+                let was = draw(&mut s, 5);
+                let r = s.apply(&to, &kiln_ir::diff(&base, &to), &mut assets).unwrap();
+                if stays.is_some_and(|x| x == r.reloaded) {
+                    wrong.push(format!("{name}, {how}: {r:?}"));
+                }
+                let mut there = vec![draw(&mut s, 5), draw(&mut s, 7)];
+                // and a second edit after it, which starts from what the first one left
+                let mut to2 = to.clone();
+                edit(&mut to2, "move Far");
+                let r2 = s.apply(&to2, &kiln_ir::diff(&to, &to2), &mut assets).unwrap();
+                if r2.reloaded {
+                    wrong.push(format!("{name}, {how}, then move Far: {r2:?}"));
+                }
+                there.push(draw(&mut s, 5));
+                s.unload(id).unwrap();
+                let id = s.load(&to, &mut Assets::new(&dir)).unwrap();
+                let mut fresh = vec![draw(&mut s, 5), draw(&mut s, 7)];
+                s.unload(id).unwrap();
+                let id = s.load(&to2, &mut Assets::new(&dir)).unwrap();
+                fresh.push(draw(&mut s, 5));
+                s.unload(id).unwrap();
+                if same(&was, &fresh[0], req.mode) {
+                    wrong.push(format!("{name}, {how}: does not show"));
+                }
+                for (i, (a, b)) in there.iter().zip(&fresh).enumerate() {
+                    if !same(a, b, req.mode) {
+                        let off = a.iter().zip(b).filter(|(a, b)| a != b).count();
+                        let most = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+                        wrong.push(format!("{:?}, {name}, {how}, picture {i}: {off} values, up to {most:?}", req.mode));
+                    }
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The light of a room (k132) follows edits that stay on the card: a wall that moves, a roof that opens, a lamp, a new colour.
+#[test]
+fn the_light_of_a_room_follows_the_edit() {
+    let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("{e}"),
+        Err(e) => return kiln_skip::skip(e),
+    };
+    let mut room = String::from(
+        "kiln 1\nscene s\ntimeline fps=24 frames=1..5\nrender res=96x64 view=AgX exposure=0\nworld color=0.2,0.5,1 strength=1\n\
+         mat Wall base=0.6,0.55,0.5 rough=0.9\nmat Red base=0.7,0.1,0.05 rough=0.5\nmesh box cube size=1\n\
+         light Lamp point pos=0,0.4,1.9 power=60 radius=0.1\ncam C pos=0,-1.7,1.4 rot=85,0,0 lens=24\nobj Box mesh=box mat=Red pos=0.6,0.8,0.4 scale=0.8,0.8,0.8\n",
+    );
+    for (name, pos, scale) in [
+        ("Floor", "0,0,-0.05", "4,4,0.1"),
+        ("Roof", "0,0,2.65", "4,4,0.1"),
+        ("Back", "0,2,1.3", "4,0.1,2.8"),
+        ("Front", "0,-2,1.3", "4,0.1,2.8"),
+        ("Left", "-2,0,1.3", "0.1,4,2.8"),
+        ("Right", "2,-0.6,1.3", "0.1,2.8,2.8"),
+    ] {
+        room += &format!("obj {name} mesh=box mat=Wall pos={pos} scale={scale}\n");
+    }
+    let base = kiln_lang::parse(&room).unwrap();
+    let req = RenderRequest::fast_final(96, 64, 8);
+    let mut wrong = vec![];
+    for how in ["same -", "move Right", "hide Roof", "move Lamp", "paint Wall", "move C"] {
+        let mut to = base.clone();
+        if how != "same -" {
+            edit(&mut to, how);
+        }
+        let mut assets = Assets::new(".");
+        let id = s.load(&base, &mut assets).unwrap();
+        s.set_frame(1).unwrap();
+        s.render(&req).unwrap();
+        let was = s.last_room().expect("a room");
+        let r = s.apply(&to, &kiln_ir::diff(&base, &to), &mut assets).unwrap();
+        assert!(!r.reloaded, "{how}: {r:?}");
+        s.reset_history();
+        s.set_frame(1).unwrap();
+        let there = s.render(&req).unwrap().rgba;
+        let kept = s.last_room();
+        s.unload(id).unwrap();
+        let id = s.load(&to, &mut Assets::new(".")).unwrap();
+        s.set_frame(1).unwrap();
+        let fresh = s.render(&req).unwrap().rgba;
+        let new = s.last_room();
+        s.unload(id).unwrap();
+        eprintln!("{how}: open {:.3} -> {:?}, fresh {:?}", was.open, kept.map(|r| r.open), new.map(|r| r.open));
+        assert_eq!(kept.map(|r| (r.at, r.open)), new.map(|r| (r.at, r.open)), "{how}");
+        if !same(&there, &fresh, req.mode) {
+            let off = there.iter().zip(&fresh).filter(|(a, b)| a != b).count();
+            wrong.push(format!("{how}: {off} values, up to {:?}", there.iter().zip(&fresh).map(|(a, b)| a.abs_diff(*b)).max()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

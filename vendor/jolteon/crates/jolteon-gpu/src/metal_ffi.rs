@@ -499,7 +499,7 @@ impl MetalDevice {
     pub fn new_command_queue(&self) -> Result<MetalCommandQueue, String> {
         let q = unsafe { msg0_id(self.raw, sel("newCommandQueue")) };
         if q.is_null() { return Err("Metal: newCommandQueue failed".into()); }
-        Ok(MetalCommandQueue { raw: q })
+        Ok(MetalCommandQueue { raw: q, pace: Default::default(), pending: Default::default() })
     }
 
     /// kiln-phase0 patch 09: GPU-only scratch; unified memory on Apple, so same as new_buffer_empty.
@@ -545,6 +545,10 @@ impl MetalDevice {
     }
 
     pub fn new_library_with_source(&self, msl_src: &str) -> Result<MetalLibrary, String> {
+        crate::imp::kiln_warm::noticed(|| self.library_with_source(msl_src)) // kiln patch m04
+    }
+
+    fn library_with_source(&self, msl_src: &str) -> Result<MetalLibrary, String> {
         let _pool = AutoreleasePool::new();
         let dev_name = self.name();
         // kiln patch k32: the library is compiled without fast math (below); the cache key says so, so binaries
@@ -588,6 +592,10 @@ impl MetalDevice {
     }
 
     pub fn new_compute_pipeline(&self, lib: &MetalLibrary, fn_name: &str) -> Result<MetalComputePipeline, String> {
+        crate::imp::kiln_warm::noticed(|| self.compute_pipeline(lib, fn_name)) // kiln patch m04
+    }
+
+    fn compute_pipeline(&self, lib: &MetalLibrary, fn_name: &str) -> Result<MetalComputePipeline, String> {
         let _pool = AutoreleasePool::new();
         // SAFETY: Valid Metal device, library, and Obj-C selectors.
         unsafe {
@@ -674,7 +682,7 @@ impl MetalDevice {
             }
             let max_threads = msg0_usize(pso, sel("maxTotalThreadsPerThreadgroup"));
             let simd_width = msg0_usize(pso, sel("threadExecutionWidth"));
-            Ok(MetalComputePipeline { raw: pso, max_threads, simd_width })
+            Ok(MetalComputePipeline { raw: pso, max_threads, simd_width, load: Default::default(), tiles: Default::default(), based: Default::default(), before: Default::default() })
         }
     }
 }
@@ -699,6 +707,12 @@ pub struct MetalComputePipeline {
     pub max_threads: usize,
     #[allow(dead_code)]
     pub simd_width: usize,
+    /// kiln patch m02: work units per pixel; tile offset; whether the kernels take an offset at buffer 30.
+    pub load: std::cell::Cell<f64>,
+    pub tiles: std::cell::RefCell<Vec<[usize; 4]>>,
+    pub based: std::cell::Cell<bool>,
+    /// kiln patch m03: `kernel_realtime` only, see `kiln_mat::with_graphs`.
+    pub(crate) before: std::cell::RefCell<Option<crate::imp::kiln_mat::Before>>,
 }
 
 impl Drop for MetalComputePipeline {
@@ -759,6 +773,10 @@ impl Drop for MetalAccelerationStructure {
 
 pub struct MetalCommandQueue {
     raw: Id,
+    /// kiln patch m02: how much graph work fits a submission.
+    pub(crate) pace: crate::imp::kiln_mat::Pace,
+    /// kiln patch k142: committed and not waited for yet.
+    pending: std::cell::RefCell<Vec<Id>>,
 }
 
 unsafe fn bind_metal_args(enc: Id, args: &[MetalArg<'_>]) {
@@ -791,6 +809,9 @@ impl MetalCommandQueue {
         width: usize,
         height: usize,
     ) -> Result<(), String> {
+        if pso.based.get() {
+            return self.dispatch_2d_chain_sync(&[(pso, args, width, height)]);
+        }
         let _pool = AutoreleasePool::new();
         unsafe {
             let cmd = msg0_id(self.raw, sel("commandBuffer"));
@@ -826,6 +847,54 @@ impl MetalCommandQueue {
         &self,
         passes: &[(&MetalComputePipeline, &[MetalArg<'_>], usize, usize)],
     ) -> Result<(), String> {
+        crate::imp::kiln_mat::with_graphs(passes, |p| self.dispatch_2d_chain(p)) // kiln patch m03
+    }
+
+    fn dispatch_2d_chain(&self, passes: &[(&MetalComputePipeline, &[MetalArg<'_>], usize, usize)]) -> Result<(), String> {
+        // kiln patch m02: heavy material graphs go out in several command buffers, far below the GPU watchdog
+        if passes.iter().any(|p| p.0.load.get() > 0.0) {
+            let sizes: Vec<_> = passes.iter().map(|p| (p.0.load.get(), p.2, p.3)).collect();
+            return self.pace.run(&sizes, &mut |at, n, tiles| {
+                passes[at].0.tiles.replace(tiles);
+                let r = self.submit_chain(&passes[at..at + n]);
+                passes[at].0.tiles.take();
+                r
+            });
+        }
+        self.submit_chain(passes)
+    }
+
+    /// kiln patch k142: as [`Self::dispatch_2d_chain_sync`], but the next one that waits also waits for this and reports its
+    /// errors. For passes without material graphs that read nothing the caller writes before then.
+    pub fn dispatch_2d_chain_later(&self, passes: &[(&MetalComputePipeline, &[MetalArg<'_>], usize, usize)]) -> Result<(), String> {
+        if self.pending.borrow().len() >= 32 {
+            self.finish()?;
+        }
+        self.submit(passes, false)
+    }
+
+    /// Wait for everything committed by [`Self::dispatch_2d_chain_later`]; the first error it met.
+    fn finish(&self) -> Result<(), String> {
+        let mut result = Ok(());
+        for cmd in self.pending.take() {
+            unsafe {
+                msg0_void(cmd, sel("waitUntilCompleted"));
+                let error = msg0_id(cmd, sel("error"));
+                if !error.is_null() && result.is_ok() {
+                    result = Err(format!("Metal compute failed: {}", nserror_to_string(error)));
+                }
+                msg0_void(cmd, sel("release"));
+            }
+        }
+        result
+    }
+
+    fn submit_chain(&self, passes: &[(&MetalComputePipeline, &[MetalArg<'_>], usize, usize)]) -> Result<(), String> {
+        let now = self.submit(passes, true);
+        self.finish().and(now)
+    }
+
+    fn submit(&self, passes: &[(&MetalComputePipeline, &[MetalArg<'_>], usize, usize)], wait: bool) -> Result<(), String> {
         let _pool = AutoreleasePool::new();
         unsafe {
             let cmd = msg0_id(self.raw, sel("commandBuffer"));
@@ -841,16 +910,28 @@ impl MetalCommandQueue {
                 bind_metal_args(enc, args);
                 let tg_w = 8usize.min(pso.max_threads.max(1));
                 let tg_h = 8usize.min((pso.max_threads / tg_w).max(1));
-                dispatch(
-                    enc,
-                    sel("dispatchThreads:threadsPerThreadgroup:"),
-                    MTLSize { width: w, height: h, depth: 1 },
-                    MTLSize { width: tg_w, height: tg_h, depth: 1 },
-                );
+                let tiles = pso.tiles.borrow(); // kiln patch m02
+                let whole = [[0, 0, w, h]];
+                for &[x, y, w, h] in if tiles.is_empty() { &whole[..] } else { &tiles[..] } {
+                    if pso.based.get() {
+                        let set: extern "C" fn(Id, Sel, *const c_void, usize, usize) = std::mem::transmute(objc_msgSend as *const c_void);
+                        set(enc, sel("setBytes:length:atIndex:"), [x as u32, y as u32].as_ptr() as *const c_void, 8, 30);
+                    }
+                    dispatch(
+                        enc,
+                        sel("dispatchThreads:threadsPerThreadgroup:"),
+                        MTLSize { width: w, height: h, depth: 1 },
+                        MTLSize { width: tg_w, height: tg_h, depth: 1 },
+                    );
+                }
             }
 
             msg0_void(enc, sel("endEncoding"));
             msg0_void(cmd, sel("commit"));
+            if !wait {
+                self.pending.borrow_mut().push(msg0_id(cmd, sel("retain")));
+                return Ok(());
+            }
             msg0_void(cmd, sel("waitUntilCompleted"));
             let error = msg0_id(cmd, sel("error"));
             if !error.is_null() {
@@ -862,5 +943,5 @@ impl MetalCommandQueue {
 }
 
 impl Drop for MetalCommandQueue {
-    fn drop(&mut self) { unsafe { msg0_void(self.raw, sel("release")); } }
+    fn drop(&mut self) { let _ = self.finish(); unsafe { msg0_void(self.raw, sel("release")); } }
 }

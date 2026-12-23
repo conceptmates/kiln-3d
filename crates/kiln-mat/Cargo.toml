@@ -1,0 +1,10 @@
+[package]
+name = "kiln-mat"
+description = "Kiln material graphs: parse, type-check and compile `mat X { ... }` (Blender's node formulas) to the renderer's bytecode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kiln-ir = { path = "../kiln-ir" }

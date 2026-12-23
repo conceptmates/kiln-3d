@@ -260,7 +260,7 @@ pub fn mix(q: &Sequence, sources: &[Vec<f32>], range: [i32; 2], fps: f32, links:
     let mut out = vec![0f32; n * 2];
     let per_frame = RATE as f64 / fps as f64;
     for (s, src) in q.sounds.iter().zip(sources) {
-        let place = Position::new(q, s, fps, links);
+        let clock = Position::new(q, s, fps, links);
         // only the samples the strip covers
         let first = (((s.frames[0] - range[0]) as f64) * per_frame)
             .ceil()
@@ -271,7 +271,7 @@ pub fn mix(q: &Sequence, sources: &[Vec<f32>], range: [i32; 2], fps: f32, links:
         let tau_of = |i: f64| range[0] as f64 + i / per_frame;
         let filter = s.lowpass.is_some() || s.lowpass_from.is_some();
         // a clip that just runs at one speed is read sample by sample; the rest goes through `retime`
-        let warped = (s.keep_pitch || s.looped || filter || !place.is_plain()).then(|| {
+        let warped = (s.keep_pitch || s.looped || filter || !clock.is_plain()).then(|| {
             let how = crate::retime::How {
                 keep_pitch: s.keep_pitch,
                 pitch: &|i| pitch(s, tau_of(i), links) as f64,
@@ -279,7 +279,7 @@ pub fn mix(q: &Sequence, sources: &[Vec<f32>], range: [i32; 2], fps: f32, links:
             };
             let file = if s.looped { seamless(src) } else { vec![] };
             let src = if s.looped { &file } else { src };
-            let at = |i: f64| place.at(tau_of(i)) * per_frame;
+            let at = |i: f64| clock.at(tau_of(i)) * per_frame;
             let mut w = crate::retime::render(src, &at, first, last, &how);
             if filter {
                 lowpass(&mut w, &|i| {
@@ -289,6 +289,8 @@ pub fn mix(q: &Sequence, sources: &[Vec<f32>], range: [i32; 2], fps: f32, links:
             w
         });
         let (mut pl, mut pr) = pan_gains(s.pan.at(0.0));
+        let place = s.at.as_ref().and_then(|at| links.place(at));
+        let near = s.near.max(0.01);
         for i in first..last {
             let tau = range[0] as f64 + i as f64 / per_frame;
             let g = gain(s, tau) * driven(&s.vol_from, tau, links).unwrap_or(1.0);
@@ -298,10 +300,20 @@ pub fn mix(q: &Sequence, sources: &[Vec<f32>], range: [i32; 2], fps: f32, links:
             if keyed {
                 (pl, pr) = pan_gains(s.pan.at(tau));
             }
-            let (l, r) = match &warped {
+            let (mut l, mut r) = match &warped {
                 Some(w) => (w[2 * (i - first)], w[2 * (i - first) + 1]),
-                None => sample_at(src, place.at(tau) * per_frame),
+                None => sample_at(src, clock.at(tau) * per_frame),
             };
+            if let Some([dist, side]) = place {
+                // one source in space: both channels of the file come from it
+                let d = dist.at(tau);
+                let g = near / near.max(d);
+                (l, r) = ((l + r) * 0.5 * g, (l + r) * 0.5 * g);
+                // close by it is all around
+                (pl, pr) = pan_gains(
+                    (s.pan.at(tau) + side.at(tau) * (d / near).min(1.0)).clamp(-1.0, 1.0),
+                );
+            }
             out[2 * i] += l * g * pl;
             out[2 * i + 1] += r * g * pr;
         }
@@ -327,10 +339,11 @@ pub fn mix(q: &Sequence, sources: &[Vec<f32>], range: [i32; 2], fps: f32, links:
     }
 }
 
-/// Decode every sound (paths relative to `dir`) and mix.
+/// Decode or build every sound (paths relative to `dir`, `own` the scene of the same file) and mix.
 pub fn mix_files(
     ffmpeg: &Path,
     dir: &Path,
+    own: Option<&kiln_ir::Scene>,
     q: &Sequence,
     range: [i32; 2],
     fps: f32,
@@ -339,6 +352,10 @@ pub fn mix_files(
     let mut srcs = Vec::with_capacity(q.sounds.len());
     for s in &q.sounds {
         let p = dir.join(&s.file);
+        if s.hits.is_some() && s.file.is_empty() {
+            srcs.push(crate::hits::sound(q, s, own, dir, fps, None)?);
+            continue;
+        }
         if !p.exists() {
             return Err(Error::new(
                 "E_FILE",
@@ -346,7 +363,11 @@ pub fn mix_files(
                 "file= is relative to the .kiln file",
             ));
         }
-        srcs.push(decode(ffmpeg, &p)?);
+        let x = decode(ffmpeg, &p)?;
+        srcs.push(match &s.hits {
+            Some(_) => crate::hits::sound(q, s, own, dir, fps, Some(&x))?,
+            None => x,
+        });
     }
     // a loudness target is for the whole edit: a part of it must not come out at another level
     let whole = match (q.loudness.or(q.peak), q.range()) {

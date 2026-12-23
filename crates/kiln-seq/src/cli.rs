@@ -1,12 +1,15 @@
 //! `kiln seq`: render, check and print the sequencer part of a `.kiln` file.
 use crate::encode::{self, AudioCodec};
-use crate::Options;
+use crate::{Options, SceneRender};
 use std::path::Path;
 use std::process::ExitCode;
 
 pub const USAGE: &str = "usage:
   kiln seq render <file.kiln|frames_dir|f_####.png> <out.mp4> [--fps N] [--codec h264_nvenc|hevc_nvenc|h264_videotoolbox|...]
-                  [--cq N] [--audio aac|opus] [--frames a..b] [--res WxH] [--spp N]
+                  [--cq N] [--audio aac|opus] [--frames a..b] [--res WxH]
+                  [--mode fast|pt] [--spp N] [--denoise oidn|kiln|off]
+                                        scene strips (default: as each scene renders on its own;
+                                        a quick look: --mode fast --spp 1)
                   [--finish look.kiln]  its comp lines on the light of every frame: grain, vignette, halation,
                                         flares (pass the shot's own .kiln: it places and hides their light)
                   [--comp graph.kiln]   the same on the display values, without a scene (render = the edit)
@@ -42,14 +45,12 @@ fn res(s: &str) -> Result<[u32; 2], String> {
 /// assert_eq!((f.as_str(), o.as_str()), ("e.kiln", "o.mp4"));
 /// assert_eq!(opts.codec.as_deref(), Some("hevc_nvenc"));
 /// assert_eq!(opts.frames, Some([1, 30]));
+/// assert_eq!((opts.mode, opts.spp), (None, None)); // as each scene says
 /// assert!(kiln_seq::cli::parse_render(&["a".into(), "b".into(), "--codec".into(), "libx264".into()]).is_err());
 /// ```
 pub fn parse_render(a: &[String]) -> Result<(String, String, Options), String> {
     let mut pos = vec![];
-    let mut o = Options {
-        spp: 1,
-        ..Default::default()
-    };
+    let mut o = Options::default();
     let mut it = a.iter();
     while let Some(x) = it.next() {
         let mut val = |k: &str| it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -63,7 +64,21 @@ pub fn parse_render(a: &[String]) -> Result<(String, String, Options), String> {
             "--audio" => o.audio = AudioCodec::parse(&val("--audio")?).ok_or("--audio aac|opus")?,
             "--frames" => o.frames = Some(range(&val("--frames")?)?),
             "--res" => o.res = Some(res(&val("--res")?)?),
-            "--spp" => o.spp = val("--spp")?.parse().map_err(|_| "--spp N")?,
+            "--spp" => {
+                let n = val("--spp")?.parse().ok().filter(|n| *n > 0);
+                o.spp = Some(n.ok_or("--spp N, 1 or more")?)
+            }
+            "--mode" => {
+                o.mode = Some(match val("--mode")?.as_str() {
+                    "fast" => kiln_ir::Mode::Fast,
+                    "pt" => kiln_ir::Mode::Pt,
+                    _ => return Err("--mode fast|pt".into()),
+                })
+            }
+            "--denoise" => {
+                let d = kiln_ir::Denoise::parse(&val("--denoise")?);
+                o.denoise = Some(d.ok_or("--denoise oidn|kiln|off")?)
+            }
             "--fps" => {
                 let v: f32 = val("--fps")?.parse().map_err(|_| "--fps N")?;
                 if !(v.is_finite() && v > 0.0) {
@@ -109,8 +124,8 @@ pub fn dim_line(g: &kiln_comp::Graph) -> Option<String> {
     ))
 }
 
-/// `kiln seq <cmd> ...`.
-pub fn run(args: Vec<String>) -> ExitCode {
+/// `kiln seq <cmd> ...`; `scenes` renders the scene strips.
+pub fn run(args: Vec<String>, scenes: &mut dyn SceneRender) -> ExitCode {
     let Some(cmd) = args.first() else {
         println!("{USAGE}");
         return ExitCode::from(2);
@@ -128,7 +143,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             if let Some(l) = opts.comp.as_ref().filter(|_| opts.comp_linear).and_then(dim_line) {
                 eprintln!("{l}");
             }
-            match crate::render_file(Path::new(&file), Path::new(&out), &opts) {
+            match crate::render_file(Path::new(&file), Path::new(&out), &opts, scenes) {
                 Ok(r) => {
                     println!("{}", r.summary());
                     ExitCode::SUCCESS

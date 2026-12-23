@@ -72,6 +72,6 @@ the mist is wrong.
 ## 4. What was missing on the way
 
 Not solved yet: `base_tex_filter=nearest` has no effect in `fast` and `pt`
-(`geometry_minecraft` repeats every pixel eight times instead), `unlit` is darker in `pt` than in `fast`.
+(`geometry_minecraft` repeats every pixel eight times instead).
 From the mesh side: round shapes and icosahedra as `verts` and `faces` for code (25 lines of `geometry_colors`).
 In Kiln code: material values and vertex colours that change over time, state per vertex.

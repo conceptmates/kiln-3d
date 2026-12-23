@@ -99,6 +99,105 @@ fn blurred_frames_match_the_mean_of_sharp_ones() {
     }
 }
 
+/// A standing plate of 9 rows, skinned to two joints (the second takes over towards the top), as a `.glb`.
+fn plate() -> Vec<u8> {
+    use serde_json::json;
+    let (rows, mut bin) = (9u16, Vec::<u8>::new());
+    let mut views = vec![];
+    let mut add = |bytes: Vec<u8>| {
+        views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len()}));
+        bin.extend(bytes);
+    };
+    let f32s = |v: Vec<f32>| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let up = |r: u16| f32::from(r) / f32::from(rows - 1);
+    add(f32s((0..rows).flat_map(|r| [-0.25, 1.4 * up(r), 0.0, 0.25, 1.4 * up(r), 0.0]).collect()));
+    add(f32s((0..rows * 2).flat_map(|_| [0.0, 0.0, 1.0]).collect()));
+    add((0..rows * 2).flat_map(|_| [0u8, 1, 0, 0]).collect());
+    add(f32s((0..rows * 2).flat_map(|v| [1.0 - up(v / 2), up(v / 2), 0.0, 0.0]).collect()));
+    add((0..rows - 1).flat_map(|r| [0, 1, 3, 0, 3, 2].map(|i| 2 * r + i)).flat_map(u16::to_le_bytes).collect());
+    let n = rows * 2;
+    let mut j = serde_json::to_vec(&json!({
+        "asset": {"version": "2.0"}, "buffers": [{"byteLength": bin.len()}], "bufferViews": views,
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": n, "type": "VEC3", "min": [-0.25, 0.0, 0.0], "max": [0.25, 1.4, 0.0]},
+            {"bufferView": 1, "componentType": 5126, "count": n, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5121, "count": n, "type": "VEC4"},
+            {"bufferView": 3, "componentType": 5126, "count": n, "type": "VEC4"},
+            {"bufferView": 4, "componentType": 5123, "count": (rows - 1) * 6, "type": "SCALAR"}],
+        "meshes": [{"name": "Plate", "primitives": [{"indices": 4,
+            "attributes": {"POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3}}]}],
+        "nodes": [{"mesh": 0, "name": "Plate"}], "scenes": [{"nodes": [0]}], "scene": 0
+    }))
+    .unwrap();
+    j.resize(j.len().next_multiple_of(4), b' ');
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let mut out = b"glTF".to_vec();
+    for v in [2, (28 + j.len() + bin.len()) as u32, j.len() as u32] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(b"JSON".iter().chain(&j).copied().chain((bin.len() as u32).to_le_bytes()));
+    out.extend(b"BIN\0".iter().chain(&bin));
+    out
+}
+
+/// Fur on a skinned body: ribbons are made from the skinned mesh in every pose, and blur with it. A plate of dark fur in
+/// front of a light sky and floor: one bone carries it 12 px through the shutter, or another bends its top.
+///
+/// Only pixels that the blur changes count: those where the sharp picture is more than 0.05 off the mean of 31 sharp
+/// frames. The errors are taken against a second mean, of 47 frames, so that the noise which picked a pixel does not
+/// count for it. The limit is 40 % of the sharp picture's own error there: a renderer that does not blur the fur stands
+/// at 100 %, 2.5 times the limit.
+fn fur_blurs_with_its_body(mode: &str, way: &str, req: &RenderRequest, sharp: &RenderRequest) {
+    let Some(mut s) = session() else { return };
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(dir).unwrap();
+    let (name, track, px, least) = match way {
+        "carry" => ("Hips.pos", "0:-2,0,0 10:2,0,0", 10.0, 1000),
+        _ => ("Tip.rot", "0:0,-70,0 10:0,70,0", 8.0, 300),
+    };
+    let file = format!("plate_{mode}_{way}.glb");
+    std::fs::write(dir.join(&file), plate()).unwrap();
+    let t = format!(
+        "kiln 1\nscene mb\ntimeline fps=30 frames=0..10\nrender res={W}x{H} view=Standard shutter=0.5\n\
+         world color=0.7,0.7,0.7 strength=1\nmat ground base=0.8,0.8,0.8 rough=0.9\nmat hide base=0.05,0.03,0.02 rough=0.6\n\
+         mat fur base=0.06,0.04,0.03 rough=0.4\nmesh floor plane size=12\nobj Floor mesh=floor mat=ground\n\
+         mesh plate from \"{file}#Plate\"\nobj Rig pos=0,0,0.3\nobj Hips parent=Rig\nobj Tip parent=Hips\n\
+         skin Rig root=Hips joints=Hips,Tip\nobj Plate mesh=plate mat=hide skin=Rig parent=Rig\n\
+         strands Plate count=20000 length=0.12 width=0.003 mat=fur\nlight Sun sun strength=2 rot=40,0,30\n\
+         cam C pos=0,-4.2,1.5 rot=84,0,0\nclip m\ntrack m {name} linear {track}\n"
+    );
+    s.load(&kiln_lang::parse(&t).unwrap(), &mut Assets::new(dir)).unwrap();
+    let (picks, truth) = (truth(&mut s, sharp, 5.0, 0.5, 31), truth(&mut s, sharp, 5.0, 0.5, 47));
+    s.set_frame(5).unwrap();
+    let blurred = linear(&s.render(req).unwrap());
+    let m = s.last_motion().expect("blurred");
+    s.set_shutter(Some(0.0));
+    let still = linear(&s.render(req).unwrap());
+    let on: Vec<usize> =
+        (0..picks.len()).filter(|i| (0..3).any(|k| (still[i / 3 * 3 + k] - picks[i / 3 * 3 + k]).abs() > 0.05)).collect();
+    let part = |v: &[f64]| on.iter().map(|i| v[*i]).collect::<Vec<_>>();
+    let (e, e0) = (rms(&part(&blurred), &part(&truth)), rms(&part(&still), &part(&truth)));
+    eprintln!("fur {mode} {way}: {} pixels, rms to truth {e:.4}, unblurred {e0:.4}, {:.3} of it, {m:?}", on.len() / 3, e / e0);
+    assert!(m.motion_px > px && on.len() > 3 * least && e0 > 0.1, "the plate does not move: {m:?} {} {e0}", on.len());
+    assert!(e < e0 * 0.4, "fur {mode} {way}: {e} vs unblurred {e0}");
+}
+
+#[test]
+fn fur_blurs_with_its_body_in_pt() {
+    fur_blurs_with_its_body("pt", "carry", &raw_pt(256), &raw_pt(16));
+    fur_blurs_with_its_body("pt", "bend", &raw_pt(256), &raw_pt(16));
+}
+
+/// The sharp frames need many samples here. Much of the noise of a `fast` picture is the same in every frame (a plate of
+/// fur that stands still: 0.020 off with 4 samples, about 0.015 of it every time), so it stays in a mean of 47 frames.
+/// With 4 samples a frame the bend stood at 40 % for that reason alone, with 64 it is 22 %.
+#[test]
+fn fur_blurs_with_its_body_in_fast() {
+    for way in ["carry", "bend"] {
+        fur_blurs_with_its_body("fast", way, &RenderRequest::fast_final(W, H, 32), &RenderRequest::fast_final(W, H, 64));
+    }
+}
+
 /// Length (px) of a box blur along x that turns `still` into `blurred`, from the spread of their light: the variance of
 /// a box of length L is L^2/12.
 fn streak(blurred: &[f64], still: &[f64]) -> f64 {

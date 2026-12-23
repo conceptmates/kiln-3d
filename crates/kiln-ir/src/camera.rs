@@ -1,6 +1,6 @@
 //! Cameras beyond a plain lens: panoramas, stereo pairs, sensor and lens names, and rays written by hand. The pixel to
 //! ray formulas are Cycles' (`kernel/camera/projection.h`, BSD-3-Clause: 2009-2010 Sony Pictures Imageworks Inc., et
-//! al.; 2011-2022 Blender Foundation), so a camera sees the same in every engine. Everything here is in the camera's
+//! al.; 2011-2022 Blender Foundation; changed for Kiln; text in `LICENSES/BSD-3-Clause-Cycles.txt`), so a camera sees the same in every engine. Everything here is in the camera's
 //! own axes: x right, y up, -z forward. `u`, `v` run 0..1 from the left and from the bottom of the picture.
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -424,39 +424,6 @@ impl RayCode {
         let l = out[0].iter().map(|v| v * v).sum::<f32>().sqrt();
         (l > 1e-12 && l.is_finite() && out[1].iter().all(|v| v.is_finite())).then(|| (out[1], out[0].map(|v| v / l)))
     }
-}
-
-/// Keys on cameras that change nothing, one sentence each. No engine shows them, so whoever draws the scene says so.
-///
-/// ```
-/// use kiln_ir::*;
-/// let mut s = Scene::new("s");
-/// let id = s.alloc_id();
-/// s.add_object(Object { kind: ObjKind::Camera(Camera::default()), ..Object::new(Id(0), "Cam") });
-/// let target = s.objects[0].id;
-/// let key = |prop| Track { target, prop, interp: Interp::Linear, times: vec![0.0], values: vec![2.0] };
-/// s.clips.push(Clip { id, name: "c".into(), src: None, bind: vec![], tracks: vec![key(Prop::Lens), key(Prop::Focus)], extras: Default::default() });
-/// let n = kiln_ir::camera::idle_keys(&s);
-/// assert!(n.len() == 1 && n[0].contains("fstop="), "{n:?}");
-/// ```
-pub fn idle_keys(s: &crate::Scene) -> Vec<String> {
-    use crate::{ObjKind, Proj, Prop};
-    let mut out = vec![];
-    for t in s.clips.iter().flat_map(|c| &c.tracks) {
-        let Some(o) = s.object(t.target) else { continue };
-        let ObjKind::Camera(c) = &o.kind else { continue };
-        let why = match t.prop {
-            Prop::Focus | Prop::Fstop if c.dof.is_none() => "the camera has no blur; give it fstop=",
-            Prop::Focus if c.dof.as_ref().is_some_and(|d| d.focus_obj.is_some()) => "it focuses on an object; take focus_obj away",
-            Prop::Lens if c.proj == Proj::Ortho => "an orthographic camera has no focal length",
-            Prop::Lens if c.proj == Proj::Pano && c.dof.is_none() => "a panorama has no focal length",
-            _ => continue,
-        };
-        out.push(format!("cam {}: its {} keys do nothing: {why}", o.name, t.prop.key()));
-    }
-    out.sort();
-    out.dedup();
-    out
 }
 
 #[cfg(test)]

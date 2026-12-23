@@ -58,6 +58,7 @@ fn hung(geo: &Geo, i: usize) -> Option<(usize, &'static str)> {
         skip: Some(i),
         opaque_only: false,
         front_only: true,
+        seen_only: true,
     };
     let mut best: Option<(f32, usize, &'static str)> = None;
     for (d, side) in SIDES {
@@ -149,6 +150,7 @@ fn support_below(geo: &Geo, i: usize) -> Support {
         skip: Some(i),
         opaque_only: false,
         front_only: true,
+        seen_only: true,
     };
     for v in low_band(a.world_verts(1), a.bb.min[2], band, false, 64) {
         let o = [v[0], v[1], v[2] + deep];
@@ -167,14 +169,19 @@ fn support_below(geo: &Geo, i: usize) -> Support {
     };
     for j in geo.near(&foot) {
         let b = &geo.insts[j];
-        if j == i || b.bb.max[2] > a.bb.min[2] + deep {
+        if j == i || b.unseen || b.bb.max[2] > a.bb.min[2] + deep {
             continue;
         }
         let bb = (b.bb.size()[2] * 0.02).max(0.001);
         let inside = |p: &V3| {
             p[0] >= a.bb.min[0] && p[0] <= a.bb.max[0] && p[1] >= a.bb.min[1] && p[1] <= a.bb.max[1]
         };
-        let tops: Vec<V3> = b.world_verts(1).into_iter().filter(inside).collect();
+        // only the top of it, where it is over the footprint: a wood has thousands of big trees
+        let top = Aabb {
+            min: [foot.min[0], foot.min[1], b.bb.max[2] - bb],
+            max: [foot.max[0], foot.max[1], b.bb.max[2]],
+        };
+        let tops: Vec<V3> = b.verts_near(&top).into_iter().filter(inside).collect();
         for v in low_band(tops, b.bb.max[2], bb, true, 64) {
             let o = [v[0], v[1], v[2] - 1e-3];
             if let Some(t) = a.ray(o, [0.0, 0.0, 1.0], 1e4, up) {
@@ -216,12 +223,12 @@ fn support_below(geo: &Geo, i: usize) -> Support {
 /// ```
 pub fn intersections(geo: &Geo, i: usize) -> Vec<(usize, f32)> {
     let a = &geo.insts[i];
-    let mut out = vec![];
+    let (mut out, mut near, mut cand) = (vec![], vec![], vec![]);
     for j in geo.near(&a.bb) {
-        if j == i {
+        let b = &geo.insts[j];
+        if j == i || b.unseen {
             continue;
         }
-        let b = &geo.insts[j];
         let ov = a.bb.overlap(&b.bb);
         if ov.iter().any(|&x| x <= 1e-4) {
             continue;
@@ -236,23 +243,15 @@ pub fn intersections(geo: &Geo, i: usize) -> Vec<(usize, f32)> {
             ((c(0) + c(1) + c(2)) / 3.0).max(1e-9) as f32
         };
         let eps = 1e-4 / bs;
-        let bb_in_b = a.bb.transform(&b.inv);
-        let mut hit = false;
-        'outer: for ta in &a.mesh.tris {
-            let t = ta.map(|p| xform(&m, p));
-            let tb_box = Aabb::of(&t);
-            if !tb_box.overlaps(&bb_in_b, -1e-6) {
-                continue;
-            }
-            let mut cand = vec![];
-            b.mesh.bvh.query(&tb_box, &mut |k| cand.push(k));
-            for k in cand {
-                if tri_tri(&t, &b.mesh.tris[k], eps) {
-                    hit = true;
-                    break 'outer;
-                }
-            }
-        }
+        // only A's triangles near B: a ground has a million of them and thousands of things on it
+        near.clear();
+        a.mesh.bvh.query(&b.bb.transform(&a.inv), &mut |k| near.push(k));
+        let hit = near.iter().any(|&k| {
+            let t = a.mesh.tris[k].map(|p| xform(&m, p));
+            cand.clear();
+            b.mesh.bvh.query(&Aabb::of(&t), &mut |k| cand.push(k));
+            cand.iter().any(|&k| tri_tri(&t, &b.mesh.tris[k], eps))
+        });
         if hit {
             out.push((j, ov[0].min(ov[1]).min(ov[2])));
         }
@@ -267,7 +266,7 @@ pub struct Framing {
     pub rect: [f64; 4],
     /// Some vertices are behind the camera.
     pub behind: bool,
-    /// No vertex in front of the camera.
+    /// No vertex in front of the camera, or `camera=off`.
     pub hidden: bool,
     /// % of the projected bounds outside the frame, and which edges (`L R T B`).
     pub cut: f64,
@@ -296,6 +295,23 @@ pub struct Framing {
 /// let c = kiln_oracle::CamView::active(&s, &a, &g.world, 0).unwrap();
 /// let f = kiln_oracle::framing(&g, &c, 0);
 /// assert!((f.center[0] - 50.0).abs() < 1.0 && f.vis_pct == 100.0 && f.cut == 0.0);
+/// // a floor that reaches behind the camera fills the lower half
+/// let s = kiln_lang::parse("kiln 1\nscene s\nrender res=100x100\nmesh g plane size=40\nobj Floor mesh=g\ncam C pos=0,-6,1 rot=90,0,0\n").unwrap();
+/// let g = kiln_oracle::Geo::build(&s, &a, &mut kiln_oracle::MeshCache::new("."), 0);
+/// let c = kiln_oracle::CamView::active(&s, &a, &g.world, 0).unwrap();
+/// let f = kiln_oracle::framing(&g, &c, 0);
+/// assert!(f.behind && f.cut < 99.95 && (35.0..50.0).contains(&f.frame_pct), "{f:?}");
+/// // what clip= cuts away hides nothing
+/// let s = kiln_lang::parse("kiln 1\nscene s\nmesh box cube size=1\nobj A mesh=box\nobj Wall mesh=box pos=0,-5,0 scale=4,0.1,4\ncam C pos=0,-10,0 rot=90,0,0 clip=6,100\n").unwrap();
+/// let g = kiln_oracle::Geo::build(&s, &a, &mut kiln_oracle::MeshCache::new("."), 0);
+/// let c = kiln_oracle::CamView::active(&s, &a, &g.world, 0).unwrap();
+/// assert_eq!(kiln_oracle::framing(&g, &c, 0).vis_pct, 100.0);
+/// // what the camera does not see hides nothing, holds nothing, and is not in the picture
+/// let s = kiln_lang::parse("kiln 1\nscene s\nmesh box cube size=1\nobj A mesh=box\nobj Wall mesh=box pos=0,-5,0 scale=4,0.1,4 camera=off\nobj Under mesh=box pos=0,0,-1.2 camera=off\ncam C pos=0,-10,0 rot=90,0,0\n").unwrap();
+/// let g = kiln_oracle::Geo::build(&s, &a, &mut kiln_oracle::MeshCache::new("."), 0);
+/// let c = kiln_oracle::CamView::active(&s, &a, &g.world, 0).unwrap();
+/// assert_eq!(kiln_oracle::framing(&g, &c, 0).vis_pct, 100.0);
+/// assert!(kiln_oracle::framing(&g, &c, 1).hidden && kiln_oracle::support(&g, 0) == kiln_oracle::Support::Nothing);
 /// ```
 pub fn framing(geo: &Geo, cam: &CamView, i: usize) -> Framing {
     let a = &geo.insts[i];
@@ -333,7 +349,8 @@ pub fn framing(geo: &Geo, cam: &CamView, i: usize) -> Framing {
         dist,
         samples: vec![],
     };
-    if !any {
+    f.hidden |= a.unseen;
+    if f.hidden {
         return f;
     }
     let area = ((u1 - u0) * (v1 - v0)).max(1e-12);
@@ -351,7 +368,9 @@ pub fn framing(geo: &Geo, cam: &CamView, i: usize) -> Framing {
         }
     }
     f.center = [(u0 + u1) * 50.0, (v0 + v1) * 50.0];
-    if inside <= 0.0 {
+    // a floor that starts behind the camera: its points in front say nothing about where it shows, so look everywhere
+    let (cu0, cv0, cu1, cv1) = if behind { (0.0, 0.0, 1.0, 1.0) } else { (cu0, cv0, cu1, cv1) };
+    if inside <= 0.0 && !behind {
         return f;
     }
     // sample grid over the in-frame bounds: about one sample per 1/160 of the frame width,
@@ -366,7 +385,7 @@ pub fn framing(geo: &Geo, cam: &CamView, i: usize) -> Framing {
         for x in 0..sw {
             let u = cu0 + (cu1 - cu0) * (x as f64 + 0.5) / sw as f64;
             let v = cv0 + (cv1 - cv0) * (y as f64 + 0.5) / sh as f64;
-            let (o, d) = cam.ray(u, v);
+            let (o, d) = cam.ray_in(u, v);
             let Some(t) = a.ray(o, d, f32::MAX, RayOpts::default()) else {
                 continue;
             };
@@ -377,6 +396,7 @@ pub fn framing(geo: &Geo, cam: &CamView, i: usize) -> Framing {
                 skip: Some(i),
                 opaque_only: true,
                 front_only: false,
+                seen_only: true,
             };
             match geo.ray(o, d, t * (1.0 - 1e-5), occ_opts) {
                 Some((j, _)) => *occ.entry(j).or_default() += 1,
@@ -390,6 +410,7 @@ pub fn framing(geo: &Geo, cam: &CamView, i: usize) -> Framing {
     let cell = (cu1 - cu0) * (cv1 - cv0) / (sw * sh) as f64;
     f.frame_pct = vis as f64 * cell * 100.0;
     if own > 0 {
+        f.cut = if behind { f.cut.min(99.9) } else { f.cut };
         f.vis_pct = vis as f64 * 100.0 / own as f64;
         f.center = [su * 100.0 / own as f64, sv * 100.0 / own as f64];
     }
@@ -640,7 +661,7 @@ pub fn subject_of(geo: &Geo, cam: &CamView, ids: &[usize]) -> Option<Subject> {
     let horizon = if cam.ortho {
         f64::NAN
     } else {
-        (0.5 - (-pitch).tan() / (2.0 * cam.half[1].max(1e-9))) * 100.0
+        (0.5 - (-pitch).tan() / (2.0 * cam.half[1].max(1e-9)) + cam.shift[1]) * 100.0
     };
     Some(Subject {
         names: picked

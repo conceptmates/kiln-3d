@@ -26,8 +26,14 @@ pub struct Exported {
     pub clouds: Vec<crate::cloud::Cloud>,
     /// The object of every glTF node, in order (objects added by baking come after the scene's own).
     pub nodes: Vec<Id>,
+    /// Materials with a graph, which glTF cannot carry, by the names they have in the GLB (particles use copies).
+    pub graphs: Vec<Material>,
     /// Lens and focus keys the camera moves of the scene amount to (glTF has no place for them).
     pub camera_tracks: Vec<Track>,
+    /// Lights with keys of their own (colour, power, sizes), which glTF has no place for either.
+    pub lights: Vec<(Light, String, Vec<Track>)>,
+    /// Keys that show and hide objects.
+    pub shown: Vec<Track>,
 }
 
 /// Properties carried by glTF animation channels (the rest go to `extras.json` `kiln.tracks`).
@@ -86,6 +92,8 @@ struct W {
     bin: Vec<u8>,
     views: Vec<Value>,
     acc: Vec<Value>,
+    /// Leave out what hangs on what in a plant (`_PIVOT`, `_SWAY`): no renderer reads it.
+    bare: bool,
 }
 
 const F32: u32 = 5126;
@@ -115,8 +123,7 @@ impl W {
         minmax: bool,
         target: Option<u32>,
     ) -> usize {
-        let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
-        let v = self.view(&bytes, target);
+        let v = self.view(&le_bytes(data, f32::to_le_bytes), target);
         let mut a =
             json!({"bufferView": v, "componentType": F32, "count": data.len() / n, "type": ty});
         if minmax && !data.is_empty() {
@@ -154,13 +161,11 @@ impl W {
         let max = data.iter().copied().max().unwrap_or(0);
         let (bytes, ct): (Vec<u8>, u32) = if max < 65535 {
             (
-                data.iter()
-                    .flat_map(|i| (*i as u16).to_le_bytes())
-                    .collect(),
+                le_bytes(data, |i| (i as u16).to_le_bytes()),
                 U16,
             )
         } else {
-            (data.iter().flat_map(|i| i.to_le_bytes()).collect(), U32)
+            (le_bytes(data, u32::to_le_bytes), U32)
         };
         let v = self.view(&bytes, Some(34963));
         self.acc.push(
@@ -171,7 +176,27 @@ impl W {
 }
 
 fn flat3(v: &[[f32; 3]], f: impl Fn([f32; 3]) -> [f32; 3]) -> Vec<f32> {
-    v.iter().flat_map(|x| f(*x)).collect()
+    v.iter().map(|x| f(*x)).collect::<Vec<_>>().into_flattened()
+}
+
+/// The bytes of many numbers: whole numbers at a time, not byte by byte.
+fn le_bytes<T: Copy, const N: usize>(data: &[T], f: impl Fn(T) -> [u8; N]) -> Vec<u8> {
+    data.iter().map(|x| f(*x)).collect::<Vec<_>>().into_flattened()
+}
+
+/// A mesh written before, now as `m`: the same accessors in other materials.
+fn recolor(j: &mut Value, m: &Mesh, mat_idx: &HashMap<Id, usize>) {
+    j["name"] = json!(m.name);
+    let prims = j["primitives"].as_array_mut();
+    for (i, p) in prims.into_iter().flatten().enumerate() {
+        let mat = m.mats.get(i).or(m.mats.last());
+        if let Some(p) = p.as_object_mut() {
+            match mat.and_then(|id| mat_idx.get(id)) {
+                Some(mi) => p.insert("material".into(), json!(mi)),
+                None => p.remove("material"),
+            };
+        }
+    }
 }
 
 fn mesh_json(w: &mut W, m: &Mesh, data: &MeshData, mat_idx: &HashMap<Id, usize>) -> Value {
@@ -216,6 +241,17 @@ fn mesh_json(w: &mut W, m: &Mesh, data: &MeshData, mat_idx: &HashMap<Id, usize>)
         if !p.colors.is_empty() {
             let f: Vec<f32> = p.colors.iter().flatten().copied().collect();
             attr.insert("COLOR_0".into(), json!(w.floats(&f, 4, "VEC4", false, tgt)));
+        }
+        if !p.pivot.is_empty() && !w.bare {
+            let f = flat3(&p.pivot, conv::pos_b2g);
+            attr.insert("_PIVOT".into(), json!(w.floats(&f, 3, "VEC3", false, tgt)));
+        }
+        if !p.sway.is_empty() && !w.bare {
+            let v = w.view(p.sway.as_flattened(), tgt);
+            w.acc.push(
+                json!({"bufferView": v, "componentType": U8, "count": p.sway.len(), "type": "VEC4"}),
+            );
+            attr.insert("_SWAY".into(), json!(w.acc.len() - 1));
         }
         if !p.joints.is_empty() {
             attr.insert("JOINTS_0".into(), json!(w.joints(&p.joints)));
@@ -445,6 +481,11 @@ fn material_json(
 ) -> Result<Value, Error> {
     let mut tex: HashMap<TexSlot, Value> = HashMap::new();
     for t in &m.tex {
+        if t.slot == TexSlot::Height {
+            // glTF has no place for it; what draws has made real relief of it before this
+            dropped.insert("material.height_tex (relief only when Kiln draws)".into());
+            continue;
+        }
         tex.insert(t.slot, tex_info(w, im, t, used)?);
     }
     let (base, mut emit) = if m.toon.is_some() {
@@ -700,15 +741,37 @@ fn euler_keys(t: &Track, interp: &mut Interp, fps: f32) -> (Vec<f32>, Vec<[f64; 
 /// ```
 pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
     // physics: simulated here (or read from the bake cache), so no native route renders it unbaked
-    let moves = s.has_moves();
-    let (baked, clouds) = crate::phys::lowered_all(s, assets)?;
+    let own: Vec<Id> = s.clips.iter().map(|c| c.id).collect();
+    let t = crate::times::step("physics");
+    let (mut baked, clouds) = crate::phys::lowered_all(s, assets)?;
+    drop(t);
+    if let Some(want) = assets.levels.filter(|w| w.0 > 0.0) {
+        assets.leveled = crate::geo::leveled(&mut baked, &clouds, assets, want);
+    }
+    // meshes in the scene itself step aside by name: a copy in other materials is then a line, not another mesh
+    let mut held: HashMap<String, MeshData> = HashMap::new();
+    if baked.objects.iter().any(|o| !o.mats.is_empty()) {
+        for m in &mut baked.to_mut().meshes {
+            if let MeshSrc::Inline(d) = &mut m.src {
+                let file = format!("\0{}", m.id.0);
+                held.insert(format!("{file}#"), std::mem::take(&mut **d));
+                m.src = MeshSrc::Ref(AssetRef {
+                    file,
+                    frag: String::new(),
+                });
+            }
+        }
+    }
     let s: &Scene = &baked;
-    let keyed = s.clips.last().filter(|_| moves).map_or(&[][..], |c| &c.tracks);
-    let camera_tracks = keyed.iter().filter(|t| matches!(t.prop, Prop::Lens | Prop::Focus)).cloned().collect();
+    let keyed = s.clips.iter().filter(|c| !own.contains(&c.id)).flat_map(|c| &c.tracks);
+    let camera_tracks = keyed.filter(|t| matches!(t.prop, Prop::Lens | Prop::Focus)).cloned().collect();
     // glTF binds materials per mesh: per-object overrides become mesh copies
     let lowered = s.lower_mat_overrides();
     let s: &Scene = &lowered;
-    let mut w = W::default();
+    let mut w = W {
+        bare: assets.levels.is_some(),
+        ..Default::default()
+    };
     let mut used: BTreeSet<&'static str> = BTreeSet::new();
     let mut dropped: BTreeSet<String> = BTreeSet::new();
     let base = assets.base.clone();
@@ -740,9 +803,13 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
         textures: Vec::new(),
         samplers: Vec::new(),
     };
+    let t = crate::times::step("materials");
     let mut materials = Vec::new();
     for m in &s.materials {
         materials.push(material_json(&mut w, &mut im, m, &mut used, &mut dropped)?);
+        if m.graph.is_some() {
+            dropped.insert(format!("material graph of '{}' (glTF has no node graphs: only its plain values are written)", m.name));
+        }
         if m.toon.is_some() && m.emit != [0.0; 3] {
             dropped.insert(
                 "material.emit on toon materials (glTF emissive carries the toon colour)".into(),
@@ -754,9 +821,12 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
     let assets = im.assets;
 
     // meshes
+    drop(t);
+    let t = crate::times::step("meshes");
     let mut mesh_idx: HashMap<Id, usize> = HashMap::new();
-    let mut meshes = Vec::new();
-    let mut cache: HashMap<String, MeshData> = HashMap::new();
+    let mut meshes: Vec<Value> = Vec::new();
+    // what is written already, by source: copies share its accessors
+    let mut wrote: HashMap<String, usize> = HashMap::new();
     for o in &s.objects {
         let ObjKind::Mesh(mi) = &o.kind else { continue };
         if mesh_idx.contains_key(&mi.mesh) {
@@ -768,13 +838,27 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
         let data = match &m.src {
             MeshSrc::Ref(r) => {
                 let key = format!("{}#{}", r.file, r.frag);
-                if !cache.contains_key(&key) {
-                    cache.insert(key.clone(), load::mesh_data(assets, r)?);
+                match wrote.get(&key).filter(|_| m.targets.is_empty()) {
+                    Some(i) => {
+                        let mut j: Value = meshes[*i].clone();
+                        recolor(&mut j, m, &mat_idx);
+                        meshes.push(j);
+                        mesh_idx.insert(m.id, meshes.len() - 1);
+                        continue;
+                    }
+                    None => {
+                        if m.targets.is_empty() {
+                            wrote.insert(key.clone(), meshes.len());
+                        }
+                        match held.get(&key) {
+                            Some(d) => std::borrow::Cow::Borrowed(d),
+                            None => std::borrow::Cow::Owned(load::mesh_data(assets, r)?),
+                        }
+                    }
                 }
-                cache[&key].clone()
             }
-            MeshSrc::Prim(p) => crate::prim::build(p),
-            MeshSrc::Inline(d) => (**d).clone(),
+            MeshSrc::Prim(p) => std::borrow::Cow::Owned(crate::prim::build(p)),
+            MeshSrc::Inline(d) => std::borrow::Cow::Borrowed(&**d),
         };
         meshes.push(mesh_json(&mut w, m, &data, &mat_idx));
         mesh_idx.insert(m.id, meshes.len() - 1);
@@ -786,6 +870,7 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
     }
 
     // nodes, cameras, lights
+    drop(t);
     let node_idx: HashMap<Id, usize> = s
         .objects
         .iter()
@@ -832,9 +917,11 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
             ObjKind::Camera(c) => {
                 let cj = match c.proj {
                     // glTF has neither panoramas nor rays as code: a plain lens there, the rest in the extras
-                    Proj::Persp | Proj::Pano | Proj::Custom => json!({"type": "perspective", "name": o.name, "perspective": {
+                    Proj::Persp | Proj::Pano | Proj::Custom => {
+                        json!({"type": "perspective", "name": o.name, "perspective": {
                         "yfov": f(conv::camera_yfov(c, aspect)), "aspectRatio": f(aspect),
-                        "znear": f(c.clip[0]), "zfar": f(c.clip[1])}}),
+                        "znear": f(c.clip[0]), "zfar": f(c.clip[1])}})
+                    }
                     Proj::Ortho => {
                         let [x, y] = conv::ortho_mag(c, aspect);
                         json!({"type": "orthographic", "name": o.name, "orthographic": {
@@ -1031,13 +1118,27 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
         glb_bytes.extend(&w.bin);
     }
     let ex = extras::build(&resolved, &base);
+    let keys = |f: &dyn Fn(&Track) -> bool| -> Vec<Track> {
+        resolved.clips.iter().flat_map(|c| &c.tracks).filter(|t| f(t) && !t.times.is_empty()).cloned().collect()
+    };
+    let lights = resolved.objects.iter().filter_map(|o| match &o.kind {
+        ObjKind::Light(l) => {
+            let k = keys(&|t| t.target == o.id && t.prop.is_light());
+            (!k.is_empty()).then(|| (l.clone(), o.name.clone(), k))
+        }
+        _ => None,
+    });
+    let lights = lights.collect();
     Ok(Exported {
         glb: glb_bytes,
         extras: ex,
         dropped: dropped.into_iter().collect(),
         clouds,
         camera_tracks,
+        lights,
+        shown: keys(&|t| t.prop == Prop::Vis),
         nodes: s.objects.iter().map(|o| o.id).collect(),
+        graphs: s.materials.iter().filter(|m| m.graph.is_some()).cloned().collect(),
     })
 }
 
@@ -1050,7 +1151,8 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
 /// ```
 pub fn export_glb(s: &Scene, assets: &mut Assets, out: &Path) -> Result<Exported, Error> {
     // a file on disk cannot carry particles: leave their placeholders out
-    let (mut plain, clouds) = crate::phys::lowered_all(s, assets)?;
+    let dry = crate::liquid::without(s);
+    let (mut plain, clouds) = crate::phys::lowered_all(&dry, assets)?;
     for c in &clouds {
         for o in plain.to_mut().objects.iter_mut() {
             if o.id == c.host || c.protos.contains(&o.id) {
@@ -1058,12 +1160,28 @@ pub fn export_glb(s: &Scene, assets: &mut Assets, out: &Path) -> Result<Exported
             }
         }
     }
+    let gas = std::mem::take(&mut assets.gas);
+    if !gas.is_empty() {
+        crate::gas::hide(&gas, plain.to_mut());
+    }
     let mut r = export(&plain, assets)?;
+    r.dropped.extend(s.objects.iter().filter(|o| o.phys.as_ref().is_some_and(|p| p.liquid.is_some())).map(|o| format!("liquid '{}': glTF has no liquid", o.name)));
+    r.dropped.extend(gas.iter().map(|g| format!("smoke '{}': glTF has no smoke", g.name)));
     r.dropped.extend(
         clouds
             .iter()
             .map(|c| format!("particles '{}': glTF has no particles", c.name)),
     );
+    // the file has a picture of the sky and its sun as a plain lamp; `import_gltf` reads back what they were made from
+    if let Some(sky) = &s.world.sky {
+        r.extras["world"]["sky"] = json!(sky);
+        for o in &s.objects {
+            match &o.kind {
+                ObjKind::Light(l) if l.sky => r.extras["kiln"]["ir"]["obj"][&o.name]["sky"] = json!({"power": l.power, "color": l.color}),
+                _ => {}
+            }
+        }
+    }
     let io = |p: &Path| {
         let p = p.display().to_string();
         move |e: std::io::Error| Error::Io(p.clone(), e.to_string())

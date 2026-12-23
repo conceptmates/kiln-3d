@@ -55,7 +55,7 @@ vs OIDN: grain in soft shadows) is closed when Open Image Denoise is installed: 
 
 `pt` finals denoise with Intel Open Image Denoise 2.5.1 (official release, loaded at run time from `KILN_OIDN`) when
 it is installed, else with Kiln's own denoiser. Settings: OIDN's `RT` filter, HDR linear beauty, first-hit albedo
-and normal averaged over the samples, quality high; the albedo and normal are prefiltered first (OIDN's recipe) on
+and normal of the first sample (the mean over all samples only with `KILN_PT_AUX=avg`, off by default; with motion blur the mean over the poses), quality high; the albedo and normal are prefiltered first (OIDN's recipe) on
 CUDA and CPU, and passed raw on Metal (prefiltering took 2.5–3.6 GB more unified memory on a 16 GB Mac).
 
 **Method.** Four frames: the hero frame (1024², and the wide 1920×1080 version) and two of the generic test

@@ -645,6 +645,18 @@ impl Comp {
                 }
             }
         }
+        let mut layers: HashMap<String, Image> = HashMap::new();
+        for n in graph.layers() {
+            let Some(px) = self.shot.layers.iter().find(|l| l.0 == n).map(|l| l.1.clone()) else {
+                return Err(Error::new(
+                    "E_COMP_LAYER",
+                    format!("no picture layer '{n}' here"),
+                    "layers come with a scene that kiln renders itself: render mode=fast or mode=pt",
+                ));
+            };
+            let img = self.upload(px.as_flattened(), input.w, input.h)?;
+            layers.insert(n, img);
+        }
         let mut outs: HashMap<&str, Image> = HashMap::new();
         let kinds: HashMap<&str, Kind> = graph
             .nodes
@@ -659,6 +671,7 @@ impl Comp {
                 match s {
                     Src::Render => In::Img(input.clone()),
                     Src::Node(r) => In::Node(outs[r.as_str()].clone(), kinds[r.as_str()]),
+                    Src::Layer(l) => In::Node(layers[l].clone(), crate::ir::layer_kind(l)),
                     k => In::K(k4(k).unwrap_or([0.0; 4]), kind_of(k)),
                 }
             };
@@ -691,6 +704,9 @@ impl Comp {
         let out = outs
             .remove(graph.nodes[last].name.as_str())
             .ok_or_else(|| gpu_err("graph output missing"))?;
+        for img in layers.into_values() {
+            self.release(img);
+        }
         for (_, img) in outs.drain() {
             self.free.push(img.buf);
         }

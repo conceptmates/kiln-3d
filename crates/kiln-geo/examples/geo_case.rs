@@ -105,6 +105,8 @@ fn main() {
             host: host_mesh,
             host_world: world(host),
             object: &lookup,
+            picture: &|f| Err(format!("{f}: no pictures here")),
+            eyes: &[],
         };
         let g: kiln_ir::GeoGraph = serde_json::from_value(c["graph"].clone()).unwrap();
         let t0 = Instant::now();

@@ -46,6 +46,8 @@ pub enum Field {
     VMathF(String, Box<[Field; 3]>),
     Combine(Box<[Field; 3]>),
     Separate(Box<Field>, u8),
+    /// More functions of values.
+    Call(crate::more::Op, Vec<Field>),
 }
 
 /// Domain data a field is evaluated on.
@@ -166,6 +168,8 @@ fn math(op: &str, a: f32, b: f32, c: f32) -> f32 {
         "sin" => a.sin(),
         "cos" => a.cos(),
         "tan" => a.tan(),
+        // Clamp node: value, min, max
+        "clamp" => a.max(b).min(c),
         "rad" => a.to_radians(),
         "deg" => a.to_degrees(),
         _ => 0.0,
@@ -353,6 +357,7 @@ impl Field {
                 );
                 Col::V((0..n).map(|i| [x[i], y[i], z[i]]).collect())
             }
+            Field::Call(op, a) => crate::more::call(op, a.iter().map(|f| f.eval(cx)).collect(), n),
             Field::Separate(v, k) => {
                 let v = as_v(v.eval(cx));
                 Col::F(v.into_iter().map(|x| x[*k as usize]).collect())

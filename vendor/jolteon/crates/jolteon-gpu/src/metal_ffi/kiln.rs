@@ -415,27 +415,25 @@ impl MetalAccelerationStructure {
         self.resident.as_mut().ok_or_else(|| "acceleration structure was not built resident".to_string())
     }
 
-    fn instance_mut(&mut self, idx: usize) -> Result<&mut MetalInstanceDescriptor, String> {
+    /// Change TLAS instance `idx`; one that stays as it was needs no new tree (kiln patch k142).
+    fn edit_instance(&mut self, idx: usize, edit: impl FnOnce(&mut MetalInstanceDescriptor) -> bool) -> Result<(), String> {
         let r = self.resident_mut()?;
-        if idx >= r.inst_count {
-            return Err("TLAS instance index out of range".into());
-        }
-        r.dirty = true;
         let n = r.inst_count;
-        Ok(&mut r.inst_buf.as_mut_slice::<MetalInstanceDescriptor>(n)[idx])
+        let inst = r.inst_buf.as_mut_slice::<MetalInstanceDescriptor>(n).get_mut(idx).ok_or("TLAS instance index out of range")?;
+        r.dirty |= edit(inst);
+        Ok(())
     }
 
     /// kiln patch k02: new object-to-world transform of TLAS instance `idx` (applied by the next update).
     pub(crate) fn set_instance_transform(&mut self, idx: usize, m: &Mat4) -> Result<(), String> {
-        self.instance_mut(idx)?.columns = instance_columns(m);
-        Ok(())
+        let columns = instance_columns(m);
+        self.edit_instance(idx, |i| std::mem::replace(&mut i.columns, columns) != columns)
     }
 
     /// kiln patch k02: show or hide TLAS instance `idx` (hidden = mask 0; applied by the next update).
     pub(crate) fn set_instance_visible(&mut self, idx: usize, visible: bool) -> Result<(), String> {
         let mask = if visible { *self.resident_mut()?.masks.get(idx).ok_or("TLAS instance index out of range")? } else { 0 };
-        self.instance_mut(idx)?.mask = mask;
-        Ok(())
+        self.edit_instance(idx, |i| std::mem::replace(&mut i.mask, mask) != mask)
     }
 
     /// kiln patch k90: the last `n` instances become a pool, written by `kernel_kiln_copies`.
@@ -495,12 +493,13 @@ impl MetalAccelerationStructure {
 
 impl MetalCommandQueue {
     /// kiln patch k02: one command buffer for a resident-scene update: `passes` (GPU skinning / morph targets
-    /// rewriting vertices), then refits of the `refit` BLASes and a rebuild of `accel`'s TLAS.
+    /// rewriting vertices), then refits of the `refit` BLASes (new builds of those that are also in `anew`) and a rebuild of `accel`'s TLAS.
     pub(crate) fn update_resident_sync(
         &self,
         passes: &[(&MetalComputePipeline, &[MetalArg<'_>], usize, usize)],
         accel: &mut MetalAccelerationStructure,
         refit: &[u32],
+        anew: &[u32],
     ) -> Result<(), String> {
         let _pool = AutoreleasePool::new();
         let MetalAccelerationStructure { raw: tlas, blases, resident, .. } = accel;
@@ -535,8 +534,9 @@ impl MetalCommandQueue {
                     std::mem::transmute(objc_msgSend as *const c_void);
                 let enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
                 for &b in refit {
+                    let new = anew.contains(&b);
                     let b = b as usize;
-                    if r.rebuilt[b] {
+                    if new || r.rebuilt[b] {
                         build_fn(
                             enc,
                             sel("buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),

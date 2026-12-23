@@ -2,6 +2,7 @@
 //! with ffprobe. They run only with `KILN_REQUIRE_GPU=1` (then a missing GPU fails); run them
 //! on an otherwise idle GPU.
 use kiln_ir::seq::{Blend, WipeDir};
+use kiln_mcp::gpu::EditScenes;
 use kiln_seq::gpu::{yuv_pixel, Gpu, Op, Src};
 use kiln_seq::timeline::Wipe;
 use std::path::{Path, PathBuf};
@@ -227,7 +228,8 @@ sound v1 file=vo.flac frames=20..50 vol=20:0,30:1 pan=-0.5
     let f = d.join("edit.kiln");
     std::fs::write(&f, &edit).unwrap();
     let out = d.join("edit.mp4");
-    let r = kiln_seq::render_file(&f, &out, &Default::default()).expect("render");
+    let r = kiln_seq::render_file(&f, &out, &Default::default(), &mut EditScenes::default())
+        .expect("render");
     eprintln!("{}", r.summary());
     assert_eq!(r.frames, 60);
     assert!(r.scene_gpu.is_some());
@@ -288,7 +290,7 @@ sound v1 file=vo.flac frames=20..50 vol=20:0,30:1 pan=-0.5
         frames: Some([0, 14]),
         ..Default::default()
     };
-    kiln_seq::render_file(&f, &out2, &o).expect("opus render");
+    kiln_seq::render_file(&f, &out2, &o, &mut EditScenes::default()).expect("opus render");
     let p = probe(&out2);
     let a = p["streams"]
         .as_array()
@@ -309,7 +311,8 @@ fn cpu_codecs_are_refused() {
         codec: Some("libx264".into()),
         ..Default::default()
     };
-    let e = kiln_seq::render_file(&f, &d.join("a.mp4"), &o).unwrap_err();
+    let e =
+        kiln_seq::render_file(&f, &d.join("a.mp4"), &o, &mut EditScenes::default()).unwrap_err();
     assert_eq!(e.code, "E_CODEC");
     assert!(!d.join("a.mp4").exists());
 }
@@ -372,7 +375,14 @@ fn finish_on_a_frame_folder() {
             .map(|s| s.to_string())
             .collect();
         let (_, _, o) = kiln_seq::cli::parse_render(&a).unwrap();
-        kiln_seq::stills(&doc, std::path::Path::new("."), &[1, 2, 3, 4], &o).unwrap()
+        kiln_seq::stills(
+            &doc,
+            std::path::Path::new("."),
+            &[1, 2, 3, 4],
+            &o,
+            &mut kiln_seq::NoScenes,
+        )
+        .unwrap()
     };
     let same = |a: &kiln_seq::Still, b: &kiln_seq::Still, by: u8| {
         a.rgb.iter().zip(&b.rgb).all(|(x, y)| x.abs_diff(*y) <= by)
@@ -421,7 +431,7 @@ fn seq_stills(
     opts: &kiln_seq::Options,
 ) -> Vec<kiln_seq::Still> {
     let doc = kiln_lang::seq::parse_doc(text).unwrap();
-    kiln_seq::stills(&doc, d, frames, opts).expect("stills")
+    kiln_seq::stills(&doc, d, frames, opts, &mut EditScenes::default()).expect("stills")
 }
 
 /// A movie whose frame `k` is told by its brightness, played backwards, with keys and past its end.
@@ -526,7 +536,7 @@ track slide Bar.pos linear 0:-6,0,0 60:6,0,0
 ";
     std::fs::write(d.join("s.kiln"), scene).unwrap();
     let opts = kiln_seq::Options {
-        spp: 32,
+        spp: Some(32),
         ..Default::default()
     };
     // width of what is brighter than the background in the middle row
@@ -561,5 +571,55 @@ track slide Bar.pos linear 0:-6,0,0 60:6,0,0
     assert!((one - 15.5).abs() < 3.0, "{one}");
     for (got, k) in w.iter().zip([1.0, 2.0, 4.0, 0.5, 0.25, 1.0]) {
         assert!((got - 15.5 * k).abs() <= 3.0, "speed {k}: {got} px");
+    }
+}
+
+/// A phone films upright with a wide picture and a note to turn it: the picture stands upright and whole.
+#[test]
+fn an_upright_phone_film_is_upright() {
+    if !required() {
+        return;
+    }
+    let d = dir("upright");
+    let (wide, up) = (d.join("wide.mp4"), d.join("up.mp4"));
+    // left half red, right half blue, turned by a quarter
+    ffmpeg_gen(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=red:s=64x64:r=30:d=0.4,pad=128:64:0:0:blue",
+        "-c:v",
+        "mpeg4",
+        "-q:v",
+        "2",
+        wide.to_str().unwrap(),
+    ]);
+    ffmpeg_gen(&[
+        "-display_rotation",
+        "90",
+        "-i",
+        wide.to_str().unwrap(),
+        "-c",
+        "copy",
+        up.to_str().unwrap(),
+    ]);
+    let t = "kiln 1\nseq fps=30 res=64x128\nstrip a movie=up.mp4 frames=1..10\n";
+    let st = seq_stills(&d, t, &[5], &Default::default());
+    let s = &st[0];
+    let at = |x: u32, y: u32| {
+        let i = ((y * s.w + x) * 3) as usize;
+        [s.rgb[i], s.rgb[i + 1], s.rgb[i + 2]]
+    };
+    let is = |c: [u8; 3], red: bool| match red {
+        true => c[0] > 180 && c[2] < 70,
+        false => c[2] > 180 && c[0] < 70,
+    };
+    for x in [6, 32, 58] {
+        let (top, foot) = (at(x, 24), at(x, 104));
+        let red = is(top, true);
+        assert!(
+            is(top, red) && is(foot, !red),
+            "x={x}: {top:?} over {foot:?}"
+        );
     }
 }

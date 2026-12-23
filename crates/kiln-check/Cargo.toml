@@ -1,0 +1,18 @@
+[package]
+name = "kiln-check"
+description = "Kiln realism check: what looks fake in a scene and the .kiln line that fixes it, plus the look library (CPU only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kiln-ir = { path = "../kiln-ir" }
+kiln-io = { path = "../kiln-io" }
+kiln-lang = { path = "../kiln-lang" }
+kiln-oracle = { path = "../kiln-oracle" }
+# .hdr / .exr decode to find the sun in an HDRI (vendored, CPU only)
+jolteon-cpu = { path = "../../vendor/jolteon/crates/jolteon-cpu" }
+# counts the instructions of a surface program before a fix writes it, as the renderer does (no dependencies)
+jolteon-ir = { path = "../../vendor/jolteon/crates/jolteon-ir" }
+serde_json = "1"

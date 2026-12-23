@@ -1,0 +1,50 @@
+diff --git a/crates/sculta-core/src/export.rs b/crates/sculta-core/src/export.rs
+index 6441285..1456d9b 100644
+--- a/crates/sculta-core/src/export.rs
++++ b/crates/sculta-core/src/export.rs
+@@ -277,6 +277,13 @@ struct PackedGlbPrim {
+     indices: Vec<u32>,
+     bmin: [f32; 3],
+     bmax: [f32; 3],
++    src: Vec<u32>, // kiln patch k02: mesh vertex each written vertex comes from
++}
++
++/// kiln patch k02: for each primitive `write_glb_bytes` writes, the mesh vertex behind each of its vertices (a mesh in
++/// metres, Y up), so a caller can add vertex attributes of its own to the file.
++pub fn glb_sources(mesh: &PolyMesh) -> Vec<Vec<u32>> {
++    pack_glb_primitives(mesh, true, 1.0).into_iter().map(|p| p.src).collect()
+ }
+ 
+ #[inline]
+@@ -570,6 +577,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
+         keys: Vec<WeldKey>,
+         slots: Vec<u32>,
+         mask: usize,
++        src: Vec<u32>,
+     }
+ 
+     impl GroupBuilder {
+@@ -595,6 +603,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
+                 keys: Vec::with_capacity(v_est),
+                 slots: vec![u32::MAX; cap],
+                 mask: cap - 1,
++                src: Vec::with_capacity(v_est),
+             }
+         }
+ 
+@@ -748,6 +757,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
+                             grp.bmax[k] = grp.bmax[k].max(coord);
+                         }
+                         grp.positions.push(p);
++                        grp.src.push(vi as u32);
+                         grp.normals.push(n);
+                         if let Some(uv) = uv_opt {
+                             grp.uvs.push(uv);
+@@ -790,6 +800,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
+                 indices: g.indices,
+                 bmin: g.bmin,
+                 bmax: g.bmax,
++                src: g.src,
+             }
+         })
+         .collect()

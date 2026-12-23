@@ -94,10 +94,10 @@ pub(crate) fn finish(acc: &Acc, bloom: Option<&Bloom>, errs: &mut Vec<Error>) ->
                         at(&format!("={r}")),
                         format!("comp {}: no earlier comp node '{r}'", n.name),
                         if names.is_empty() {
-                            "inputs: render, a number or r,g,b[,a]".to_string()
+                            "inputs: render, a layer (depth, normal, color, glow, sky, shadow, mask:OBJECT, mat:MATERIAL), a number or r,g,b[,a]".to_string()
                         } else {
                             format!(
-                                "inputs: render, {}, a number or r,g,b[,a]",
+                                "inputs: render, {}, a layer (depth, mask:OBJECT, ...), a number or r,g,b[,a]",
                                 names.join(", ")
                             )
                         },
@@ -233,7 +233,7 @@ pub fn line_name(line: &str) -> Option<&str> {
 /// `inspect what=help` section.
 pub fn help() -> String {
     "comp <name> <op> key=value ...: compositor nodes, in order, last = output, before the view transform (Blender's); \
-     inputs (in= b= fac= bg= fg= mask= value=): render, an earlier node, a number or r,g,b[,a]; in= defaults to the previous node; \
+     inputs (in= b= fac= bg= fg= mask= value=): render, an earlier node, a picture layer (depth, normal, color, glow, sky, shadow, mask:OBJECT, mat:MATERIAL; help topic layers), a number or r,g,b[,a]; in= defaults to the previous node; \
      the bloom line is node `bloom` (Glare Bloom High) ahead of them; rm comp <name>
   glare type=bloom|streaks|ghosts|simple_star quality=high|medium|low threshold=1 smooth=0.1 strength=1 size=0.5 sat=1 tint=1,1,1 clamp=false max=10 (streaks=4 angle=0 iterations=3 fade=0.9 colmod=0.25 diagonal=true); fog_glow: not yet (use bloom)
   blur size=x[,y] px type=gauss|box|tent|quad|cubic|catrom|mitch extend=false
@@ -248,6 +248,6 @@ pub fn help() -> String {
   math b=0.5 c=0.5 op=add|subtract|multiply|divide|power|minimum|maximum|less_than|... (Blender's 41) clamp=false | vector_math b=0 c=0 scale=1 op=add|cross|dot|length|normalize|... (30)
   map_range type=float|vector interp=linear|stepped|smoothstep|smootherstep from_min=0 from_max=1 to_min=0 to_max=1 steps=4 clamp=true
   lens look: vignette amount=0.35 size=0.3 soft=0.9 | grain amount=0.2 size=1.6 color=0.3 seed=0 | flare light=<name>|at=x,y strength=0.3 size=1 tint=1,1,1 | dirt threshold=1 strength=0.6 size=0.9 scale=1 seed=0 | halation, anamorphic: glare with other defaults
-  native fast/pt renders apply a lone bloom glare and trailing exposure nodes; render mode=blender applies the whole graph"
+  fast, pt and mode=blender run the whole graph"
         .into()
 }

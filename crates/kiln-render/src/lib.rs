@@ -30,16 +30,28 @@
 
 pub mod anim;
 mod error;
-mod flare;
 pub mod extras;
+mod flare;
+mod fog;
 mod frame;
+mod gas;
+mod liquid;
+mod reel;
 mod gltf_scene;
 mod ir;
+mod lamps;
 mod lens;
+mod matgraph;
 pub mod motion;
 mod particles;
+mod room;
 mod session;
+mod share;
+mod splats;
 mod source;
+mod still;
+mod strands;
+mod vary;
 mod video;
 
 pub use error::{ErrorKind, RenderError, Result};
@@ -55,10 +67,12 @@ pub fn oidn_status() -> std::result::Result<String, String> {
     jolteon_gpu::oidn_probe()
 }
 pub use kiln_io::glb::Assets;
+pub use room::RoomStats;
 pub use session::{
-    is_software_device, Cut, MemoryStats, MotionStats, RenderRequest, SequenceReport, Session, ShotId, ShotInfo,
-    MAX_SIDE,
+    is_software_device, preparing, prepared_secs, Cover, Cut, Layer, LayerPx, MemoryStats, MotionStats, RenderRequest, SequenceReport,
+    Session, ShotId, ShotInfo, LAYERS, MAX_SIDE, RANKS,
 };
+pub use still::{StillStats, StillSum, Tile};
 pub use source::{
     DeformSpec, FrameDeltas, LightState, MaterialParams, SceneSnapshot, SceneSource, StaticSource,
     Timeline,

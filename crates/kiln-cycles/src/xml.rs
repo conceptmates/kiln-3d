@@ -104,11 +104,21 @@ pub fn unsupported(s: &Scene) -> Vec<String> {
             u.push(x)
         }
     };
+    if s.objects.iter().any(|o| !o.strands.is_empty()) {
+        add("strands".into());
+    }
+    if s.world.fog.is_some_and(|f| f.bounds.is_none()) {
+        // standalone Cycles drew the scene as if there was no fog (SSIM .997 with the fog taken out)
+        add("fog in the whole world (world fog= without fog_min= and fog_max=)".into());
+    }
     if s.has_phys() {
         add("physics that is not baked".into());
     }
     if !s.code.is_empty() {
         add("code that has not run".into());
+    }
+    if s.things_move() {
+        add("moves of things that are not keys yet".into());
     }
     if s.reflect() > 0.0 && s.world.hdri.is_none() {
         add("world reflect".into());
@@ -123,8 +133,24 @@ pub fn unsupported(s: &Scene) -> Vec<String> {
     if r.transparent {
         add("film transparent".into());
     }
+    for o in &s.objects {
+        if matches!(&o.kind, ObjKind::Light(l) if l.kind == LightKind::Area && l.soft > 0.0) {
+            add(format!("soft= of {}", o.name));
+        }
+    }
     if r.shutter > 0.0 {
         add("motion blur (shutter)".into());
+    }
+    if r.round.is_some() {
+        add("rounded edges (render round=)".into());
+    }
+    for o in &s.objects {
+        if matches!(&o.kind, ObjKind::Light(l) if !l.only.is_empty()) {
+            add(format!("only= of {}", o.name));
+        }
+        if o.shadow_catcher || o.holdout {
+            add(format!("shadow_catcher= or holdout= of {}", o.name));
+        }
     }
     for k in r.extras.keys() {
         match k.as_str() {
@@ -136,7 +162,13 @@ pub fn unsupported(s: &Scene) -> Vec<String> {
     if !s.lineart.is_empty() {
         add("Line Art (Grease Pencil)".into());
     }
+    if s.world.fog.is_some_and(|f| f.height > 0.0 || f.noise.amount > 0.0) {
+        add("height fog and uneven fog (world fog_height=, fog_over=, fog_noise=)".into());
+    }
     for m in &s.materials {
+        if m.graph.is_some() {
+            add("material graphs".into());
+        }
         let g = graph::material(s, m);
         for e in &g.eevee_only {
             add(e.clone());
@@ -151,6 +183,9 @@ pub fn unsupported(s: &Scene) -> Vec<String> {
             && (m.tex(TexSlot::Normal).is_some() || m.tex(TexSlot::ClearcoatNormal).is_some())
         {
             add("vertex colours (COLOR_0) with a normal map".into());
+        }
+        if m.volume.is_some() {
+            add("fog bodies (mat volume=)".into());
         }
         if m.extras.contains_key("bpy") {
             add("Blender-only material extras".into());
@@ -208,6 +243,12 @@ fn abs(base: &Path, f: &str) -> String {
 /// o.shadow = false;
 /// o.camera = false;
 /// assert_eq!(kiln_cycles::xml::visibility(&o), 255 - 1 - 96);
+/// // a card in front of a lamp only shades
+/// o.shadow = true;
+/// for k in ["visible_diffuse", "visible_glossy", "visible_transmission", "visible_volume_scatter"] {
+///     o.extras.insert(k.into(), false.into());
+/// }
+/// assert_eq!(kiln_cycles::xml::visibility(&o), 96);
 /// ```
 pub fn visibility(o: &kiln_ir::Object) -> u32 {
     let mut v = 255;
@@ -216,6 +257,11 @@ pub fn visibility(o: &kiln_ir::Object) -> u32 {
     }
     if !o.shadow {
         v &= !(32 | 64);
+    }
+    // Blender's own words for the kinds of rays, kept as extras: all four off leaves the shadow
+    let off = |k: &str| o.extras.get(k).and_then(|x| x.as_bool()) == Some(false);
+    if ["visible_diffuse", "visible_glossy", "visible_transmission", "visible_volume_scatter"].iter().all(|k| off(k)) {
+        v &= 1 | 32 | 64;
     }
     v
 }
@@ -426,7 +472,10 @@ impl<'a> Exporter<'a> {
         let h = (r.res[1] * r.pct / 100).max(1);
         let mut x = String::with_capacity(1 << 20);
         x.push_str("<cycles>\n");
-        x.push_str(&header(s.bounces()));
+        x.push_str(&header(s.bounces()).replace(
+            r#"max_volume_bounce="0""#,
+            &format!(r#"max_volume_bounce="{}""#, s.world.fog_bounces),
+        ));
         // camera
         let cam_id = s.active_camera(f).ok_or("no camera")?;
         let cam = p.cams.get(&cam_id).ok_or("active camera is not a camera")?;
@@ -546,7 +595,8 @@ impl<'a> Exporter<'a> {
             x.push_str("<object name=\"KilnFog\" visibility=\"255\"/>\n<state object=\"KilnFog\" shader=\"kiln_fog\">\n    <mesh P=\"");
             let c: Vec<[f32; 3]> = (0..8)
                 .map(|i| {
-                    let pick = |k: usize| if i >> k & 1 == 1 { hi[k] } else { lo[k] };
+                    // 1 mm larger, as in kiln-bridge: a floor in a face of the box would count as outside
+                    let pick = |k: usize| if i >> k & 1 == 1 { hi[k] + 1e-3 } else { lo[k] - 1e-3 };
                     [pick(0), pick(1), pick(2)]
                 })
                 .collect();
@@ -559,7 +609,7 @@ impl<'a> Exporter<'a> {
         let mut n_lights = 0;
         for o in &s.objects {
             let ObjKind::Light(_) = &o.kind else { continue };
-            if !o.visible || p.hidden.contains(&o.id) {
+            if !o.shown(p.vis.get(&o.id).copied()) {
                 continue;
             }
             let l = &p.lights[&o.id];
@@ -600,7 +650,7 @@ impl<'a> Exporter<'a> {
         let (mut n_obj, mut n_tri) = (0, 0);
         for o in &s.objects {
             let ObjKind::Mesh(mi) = &o.kind else { continue };
-            if !o.visible || p.hidden.contains(&o.id) {
+            if !o.shown(p.vis.get(&o.id).copied()) {
                 continue;
             }
             let Some(me) = s.mesh(mi.mesh) else { continue };

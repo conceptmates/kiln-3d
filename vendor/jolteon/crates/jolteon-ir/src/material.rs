@@ -18,6 +18,13 @@ pub const LOBE_DOUBLE_SIDED: u32 = 1 << 12;
 pub const LOBE_CULL_BACK: u32 = 1 << 16;
 /// kiln patch c01: multiply the base colour by the mesh's vertex colours (`Mesh::colors`).
 pub const LOBE_VERTEX_COLOR: u32 = 1 << 17;
+/// kiln patch m20: light through the surface takes the square root of the base colour at the point, as Blender's
+/// Principled BSDF (`transmission_color` holds the same for the plain base colour).
+pub const LOBE_GLASS_TINT: u32 = 1 << 18;
+/// kiln patch k118: light rays and matt bounces go straight through this glass (`mat shadow=clear`).
+pub const LOBE_CLEAR_SHADOW: u32 = 1 << 19;
+/// kiln patch k133: the picture on this surface holds the fog before it (`render far=`): camera rays add none.
+pub const LOBE_FOG_IN: u32 = 1 << 20;
 
 /// Legacy Blender Glossy reflects a constant RGB tint at every angle.
 pub const LOBE_GLOSSY_TINT: u32 = 1 << 13;
@@ -145,7 +152,7 @@ pub const PATH_SPECTRAL_BANDS: [(f32, Vec3); 12] = [
 
 impl OpenPbrParams {
     pub fn recompute_flags(&mut self) {
-        let mut f = self.flags & (LOBE_THIN_WALLED | LOBE_UNLIT | LOBE_ALPHA_MASK | LOBE_ALPHA_BLEND | LOBE_DOUBLE_SIDED | LOBE_GLOSSY_TINT | LOBE_ASHIKHMIN_VELVET | LOBE_MIXED_GLOSSY | LOBE_CULL_BACK | LOBE_VERTEX_COLOR);
+        let mut f = self.flags & (LOBE_THIN_WALLED | LOBE_UNLIT | LOBE_ALPHA_MASK | LOBE_ALPHA_BLEND | LOBE_DOUBLE_SIDED | LOBE_GLOSSY_TINT | LOBE_ASHIKHMIN_VELVET | LOBE_MIXED_GLOSSY | LOBE_CULL_BACK | LOBE_VERTEX_COLOR | LOBE_GLASS_TINT | LOBE_CLEAR_SHADOW | LOBE_FOG_IN);
         if self.base_metalness > 1e-4 { f |= LOBE_METAL; }
         if self.transmission_weight > 1e-4 || self.diffuse_transmission_weight > 1e-4 { f |= LOBE_TRANSMISSION; }
         if self.coat_weight > 1e-4 { f |= LOBE_COAT; }
@@ -262,6 +269,9 @@ pub struct SurfaceDetail {
     /// a port of Cycles' `svm_bevel` (8 samples), not the probe above. It takes `bevel_radius`'s GPU slot (sent
     /// negative) and wins when both are set; the realtime step ignores it, as EEVEE ignores the Bevel node.
     pub kiln_bevel_radius: f32,
+    /// kiln patch m19: how uneven the gloss is and how much copies differ, 0..1 (Kiln `mat vary=`); see
+    /// `SceneObject::kiln_vary`.
+    pub kiln_vary: f32,
     /// Procedural micro-relief finish mode.
     pub grain_kind: GrainKind,
     /// Spatial frequency of procedural micro-relief in cells per meter (e.g. `3200.0` ≈ `0.31 mm` pitch).
@@ -313,6 +323,7 @@ impl Default for SurfaceDetail {
         Self {
             bevel_radius: 0.0,
             kiln_bevel_radius: 0.0,
+            kiln_vary: 0.0,
             grain_kind: GrainKind::None,
             grain_scale: 3200.0,
             bump_amplitude: 0.0,
@@ -906,6 +917,8 @@ pub struct MaterialTextures {
     /// kiln patch k83: subsurface scattering (Principled Subsurface, "Random Walk"): mean free path per channel in
     /// metres, weight, anisotropy. Weight 0 = off.
     pub kiln_sss: [f32; 5],
+    /// kiln patch k86: a body of fog instead of a surface, [`crate::KilnFogBody::volume`]. Density 0 = a surface.
+    pub kiln_volume: [f32; 11],
     pub mapping: TextureMapping,
     pub uv_transform: UvTransform,
 }
@@ -920,6 +933,23 @@ impl MaterialTextures {
     }
 }
 
+/// kiln patch m02: a compiled Kiln material graph (`kiln_mat::Program`), run by the `*_mat` kernels before the BSDF.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KilnGraph {
+    pub words: Vec<u32>,
+    /// Words that hold the time: seconds (`true`) or the frame number.
+    pub time: Vec<(u32, bool)>,
+    /// Reads generated coordinates: deforming meshes keep their rest positions.
+    pub uses_gen: bool,
+    /// Work per shaded point (instructions + 8 per lattice lookup), and per alpha test: sizes the dispatches.
+    pub load: u32,
+    pub alpha_load: u32,
+    /// Drives the transmission by a value that varies; the constant weight of the material is 0 then.
+    pub glass: bool,
+    /// kiln patch m22: the graph makes the emission, about this bright on the whole; `None` = the material's own holds.
+    pub light: Option<f32>,
+}
+
 /// Full named material in `Scene`.
 #[derive(Clone, Debug)]
 pub struct Material {
@@ -929,6 +959,8 @@ pub struct Material {
     pub detail: SurfaceDetail,
     pub svm: Vec<SvmOp>,
     pub svm_consts: Vec<f32>,
+    /// kiln patch m02
+    pub kiln_graph: Option<std::sync::Arc<KilnGraph>>,
 }
 
 impl Default for Material {
@@ -942,6 +974,7 @@ impl Default for Material {
             detail: SurfaceDetail::default(),
             svm: Vec::new(),
             svm_consts: Vec::new(),
+            kiln_graph: None,
         }
     }
 }
@@ -956,6 +989,7 @@ impl Material {
             detail: SurfaceDetail::default(),
             svm: Vec::new(),
             svm_consts: Vec::new(),
+            kiln_graph: None,
         }
     }
 

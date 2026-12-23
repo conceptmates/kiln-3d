@@ -11,14 +11,21 @@
 - [PARTS.md](PARTS.md): the standard parts catalog (`kiln parts`, MCP `edit add part=`): parameters, slots, conventions.
 - [PLUGINS.md](PLUGINS.md): writing WASM and Python plugins and scripts (`kiln plugin`, MCP `run code=plugin:`).
 - [COMP.md](COMP.md): the native GPU compositor (`comp` lines): nodes, keys, API, Blender parity.
+- [LAYERS.md](LAYERS.md): picture layers (`render layers=`): depth, normals, colour, light and masks by name as EXR, and in `comp` lines.
 - [CODE.md](CODE.md): `code` blocks: Kiln's own language for making, moving and simulating anything in a scene.
 - [GEO.md](GEO.md): Geometry Nodes as `geo` lines: recipes (scatter, array, grid, tube), the node catalog, `.blend` import, parity with Blender.
 - [PHYSICS.md](PHYSICS.md): rigid bodies and cloth (`physics`, `body`, `cloth`, `joint` lines), `kiln sim`, where the bake happens, checks and limits.
 - [CAMERAS.md](CAMERAS.md): lenses and sensors, panoramas, stereo pairs, your own rays, and camera moves (`move` lines).
+- [TRACK.md](TRACK.md): `kiln track`: the camera and the lens of a real clip, for 3D objects in it.
 - [PARTICLES.md](PARTICLES.md): particle systems (`particles`, `force`, `rule` lines), what they can look like, presets, and particles driven by your own code.
+- [SMOKE.md](SMOKE.md): smoke and fire (`smoke` lines), the camp fire, `.vdb` files.
+- [LIQUID.md](LIQUID.md): water, milk, oil or honey that pours and fills a glass (`liquid` lines).
 - [RIG.md](RIG.md): rigging (`bone`, `pose`, `ik`, `con` lines): armatures, constraints, IK, shape keys, skinning, automatic weights, glTF skins to bones, metarigs, Blender parity.
+- [MATERIALS.md](MATERIALS.md): write a surface look as text (`mat X { ... }`, `shader`): inputs, functions, loops, the starter library, limits.
+- [PAINT.md](PAINT.md): strokes, splats and dirt on a mesh, placed by points on the object (`paint` lines).
 - [THREEJS.md](THREEJS.md): what three.js offers and the Kiln text that does the same; [THREEJS_EXAMPLES.md](THREEJS_EXAMPLES.md): 12 official examples written again.
 - [LOOKS.md](LOOKS.md): realistic and toon terms (AO, DOF, toon ramp, outline, ...): job, where in a scene, the `.kiln` line, status; the MCP look presets (`render look=realistic|cinematic|toon|none`).
+- [CHECK.md](CHECK.md): what looks fake in a scene and the line that fixes it (`kiln-check`, MCP `inspect what=realism`), and the look library (`looks/`).
 - [VIEWER.md](VIEWER.md): `kiln view`: the live window, headless stills and scripts, controls, the HUD.
 
 ## Plans and reports
@@ -34,5 +41,5 @@
 - Crate docs (`cargo doc --open`): `kiln-lang` (the `.kiln` language), `kiln-ir` (the scene IR, transactions,
   selectors), `kiln-mcp` (the MCP tools and their replies), `kiln-oracle` (contact, framing and exposure checks),
   `kiln-geo` (Geometry Nodes), `kiln-bridge` (Blender mode), `kiln-render` (the GPU renderer), `kiln-seq` (the video sequencer and audio mix),
-  `kiln-comp` (the GPU compositor), `kiln-rig` (armatures, IK, skinning).
+  `kiln-comp` (the GPU compositor), `kiln-rig` (armatures, IK, skinning), `kiln-track` (the camera of a real clip).
 - [LICENSE](../LICENSE): GPL-3.0-or-later.

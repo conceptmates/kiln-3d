@@ -23,6 +23,8 @@ Image inputs (`in=`, `b=`, `c=`, `scale=`, `fac=`, `bg=`, `fg=`, `mask=`, `value
 
 - `render`: the frame;
 - an earlier node's name;
+- a picture layer: `depth`, `normal`, `color`, `glow`, `sky`, `shadow`, `mask:<object>` or `mat:<material>`
+  ([LAYERS.md](LAYERS.md)); a node of that name comes first;
 - a number (a constant value);
 - `r,g,b[,a]` (a constant colour).
 
@@ -75,6 +77,8 @@ comp c color_balance mode=lgg lift=0.02 gain=1.05 gain_color=1.03,1,0.95
 comp k curves c=0:0,0.25:0.2,0.75:0.8,1:1
 comp l lens dispersion=0.03
 ```
+
+To match a real picture, `comp Match grade like=real.jpg` in an edit fits these numbers for you ([CLI.md](CLI.md#match-a-real-picture)).
 
 ## The lens look
 
@@ -160,7 +164,7 @@ Where the graph runs:
 | `render mode=blender` (kiln-bridge) | the whole graph, as Blender compositor nodes (`kiln_rt.comp_graph`; mapping in `crates/kiln-bridge/src/comp.rs`). `crates/kiln-bridge/tests/comp_tree.py` builds all 154 parity cases both ways and finds every socket and property equal. |
 | kiln-render (`Session::load` + `render`, fast and pt) | the whole graph, once per output frame, on the scene-linear image: after sample accumulation and depth of field, before exposure and the view transform. A `bloom` line is the graph's first node then, so bloom runs once. A graph that fails, fails the render. In pt the graph sees alpha 1. Fast mode keeps the frame on the card (`kiln_comp::CardComp`, feature `jolteon`): kiln-comp works on the renderer's own buffer, and all sessions of a process share one compositor. A GPU with one compute queue copies frames through host memory, and says so on stderr. |
 | `render mode=fast\|pt` (kiln-mcp, `kiln render`) | the whole graph, through kiln-render. A graph of only a first Glare Bloom (High) and exposure nodes at the end runs as the renderer's own bloom and exposure: the same images as before. |
-| sequencer scene strips | the whole graph, through kiln-render in fast mode. |
+| sequencer scene strips | the whole graph, through kiln-render, in the scene's own mode (fast or pt) unless the film is rendered with `--mode`. |
 
 Example: a graded shot in an edit. `shot.kiln` ends with these lines, and the strip plays it with the grade:
 

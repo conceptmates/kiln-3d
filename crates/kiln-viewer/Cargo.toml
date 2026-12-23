@@ -15,6 +15,9 @@ kiln-ir = { path = "../kiln-ir" }
 kiln-lang = { path = "../kiln-lang" }
 kiln-io = { path = "../kiln-io" }
 kiln-render = { path = "../kiln-render" }
+# click and move: the scene file is written by the MCP server's own writer (hand edits and comments stay), picking is the oracle's rays
+kiln-mcp = { path = "../kiln-mcp", default-features = false }
+kiln-oracle = { path = "../kiln-oracle" }
 # Read-only: the renderer's camera type for FrameDeltas::camera (kiln-render does not re-export it).
 jolteon-ir = { path = "../../vendor/jolteon/crates/jolteon-ir" }
 # Window + present (MIT/Apache-2.0). No Wayland client-side decorations (sctk-adwaita) to stay small.

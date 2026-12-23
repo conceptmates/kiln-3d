@@ -297,9 +297,9 @@ fn state_file_written_and_restored() {
     }
     let st = std::fs::read_to_string(d.join("PROJECT.kiln.md")).unwrap();
     golden("state.md", &st);
-    assert!(std::fs::read_to_string(d.join("fixture.kiln"))
-        .unwrap()
-        .contains("scene fixture rev=2"));
+    // the revision is in the state file: every edit would change the scene line otherwise
+    let f = std::fs::read_to_string(d.join("fixture.kiln")).unwrap();
+    assert!(f.contains("scene fixture") && !f.contains("rev="), "{f}");
     let mut s = Srv::start(&d, &[]);
     let (t, _) = s.call("scene", json!({"open": "fixture.kiln", "since": 2}));
     assert_eq!(t, "unchanged @rev 2");
@@ -470,8 +470,13 @@ fn token_budget() {
     let mut texts = vec![
         kiln_mcp::tools::TOOLS_JSON.to_string(),
         kiln_mcp::tools::INSTRUCTIONS.to_string(),
+        kiln_mcp::guide::card(),
     ];
-    let mut labels = vec!["tools/list result".to_string(), "instructions".to_string()];
+    let mut labels = vec![
+        "tools/list result".to_string(),
+        "instructions".to_string(),
+        "kiln guide".to_string(),
+    ];
     for t in v["result"]["tools"].as_array().unwrap() {
         texts.push(t.to_string());
         labels.push(format!("tool {}", t["name"].as_str().unwrap()));
@@ -516,7 +521,29 @@ fn token_budget() {
         texts.push(t);
         labels.push(format!("plugins: {tool} {a}"));
     }
+    // what an artist sets, per topic, and the first-use lines
+    let said = texts.len();
+    let mut most = vec![];
+    for w in kiln_mcp::guide::artist_words() {
+        texts.push(kiln_mcp::guide::artist(w).unwrap());
+        labels.push(format!("artist {w}"));
+        most.push(90);
+    }
+    for (kind, line) in kiln_mcp::guide::first() {
+        texts.push(line.to_string());
+        labels.push(format!("first use of {kind}"));
+        most.push(25);
+    }
     let n = count_tokens(&py, &cache, &texts);
+    for (i, most) in most.iter().enumerate() {
+        let i = said + i;
+        assert!(
+            n[i] <= *most,
+            "{}: {} tokens (budget {most})",
+            labels[i],
+            n[i]
+        );
+    }
     let mut report = String::new();
     for (l, k) in labels.iter().zip(&n) {
         report += &format!("{k:5}  {l}\n");
@@ -532,6 +559,7 @@ fn token_budget() {
         "tools/list is {} o200k tokens (budget 1000)",
         n[0]
     );
+    assert!(n[2] <= 1200, "the guide is {} tokens (budget 1200)", n[2]);
     assert!(
         n[labels
             .iter()
@@ -1082,44 +1110,41 @@ fn open_new_scene() {
     assert!(!e && t.contains("renders/"), "{t}");
 }
 
-/// A new scene is best quality and asks once; a file that exists keeps its route and is not asked.
+/// A new scene is fast and asks nothing; its first finished picture says once how to get best quality. A file that exists
+/// keeps its route and hears nothing.
 #[test]
-fn new_scenes_are_pt_and_ask_once() {
+fn new_scenes_are_fast_and_ask_nothing() {
     let d = fixture("quality_new");
     let mut s = Srv::start(&d, &[]);
     let (t, e) = s.call("scene", json!({"open": "shot.kiln"}));
-    assert!(
-        !e && t.contains("\nquality: best (pt, set) or fast ("),
-        "{t}"
-    );
-    assert!(
-        t.contains("`render mode=fast`; nobody to ask: go on with best"),
-        "{t}"
-    );
-    assert!(t.contains("\nrender mode=pt res=1280x720"), "{t}");
+    assert!(!e && t.contains("\nrender mode=fast res=1280x720"), "{t}");
+    assert!(!t.contains("quality") && !t.contains("Ask"), "{t}");
     s.call("edit", json!({"kiln": "mat Red base=0.6,0.1,0.1\nmesh b cube\nobj Box mesh=b mat=Red pos=0,0,0.5"}));
-    let (t, e) = s.call("render", json!({"wait": true}));
-    assert!(!e && t.contains(" done ") && t.contains(" pt stub"), "{t}");
-    assert!(
-        t.contains("\nroute: native pt (scene render mode=pt)"),
-        "{t}"
-    );
-    // opened again: the file has its line, nobody is asked twice
+    // a small look at work in progress is no finished picture
+    let (t, _) = s.call("render", json!({"res": "50%"}));
+    assert!(t.starts_with("done fast ") && !t.contains("best quality"), "{t}");
+    // the next session still knows
+    let mut s = Srv::start(&d, &[]);
+    s.call("scene", json!({"open": "shot.kiln"}));
+    let (t, _) = s.call("render", json!({}));
+    assert!(t.starts_with("done fast ") && t.contains("(scene render mode=fast)"), "{t}");
+    let best = "\nbest quality: render mode=pt, slower";
+    assert!(t.contains(best), "{t}");
+    let (t, _) = s.call("render", json!({}));
+    assert!(!t.contains("best quality"), "{t}");
+    let mut s = Srv::start(&d, &[]);
+    s.call("scene", json!({"open": "shot.kiln"}));
+    let (t, _) = s.call("render", json!({}));
+    assert!(!t.contains("best quality"), "once, in a later session too: {t}");
+    // the user wants best quality: one line in the scene, and it stays
+    s.call("edit", json!({"kiln": "render mode=pt"}));
+    let (t, _) = s.call("render", json!({"wait": true}));
+    assert!(t.contains(" pt stub") && t.contains("\nroute: native pt (scene render mode=pt)"), "{t}");
     let mut s = Srv::start(&d, &[]);
     let (t, _) = s.call("scene", json!({"open": "shot.kiln"}));
-    assert!(
-        t.contains("\nrender mode=pt") && !t.contains("quality:"),
-        "{t}"
-    );
-    // the user wants it quick: one line in the scene
-    s.call("edit", json!({"kiln": "render mode=fast"}));
-    let (t, _) = s.call("render", json!({}));
-    assert!(
-        t.starts_with("done fast ") && t.contains("(scene render mode=fast)"),
-        "{t}"
-    );
-    let (t, _) = s.call("render", json!({"mode": "pt", "wait": true}));
-    assert!(t.contains(" pt stub"), "the call wins: {t}");
+    assert!(t.contains("\nrender mode=pt"), "{t}");
+    let (t, _) = s.call("render", json!({"mode": "fast"}));
+    assert!(t.starts_with("done fast ") && !t.contains("best quality"), "the call wins: {t}");
 
     std::fs::write(
         d.join("old.kiln"),
@@ -1127,10 +1152,10 @@ fn new_scenes_are_pt_and_ask_once() {
     )
     .unwrap();
     let (t, _) = s.call("scene", json!({"open": "old.kiln"}));
-    assert!(!t.contains("quality:") && !t.contains("mode=pt"), "{t}");
+    assert!(!t.contains("quality") && !t.contains("mode=pt"), "{t}");
     let (t, _) = s.call("render", json!({}));
     assert!(
-        t.starts_with("done fast ") && t.contains("route: native fast (eevee scene"),
+        t.starts_with("done fast ") && t.contains("route: native fast (eevee scene") && !t.contains("best quality"),
         "{t}"
     );
 }
@@ -1141,6 +1166,7 @@ fn quick_work_stays_fast_in_a_pt_scene() {
     let d = fixture("quality_quick");
     let mut s = Srv::start(&d, &[("KILN_LOOKS", "1")]);
     s.call("scene", json!({"open": "shot.kiln"}));
+    s.call("edit", json!({"kiln": "render mode=pt"}));
     let (t, e) = s.call(
         "edit",
         json!({"kiln": "mat Red base=0.6,0.1,0.1\nmesh b cube\nobj Box mesh=b mat=Red pos=0,0,0.5", "check": "fast"}),
@@ -1174,6 +1200,7 @@ fn quick_work_stays_fast_in_a_pt_scene() {
     assert!(t.contains(" pt stub"), "{t}");
     // unlit cards only: motion graphics
     s.call("scene", json!({"open": "motion.kiln"}));
+    s.call("edit", json!({"kiln": "render mode=pt"}));
     s.call("edit", json!({"kiln": "mat Card base=1,0.2,0.1 unlit=on\nmesh p plane\nobj A mesh=p mat=Card pos=0,0,1"}));
     let (t, _) = s.call("render", json!({}));
     assert!(t.contains("route: native fast (flat look; "), "{t}");
@@ -1200,8 +1227,10 @@ fn realistic_looks_mean_pt() {
         let (t, e) = s.call("edit", json!({"kiln": edit}));
         assert!(!e, "{own}{edit}: {t}");
         let t = std::fs::read_to_string(d.join(&f)).unwrap();
-        assert!(
-            t.contains(&format!("\nrender mode={want} ")),
+        let mode = kiln_lang::parse(&t).unwrap().render.mode;
+        assert_eq!(
+            format!("{mode:?}").to_lowercase(),
+            *want,
             "{own}{edit}: {t}"
         );
     }
@@ -1216,7 +1245,7 @@ fn a_pt_film_tells_its_time_first() {
     s.call("scene", json!({"open": "shot.kiln"}));
     s.call(
         "edit",
-        json!({"kiln": "mesh b cube\nobj Box mesh=b pos=0,0,0.5"}),
+        json!({"kiln": "render mode=pt\nmesh b cube\nobj Box mesh=b pos=0,0,0.5"}),
     );
     // short: the time comes with the job, the film finishes
     let (t, e) = s.call("render", json!({"frames": "1..12", "res": "64x36"}));
@@ -1255,8 +1284,9 @@ fn a_pt_film_tells_its_time_first() {
         json!({"frames": "1..12000", "res": "64x36", "wait": true}),
     );
     assert!(t.starts_with("job 4 running "), "{t}");
+    // how much more on a busy machine nobody knows
     assert!(
-        t.contains("\npt, 12000 frames, about 1") && t.contains(" min; fast about 1"),
+        t.contains("\npt, 12000 frames, about ") && t.contains(" min; fast about "),
         "{t}"
     );
     let (t, _) = s.call("wait", json!({"jobs": "4", "timeout": 0}));
@@ -1554,6 +1584,10 @@ fn lineart_width_and_subject_framing() {
     // a second mat reuses the ramp
     let (t, _) = s.call("edit", json!({"kiln": "mat U toon=3"}));
     assert!(!t.contains("ramp toon3,") && !t.contains("+ramp"), "{t}");
+    // and off again
+    let (t, e) = s.call("edit", json!({"kiln": "mat U toon=none"}));
+    let k = std::fs::read_to_string(d.join("fixture.kiln")).unwrap();
+    assert!(!e && k.contains("\nmat U base=0.8,0.8,0.8\n") && k.contains("toon=toon3 rim=0.3"), "{t}\n{k}");
     // depth of field in one line: focus on an object, distance set from the view
     let (t, e) = s.call("edit", json!({"kiln": "cam Cam focus=Box fstop=2"}));
     assert!(!e, "{t}");
@@ -1655,9 +1689,9 @@ fn look_presets() {
         k.contains("ior=1.333") && k.contains("transmission=0.985"),
         "{k}"
     );
-    assert!(k.contains("jolteon_shader"), "{k}");
+    assert!(k.contains("vary=1"), "{k}");
     assert!(k.contains("alpha=mask"), "{k}");
-    // the realistic preset on what exists: cool sky fill, f/5.6 focused on the meshes
+    // the realistic preset on what exists: cool sky fill, f/5.6 sharp on what the camera shows
     let (t, e) = s.call("edit", json!({"kiln": "render look=realistic"}));
     assert!(
         !e && t.contains("\nlook: realistic preset on new things:"),
@@ -1666,7 +1700,7 @@ fn look_presets() {
     let k = std::fs::read_to_string(d.join("fixture.kiln")).unwrap();
     assert!(
         k.lines()
-            .any(|l| l.starts_with("cam Cam") && l.contains("fstop=5.6 focus=")),
+            .any(|l| l.starts_with("cam Cam") && l.contains("fstop=5.6") && l.contains("sharp=")),
         "{k}"
     );
     assert!(
@@ -1698,8 +1732,8 @@ fn look_presets() {
     );
     assert_eq!(k.contains("rim=0.2"), kiln_mcp::look::rim_native(), "{k}");
     // new mats join the ramp; look=none stops the presets
-    let (_, e) = s.call("edit", json!({"kiln": "mat Cloth base=0.9,0.2,0.1"}));
-    assert!(!e);
+    let (t, e) = s.call("edit", json!({"kiln": "mat Cloth base=0.9,0.2,0.1"}));
+    assert!(!e, "{t}");
     let k = std::fs::read_to_string(d.join("fixture.kiln")).unwrap();
     assert!(
         k.contains("mat Cloth base=0.9,0.2,0.1")
@@ -1800,4 +1834,142 @@ fn cycles_engines_are_named() {
     assert!(e && t.contains("blender-mode engine"), "{t}");
     let (t, e) = s.call("render", json!({"engine": "luxcore"}));
     assert!(e && t.contains("kiln-cycles (standalone Cycles)"), "{t}");
+}
+
+/// A long film can be asked how far it is, stopped, and goes on after the frames it had: in the same server, and after
+/// a restart, where `scene open` names it. Another scene starts at the first frame.
+#[test]
+fn a_film_stops_and_goes_on() {
+    let d = fixture("film_on");
+    let env = [("KILN_MCP_STUB_MS", "40")];
+    let film =
+        json!({"mode": "pt", "frames": "0..49", "res": "64x36", "spp": 8, "out": "renders/f.mp4"});
+    let kept = |t: &str| -> usize {
+        let n = t
+            .split("; ")
+            .find_map(|x| x.split(" of 50 frames are kept").next().filter(|y| *y != x));
+        n.unwrap_or_else(|| panic!("{t}")).parse().unwrap()
+    };
+    std::fs::create_dir_all(d.join("renders")).unwrap();
+    std::fs::write(d.join("renders/f.mp4"), "stub video, older").unwrap();
+    let old = |d: &Path| std::fs::read_to_string(d.join("renders/f.mp4")).unwrap();
+    let mut s = Srv::start(&d, &env);
+    s.call("scene", json!({"open": "fixture.kiln"}));
+    let (t, e) = s.call("render", film.clone());
+    assert!(
+        !e && t.contains("\npt, 50 frames, about ") && !t.contains("goes on"),
+        "{t}"
+    );
+    let (t, _) = s.call("wait", json!({"jobs": "1", "timeout": 0}));
+    assert!(
+        t.contains("job 1 running ") && t.contains("left: pt, "),
+        "{t}"
+    );
+    let (t, _) = s.call("wait", json!({"jobs": "1", "stop": true}));
+    assert!(
+        t.contains("job 1 failed ") && t.contains("E_STOPPED: stopped; "),
+        "{t}"
+    );
+    let a = kept(&t);
+    assert!(a > 0 && a < 50, "{t}");
+    assert_eq!(old(&d), "stub video, older");
+    // the same server
+    let (t, _) = s.call("render", film.clone());
+    assert!(
+        t.contains(&format!("\ngoes on after {a} of 50 frames")),
+        "{t}"
+    );
+    let (t, _) = s.call("wait", json!({"stop": true}));
+    let b = kept(&t);
+    assert!(b > a && b < 50, "{t}");
+    drop(s);
+    // a new one
+    let mut s = Srv::start(&d, &env);
+    let (t, _) = s.call("scene", json!({"open": "fixture.kiln"}));
+    let call = "`render mode=pt frames=0..49 res=64x36 spp=8 out=renders/f.mp4`";
+    assert!(
+        t.contains(&format!(
+            "\n! unfinished film, {b} of 50 frames kept: {call} goes on"
+        )),
+        "{t}"
+    );
+    let (t, _) = s.call("render", film.clone());
+    assert!(
+        t.contains(&format!("\ngoes on after {b} of 50 frames")),
+        "{t}"
+    );
+    let (t, _) = s.call("wait", json!({}));
+    assert!(t.contains("job 1 done"), "{t}");
+    assert_eq!(old(&d), "stub video\n".repeat(3));
+    assert!(!d.join("renders/.f.mp4.parts").exists());
+    // the scene changed: nothing of the old pictures is used
+    s.call("render", film.clone());
+    let (t, _) = s.call("wait", json!({"stop": true}));
+    kept(&t);
+    s.call("edit", json!({"kiln": "render exposure=1"}));
+    let (t, _) = s.call("render", film);
+    assert!(
+        t.contains("\npt, 50 frames, about") && !t.contains("goes on"),
+        "{t}"
+    );
+    // one that did not begin ends at once
+    s.call(
+        "render",
+        json!({"mode": "pt", "frames": "0..3", "res": "64x36"}),
+    );
+    let (t, _) = s.call("wait", json!({"jobs": "4", "stop": true, "timeout": 0}));
+    assert!(
+        t.contains("job 4 failed ") && t.contains("stopped before it began"),
+        "{t}"
+    );
+}
+
+/// A call that waits for a job holds up nothing: the calls after it are answered first, it reports progress when the
+/// client asked for it, and it can be taken back.
+#[test]
+fn a_waiting_call_holds_up_nothing() {
+    let d = fixture("wait_async");
+    let mut s = Srv::start(&d, &[("KILN_MCP_STUB_MS", "150")]);
+    s.call("scene", json!({"open": "fixture.kiln"}));
+    let call = |id: u32, tool: &str, a: Value, token: Option<&str>| {
+        let mut p = json!({"name": tool, "arguments": a});
+        if let Some(t) = token {
+            p["_meta"] = json!({"progressToken": t});
+        }
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": p}).to_string()
+    };
+    let film = json!({"mode": "pt", "frames": "0..29", "res": "64x36", "wait": true});
+    s.send(&call(100, "render", film, Some("p")));
+    s.send(&call(101, "wait", json!({"jobs": "1"}), None));
+    s.send(&call(102, "inspect", json!({"what": "bbox"}), None));
+    s.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":101}}"#);
+    s.send(r#"{"jsonrpc":"2.0","id":103,"method":"ping"}"#);
+    let (mut ids, mut done) = (vec![], vec![]);
+    while !ids.contains(&100) {
+        let mut l = String::new();
+        s.out.read_line(&mut l).unwrap();
+        let v: Value = serde_json::from_str(&l).unwrap();
+        if v["method"] == "notifications/progress" {
+            let p = &v["params"];
+            assert!(p["progressToken"] == "p" && p["total"] == 30, "{l}");
+            assert!(p["message"].as_str().unwrap().starts_with("job 1 "), "{l}");
+            done.push(p["progress"].as_u64().unwrap());
+            continue;
+        }
+        ids.push(v["id"].as_u64().unwrap());
+        if v["id"] == 100 {
+            assert!(
+                v["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("job 1 done"),
+                "{l}"
+            );
+        }
+    }
+    assert_eq!(ids, [102, 103, 100]);
+    assert!(
+        !done.is_empty() && done.windows(2).all(|w| w[0] < w[1]),
+        "{done:?}"
+    );
 }

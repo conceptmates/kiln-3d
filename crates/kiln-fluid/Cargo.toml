@@ -1,0 +1,11 @@
+[package]
+name = "kiln-fluid"
+description = "Smoke and fire on a grid: a small gas solver that hands over one box of soot and heat per frame; and liquid as drops between moving walls, with one closed surface per frame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Threads (MIT OR Apache-2.0), as in the other crates.
+rayon = "1"

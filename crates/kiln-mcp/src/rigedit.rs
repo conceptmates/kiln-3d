@@ -199,7 +199,20 @@ pub(crate) fn rm(
         return true;
     }
     clear(ks, no, lines, index);
+    if w == "bone" {
+        rm_moves(|n| n == target, no, lines);
+    }
     true
+}
+
+/// Takes out the `move` lines of the bones `of` names: without their bone the file would not open.
+fn rm_moves(of: impl Fn(&str) -> bool, no: usize, lines: &mut [(String, Option<usize>)]) {
+    for l in lines.iter_mut().filter(|l| l.0.trim_start().starts_with("move ")) {
+        if text::tokens(&l.0).get(1).is_some_and(|t| of(&text::unquote(&t.text))) {
+            l.0.clear();
+            l.1 = Some(no);
+        }
+    }
 }
 
 /// Removing object `n`: its rig lines (bones `n.*`, constraints it owns) go, and lines using it as
@@ -214,11 +227,12 @@ pub(crate) fn rm_obj(
     let ks: Vec<Key> = index
         .keys()
         .filter(
-            |k| matches!(k, Key::Rig(kw, t, _) if t.starts_with(&pre) || (kw == "con" && t == n)),
+            |k| matches!(k, Key::Rig(kw, t, _) if (matches!(kw.as_str(), "bone" | "pose" | "ik" | "con") && t.starts_with(&pre)) || (kw == "con" && t == n)),
         )
         .cloned()
         .collect();
     clear(ks, no, lines, index);
+    rm_moves(|t| t.starts_with(&pre) && !index.contains_key(&Key::Ent("obj", t.to_string())), no, lines);
     for l in lines.iter_mut() {
         let t = text::tokens(&l.0);
         let has = |key: &str| {

@@ -4,6 +4,7 @@
 //! audio (GPU encode only) and its reply reads the file back: codecs, duration, frame count and
 //! the mix peak, then the edit's review items (`crate::seqcheck`) with their fix lines.
 use super::*;
+use crate::route::Ask;
 use crate::seqcheck::{self, Item};
 
 /// Seconds as `10` or `9.97`.
@@ -46,10 +47,11 @@ impl Server {
     pub(super) fn render_seq(
         &mut self,
         m: &Map<String, Value>,
-        mode: &str,
+        ask: Ask,
         inline: bool,
         block: bool,
     ) -> R {
+        let fast = ask.mode == Some(NativeMode::Fast);
         let pr = self.proj.as_mut().ok_or_else(no_project)?;
         let items = pr.seq_items(true);
         let hard: Vec<ToolError> = items
@@ -92,7 +94,7 @@ impl Server {
                 "frames=1..300 for the video, or listed frames for a contact sheet",
             ));
         }
-        let sheet = listed || png || (mode == "fast" && !mp4);
+        let sheet = listed || png || (fast && !mp4);
         let [w, h] = seqcheck::res(&pr.scene, &pr.seq);
         let res = match s(m, "res")? {
             None => None,
@@ -104,6 +106,7 @@ impl Server {
         };
         let rev = pr.scene.rev;
         let dir = pr.dir.clone();
+        let path = pr.path.clone();
         let finish = s(m, "finish")?.map(|f| dir.join(f));
         let doc = kiln_lang::seq::Doc {
             scene: Some(pr.scene.clone()),
@@ -116,21 +119,44 @@ impl Server {
             } else {
                 fr
             };
-            return self.seq_sheet(&doc, &dir, f, res, out_arg, finish, rev, inline, items);
+            let ask = Ask { draft: true, ..ask };
+            return self.seq_sheet(&doc, &dir, f, ask, res, out_arg, finish, rev, inline, items);
         } else {
             span
         };
         let out = match out_arg {
-            Some(o) => dir.join(o),
-            None => dir.join("renders").join(format!("r{rev}_edit.mp4")),
+            Some(o) => may(dir.join(o), true)?,
+            None => free(self, dir.join("renders").join(format!("r{rev}_edit.mp4"))),
         };
-        let spp = if mode == "fast" { 1 } else { FINAL_SPP };
-        self.seq_final(&doc, &dir, what_frames, res, out, finish, spp, inline, block, items)
+        // a film of an edit says how long it takes, and a fast render of the same frames replaces it
+        let film = (path, what_frames[0], what_frames[1]);
+        let mut stopped = String::new();
+        if fast {
+            for id in self.jobs.replace(&film) {
+                stopped += &format!("\nstopped job {id}, which rendered these frames");
+            }
+        }
+        // a film goes out: its pictures need a licence
+        let own = doc.scene.as_ref().map(kiln_lang::print).unwrap_or_default();
+        let rights = crate::web::unknown(&crate::web::strips(&dir, &own, &doc.seq)).map_or(String::new(), |l| format!("\n{l}"));
+        let r = self.seq_final(&doc, &dir, film, ask, res, out, finish, inline, block, items)?;
+        Ok(r + &stopped + &rights)
     }
 }
 
-/// Scene-strip samples per frame in a final (fast renderer, accumulated).
-pub const FINAL_SPP: u32 = 8;
+/// The path, when a render may write it.
+fn may(p: PathBuf, film: bool) -> Result<PathBuf, Vec<ToolError>> {
+    crate::backend::may_write(&p, film).map_err(|e| vec![e.into()])?;
+    Ok(p)
+}
+
+/// [`crate::project::Project::free`] of the open project.
+fn free(s: &mut Server, p: PathBuf) -> PathBuf {
+    match &mut s.proj {
+        Some(pr) => pr.free(p),
+        None => p,
+    }
+}
 
 /// `res=WxH` or `N%` of the edit's size (even sides).
 ///
@@ -172,6 +198,7 @@ impl Server {
         _: &kiln_lang::seq::Doc,
         _: &Path,
         _: Vec<i32>,
+        _: Ask,
         _: Option<[u32; 2]>,
         _: Option<String>,
         _: Option<PathBuf>,
@@ -187,11 +214,11 @@ impl Server {
         &mut self,
         _: &kiln_lang::seq::Doc,
         _: &Path,
-        _: [i32; 2],
+        _: (PathBuf, i32, i32),
+        _: Ask,
         _: Option<[u32; 2]>,
         _: PathBuf,
         _: Option<PathBuf>,
-        _: u32,
         _: bool,
         _: bool,
         _: Vec<Item>,
@@ -247,6 +274,7 @@ impl Server {
         doc: &kiln_lang::seq::Doc,
         dir: &Path,
         show: Vec<i32>,
+        ask: Ask,
         res: Option<[u32; 2]>,
         out_arg: Option<String>,
         finish: Option<PathBuf>,
@@ -254,15 +282,13 @@ impl Server {
         inline: bool,
         mut items: Vec<Item>,
     ) -> R {
+        // before the frames are made
+        let named = out_arg.map(|o| may(dir.join(o), false)).transpose()?;
         let mut all = show.clone();
         all.extend(seqcheck::title_frames(&doc.seq));
         all.sort();
         all.dedup();
-        let opts = kiln_seq::Options {
-            spp: 1,
-            res,
-            ..Default::default()
-        };
+        let opts = kiln_seq::Options { res, ..options(ask) };
         let (opts, dim) = finished(opts, finish)?;
         let locks = GpuLocks::from_env();
         let wait = GpuLocks::wait_from_env();
@@ -271,7 +297,8 @@ impl Server {
             let _held = locks
                 .acquire(Some(wait))
                 .ok_or_else(|| vec![ToolError::from(locks.busy(wait))])?;
-            kiln_seq::stills(doc, dir, &all, &opts).map_err(|e| vec![seq_err(e)])?
+            let mut scenes = crate::gpu::EditScenes::default();
+            kiln_seq::stills(doc, dir, &all, &opts, &mut scenes).map_err(|e| vec![seq_err(e)])?
         };
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         items.extend(seqcheck::text::contrast(&doc.seq, dir, &stills));
@@ -281,9 +308,9 @@ impl Server {
             .map(image)
             .collect();
         let sheet = crate::preview::sheet(&imgs, 320);
-        let out = match out_arg {
-            Some(o) => dir.join(o),
-            None => dir.join("renders").join(format!("r{rev}_edit_sheet.png")),
+        let out = match named {
+            Some(o) => o,
+            None => free(self, dir.join("renders").join(format!("r{rev}_edit_sheet.png"))),
         };
         if let Some(p) = out.parent() {
             std::fs::create_dir_all(p).map_err(|e| e1("E_IO", e.to_string(), ""))?;
@@ -319,49 +346,66 @@ impl Server {
         &mut self,
         doc: &kiln_lang::seq::Doc,
         dir: &Path,
-        span: [i32; 2],
+        film: (PathBuf, i32, i32),
+        ask: Ask,
         res: Option<[u32; 2]>,
         out: PathBuf,
         finish: Option<PathBuf>,
-        spp: u32,
         inline: bool,
         block: bool,
         items: Vec<Item>,
     ) -> R {
         let codec = kiln_seq::encode::default_codec().to_string();
+        let span = [film.1, film.2];
         let n = (span[1] - span[0] + 1).max(0) as usize;
         let [w, h] = match (res, &doc.scene) {
             (Some(r), _) => r,
             (None, Some(s)) => seqcheck::res(s, &doc.seq),
             (None, None) => doc.seq.res.unwrap_or([1920, 1080]),
         };
-        let what = format!("edit kiln-seq fast ({codec}+aac) {n}f {w}x{h}");
+        let scenes = edit_mode(doc, dir, span, &ask)?;
+        let mode = scenes.unwrap_or(NativeMode::Fast);
+        let what = format!("edit kiln-seq {} ({codec}+aac) {n}f {w}x{h}", mode.as_str());
         let id = self.jobs.add(what.clone(), n);
+        let timed = scenes.is_some() && n >= crate::jobs::FILM_MIN;
+        if timed {
+            self.jobs.film(id, film);
+            self.jobs.with_film(id, |f| f.quick = mode == NativeMode::Fast);
+        }
         let jobs = self.jobs.clone();
         let (doc, dir2, out2) = (doc.clone(), dir.to_path_buf(), out.clone());
         let opts = kiln_seq::Options {
             frames: Some(span),
             res,
-            spp,
-            ..Default::default()
+            ..options(ask)
         };
+        let mut call = format!("render mode={} frames={}..{} res={w}x{h}", mode.as_str(), span[0], span[1]);
+        call += &ask.spp.map(|n| format!(" spp={n}")).unwrap_or_default();
+        call += &finish.as_ref().map(|f| format!(" finish={}", rel(dir, f))).unwrap_or_default();
+        call += &format!(" out={}", rel(dir, &out));
         let (opts, dim) = finished(opts, finish)?;
         std::thread::Builder::new()
             .name("kiln-seq".into())
             .spawn(move || {
                 let locks = GpuLocks::from_env();
                 let _held = locks.acquire(None);
+                if jobs.stopped(Some(id)).is_err() {
+                    return;
+                }
                 jobs.start(id);
                 // `wait` shows frames done: poll the encoder's counter while the job runs
                 let done = std::sync::atomic::AtomicBool::new(false);
                 let r = std::thread::scope(|sc| {
                     sc.spawn(|| {
                         while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                            jobs.progress(id, opts.progress.get());
+                            let kept = jobs.get(&[id]).first().and_then(|j| j.film.as_ref()).map_or(0, |f| f.kept);
+                            jobs.progress(id, kept + opts.progress.get());
                             std::thread::sleep(Duration::from_millis(200));
                         }
                     });
-                    let r = final_job(&doc, &dir2, &out2, &opts, items, inline);
+                    let mut scenes = edit_scenes(&jobs, timed.then_some((id, n)));
+                    let film = timed.then_some((&*jobs, id, call.as_str()));
+                    let r = final_job(&doc, &dir2, &out2, &opts, &mut scenes, items, inline, film);
                     done.store(true, std::sync::atomic::Ordering::Relaxed);
                     r
                 });
@@ -371,25 +415,128 @@ impl Server {
                 jobs.finish(id, r.map(|(t, _)| t));
             })
             .map_err(|e| e1("E_RENDER", format!("spawn: {e}"), ""))?;
+        let spp = ask.spp.unwrap_or(FAST_FINAL_SPP);
+        let again = match mode {
+            NativeMode::Pt => "the same frames with mode=fast out=<name>.mp4 stop this one".to_string(),
+            NativeMode::Fast if spp > QUICK_SPP => quicker("mode=fast out=<name>.mp4 spp=", spp),
+            NativeMode::Fast => String::new(),
+        };
+        let (est, long) = self.film_time(id, n, timed, block, &again);
+        if let Some(l) = long {
+            return Ok(l + &est + &dim);
+        }
         if block {
-            return Ok(self.block_on(id) + &dim);
+            return Ok(self.block_on(id, &dim));
         }
         Ok(format!(
-            "job {id} {what} -> {}; wait jobs={id}{dim}",
+            "job {id} {what} -> {}; wait jobs={id}{est}{dim}",
             rel(dir, &out)
         ))
     }
 }
 
-/// The render thread: MP4, then the review on composited title frames, then the read-back.
+/// Samples of a fast film that are fine for a look.
 #[cfg(feature = "render")]
+pub(crate) const QUICK_SPP: u32 = 8;
+
+/// What fewer samples save: the time of a fast picture goes with its samples.
+#[cfg(feature = "render")]
+pub(crate) fn quicker(arg: &str, spp: u32) -> String {
+    let times = f64::from(spp) / f64::from(QUICK_SPP);
+    format!("{arg}{QUICK_SPP} is about {} times quicker", report::num(times, 1))
+}
+
+/// What the call says about the scene strips.
+#[cfg(feature = "render")]
+fn options(ask: Ask) -> kiln_seq::Options {
+    kiln_seq::Options {
+        mode: ask.mode.map(|m| match m {
+            NativeMode::Fast => kiln_ir::Mode::Fast,
+            NativeMode::Pt => kiln_ir::Mode::Pt,
+        }),
+        spp: ask.spp,
+        denoise: ask.denoise,
+        draft: ask.draft,
+        ..Default::default()
+    }
+}
+
+/// `pt` when a scene strip in `span` renders with pt, `None` without scene strips; the first strip whose scene is missing
+/// is an error.
+#[cfg(feature = "render")]
+fn edit_mode(doc: &kiln_lang::seq::Doc, dir: &Path, span: [i32; 2], ask: &Ask) -> Result<Option<NativeMode>, Vec<ToolError>> {
+    let mut mode = None;
+    for st in &doc.seq.strips {
+        let seen = st.frames[0] <= span[1] && st.frames[1] >= span[0];
+        if !seen || !matches!(st.kind, kiln_ir::seq::StripKind::Scene { .. }) {
+            continue;
+        }
+        let (scene, _) =
+            kiln_seq::sources::strip_scene(st, doc.scene.as_ref(), dir).map_err(|e| vec![seq_err(e)])?;
+        if mode != Some(NativeMode::Pt) {
+            mode = Some(crate::route::native(&scene, ask, [16, 16]).mode);
+        }
+    }
+    Ok(mode)
+}
+
+/// The renderer of the scene strips; for a film (job, frames) it keeps the time estimate.
+#[cfg(feature = "render")]
+fn edit_scenes(jobs: &Arc<crate::jobs::Jobs>, film: Option<(u32, usize)>) -> crate::gpu::EditScenes {
+    let Some((id, n)) = film else {
+        return Default::default();
+    };
+    let jobs = jobs.clone();
+    crate::gpu::EditScenes::telling(Box::new(move |c| {
+        jobs.with_film(id, |f| {
+            // the pictures counted are those of the frames that are left
+            let n = (n - f.kept.min(n)).max(1) as f64;
+            f.frame = Some((c.secs / n, c.done));
+            f.fast = c.fast.map(|s| s / n);
+        });
+        Ok(())
+    }))
+}
+
+/// The parts of the film `out`. The render that this one replaces may still be at its last frame.
+#[cfg(feature = "render")]
+fn parts_of(
+    doc: &kiln_lang::seq::Doc,
+    dir: &Path,
+    out: &Path,
+    opts: &kiln_seq::Options,
+    call: &str,
+) -> Result<Option<kiln_io::film::Parts>, ToolError> {
+    let scene = doc.scene.as_ref().map(|s| {
+        let mut s = s.clone();
+        s.rev = 0;
+        kiln_lang::print(&s)
+    });
+    let text = scene.unwrap_or_default() + &kiln_lang::seq::print_seq(&doc.seq);
+    let t = std::time::Instant::now();
+    loop {
+        match kiln_seq::kept(doc, &text, dir, out, opts, call) {
+            Err(e) if e.code == "E_BUSY" && t.elapsed() < Duration::from_secs(60) => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            r => return r.map_err(seq_err),
+        }
+    }
+}
+
+/// The render thread: MP4, then the review on composited title frames, then the read-back. `film`: the job and the call
+/// of one that keeps its finished frames and can be stopped.
+#[cfg(feature = "render")]
+#[allow(clippy::too_many_arguments)]
 fn final_job(
     doc: &kiln_lang::seq::Doc,
     dir: &Path,
     out: &Path,
     opts: &kiln_seq::Options,
+    scenes: &mut crate::gpu::EditScenes,
     mut items: Vec<Item>,
     inline: bool,
+    film: Option<(&crate::jobs::Jobs, u32, &str)>,
 ) -> Result<(String, Option<Vec<u8>>), ToolError> {
     if let Some(p) = out.parent() {
         std::fs::create_dir_all(p).map_err(|e| ToolError::new("E_IO", e.to_string(), ""))?;
@@ -408,7 +555,25 @@ fn final_job(
         grab,
         ..opts.clone()
     };
-    let rep = kiln_seq::render(doc, dir, out, &opts).map_err(seq_err)?;
+    let parts = match film {
+        Some((_, _, call)) => parts_of(doc, dir, out, &opts, call)?,
+        None => None,
+    };
+    if let (Some((jobs, id, _)), Some(p)) = (film, &parts) {
+        jobs.with_film(id, |f| f.kept = p.done());
+    }
+    let stop = || film.is_some_and(|(jobs, id, _)| jobs.stopped(Some(id)).is_err());
+    let keep = parts.map(|parts| kiln_seq::Keep { parts, stop: &stop });
+    let rep = kiln_seq::render_kept(doc, dir, out, &opts, scenes, keep).map_err(|e| {
+        let mut t = seq_err(e);
+        // whose place it left: a fast render, or nobody
+        if let (Some((jobs, id, _)), "E_STOPPED") = (film, t.code) {
+            if let Err(why) = jobs.stopped(Some(id)) {
+                t.msg = format!("{}; {}", why.msg, t.msg);
+            }
+        }
+        t
+    })?;
     items.extend(seqcheck::text::contrast(&doc.seq, dir, &rep.stills));
     let mut jpeg = None;
     if inline {
@@ -449,12 +614,16 @@ fn final_job(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| out.display().to_string());
     let t = format!(
-        "-> {fs_rel} ({vtxt}; {atxt}; {} s){peak}; {} MB in {} s ({} fps, scene strips spp={}){}",
+        "-> {fs_rel} ({vtxt}; {atxt}; {} s){peak}; {} MB in {} s ({} fps){}{}",
         secs(dur),
         report::num(rep.bytes as f64 / 1e6, 1),
         secs(rep.wall_ms / 1000.0),
         report::num(rep.encode_fps, 0),
-        opts.spp,
+        if rep.scenes.is_empty() {
+            String::new()
+        } else {
+            format!("; scene strips {}", rep.scenes)
+        },
         items_text(&items, true)
     );
     Ok((t, jpeg))

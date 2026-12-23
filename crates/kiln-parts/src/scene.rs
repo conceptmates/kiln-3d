@@ -7,7 +7,7 @@
 use crate::{ensure_glb, find, params, PartError};
 use kiln_ir::{
     AssetRef, ChangeSet, Extras, Id, Index, Kind, Material, Mesh, MeshInst, MeshSrc, ObjKind,
-    Object, Scene, Transform,
+    Object, Scene, Tex, TexSlot, Transform,
 };
 use serde_json::json;
 use std::path::Path;
@@ -60,6 +60,8 @@ pub struct Added {
     pub mats_created: Vec<String>,
     /// For metarigs ([`crate::rigs`]): (rig part, landmark count, control count); no mesh then.
     pub rig: Option<(String, usize, usize)>,
+    /// What `detail=auto` came to, and why.
+    pub step: Option<String>,
     pub changes: ChangeSet,
 }
 
@@ -81,7 +83,7 @@ impl Added {
             );
         }
         format!(
-            "added {} rev={} mesh={}{} glb={}{} mats={}",
+            "added {} rev={} mesh={}{} glb={}{} mats={}{}",
             self.name,
             rev,
             self.mesh_name,
@@ -92,7 +94,11 @@ impl Added {
                 .iter()
                 .map(|(s, m)| format!("{s}:{m}"))
                 .collect::<Vec<_>>()
-                .join(",")
+                .join(","),
+            self.step
+                .iter()
+                .map(|s| format!(" {s}"))
+                .collect::<String>()
         )
     }
 }
@@ -128,11 +134,42 @@ pub fn slot_material(slot: &crate::Slot, name: &str) -> Material {
     m.rough = slot.rough;
     m.metal = slot.metal;
     m.transmission = slot.transmission;
+    m.clear_shadow = slot.clear;
+    m.translucency = slot.thin;
+    m.specular = slot.shine;
+    m.vertex_color = slot.vcol;
     if slot.emit > 0.0 {
         m.emit = l;
         m.emit_strength = slot.emit;
     }
     m
+}
+
+/// The pictures of twigs on a leaf material: outline and light, slopes, how much light goes through.
+fn twigs(m: &mut Material, kind: crate::bark::Kind, project: &Path) -> Result<(), PartError> {
+    let [colour, slopes] = crate::sprig::ensure(kind, project)?;
+    m.alpha = kiln_ir::AlphaMode::Mask;
+    m.translucency = (m.translucency / crate::sprig::THIN as f32).min(1.0);
+    m.tex
+        .retain(|t| !matches!(t.slot, TexSlot::Normal | TexSlot::Translucency));
+    for (slot, file) in [
+        (TexSlot::Base, &colour),
+        (TexSlot::Normal, &slopes),
+        (TexSlot::Translucency, &slopes),
+    ] {
+        m.tex.push(Tex {
+            slot,
+            src: AssetRef {
+                file: file.clone(),
+                frag: String::new(),
+            },
+            uv: 0,
+            xf: None,
+            wrap: Default::default(),
+            filter: Default::default(),
+        });
+    }
+    Ok(())
 }
 
 fn scene_err(i: impl std::fmt::Display) -> PartError {
@@ -167,7 +204,10 @@ pub fn add_part(
         return crate::rigs::add_rig(scene, t, kv, opts);
     }
     let def = find(part)?;
-    let p = params::resolve(def.name, def.params, kv)?;
+    let mut kv = kv.to_vec();
+    let at = Some((opts.pos, opts.scale));
+    let step = crate::step::auto(scene, project, def.name, &mut kv, at)?;
+    let p = params::resolve(def.name, def.params, &kv)?;
     // Validate names before touching the disk.
     for (slot, _) in &opts.mats {
         if !def.slots.iter().any(|s| s.name == slot) {
@@ -220,6 +260,8 @@ pub fn add_part(
         None => None,
     };
     let ens = ensure_glb(project, def, &p)?;
+    let bark = crate::bark::Kind::of(def.name, &p);
+    let leaf = crate::sprig::of(def.name, &p);
 
     let mut slot_mats = Vec::new();
     let mut to_create = Vec::new();
@@ -229,7 +271,14 @@ pub fn add_part(
             .iter()
             .find(|(s, _)| s == slot)
             .map(|(_, m)| m.clone());
-        let name = mapped.unwrap_or_else(|| format!("{}_{slot}", def.name));
+        let name = mapped.unwrap_or_else(|| match bark {
+            // one bark for all plants of a kind
+            Some(b) if slot == "bark" => b.mat().into(),
+            _ if slot == "leaf" && leaf.is_some() => {
+                leaf.map(crate::sprig::mat).unwrap_or_default().into()
+            }
+            _ => format!("{}_{slot}", def.name),
+        });
         if find_id(scene, Kind::Material, &name).is_none() && !to_create.contains(&name) {
             to_create.push(name.clone());
         }
@@ -248,6 +297,30 @@ pub fn add_part(
 
     let mut tx = scene.begin();
     let mut mats_created = Vec::new();
+    // leaves are cut out by a picture: a plain material of the user's gets it in a copy
+    for (slot, name) in &mut slot_mats {
+        let (Some(b), "leaf") = (leaf, slot.as_str()) else {
+            continue;
+        };
+        let Some(own) = find_id(tx.get(), Kind::Material, name)
+            .and_then(|i| tx.get().material(i))
+            .cloned()
+        else {
+            continue;
+        };
+        if own.tex.iter().any(|t| t.slot == TexSlot::Base) || own.graph.is_some() {
+            continue;
+        }
+        *name = format!("{}_{}", own.name, crate::sprig::mat(b));
+        if find_id(tx.get(), Kind::Material, name).is_none() {
+            let mut copy = own;
+            copy.id = Id(0);
+            copy.name.clone_from(name);
+            twigs(&mut copy, b, project)?;
+            tx.add_material(copy).map_err(scene_err)?;
+            mats_created.push(name.clone());
+        }
+    }
     for name in &to_create {
         let slot_name = slot_mats
             .iter()
@@ -260,8 +333,30 @@ pub fn add_part(
             .find(|s| s.name == slot_name)
             .copied()
             .unwrap_or(def.slots[0]);
-        tx.add_material(slot_material(&slot, name))
-            .map_err(scene_err)?;
+        let mut mat = slot_material(&slot, name);
+        if let Some(b) = leaf.filter(|b| slot.name == "leaf" && crate::sprig::mat(*b) == name) {
+            twigs(&mut mat, b, project)?;
+        }
+        if let Some(b) = bark.filter(|b| slot.name == "bark" && b.mat() == name) {
+            mat.base = [1.0; 4];
+            for (slot, file) in [TexSlot::Base, TexSlot::Normal]
+                .into_iter()
+                .zip(b.ensure(project)?)
+            {
+                mat.tex.push(Tex {
+                    slot,
+                    src: AssetRef {
+                        file,
+                        frag: String::new(),
+                    },
+                    uv: 0,
+                    xf: None,
+                    wrap: Default::default(),
+                    filter: Default::default(),
+                });
+            }
+        }
+        tx.add_material(mat).map_err(scene_err)?;
         mats_created.push(name.clone());
     }
     let mat_ids: Vec<Id> = slot_mats
@@ -337,6 +432,172 @@ pub fn add_part(
         slot_mats,
         mats_created,
         rig: None,
+        step,
         changes,
     })
+}
+
+/// How a part covers a surface when nothing else is said (`place` keys).
+fn habit(part: &str) -> &'static [(&'static str, &'static str)] {
+    match part {
+        "litter" => &[
+            ("density", "7"),
+            ("align", "1"),
+            ("tilt", "4"),
+            ("size", "0.7..1.3"),
+            ("patch", "1.2,0.7"),
+            ("tint", "0.25"),
+        ],
+        "moss" => &[
+            ("density", "4"),
+            ("align", "1"),
+            ("tilt", "4"),
+            ("size", "0.4..1.5"),
+            ("patch", "0.9,1"),
+        ],
+        "tuft" => &[
+            ("density", "45"),
+            ("size", "0.45..1.35"),
+            ("tilt", "14"),
+            ("patch", "0.8,0.85"),
+            ("tint", "0.3"),
+        ],
+        "stone" => &[
+            ("density", "3"),
+            ("size", "0.3..1.4"),
+            ("align", "0.7"),
+            ("tilt", "12"),
+            ("sink", "0.03"),
+        ],
+        "tree" => &[
+            ("density", "0.05"),
+            ("min", "3"),
+            ("size", "0.75..1.25"),
+            ("tint", "0.25"),
+        ],
+        "trunk" => &[
+            ("density", "0.15"),
+            ("min", "1.6"),
+            ("size", "0.8..1.25"),
+            ("tilt", "2"),
+        ],
+        "bush" => &[
+            ("density", "0.15"),
+            ("min", "1"),
+            ("size", "0.6..1.3"),
+            ("patch", "5,0.7"),
+            ("tint", "0.25"),
+        ],
+        _ => &[("density", "1"), ("min", "1")],
+    }
+}
+
+/// Spread a part over a surface: three seeds of it as hidden objects and one `geo <name> place` line that
+/// uses them, all to be edited afterwards like any other line. Keys the part does not have are that
+/// line's (`cover=<object>` is its `on=`); what is not given follows the part's habit. `seed` starts the seeds there.
+///
+/// ```
+/// let dir = std::env::temp_dir().join(format!("kp-cover-{}", std::process::id()));
+/// let mut s = kiln_lang::parse("mesh g plane size=4\nobj Ground mesh=g").unwrap();
+/// let kv = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+/// let o = kiln_parts::AddOpts::default();
+/// let n = kiln_parts::cover(&mut s, &dir, "litter", &kv(&[("autumn", "0.8"), ("cover", "Ground"), ("density", "3")]), &o).unwrap();
+/// let t = kiln_lang::print(&s);
+/// assert!(n == "litter" && t.contains("geo litter place on=Ground inst=litter_a,litter_b,litter_c density=3 "), "{t}");
+/// std::fs::remove_dir_all(&dir).ok();
+/// ```
+pub fn cover(
+    scene: &mut Scene,
+    project: &Path,
+    part: &str,
+    kv: &[(String, String)],
+    opts: &AddOpts,
+) -> Result<String, PartError> {
+    let def = find(part)?;
+    let keys = kiln_geo::recipe::keys("place");
+    let (mut place, mut own) = (vec![], vec![]);
+    for (k, v) in kv {
+        match k.as_str() {
+            "cover" => place.insert(0, ("on".to_string(), v.clone())),
+            k if def.params.iter().any(|p| p.key == k) || !keys.contains(&k) => {
+                own.push((k.to_string(), v.clone()))
+            }
+            _ => place.push((k.clone(), v.clone())),
+        }
+    }
+    let mut kv = own;
+    crate::step::auto(scene, project, def.name, &mut kv, None)?;
+    match place.first().filter(|p| p.0 == "on") {
+        Some((_, on)) if find_id(scene, Kind::Object, on).is_some() => {}
+        _ => {
+            let m = "cover=<object> names the surface; no object of that name";
+            return Err(PartError::new("cover", m, ""));
+        }
+    }
+    // one step of undo, and nothing left behind by a mistake
+    let mut s = scene.clone();
+    let name = unique(&s, Kind::Object, opts.name.as_deref().unwrap_or(def.name));
+    let seeds = def.params.iter().any(|p| p.key == "seed");
+    let first: u32 = kv
+        .iter()
+        .find(|p| p.0 == "seed")
+        .and_then(|p| p.1.parse().ok())
+        .unwrap_or(1);
+    let mut inst = vec![];
+    for i in 0..if seeds { 3 } else { 1 } {
+        let mut own = kv.to_vec();
+        if seeds {
+            own.retain(|p| p.0 != "seed");
+            own.push(("seed".into(), (first + i).to_string()));
+        }
+        let n = unique(
+            &s,
+            Kind::Object,
+            &format!("{name}_{}", ["a", "b", "c"][i as usize]),
+        );
+        let o = AddOpts {
+            name: Some(n.clone()),
+            mats: opts.mats.clone(),
+            scale: opts.scale,
+            ..Default::default()
+        };
+        let a = add_part(&mut s, project, part, &own, &o)?;
+        if let Some(o) = s.objects.iter_mut().find(|o| o.id == a.object) {
+            o.visible = false;
+        }
+        inst.push(n);
+    }
+    let mut args = vec![("inst".to_string(), inst.join(","))];
+    args.extend(place.iter().filter(|p| p.0 != "inst").cloned());
+    for (k, v) in habit(def.name) {
+        // a number of copies replaces the density
+        let said = args
+            .iter()
+            .any(|a| a.0 == *k || (*k == "density" && a.0 == "count"));
+        if !said {
+            args.push((k.to_string(), v.to_string()));
+        }
+    }
+    let fail =
+        |e: String| PartError::new("cover", e, "keys the part lacks are those of `geo place`");
+    let g = kiln_geo::recipe::expand("place", &args).map_err(fail)?;
+    for n in g.nodes.iter().flat_map(kiln_geo::place::names) {
+        if find_id(&s, Kind::Object, &n).is_none() {
+            return Err(fail(format!("no object '{n}'")));
+        }
+    }
+    let mut o = Object::new(Id(0), &name);
+    o.geo = Some(Box::new(g));
+    o.parent = match &opts.parent {
+        Some(p) => {
+            Some(find_id(&s, Kind::Object, p).ok_or_else(|| fail(format!("no object '{p}'")))?)
+        }
+        None => None,
+    };
+    let mut tx = s.begin();
+    tx.add_object(o).map_err(scene_err)?;
+    tx.commit()
+        .map_err(|v| scene_err(v.first().map_or(String::new(), |i| i.to_string())))?;
+    *scene = s;
+    Ok(name)
 }

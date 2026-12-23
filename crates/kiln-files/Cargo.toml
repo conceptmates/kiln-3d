@@ -1,0 +1,19 @@
+[package]
+name = "kiln-files"
+description = "Kiln: OBJ, STL, PLY, FBX and BVH files to glTF, and meshes to OBJ, STL and PLY"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde_json = "1"
+# Gaussian splats: `.spz` is packed with gzip or zstd (MIT OR Apache-2.0; both are built for other crates already)
+flate2 = "1"
+zstd = { version = "0.14", default-features = false }
+# FBX: ufbx, one C file without dependencies, built by `cc` (MIT OR Unlicense)
+ufbx = "0.11"
+# textures glTF has no place for (TGA, BMP, TIFF) become PNG (MIT OR Apache-2.0; kiln-seq uses the same crate)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "tiff"] }
+# picture layers in one file (BSD-3-Clause; kiln-cycles uses the same crate)
+exr = "1.74"

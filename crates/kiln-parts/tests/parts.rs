@@ -353,7 +353,7 @@ fn deterministic_bytes_and_hashes() {
     }
     // Golden: the content hash of a default cube must never drift without a GEN_VERSION bump.
     let cube = make("cube", &[]).unwrap();
-    assert_eq!(cube.hash(), "720f6e3bf7b34acb");
+    assert_eq!(cube.hash(), "9994b0afde158bbf");
     assert_eq!(cube.key(), "cube?bevel=0&bseg=3&d=1&h=1&w=1");
     // Equal values name the same instance; key order and number spelling do not matter.
     let a = make("table", &kv(&["w=1.20", "d=0.6"])).unwrap();
@@ -440,6 +440,23 @@ fn scene_roundtrips_through_kiln_text() {
         ]
     );
     assert_eq!(a.mats_created, vec!["table_legs".to_string()]);
+    // A tree brings the picture of its bark; two of a kind share it.
+    for _ in 0..2 {
+        let t = add_part(
+            &mut s,
+            &dir,
+            "tree",
+            &kv(&["kind=birch", "detail=far"]),
+            &AddOpts::default(),
+        );
+        assert_eq!(t.unwrap().slot_mats[1].1, "birch_bark");
+    }
+    let bark = s.materials.iter().find(|m| m.name == "birch_bark").unwrap();
+    assert_eq!(
+        (bark.tex.len(), bark.base, bark.vertex_color),
+        (2, [1.0; 4], true)
+    );
+    assert!(bark.tex.iter().all(|t| dir.join(&t.src.file).is_file()));
     // Same part again: GLB cached, mesh shared.
     let b = add_part(
         &mut s,
@@ -610,7 +627,7 @@ fn catalog_is_complete_and_described() {
         .filter(|d| d.kind == Kind::Primitive)
         .count();
     let parts = catalog().iter().filter(|d| d.kind == Kind::Part).count();
-    assert_eq!((prims, parts), (9, 28));
+    assert_eq!((prims, parts), (9, 40));
     let mut names: Vec<_> = catalog().iter().map(|d| d.name).collect();
     names.sort();
     names.dedup();
@@ -624,4 +641,167 @@ fn catalog_is_complete_and_described() {
         );
         assert_eq!(find(d.name).unwrap().name, d.name);
     }
+}
+
+/// `kiln parts add` puts its lines into a file and leaves the rest of it alone.
+#[test]
+fn cli_add_keeps_the_users_lines() {
+    let dir = std::env::temp_dir().join(format!("kiln-parts-kept-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("s.kiln");
+    let mine = "# do not touch\r\nscene s\r\nmat   Oak base=#aa7744\t# brand\r\nstrip A color=1,0,0 frames=0..20 # red\r\n# end\r\n";
+    std::fs::write(&p, mine).unwrap();
+    let add = |name: &str| {
+        let a = ["add", p.to_str().unwrap(), "cube", "--name", name];
+        kiln_parts::cli::run(a.iter().map(|s| s.to_string()).collect())
+    };
+    for n in ["One", "Two"] {
+        assert_eq!(add(n), std::process::ExitCode::SUCCESS);
+    }
+    let now = std::fs::read_to_string(&p).unwrap();
+    assert!(
+        now.contains("obj One ") && now.contains("obj Two "),
+        "{now}"
+    );
+    let mut left = now.split_inclusive('\n');
+    for l in mine.split_inclusive('\n') {
+        assert!(left.any(|x| x == l), "{l:?} is gone from\n{now}");
+    }
+    // one that is missing is made
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(add("One"), std::process::ExitCode::SUCCESS);
+    assert!(std::fs::read_to_string(&p)
+        .unwrap()
+        .starts_with("kiln 1\nscene s\n"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What wind must know of a plant goes from the generator through the part file, the scene and an export unharmed;
+/// detail levels keep it, a renderer's file leaves it out.
+#[test]
+fn plants_carry_their_wind_data() {
+    let dir = tmpdir("wind");
+    let def = find("tree").unwrap();
+    let made = make("tree", &kv(&["detail=mid"])).unwrap();
+    let e = kiln_parts::ensure_glb(&dir, def, &made.params).unwrap();
+    let text = format!("mesh t from \"{}#mesh:@0\"\nobj T mesh=t\n", e.rel);
+    let s = kiln_lang::parse(&text).unwrap();
+    let mut a = kiln_io::glb::Assets::new(&dir);
+    let load =
+        |a: &mut _, f: &str| kiln_io::load::mesh_data(a, &kiln_ir::AssetRef::parse(f)).unwrap();
+    let d = load(&mut a, &format!("{}#mesh:@0", e.rel));
+    // each vertex of the file has the data of the generator's vertex at its place
+    let bits = |p: [f32; 3]| p.map(|x| (x * 1e4).round() as i64);
+    let mut at: std::collections::HashMap<_, Vec<kiln_parts::build::Sway>> = Default::default();
+    for (v, w) in made.mesh.verts.iter().zip(&made.sway) {
+        at.entry(bits([v.x as f32, v.y as f32, v.z as f32]))
+            .or_default()
+            .push(*w);
+    }
+    for p in &d.prims {
+        assert_eq!(
+            (p.pivot.len(), p.sway.len()),
+            (p.positions.len(), p.positions.len())
+        );
+        for ((x, pivot), w) in p.positions.iter().zip(&p.pivot).zip(&p.sway) {
+            let own = at.get(&bits(*x)).expect("a vertex of the generator");
+            assert!(own.iter().any(|o| {
+                bits(o.pivot) == bits(*pivot) && [o.level, o.phase, o.limb, o.give] == *w
+            }));
+        }
+    }
+    let out = kiln_io::export::export(&s, &mut a).unwrap();
+    std::fs::write(dir.join("out.glb"), &out.glb).unwrap();
+    let mut b = kiln_io::glb::Assets::new(&dir);
+    let back = load(&mut b, "out.glb#mesh:@0");
+    for (p, q) in d.prims.iter().zip(&back.prims) {
+        assert_eq!((&p.pivot, &p.sway), (&q.pivot, &q.sway));
+    }
+    a.levels = Some((0.5, usize::MAX));
+    let small = kiln_io::export::export(&s, &mut a).unwrap().glb;
+    assert!(small.len() < out.glb.len());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_lost_bevel_is_told() {
+    use kiln_parts::build::*;
+    let slots = [kiln_parts::Slot::new("a", [0.8; 3], 0.5)];
+    let mut b = B::new(&slots);
+    let m = cuboid(1.0, 1.0, 1.0, 0.0, 0.0, 0.0);
+    b.add(0, bevel_all(m, f64::INFINITY, 3));
+    let f = b.finish(&slots, 35.0).unwrap();
+    assert!(
+        f.warnings.iter().any(|w| w.starts_with("edges stay sharp")),
+        "{:?}",
+        f.warnings
+    );
+}
+
+/// Leaves are cut out by a picture: the scene gets it, a plain material of the user's gets it in a copy, a file on
+/// its own has it inside.
+#[test]
+fn leaves_come_with_their_picture() {
+    let dir = tmpdir("leaves");
+    let mut s = kiln_lang::parse("mat Red base=0.5,0.05,0.03 rough=0.4\n").unwrap();
+    let o = kiln_parts::AddOpts::default();
+    let small = |k: &str| kv(&[k, "h=3", "detail=near"]);
+    kiln_parts::add_part(&mut s, &dir, "tree", &small("kind=birch"), &o).unwrap();
+    let own = kiln_parts::AddOpts {
+        mats: vec![("leaf".into(), "Red".into())],
+        ..Default::default()
+    };
+    for seed in ["seed=1", "seed=2"] {
+        kiln_parts::add_part(&mut s, &dir, "tree", &small(seed), &own).unwrap();
+    }
+    for (name, base) in [("birch_leaf", 1.0), ("Red_oak_leaf", 0.5)] {
+        let all: Vec<_> = s.materials.iter().filter(|m| m.name == name).collect();
+        assert_eq!(all.len(), 1, "{name}");
+        assert_eq!(
+            (all[0].alpha, all[0].base[0]),
+            (kiln_ir::AlphaMode::Mask, base)
+        );
+        assert_eq!(all[0].tex.len(), 3);
+        for t in &all[0].tex {
+            assert!(dir.join(&t.src.file).is_file(), "{}", t.src.file);
+        }
+    }
+    // leaves as shapes need none
+    kiln_parts::add_part(
+        &mut s,
+        &dir,
+        "tree",
+        &kv(&["kind=birch", "h=3", "detail=far"]),
+        &o,
+    )
+    .unwrap();
+    let plain = s.materials.iter().find(|m| m.name == "tree_leaf").unwrap();
+    assert!(plain.tex.is_empty() && plain.alpha != kiln_ir::AlphaMode::Mask);
+    let red = s.materials.iter().find(|m| m.name == "Red").unwrap();
+    assert!(red.tex.is_empty(), "the user's own stays as it is");
+    // text and back
+    assert_eq!(
+        kiln_lang::parse(&kiln_lang::print(&s))
+            .unwrap()
+            .materials
+            .len(),
+        s.materials.len()
+    );
+
+    let file = dir.join("own.glb");
+    let args = ["make", "tree", "kind=fir", "detail=far", "-o"].map(String::from);
+    let mut args = args.to_vec();
+    args.push(file.display().to_string());
+    kiln_parts::cli::run(args);
+    let doc = std::fs::read(&file).unwrap();
+    let doc: serde_json::Value =
+        serde_json::from_slice(kiln_io::glb::split(&doc).unwrap().0).unwrap();
+    assert_eq!(doc["images"].as_array().unwrap().len(), 4);
+    let cut = doc["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["alphaMode"] == "MASK");
+    assert_eq!(cut.count(), 1);
+    std::fs::remove_dir_all(&dir).ok();
 }

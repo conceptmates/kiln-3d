@@ -9,9 +9,14 @@ rust-version.workspace = true
 [dependencies]
 kiln-ir = { path = "../kiln-ir" }
 kiln-geo = { path = "../kiln-geo" }
+kiln-mat = { path = "../kiln-mat" }
 # the comp graph IR and its line parser only (no wgpu)
 kiln-comp = { path = "../kiln-comp", default-features = false }
 # bone / pose / ik / con lines (parser and checks)
 kiln-rig = { path = "../kiln-rig" }
 serde = "1"
 serde_json = "1"
+
+# swapping two file names in one step (crate::filetext)
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }

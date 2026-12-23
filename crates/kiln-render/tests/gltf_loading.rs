@@ -105,3 +105,31 @@ fn webp_texture_decodes() {
     assert_eq!((tex.width, tex.height), (2, 2));
     assert_eq!(tex.rgba8.as_slice(), px.as_slice());
 }
+
+/// jolteon k130: pictures are made smaller than 1024, but not that of a material with `extras.kiln_full` (a 360 picture).
+#[test]
+fn a_360_picture_keeps_its_size() {
+    let mut file = Vec::new();
+    let mut e = png::Encoder::new(&mut file, 2048, 2);
+    e.set_color(png::ColorType::Rgb);
+    e.write_header().unwrap().write_image_data(&[90; 2048 * 2 * 3]).unwrap();
+    for (extras, width) in [(json!({}), 1024), (json!({"kiln_full": true}), 2048)] {
+        let (mut bin, mut views, accessors, attrs) = triangle(Some([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]));
+        views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": file.len()}));
+        bin.extend_from_slice(&file);
+        let j = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": views, "accessors": accessors,
+            "images": [{"bufferView": 2, "mimeType": "image/png"}],
+            "textures": [{"source": 0}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}, "extras": extras}],
+            "meshes": [{"primitives": [{"attributes": attrs, "material": 0}]}],
+            "nodes": [{"mesh": 0}], "scenes": [{"nodes": [0]}], "scene": 0
+        });
+        let s = load("full", &j, &bin);
+        let scene = &s.snapshot().scene;
+        let t = scene.materials.iter().find_map(|m| m.textures.base_color).expect("base colour texture") as usize;
+        assert_eq!(scene.textures[t].width, width);
+    }
+}

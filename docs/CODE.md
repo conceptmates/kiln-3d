@@ -70,10 +70,73 @@ code Pebbles seed=2 {
 }
 ```
 
+`scale=` takes one number for all copies, a list with one number per point, or `[x, y, z]`: a size per axis for all of
+them. With three points `[1, 0.5, 2]` is the size per axis; one number per point is then `scale=list(1, 0.5, 2)`.
+
+## Changing shapes
+
+These calls change a shape that is already there, in the order they are written. Sizes are metres in the world, whatever
+the scale of the object.
+
+```kiln
+mat Brick base=0.5,0.2,0.12
+mat Wood base=0.4,0.25,0.1
+code House {
+  wall = box(Wall, size=[4, 0.2, 3], pos=[0, 0, 1.5], mat=Brick)
+  door = box(size=[1, 1, 2.1], pos=[-0.8, 0, 1.05], mat=Wood)
+  cut(wall, door, cylinder(r=0.4, h=1, rot=[90, 0, 0], pos=[1, 0, 1.8]))
+  bevel(box(Crate, pos=[0, -2, 0.5], mat=Wood), 0.06, seg=4)
+  shell(cylinder(Cup, r=0.3, h=0.8, pos=[2, -2, 0.4]), 0.03, open=true)
+}
+```
+
+| Call | What it does |
+|---|---|
+| `cut(A, B, ..)` | takes B and the others out of A |
+| `fuse(A, B, ..)` | one skin around all of them |
+| `common(A, B, ..)` | what all of them share |
+| `bevel(A, 0.03, seg=3, angle=30)` | rounds edges sharper than `angle`; `seg=1` is a chamfer |
+| `shell(A, 0.01, open=true)` | hollow, with a wall of that thickness inwards; `open` takes the flat top away |
+| `inset(A, 0.08, depth=-0.04, side=top)` | a border on each face, the middle moved out or in; `side`: all top bottom front back left right sides |
+| `remesh(A, 0.02)` | one closed skin of even faces of that size, at most 128 along a side |
+
+Sculpting, at a place in the world with a radius; `at=` may be a list of points, one stroke along them:
+
+| Call | What it does |
+|---|---|
+| `push(A, at=[0, 0, 1], r=0.3, by=0.1, dir=[0, 0, 1])` | pulls the surface out (`by` below 0: in); without `dir` along its normal |
+| `inflate(A, at=, r=, by=)` | every point along its own normal |
+| `smooth(A, at=, r=, by=1)` | evens bumps out; `by` from 0 to 1 |
+| `flatten(A, at=, r=, by=1, dir=)` | towards the plane through the middle of the touched part |
+| `crease(A, at=[p, q], r=, by=0.03)` | a narrow groove, its sides drawn together |
+
+Triangles near the brush are split until their edges are shorter than an eighth of `r`; the rest stays as it is.
+
+The whole shape, `axis=z` if nothing is said:
+
+| Call | What it does |
+|---|---|
+| `bend(A, 90, axis=z)` | degrees over its length, towards x (axis z) or up (axis x, y); the middle stays |
+| `twist(A, 180, axis=z)` | degrees from one end to the other |
+| `taper(A, 0.5, axis=z)` | size of the far end |
+| `lattice(A, offsets, n=[2, 2, 2])` | a cage of points around it, each moved by an [x, y, z]; x runs first, then y, then z |
+
+`obj(Goo, mesh=blob(points, r=0.3), mat=Slime)` is a skin around balls that melt together; `r=` may be a list, `cell=` is
+the size of its faces (a sixth of the smallest ball).
+
+- B is used up; `keep=true` leaves it in the scene. An object with children can only be kept.
+- Faces that stay keep their UVs, colours, normals and material. New faces take the material of B if it has one, else
+  that of A, and UVs of one per metre.
+- A and B must be closed (a `plane` is not). A block whose cut fails changes nothing and says why. A cut that touches
+  nothing, or leaves a hole in the skin, says so in the reply.
+- `subsurf=` and `disp=` of the object run after these calls; `copies` shows the shape as it is at that line.
+- Results are kept while Kiln runs, so another edit does not cut again.
+
 ## Meshes
 
 A mesh is a record of lists: `verts`, `faces` (three or more vertex numbers each, or one flat list of triangles), and if
-wanted `uvs normals colors` per vertex and `slots` (material number) per face. Normals are worked out when missing:
+wanted `uvs normals colors` per vertex and `slots` (material number) per face. `uvs`, and `uv` in `verts` code, are as in
+Blender: 0,0 is the lower left corner of a picture. Normals are worked out when missing:
 smooth, with a hard edge where faces meet at more than `smooth=40` degrees.
 
 ```kiln
@@ -154,6 +217,24 @@ code Sea { obj(Sea, mesh=grid(10, 200, 200)) }
 code Waves verts on=Sea amp=0.2 {
   pos.z += amp*sin(pos.x*3 + time*2)*cos(pos.y*2 + time) + 0.05*fbm(pos*3 + [0, 0, time], 4)
 }
+```
+
+Drawn lines in space. `stroke(points, width=0.03, wobble=0, taper=0.2, seed=0)` is a mesh like `tube`: round ends, thin
+where the pen sets down and lifts, `wobble` metres off its way. `drawn` in a `verts` block lets it grow and shiver:
+`part` is how much of the line is there (0 to 1), `boil` how far each new drawing moves it, `beat` the number of the
+drawing. Twelve drawings a second is the look of a hand-drawn film. An `unlit` material gives flat ink.
+
+```kiln
+timeline fps=24 frames=0..72
+mat Ink base=0.02,0.02,0.05 unlit=true
+code Spiral {
+  p = []
+  for i in 0..=120 { a = i*0.16; p.push([a*0.08*cos(a), a*0.08*sin(a), i*0.012]) }
+  obj(Spiral, mesh=stroke(p, width=0.05, wobble=0.02), mat=Ink)
+  obj(Line, mesh=stroke(curve([[-2, 0, 0], [-1, 0.5, 1], [0, 0, 2]]), width=0.04, wobble=0.01, seed=2), mat=Ink)
+}
+code Draw verts on=Spiral { pos = drawn(pos, normal, uv, part=time/2, boil=0.006, beat=time*12) }
+code Draw2 verts on=Line { pos = drawn(pos, normal, uv, part=time - 2, boil=0.006, beat=time*12) }
 ```
 
 Simulation, which needs the frame before:

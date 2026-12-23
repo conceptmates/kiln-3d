@@ -96,8 +96,9 @@ impl Server {
                     if !scene.skins.is_empty() {
                         t += &probe::joints(&scene, &anim, ids.as_deref(), &f);
                     }
-                    t += &crate::rigcheck::joints(&scene, &anim, names.as_deref(), &f);
                     let dir = pr.dir.clone();
+                    let (low, _) = crate::rigcheck::walked(&scene, &dir);
+                    t += &crate::rigcheck::joints(&low, &anim, names.as_deref(), &f);
                     t += &crate::rigcheck::lines(&scene, &anim, &dir, pr.rigs_mut());
                     t.trim_start().to_string()
                 } else {

@@ -112,6 +112,9 @@ impl Runner {
             let (line, step) = (l.line, l.step.clone());
             let tag = format!("{line:02}_{}", step.name());
             let now = Instant::now();
+            let at = |e: ViewError| {
+                ViewError::new(&e.code, format!("script line {line}: {}", e.message))
+            };
             match self.sub {
                 Sub::Fresh => {}
                 Sub::Spin { left, per } => {
@@ -202,14 +205,53 @@ impl Runner {
                 }
                 Step::Edit { old, new } => {
                     let edits = v.edits();
-                    edit_file(v.path(), &old, &new).map_err(|e| {
-                        ViewError::new(&e.code, format!("script line {line}: {}", e.message))
-                    })?;
+                    edit_file(v.path(), &old, &new).map_err(at)?;
                     self.sub = Sub::Reload {
                         edits,
                         deadline: now + RELOAD_TIMEOUT,
                     };
                     return Ok(Tick::Wait(None));
+                }
+                Step::Click(p) => {
+                    let hit = v.click(p).map_err(at)?;
+                    println!("selected: {}", hit.as_deref().unwrap_or("nothing"));
+                    return self.finish(tag);
+                }
+                Step::Select(n) => {
+                    v.select(&n).map_err(at)?;
+                    return self.finish(tag);
+                }
+                Step::Tool(t) => {
+                    v.set_tool(t);
+                    self.next();
+                }
+                Step::Nudge(t, by) => {
+                    v.nudge(t, by).map_err(at)?;
+                    return self.finish(tag);
+                }
+                Step::Drag { from, to, up } => {
+                    if !v.grab(from).map_err(at)? {
+                        return Err(at(ViewError::new(
+                            "E_SELECT",
+                            "the selected object is not at that pixel",
+                        )));
+                    }
+                    v.drag_to(to, up).map_err(at)?;
+                    v.release(true).map_err(at)?;
+                    return self.finish(tag);
+                }
+                Step::Set(label, to) => {
+                    v.slide(&label, to).map_err(at)?;
+                    v.slid(true).map_err(at)?;
+                    return self.finish(tag);
+                }
+                Step::Key => {
+                    v.key().map_err(at)?;
+                    return self.finish(tag);
+                }
+                Step::Undo(again) => {
+                    v.undo(again).map_err(at)?;
+                    return self.finish(tag);
                 }
                 Step::Wait(ms) => self.sub = Sub::Wait(now + Duration::from_millis(ms)),
                 Step::Shot(name) => {

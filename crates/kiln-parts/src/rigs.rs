@@ -61,6 +61,8 @@ pub struct RigTemplate {
     pub iks: &'static [RigIk],
     /// Bones and landmarks whose names start with this are optional (`tail=on`).
     pub optional: Option<&'static str>,
+    /// The same rig with more bones (`full=on`).
+    pub full: Option<&'static RigTemplate>,
 }
 
 const fn b(
@@ -86,11 +88,12 @@ const BIPED_LM: &[(&str, V3)] = &[
     ("neck", [0.0, 0.0, 1.48]),
     ("head_top", [0.0, 0.0, 1.68]),
     ("hip_L", [0.11, 0.0, 0.88]),
-    ("knee_L", [0.11, 0.0, 0.46]),
+    // the knees a little to the front: a leg that is straight at rest cannot bend for `ik`
+    ("knee_L", [0.11, -0.03, 0.46]),
     ("ankle_L", [0.11, 0.0, 0.05]),
     ("toe_L", [0.11, -0.11, 0.04]),
     ("hip_R", [-0.11, 0.0, 0.88]),
-    ("knee_R", [-0.11, 0.0, 0.46]),
+    ("knee_R", [-0.11, -0.03, 0.46]),
     ("ankle_R", [-0.11, 0.0, 0.05]),
     ("toe_R", [-0.11, -0.11, 0.04]),
     ("shoulder_L", [0.21, 0.0, 1.38]),
@@ -119,6 +122,62 @@ const BIPED_BONES: &[RigBone] = &[
     b("forearm_L", Some("upper_arm_L"), "elbow_L", "wrist_L", true),
     b("upper_arm_R", Some("chest"), "shoulder_R", "elbow_R", false),
     b("forearm_R", Some("upper_arm_R"), "elbow_R", "wrist_R", true),
+    b("tail_1", Some("pelvis"), "tail_base", "tail_mid", false),
+    b("tail_2", Some("tail_1"), "tail_mid", "tail_tip", true),
+];
+
+/// `full=on`: with a neck, toes and hands.
+const BIPED_FULL_LM: &[(&str, V3)] = &[
+    ("hips", [0.0, 0.0, 0.88]),
+    ("spine", [0.0, 0.0, 1.06]),
+    ("chest", [0.0, 0.0, 1.28]),
+    ("neck", [0.0, 0.0, 1.48]),
+    ("head_top", [0.0, 0.0, 1.68]),
+    ("hip_L", [0.11, 0.0, 0.88]),
+    // the knees a little to the front: a leg that is straight at rest cannot bend for `ik`
+    ("knee_L", [0.11, -0.03, 0.46]),
+    ("ankle_L", [0.11, 0.0, 0.05]),
+    ("toe_L", [0.11, -0.11, 0.04]),
+    ("hip_R", [-0.11, 0.0, 0.88]),
+    ("knee_R", [-0.11, -0.03, 0.46]),
+    ("ankle_R", [-0.11, 0.0, 0.05]),
+    ("toe_R", [-0.11, -0.11, 0.04]),
+    ("shoulder_L", [0.21, 0.0, 1.38]),
+    ("elbow_L", [0.36, 0.0, 1.13]),
+    ("wrist_L", [0.48, 0.0, 0.90]),
+    ("shoulder_R", [-0.21, 0.0, 1.38]),
+    ("elbow_R", [-0.36, 0.0, 1.13]),
+    ("wrist_R", [-0.48, 0.0, 0.90]),
+    ("tail_base", [0.0, 0.10, 0.90]),
+    ("tail_mid", [0.0, 0.32, 0.84]),
+    ("tail_tip", [0.0, 0.54, 0.78]),
+    ("skull", [0.0, 0.0, 1.55]),
+    ("toe_tip_L", [0.11, -0.17, 0.03]),
+    ("toe_tip_R", [-0.11, -0.17, 0.03]),
+    ("fingers_L", [0.56, 0.0, 0.75]),
+    ("fingers_R", [-0.56, 0.0, 0.75]),
+];
+
+const BIPED_FULL_BONES: &[RigBone] = &[
+    b("pelvis", None, "hips", "spine", false),
+    b("spine", Some("pelvis"), "spine", "chest", true),
+    b("chest", Some("spine"), "chest", "neck", true),
+    b("neck", Some("chest"), "neck", "skull", true),
+    b("head", Some("neck"), "skull", "head_top", true),
+    b("thigh_L", Some("pelvis"), "hip_L", "knee_L", false),
+    b("shin_L", Some("thigh_L"), "knee_L", "ankle_L", true),
+    b("foot_L", Some("shin_L"), "ankle_L", "toe_L", true),
+    b("toes_L", Some("foot_L"), "toe_L", "toe_tip_L", true),
+    b("thigh_R", Some("pelvis"), "hip_R", "knee_R", false),
+    b("shin_R", Some("thigh_R"), "knee_R", "ankle_R", true),
+    b("foot_R", Some("shin_R"), "ankle_R", "toe_R", true),
+    b("toes_R", Some("foot_R"), "toe_R", "toe_tip_R", true),
+    b("upper_arm_L", Some("chest"), "shoulder_L", "elbow_L", false),
+    b("forearm_L", Some("upper_arm_L"), "elbow_L", "wrist_L", true),
+    b("hand_L", Some("forearm_L"), "wrist_L", "fingers_L", true),
+    b("upper_arm_R", Some("chest"), "shoulder_R", "elbow_R", false),
+    b("forearm_R", Some("upper_arm_R"), "elbow_R", "wrist_R", true),
+    b("hand_R", Some("forearm_R"), "wrist_R", "fingers_R", true),
     b("tail_1", Some("pelvis"), "tail_base", "tail_mid", false),
     b("tail_2", Some("tail_1"), "tail_mid", "tail_tip", true),
 ];
@@ -165,6 +224,50 @@ const QUAD_BONES: &[RigBone] = &[
     b("shin_BR", Some("thigh_BR"), "knee_BR", "paw_BR", true),
 ];
 
+/// A bird on its feet with its wings out, 1 m from tip to tip. The bones of legs and wings have the names of a biped.
+const BIRD_LM: &[(&str, V3)] = &[
+    ("rump", [0.0, 0.10, 0.20]),
+    ("breast", [0.0, -0.12, 0.22]),
+    ("neck_top", [0.0, -0.20, 0.27]),
+    ("beak", [0.0, -0.29, 0.27]),
+    ("tail_tip", [0.0, 0.30, 0.20]),
+    ("shoulder_L", [0.05, -0.08, 0.23]),
+    ("elbow_L", [0.17, -0.05, 0.23]),
+    ("wrist_L", [0.31, -0.09, 0.23]),
+    ("wingtip_L", [0.50, -0.02, 0.23]),
+    ("shoulder_R", [-0.05, -0.08, 0.23]),
+    ("elbow_R", [-0.17, -0.05, 0.23]),
+    ("wrist_R", [-0.31, -0.09, 0.23]),
+    ("wingtip_R", [-0.50, -0.02, 0.23]),
+    ("hip_L", [0.03, 0.04, 0.17]),
+    ("knee_L", [0.03, 0.0, 0.10]),
+    ("ankle_L", [0.03, 0.04, 0.02]),
+    ("toe_L", [0.03, -0.03, 0.012]),
+    ("hip_R", [-0.03, 0.04, 0.17]),
+    ("knee_R", [-0.03, 0.0, 0.10]),
+    ("ankle_R", [-0.03, 0.04, 0.02]),
+    ("toe_R", [-0.03, -0.03, 0.012]),
+];
+
+const BIRD_BONES: &[RigBone] = &[
+    b("body", None, "rump", "breast", false),
+    b("neck", Some("body"), "breast", "neck_top", true),
+    b("head", Some("neck"), "neck_top", "beak", true),
+    b("tail", Some("body"), "rump", "tail_tip", false),
+    b("upper_arm_L", Some("body"), "shoulder_L", "elbow_L", false),
+    b("forearm_L", Some("upper_arm_L"), "elbow_L", "wrist_L", true),
+    b("hand_L", Some("forearm_L"), "wrist_L", "wingtip_L", true),
+    b("upper_arm_R", Some("body"), "shoulder_R", "elbow_R", false),
+    b("forearm_R", Some("upper_arm_R"), "elbow_R", "wrist_R", true),
+    b("hand_R", Some("forearm_R"), "wrist_R", "wingtip_R", true),
+    b("thigh_L", Some("body"), "hip_L", "knee_L", false),
+    b("shin_L", Some("thigh_L"), "knee_L", "ankle_L", true),
+    b("foot_L", Some("shin_L"), "ankle_L", "toe_L", true),
+    b("thigh_R", Some("body"), "hip_R", "knee_R", false),
+    b("shin_R", Some("thigh_R"), "knee_R", "ankle_R", true),
+    b("foot_R", Some("shin_R"), "ankle_R", "toe_R", true),
+];
+
 const ARM_LM: &[(&str, V3)] = &[
     ("base", [0.0, 0.0, 0.0]),
     ("yaw", [0.0, 0.0, 0.06]),
@@ -180,6 +283,17 @@ const ARM_BONES: &[RigBone] = &[
     b("wrist", Some("elbow"), "wrist", "tip", true),
 ];
 
+const BIPED_FULL: RigTemplate = RigTemplate {
+    name: "biped_rig",
+    desc: "biped metarig with neck, hands and toes",
+    landmarks: BIPED_FULL_LM,
+    bones: BIPED_FULL_BONES,
+    controls: &[],
+    iks: &[],
+    optional: Some("tail"),
+    full: None,
+};
+
 /// The metarig pack.
 pub const RIGS: &[RigTemplate] = &[
     RigTemplate {
@@ -190,6 +304,7 @@ pub const RIGS: &[RigTemplate] = &[
         controls: &[],
         iks: &[],
         optional: Some("tail"),
+        full: Some(&BIPED_FULL),
     },
     RigTemplate {
         name: "quadruped_rig",
@@ -199,6 +314,17 @@ pub const RIGS: &[RigTemplate] = &[
         controls: &[],
         iks: &[],
         optional: None,
+        full: None,
+    },
+    RigTemplate {
+        name: "bird_rig",
+        desc: "bird metarig: body, neck, wings of three bones, tail, legs (for move flap, walk)",
+        landmarks: BIRD_LM,
+        bones: BIRD_BONES,
+        controls: &[],
+        iks: &[],
+        optional: None,
+        full: None,
     },
     RigTemplate {
         name: "arm_rig",
@@ -212,6 +338,7 @@ pub const RIGS: &[RigTemplate] = &[
             chain: 3,
         }],
         optional: None,
+        full: None,
     },
 ];
 
@@ -244,6 +371,11 @@ impl RigTemplate {
             .collect()
     }
 
+    /// The switches it takes, all off by default.
+    pub fn switches(&self) -> Vec<&'static str> {
+        self.optional.into_iter().chain(self.full.map(|_| "full")).collect()
+    }
+
     fn landmark(&self, name: &str) -> V3 {
         self.landmarks
             .iter()
@@ -257,13 +389,13 @@ fn err(code: &'static str, msg: impl Into<String>, hint: impl Into<String>) -> P
     PartError::new(code, msg, hint)
 }
 
-/// `tail=on|off` (biped only).
-fn parse_kv(t: &RigTemplate, kv: &[(String, String)]) -> Result<bool, PartError> {
-    let mut opt = false;
+/// `tail=on|off full=on|off` (biped only).
+fn parse_kv(t: &RigTemplate, kv: &[(String, String)]) -> Result<(bool, bool), PartError> {
+    let (mut opt, mut full) = (false, false);
     for (k, v) in kv {
-        match (k.as_str(), t.optional) {
-            (k2, Some(p)) if k2 == p => {
-                opt = match v.as_str() {
+        match t.switches().iter().position(|p| *p == k.as_str()) {
+            Some(i) => {
+                *(if t.switches()[i] == "full" { &mut full } else { &mut opt }) = match v.as_str() {
                     "on" | "true" | "1" => true,
                     "off" | "false" | "0" => false,
                     _ => return Err(err("bad_value", format!("{k}={v}"), "use on or off")),
@@ -273,15 +405,15 @@ fn parse_kv(t: &RigTemplate, kv: &[(String, String)]) -> Result<bool, PartError>
                 return Err(err(
                     "unknown_param",
                     format!("{} has no param '{k}'", t.name),
-                    match t.optional {
-                        Some(p) => format!("params: {p}=on|off"),
-                        None => "no params; size it with --scale".into(),
+                    match t.switches().as_slice() {
+                        [] => "no params; size it with --scale".into(),
+                        s => format!("params: {}=on|off", s.join("=on|off ")),
                     },
                 ))
             }
         }
     }
-    Ok(opt)
+    Ok((opt, full))
 }
 
 /// Add a metarig as one transaction: the rig empty and its landmark and control empties.
@@ -291,7 +423,8 @@ pub fn add_rig(
     kv: &[(String, String)],
     opts: &AddOpts,
 ) -> Result<Added, PartError> {
-    let with_opt = parse_kv(t, kv)?;
+    let (with_opt, full) = parse_kv(t, kv)?;
+    let t = t.full.filter(|_| full).unwrap_or(t);
     if !opts.mats.is_empty() {
         return Err(err(
             "unknown_slot",
@@ -360,8 +493,11 @@ pub fn add_rig(
         rot: opts.rot_deg.map(|d| d.to_radians()),
         scale: opts.scale,
     };
-    root.extras
-        .insert("rig".into(), json!({"part": t.name, "optional": with_opt}));
+    let mut info = json!({"part": t.name, "optional": with_opt});
+    if full {
+        info["full"] = json!(true);
+    }
+    root.extras.insert("rig".into(), info);
     let rid = tx
         .add_object(root)
         .map_err(|e| err("scene", e.to_string(), ""))?;
@@ -393,6 +529,7 @@ pub fn add_rig(
         slot_mats: vec![],
         mats_created: vec![],
         rig: Some((t.name.to_string(), lms.len(), t.controls.len())),
+        step: None,
         changes,
     })
 }
@@ -425,6 +562,7 @@ pub fn scene_rig(scene: &Scene, rig: &str) -> Result<SceneRig, PartError> {
     let part = info["part"].as_str().unwrap_or("");
     let template =
         find_rig(part).ok_or_else(|| err("unknown_part", format!("no rig '{part}'"), ""))?;
+    let template = template.full.filter(|_| info["full"].as_bool() == Some(true)).unwrap_or(template);
     let with_optional = info["optional"].as_bool().unwrap_or(false);
     let prefix = format!("{rig}.");
     let mut landmarks = HashMap::new();

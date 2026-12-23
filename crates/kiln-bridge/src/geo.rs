@@ -8,7 +8,7 @@
 use crate::session::find_blender;
 use crate::BridgeError;
 use kiln_geo::nodes::{self, Def, Spec, Ty};
-use kiln_ir::{GeoArg, GeoGraph, GeoNode, MeshSrc, Scene};
+use kiln_ir::{GeoArg, GeoGraph, GeoNode, Scene};
 use serde::Serialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -19,7 +19,7 @@ use std::process::Command;
 /// `s` with its geo graphs evaluated into plain IR (inline meshes; instances as child objects
 /// sharing the instanced mesh), plus per-graph stats.
 pub fn lowered<'a>(s: &'a Scene, dir: &Path) -> (Cow<'a, Scene>, Vec<kiln_geo::Stat>) {
-    if !kiln_geo::has_geo(s) && s.code.is_empty() {
+    if !kiln_geo::has_geo(s) && s.code.is_empty() && !s.things_move() {
         return (Cow::Borrowed(s), vec![]);
     }
     let mut assets = kiln_io::glb::Assets::new(dir);
@@ -28,12 +28,7 @@ pub fn lowered<'a>(s: &'a Scene, dir: &Path) -> (Cow<'a, Scene>, Vec<kiln_geo::S
     if !kiln_geo::has_geo(&s) {
         return (s, vec![]);
     }
-    let mut load = |m: &kiln_ir::Mesh| match &m.src {
-        MeshSrc::Ref(r) => kiln_io::load::mesh_data(&mut assets, r).ok(),
-        MeshSrc::Prim(p) => Some(kiln_io::prim::build(p)),
-        MeshSrc::Inline(d) => Some((**d).clone()),
-    };
-    let (out, st) = kiln_geo::lower(&s, &mut load);
+    let (out, st) = kiln_io::geo::lowered(&s, &mut assets);
     (Cow::Owned(out), st)
 }
 
@@ -145,6 +140,82 @@ const SUPPORTED: &[(&str, &str, &[&str])] = &[
         "data_type",
         &["FLOAT", "FLOAT_VECTOR", "INT", "BOOLEAN"],
     ),
+    ("ShaderNodeMapRange", "data_type", &["FLOAT"]),
+    ("ShaderNodeMix", "data_type", &["FLOAT", "VECTOR", "RGBA"]),
+    ("ShaderNodeMix", "blend_type", &["MIX"]),
+    ("ShaderNodeMix", "factor_mode", &["UNIFORM"]),
+    ("ShaderNodeMix", "clamp_factor", &["true"]),
+    ("ShaderNodeMix", "clamp_result", &["false"]),
+    (
+        "GeometryNodeSwitch",
+        "input_type",
+        &["FLOAT", "INT", "BOOLEAN", "VECTOR", "RGBA", "GEOMETRY"],
+    ),
+    ("FunctionNodeCompare", "data_type", &["FLOAT", "INT"]),
+    ("ShaderNodeClamp", "clamp_type", &["MINMAX"]),
+    ("ShaderNodeTexNoise", "noise_dimensions", &["3D"]),
+    ("ShaderNodeTexNoise", "noise_type", &["FBM"]),
+    ("ShaderNodeTexNoise", "normalize", &["true"]),
+    ("ShaderNodeTexVoronoi", "voronoi_dimensions", &["3D"]),
+    ("ShaderNodeTexVoronoi", "normalize", &["false"]),
+    ("GeometryNodeRaycast", "mapping", &["INTERPOLATED"]),
+    (
+        "GeometryNodeRaycast",
+        "data_type",
+        &["FLOAT", "FLOAT_VECTOR", "INT", "BOOLEAN", "FLOAT_COLOR"],
+    ),
+    (
+        "GeometryNodeSampleIndex",
+        "data_type",
+        &["FLOAT", "FLOAT_VECTOR", "INT", "BOOLEAN", "FLOAT_COLOR"],
+    ),
+    (
+        "GeometryNodeSampleNearestSurface",
+        "data_type",
+        &["FLOAT", "FLOAT_VECTOR", "INT", "BOOLEAN", "FLOAT_COLOR"],
+    ),
+    (
+        "GeometryNodeInputNamedAttribute",
+        "data_type",
+        &["FLOAT", "FLOAT_VECTOR", "INT", "BOOLEAN", "FLOAT_COLOR"],
+    ),
+    (
+        "GeometryNodeStoreNamedAttribute",
+        "data_type",
+        &["FLOAT", "FLOAT_VECTOR", "INT", "BOOLEAN", "FLOAT_COLOR"],
+    ),
+    ("GeometryNodeExtrudeMesh", "mode", &["FACES"]),
+    ("GeometryNodeScaleElements", "domain", &["FACE"]),
+    ("GeometryNodeDeleteGeometry", "mode", &["ALL"]),
+    ("GeometryNodeSetShadeSmooth", "domain", &["FACE"]),
+    (
+        "GeometryNodeCurvePrimitiveQuadrilateral",
+        "mode",
+        &["RECTANGLE"],
+    ),
+    ("GeometryNodeCurveArc", "mode", &["RADIUS"]),
+    (
+        "GeometryNodeCurvePrimitiveBezierSegment",
+        "mode",
+        &["POSITION"],
+    ),
+    ("GeometryNodeTrimCurve", "mode", &["FACTOR"]),
+    ("GeometryNodeCurveToPoints", "mode", &["COUNT"]),
+];
+
+/// Inputs kiln-geo has no key for, with the one value it works at.
+const FIXED: &[(&str, &str, &str)] = &[
+    ("GeometryNodeMergeByDistance", "Mode", "All"),
+    ("GeometryNodeFillCurve", "Fill Rule", "Even-Odd"),
+    ("GeometryNodeScaleElements", "Scale Mode", "Uniform"),
+    ("GeometryNodeCurveArc", "Connect Center", "false"),
+    ("GeometryNodeCurveArc", "Invert Arc", "false"),
+    ("GeometryNodeTrimCurve", "Selection", "true"),
+    ("GeometryNodeProximity", "Group ID", "0"),
+    ("GeometryNodeFillCurve", "Group ID", "0"),
+    ("GeometryNodeRaycast", "Interpolation", "Interpolated"),
+    ("GeometryNodeSampleNearestSurface", "Group ID", "0"),
+    ("GeometryNodeSampleNearestSurface", "Sample Group ID", "0"),
 ];
 
 #[derive(Clone, Copy)]
@@ -377,6 +448,16 @@ impl<'a> Tree<'a> {
                 }
             }
         }
+        for (_, p, ok) in FIXED.iter().filter(|(b, ..)| *b == bl) {
+            let v = n.input(p).map(|s| match &s["value"] {
+                Value::String(s) => s.clone(),
+                v => v.to_string(),
+            });
+            if let Some(v) = v.filter(|v| v != ok) {
+                self.dropped.push(format!("{from}: {p}={v}"));
+                return None;
+            }
+        }
         let name = self.fresh(spec.kind);
         self.done.insert(from.to_string(), name.clone());
         let args = self.args(spec, n, from)?;
@@ -432,7 +513,7 @@ impl<'a> Tree<'a> {
                 continue;
             }
             // an unlinked Position / ID input is the implicit field, not its shown value
-            if matches!(i.def, Def::Pos | Def::Id) {
+            if matches!(i.def, Def::Pos | Def::Normal | Def::Id) {
                 continue;
             }
             let Some(a) = value_arg(&sock["value"]) else {
@@ -464,6 +545,7 @@ fn value_arg(v: &Value) -> Option<GeoArg> {
     let f = |x: f64| (x as f32).to_string().parse::<f64>().unwrap_or(x);
     match v {
         Value::Bool(b) => Some(GeoArg::Num(vec![f64::from(u8::from(*b))])),
+        Value::String(s) if !s.is_empty() => Some(GeoArg::Text(s.clone())),
         Value::Number(x) => Some(GeoArg::Num(vec![f(x.as_f64()?)])),
         Value::Array(a) => Some(GeoArg::Num(
             a.iter().filter_map(Value::as_f64).map(f).collect(),
@@ -547,11 +629,11 @@ mod tests {
                  "ins": [sock(0, "Geometry", Value::Null, json!([{"node": "Set Shade Smooth", "socket": "Geometry", "sname": "Geometry"}]))]}
             ]
         }, {
-            "obj": "Box", "mod": "GN", "group": "Shade it", "inputs": {},
+            "obj": "Box", "mod": "GN", "group": "Hit it", "inputs": {},
             "nodes": [
-                {"name": "Set Shade Smooth", "bl": "GeometryNodeSetShadeSmooth", "props": {}, "ins": [], "mute": false},
+                {"name": "Dual", "bl": "GeometryNodeDualMesh", "props": {}, "ins": [], "mute": false},
                 {"name": "Group Output", "bl": "NodeGroupOutput", "props": {}, "mute": false,
-                 "ins": [sock(0, "Geometry", Value::Null, json!([{"node": "Set Shade Smooth", "socket": "Geometry", "sname": "Geometry"}]))]}
+                 "ins": [sock(0, "Geometry", Value::Null, json!([{"node": "Dual", "socket": "Dual Mesh", "sname": "Dual Mesh"}]))]}
             ]
         }, {
             "obj": "Rope", "mod": "GN", "group": "Rope", "inputs": {},
@@ -566,10 +648,7 @@ mod tests {
             im[0].dropped,
             ["Smooth by Angle: shading only, the glTF export carries its normals"]
         );
-        assert_eq!(
-            im[1].dropped,
-            ["Set Shade Smooth: GeometryNodeSetShadeSmooth"]
-        );
+        assert_eq!(im[1].dropped, ["Dual: GeometryNodeDualMesh"]);
         assert_eq!(im[2].dropped, ["Resample: mode=LENGTH"]);
         assert!(im[0].graph.is_none());
     }

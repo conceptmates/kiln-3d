@@ -10,7 +10,8 @@
 //! [`kiln_lang::seq`]); [`render_file`] turns one into an MP4.
 //!
 //! ```no_run
-//! let r = kiln_seq::render_file("edit.kiln".as_ref(), "out.mp4".as_ref(), &Default::default())?;
+//! let scenes = &mut kiln_seq::NoScenes; // with scene strips: kiln_mcp::gpu::EditScenes
+//! let r = kiln_seq::render_file("edit.kiln".as_ref(), "out.mp4".as_ref(), &Default::default(), scenes)?;
 //! println!("{}", r.summary());
 //! # Ok::<(), kiln_seq::Error>(())
 //! ```
@@ -22,13 +23,18 @@ pub mod audio;
 pub mod cli;
 pub mod encode;
 pub mod gpu;
+pub mod hits;
 pub mod master;
 pub mod motion;
 pub mod retime;
+pub mod scenes;
 pub mod sources;
 pub mod timeline;
 
+pub use scenes::{NoScenes, SceneRender};
+
 use encode::{AudioCodec, EncodeOptions, Encoder};
+use kiln_io::film::{self, Parts};
 use kiln_ir::seq::Sequence;
 use kiln_lang::seq::Doc;
 use std::path::{Path, PathBuf};
@@ -123,8 +129,12 @@ pub struct Options {
     pub audio: AudioCodec,
     pub frames: Option<[i32; 2]>,
     pub res: Option<[u32; 2]>,
-    /// Scene strip samples per frame (1 = fast preview quality).
-    pub spp: u32,
+    /// How scene strips render (`fast` or `pt`; default: as each scene does on its own), their samples and denoiser.
+    pub mode: Option<kiln_ir::Mode>,
+    pub spp: Option<u32>,
+    pub denoise: Option<kiln_ir::Denoise>,
+    /// A quick look: scenes render fast with one sample unless `mode` and `spp` say something else.
+    pub draft: bool,
     pub tools: Tools,
     /// Timeline frames to also return as RGB stills ([`Report::stills`]), read from the frames
     /// the encoder gets (no second pass).
@@ -205,7 +215,7 @@ impl Finish {
     }
 
     fn frame(&mut self, gpu: &mut gpu::Gpu, frame: i32) -> Result<()> {
-        let mut shot = kiln_comp::Shot { frame: frame as f32, flares: vec![] };
+        let mut shot = kiln_comp::Shot { frame: frame as f32, ..Default::default() };
         if let Some(s) = self.shot.as_mut() {
             let err = |e: kiln_render::RenderError| Error::new("E_RENDER", e.to_string(), "");
             s.set_time(self.start + f64::from(frame - self.first) / self.fps.max(1e-3)).map_err(err)?;
@@ -237,6 +247,8 @@ pub fn frames_doc(path: &Path) -> Result<Doc> {
 pub struct Report {
     pub out: PathBuf,
     pub frames: usize,
+    /// How many of them an earlier render of the same film had finished.
+    pub kept: usize,
     pub w: u32,
     pub h: u32,
     pub fps: f32,
@@ -266,6 +278,8 @@ pub struct Report {
     pub clipped: usize,
     pub gpu: String,
     pub scene_gpu: Option<String>,
+    /// How the scene strips were rendered ([`SceneRender::label`]).
+    pub scenes: String,
     /// The [`Options::grab`] frames, as encoded (before compression).
     pub stills: Vec<Still>,
 }
@@ -296,6 +310,12 @@ impl Report {
             "\nper frame ms: scene {:.2} (readback {:.2}) decode {:.2} upload {:.2} submit {:.2} wait {:.2} enc-block {:.2}; audio {:.0} ms; gpu {}",
             self.scene_ms, self.scene_readback_ms, self.decode_ms, self.upload_ms, self.submit_ms, self.wait_ms, self.blocked_ms, self.audio_ms, self.gpu
         ));
+        if self.kept > 0 {
+            s.push_str(&format!("\nwent on after {} frames of an earlier render", self.kept));
+        }
+        if !self.scenes.is_empty() {
+            s.push_str(&format!("\nscene strips {}", self.scenes));
+        }
         if let Some(l) = self.loudness {
             s.push_str(&format!("\nmix {:.1} LUFS, true peak {:.1} dBTP", l.lufs, l.peak));
             if let Some(t) = self.loudness_target.filter(|t| l.lufs < *t as f64 - 0.5) {
@@ -351,18 +371,24 @@ pub struct Still {
 
 /// Composite single timeline frames without encoding (previews, checks): the same sources and
 /// compositor as [`render`], read back as RGB.
-pub fn stills(doc: &Doc, dir: &Path, frames: &[i32], opts: &Options) -> Result<Vec<Still>> {
+pub fn stills(
+    doc: &Doc,
+    dir: &Path,
+    frames: &[i32],
+    opts: &Options,
+    scenes: &mut dyn SceneRender,
+) -> Result<Vec<Still>> {
     let (fps, [w, h], _) = settings(doc, opts)?;
     let q: &Sequence = &doc.seq;
     let mut gpu = gpu::Gpu::new(w, h)?;
     let mut finish = Finish::new(&mut gpu, opts, q.range().map_or(1, |r| r[0]), fps)?;
     let mut srcs =
-        sources::Sources::new(&gpu, q, doc.scene.as_ref(), dir, fps, &opts.tools, opts.spp)?;
+        sources::Sources::new(&gpu, q, doc.scene.as_ref(), dir, fps, opts, scenes)?;
     let bg = q.bg.unwrap_or([0.0, 0.0, 0.0, 1.0]);
     let mut out = Vec::with_capacity(frames.len());
     for &f in frames {
         let layers = timeline::layers(q, f);
-        srcs.prepare(&gpu, &layers)?;
+        srcs.prepare(&gpu, &layers, scenes)?;
         if let Some(p) = finish.as_mut() {
             p.frame(&mut gpu, f)?;
         }
@@ -380,9 +406,9 @@ pub fn stills(doc: &Doc, dir: &Path, frames: &[i32], opts: &Options) -> Result<V
 
 /// Parse a `.kiln` file and render its sequence to `out`. A directory of images or a `f_####.png` pattern is rendered
 /// as it is ([`frames_doc`]).
-pub fn render_file(path: &Path, out: &Path, opts: &Options) -> Result<Report> {
+pub fn render_file(path: &Path, out: &Path, opts: &Options, scenes: &mut dyn SceneRender) -> Result<Report> {
     if path.is_dir() || path.to_string_lossy().contains('#') {
-        return render(&frames_doc(path)?, Path::new("."), out, opts);
+        return render(&frames_doc(path)?, Path::new("."), out, opts, scenes);
     }
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::new("E_FILE", format!("{}: {e}", path.display()), ""))?;
@@ -398,7 +424,10 @@ pub fn render_file(path: &Path, out: &Path, opts: &Options) -> Result<Report> {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    render(&doc, &dir, out, opts)
+    let call = format!("kiln seq render {} {}", path.display(), out.display());
+    let parts = kept(&doc, &text, &dir, out, opts, &call)?;
+    let keep = parts.map(|parts| Keep { parts, stop: &|| false });
+    render_kept(&doc, &dir, out, opts, scenes, keep)
 }
 
 fn ms(t: Instant) -> f64 {
@@ -450,8 +479,55 @@ fn grain_cq(opts: &Options, codec: &str) -> Option<u32> {
     opts.comp.as_ref()?.nodes.iter().any(grain).then_some(q)
 }
 
+/// A long render that keeps its finished frames ([`film`]) and may be stopped between two of them.
+pub struct Keep<'a> {
+    pub parts: Parts,
+    /// Asked after every frame; `true` ends the render with `E_STOPPED`, all its frames kept.
+    pub stop: &'a dyn Fn() -> bool,
+}
+
+fn keep_err(e: std::io::Error) -> Error {
+    let code = if e.kind() == std::io::ErrorKind::WouldBlock { "E_BUSY" } else { "E_FILE" };
+    Error::new(code, e.to_string(), "")
+}
+
+/// The parts of the film `out`, when it has a scene strip among `frames` frames: what takes long. `text` and `opts` say
+/// what is rendered, `call` how to go on with it.
+///
+/// ```
+/// use kiln_seq::{kept, Options};
+/// let doc = kiln_lang::seq::parse_doc("kiln 1\nstrip c color=1,0,0 frames=1..90\n").unwrap();
+/// assert!(kept(&doc, "", ".".as_ref(), "a.mp4".as_ref(), &Options::default(), "").unwrap().is_none());
+/// ```
+pub fn kept(doc: &Doc, text: &str, dir: &Path, out: &Path, opts: &Options, call: &str) -> Result<Option<Parts>> {
+    let (_, _, [a, b]) = settings(doc, opts)?;
+    let n = (b - a + 1).max(0) as usize;
+    let shot = |s: &kiln_ir::seq::Strip| {
+        matches!(s.kind, kiln_ir::seq::StripKind::Scene { .. }) && s.frames[0] <= b && s.frames[1] >= a
+    };
+    if n < film::PART_FRAMES || !doc.seq.strips.iter().any(shot) {
+        return Ok(None);
+    }
+    // the counter and the stills to hand back change nothing in the file
+    let o = Options { progress: Progress::default(), grab: vec![], ..opts.clone() };
+    let key = film::key(&format!("{text}\n{o:?}"), dir);
+    Parts::open(out, key, call, n).map(Some).map_err(keep_err)
+}
+
 /// Render a doc's sequence to `out` (paths in the doc resolve against `dir`).
-pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Report> {
+pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options, scenes: &mut dyn SceneRender) -> Result<Report> {
+    render_kept(doc, dir, out, opts, scenes, None)
+}
+
+/// [`render`] that keeps its finished frames in `keep` and goes on after the ones that are there.
+pub fn render_kept(
+    doc: &Doc,
+    dir: &Path,
+    out: &Path,
+    opts: &Options,
+    scenes: &mut dyn SceneRender,
+    mut keep: Option<Keep>,
+) -> Result<Report> {
     let t_all = Instant::now();
     let (fps, [w, h], range) = settings(doc, opts)?;
     let q: &Sequence = &doc.seq;
@@ -467,7 +543,7 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
     let mut mix = audio::Mix::default();
     if !q.sounds.is_empty() {
         let links = motion::links(q, doc.scene.as_ref(), dir, fps)?;
-        mix = audio::mix_files(&opts.tools.ffmpeg, dir, q, range, fps, &links)?;
+        mix = audio::mix_files(&opts.tools.ffmpeg, dir, doc.scene.as_ref(), q, range, fps, &links)?;
         let name = out
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -495,25 +571,46 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
         let mut gpu = gpu::Gpu::new(w, h)?;
         let mut finish = Finish::new(&mut gpu, opts, q.range().map_or(range[0], |r| r[0]), fps)?;
         let mut srcs =
-            sources::Sources::new(&gpu, q, doc.scene.as_ref(), dir, fps, &opts.tools, opts.spp)?;
+            sources::Sources::new(&gpu, q, doc.scene.as_ref(), dir, fps, opts, scenes)?;
         let eo = EncodeOptions {
             w,
             h,
             fps,
             codec: codec.clone(),
             cq: opts.cq.or_else(|| grain_cq(opts, &codec)),
-            audio: wav.clone().map(|p| (p, opts.audio)),
+            // a film in parts gets its sound when they are put together
+            audio: wav.clone().filter(|_| keep.is_none()).map(|p| (p, opts.audio)),
         };
-        let mut enc = Encoder::start(&opts.tools.ffmpeg, &eo, out)?;
+        let from = range[0] + keep.as_ref().map_or(0, |k| k.parts.done() as i32);
+        srcs.expect(q, from..=range[1], scenes);
+        let start = |keep: &Option<Keep>| {
+            let next = keep.as_ref().map(|k| k.parts.next());
+            Encoder::start(&opts.tools.ffmpeg, &eo, next.as_deref().unwrap_or(out))
+        };
+        let mut enc = if from <= range[1] { Some(start(&keep)?) } else { None };
         let bg = q.bg.unwrap_or([0.0, 0.0, 0.0, 1.0]);
         let mut inflight: std::collections::VecDeque<(i32, gpu::Pending)> = Default::default();
         let mut stills = vec![];
         let (mut submit_ms, mut wait_ms) = (0.0, 0.0);
         let n = (range[1] - range[0] + 1) as usize;
-        let mut run = || -> Result<()> {
-            for (i, f) in (range[0]..=range[1]).enumerate() {
+        let made = (range[1] - from + 1).max(0) as usize;
+        // frames to hand back that an earlier render made
+        for &f in opts.grab.iter().filter(|f| (range[0]..from).contains(f)) {
+            let layers = timeline::layers(q, f);
+            srcs.prepare(&gpu, &layers, scenes)?;
+            if let Some(p) = finish.as_mut() {
+                p.frame(&mut gpu, f)?;
+            }
+            let ops = srcs.ops(&gpu, q, &layers);
+            let yuv = gpu.compose_now(bg, &ops)?;
+            stills.push(Still { frame: f, w, h, rgb: rgb_of(&yuv, w, h) });
+        }
+        let (mut part, mut t_part, mut blocked) = (0, Instant::now(), 0.0);
+        let mut run = |enc: &mut Option<Encoder>| -> Result<()> {
+            let ended = || Error::new("E_ENCODE", "no encoder", "");
+            for (i, f) in (from..=range[1]).enumerate() {
                 let layers = timeline::layers(q, f);
-                srcs.prepare(&gpu, &layers)?;
+                srcs.prepare(&gpu, &layers, scenes)?;
                 let t = Instant::now();
                 if let Some(p) = finish.as_mut() {
                     p.frame(&mut gpu, f)?;
@@ -522,11 +619,14 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
                 let p = gpu.compose(bg, &ops, i % gpu::RING)?;
                 submit_ms += ms(t);
                 inflight.push_back((f, p));
-                if inflight.len() >= gpu::RING {
+                part += 1;
+                let stop = keep.as_ref().is_some_and(|k| (k.stop)());
+                let cut = f < range[1] && keep.is_some() && (stop || Parts::full(part, t_part.elapsed()));
+                while inflight.len() >= gpu::RING || (cut && !inflight.is_empty()) {
                     if let Some(p) = inflight.pop_front() {
                         drain(
                             &gpu,
-                            &mut enc,
+                            enc.as_mut().ok_or_else(ended)?,
                             p,
                             &mut wait_ms,
                             &opts.grab,
@@ -535,11 +635,23 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
                         )?;
                     }
                 }
+                if let Some(k) = keep.as_mut().filter(|_| cut) {
+                    let e = enc.take().ok_or_else(ended)?;
+                    blocked += e.blocked_ms;
+                    e.finish()?;
+                    k.parts.add(part).map_err(keep_err)?;
+                    if stop {
+                        let m = format!("{} of {n} frames are kept: the same render goes on there", k.parts.done());
+                        return Err(Error::new("E_STOPPED", m, ""));
+                    }
+                    *enc = Some(Encoder::start(&opts.tools.ffmpeg, &eo, &k.parts.next())?);
+                    (part, t_part) = (0, Instant::now());
+                }
             }
             while let Some(p) = inflight.pop_front() {
                 drain(
                     &gpu,
-                    &mut enc,
+                    enc.as_mut().ok_or_else(ended)?,
                     p,
                     &mut wait_ms,
                     &opts.grab,
@@ -549,21 +661,29 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
             }
             Ok(())
         };
-        let r = run();
-        let blocked = enc.blocked_ms;
+        let r = run(&mut enc);
+        blocked += enc.as_ref().map_or(0.0, |e| e.blocked_ms);
         let t_fin = Instant::now();
-        let bytes = match (r, enc.finish()) {
+        let mut bytes = match (r, enc.map_or(Ok(0), Encoder::finish)) {
             (Ok(()), Ok(b)) => b,
             // the ffmpeg error explains a broken pipe better
             (Err(_), Err(e)) | (Ok(()), Err(e)) => return Err(e),
             (Err(e), Ok(_)) => return Err(e),
         };
+        if let Some(mut k) = keep.take() {
+            k.parts.add(part).map_err(keep_err)?;
+            let args = eo.join_args(wav.as_deref().map(|p| (p, opts.audio)));
+            let join = |p: &[_], to: &Path| film::join(&opts.tools.ffmpeg, p, f64::from(fps), &args, to);
+            k.parts.finish(out, join).map_err(keep_err)?;
+            bytes = std::fs::metadata(out).map_or(0, |m| m.len());
+        }
         let finish_ms = ms(t_fin);
-        let nf = n.max(1) as f64;
+        let nf = made.max(1) as f64;
         let tm = srcs.timing;
         Ok(Report {
             out: out.to_path_buf(),
             frames: n,
+            kept: n - made,
             w,
             h,
             fps,
@@ -572,7 +692,7 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
             sounds: q.sounds.len(),
             bytes,
             wall_ms: 0.0,
-            encode_fps: 0.0,
+            encode_fps: made as f64,
             scene_ms: tm.scene_ms / nf,
             scene_readback_ms: tm.scene_readback_ms / nf,
             decode_ms: tm.decode_ms / nf,
@@ -587,7 +707,8 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
             peak: mix.peak,
             clipped: mix.clipped,
             gpu: gpu.name.clone(),
-            scene_gpu: srcs.scene_device.clone(),
+            scene_gpu: scenes.device(),
+            scenes: scenes.label(),
             stills,
         })
     })();
@@ -596,7 +717,7 @@ pub fn render(doc: &Doc, dir: &Path, out: &Path, opts: &Options) -> Result<Repor
     }
     let mut r = result?;
     r.wall_ms = ms(t_all);
-    r.encode_fps = r.frames as f64 / (r.wall_ms / 1000.0).max(1e-9);
+    r.encode_fps /= (r.wall_ms / 1000.0).max(1e-9);
     Ok(r)
 }
 

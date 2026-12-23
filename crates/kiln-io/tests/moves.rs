@@ -1,4 +1,4 @@
-//! Camera moves as keys.
+//! Moves of cameras and things as keys.
 use kiln_io::glb::Assets;
 use kiln_ir::math;
 use kiln_ir::{Prop, Scene, Track};
@@ -195,6 +195,94 @@ fn the_text_round_trips_and_errors_help() {
     assert!(bad("orbt of=Box").contains("did you mean orbit"), "{}", bad("orbt of=Box"));
     assert!(bad("orbit by=90").contains("needs of="), "{}", bad("orbit by=90"));
     assert!(bad("push of=Nobody").contains("Nobody"));
-    let e = kiln_lang::parse(&format!("{BASE}move Box orbit of=Car\n")).unwrap_err();
-    assert!(format!("{e:?}").contains("needs a camera"));
+    // things take the same lines
+    let s = kiln_lang::parse(&format!("{BASE}move Box orbit of=Car by=90\n")).unwrap();
+    let out = kiln_lang::print(&s);
+    assert!(out.contains("move Box orbit of=Car by=90"), "{out}");
+    assert_eq!(kiln_lang::parse(&out).unwrap(), s);
+}
+
+/// The keys of one object among all that a scene's moves amount to.
+fn of(name: &str, text: &str) -> Vec<Track> {
+    let s: Scene = kiln_lang::parse(&format!("{BASE}{text}\n")).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    let id = s.objects.iter().find(|o| o.name == name).unwrap().id;
+    let raw = kiln_io::moves::of_scene(&s, &mut Assets::new(".")).unwrap();
+    // everybody else reads the lowered scene: the same keys, in a clip, and no move lines left
+    let low = kiln_io::phys::lowered(&s, &mut Assets::new(".")).unwrap();
+    assert!(!low.has_moves());
+    let own = |t: &&Track| t.target == id && matches!(t.prop, Prop::Pos | Prop::Quat | Prop::Rot);
+    let raw: Vec<Track> = raw.into_iter().filter(|t| own(&t)).collect();
+    let low: Vec<Track> = low.clips.iter().flat_map(|c| &c.tracks).filter(own).cloned().collect();
+    assert_eq!(raw, low);
+    raw
+}
+
+const WAY: &str = "via=0,0,0/4,-2,0/6,-8,1 frames=1..50";
+
+/// A thing goes where a camera with ahead=0 goes, its front (-y) where the camera looks and its top where the camera's is.
+#[test]
+fn a_thing_travels_like_a_camera() {
+    for line in [format!("path {WAY}"), format!("drone {WAY}"), format!("path {WAY}\nmove X bank"), format!("path {WAY}\nmove X spring")] {
+        let say = |n: &str, ahead: &str| format!("move X {line}").replacen(WAY, &format!("{WAY}{ahead}"), 1).replace('X', n);
+        let car = of("Box", &say("Box", ""));
+        let cam = of("C", &format!("cam C pos=0,0,0.5 rot=90,0,180\n{}", say("C", " ahead=0")));
+        for f in 1..=60 {
+            let f = f as f32;
+            near(pos(&car, f), pos(&cam, f), 1e-4);
+            near(axis(&car, f, [0.0, -1.0, 0.0]), fwd(&cam, f), 1e-4);
+            near(axis(&car, f, [0.0, 0.0, 1.0]), axis(&cam, f, [0.0, 1.0, 0.0]), 1e-4);
+        }
+    }
+}
+
+#[test]
+fn a_lying_thing_stays_lying() {
+    let t = of("Lie", "obj Lie mesh=cube pos=0,0,0 rot=90,0,40\nmove Lie path via=0,0,0/4,0,0/4,4,0 ease=linear");
+    for f in 0..=60 {
+        let long = axis(&t, f as f32, [0.0, 0.0, 1.0]);
+        assert!(long[2].abs() < 1e-6, "frame {f}: {long:?}");
+    }
+    // its long side points along the way
+    near(axis(&t, 60.0, [0.0, 0.0, 1.0]), [0.0, 1.0, 0.0], 0.02);
+    // before the first frame of its way it stands as it was put
+    let t = of("Lie", "obj Lie mesh=cube pos=7,0,0 rot=90,0,40\nmove Lie path via=0,0,0/4,0,0 frames=30..60");
+    let was = math::quat_to_mat3(math::euler_to_quat([90f64.to_radians(), 0.0, 40f64.to_radians()]));
+    near(axis(&t, 10.0, [0.0, 0.0, 1.0]), std::array::from_fn(|i| was[i][2]), 1e-6);
+    near(pos(&t, 10.0), [7.0, 0.0, 0.0], 1e-6);
+}
+
+#[test]
+fn things_and_cameras_follow_each_other() {
+    // written before what it follows, under a turned parent, and a camera behind both
+    let text = "obj Yard pos=1,0,0 rot=0,0,90\nobj Cart mesh=cube parent=Yard pos=0,0,0\nmove Cart follow of=Box\nmove Box path via=0,0,0/6,0,0 ease=linear\ncam C pos=0,-4,0.5 rot=90,0,0\nmove C follow of=Cart";
+    let cart = of("Cart", text);
+    // six metres along x are minus six along y in the yard
+    near(pos(&cart, 60.0), [0.0, -6.0, 0.0], 1e-5);
+    near(pos(&of("C", text), 60.0), [6.0, -4.0, 0.5], 1e-5);
+    // physics comes after: a box pushed by a thing on a path does not stay
+    let s = kiln_lang::parse(&format!("{BASE}obj Ball mesh=cube pos=3,0,0.5\nbody Ball\nobj Floor mesh=cube pos=0,0,-0.5 scale=40,40,1\nbody Floor passive\nbody Box animated\nmove Box path via=0,0,0.5/5,0,0.5 ease=linear\n")).unwrap();
+    let low = kiln_io::phys::lowered(&s, &mut Assets::new(".")).unwrap();
+    let id = s.objects.iter().find(|o| o.name == "Ball").unwrap().id;
+    let t: Vec<Track> = low.clips.iter().flat_map(|c| &c.tracks).filter(|t| t.target == id).cloned().collect();
+    assert!(pos(&t, 60.0)[0] > 4.0, "{:?}", pos(&t, 60.0));
+}
+
+#[test]
+fn moves_of_things_that_cannot_be() {
+    let bad = |m: &str| {
+        let e = kiln_lang::parse(&format!("{BASE}cam C pos=0,-4,1\n{m}\n")).unwrap_err();
+        assert_eq!(e.len(), 1, "{m}: {e:?}");
+        e[0].to_string()
+    };
+    assert!(bad("move Car zoom lens=85").contains("Car has no lens"));
+    assert!(bad("move Car focus of=Box").contains("Car has no lens"));
+    assert!(bad("body Box\nmove Car follow of=Box").contains("physics moves Box"));
+    assert!(bad("body Box soft\nmove Car follow of=Box").contains("physics moves Box"));
+    assert!(bad("body Box\nmove Box path via=0,0,0/1,0,0").contains("animated"));
+    assert!(bad("move C dolly by=1\nmove Car follow of=C").contains("C is a camera that travels"));
+    assert!(bad("move Car follow of=Box\nobj Kid parent=Car\nmove Box look of=Kid\nmove C dolly by=1").contains("waits for its own move") );
+    // own keys under a path do nothing, and that is said
+    let s = kiln_lang::parse(&format!("{BASE}move Car path via=0,0,0/1,0,0\n")).unwrap();
+    let n = kiln_ir::keys::idle(&s);
+    assert!(n.len() == 1 && n[0].contains("Car: its pos keys do nothing"), "{n:?}");
 }

@@ -21,10 +21,33 @@ pub enum Src {
     Render,
     /// An earlier node's output.
     Node(String),
+    /// A picture layer of the frame ([`is_layer`]).
+    Layer(String),
     /// A constant value (a float socket, or grey for a colour socket).
     Value(f32),
     /// A constant colour.
     Color([f32; 4]),
+}
+
+/// Is this the name of a picture layer: `depth`, `normal`, `color`, `glow`, `sky`, `shadow`, `mask:OBJECT` or
+/// `mat:MATERIAL`?
+///
+/// ```
+/// assert!(kiln_comp::ir::is_layer("depth") && kiln_comp::ir::is_layer("mask:Hero"));
+/// assert!(!kiln_comp::ir::is_layer("mask:") && !kiln_comp::ir::is_layer("render"));
+/// ```
+pub fn is_layer(n: &str) -> bool {
+    let of = |k: &str| n.strip_prefix(k).is_some_and(|o| !o.is_empty());
+    matches!(n, "depth" | "normal" | "color" | "glow" | "sky" | "shadow") || of("mask:") || of("mat:")
+}
+
+/// The socket type of a layer.
+pub fn layer_kind(n: &str) -> Kind {
+    match n {
+        "normal" => Kind::Vector,
+        "color" | "glow" | "sky" | "shadow" => Kind::Color,
+        _ => Kind::Float,
+    }
 }
 
 /// Glare type (Blender `Type`).
@@ -660,6 +683,27 @@ impl Graph {
         Ok(g)
     }
 
+    /// The picture layers the nodes read, each once.
+    ///
+    /// ```
+    /// let g = kiln_comp::Graph::parse("comp fog mix b=0.6,0.7,0.8,1 fac=0.3\ncomp hero mix b=fog fac=mask:Hero in=glow").unwrap();
+    /// assert_eq!(g.layers(), ["glow", "mask:Hero"]);
+    /// // a node of the same name comes first; both spellings of colour
+    /// let g = kiln_comp::Graph::parse("comp depth blur in=render size=2\ncomp out mix b=depth in=colour").unwrap();
+    /// assert_eq!(g.layers(), ["color"]);
+    /// ```
+    pub fn layers(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for s in self.nodes.iter().flat_map(|n| n.op.sources()) {
+            if let Src::Layer(l) = s {
+                if !out.contains(l) {
+                    out.push(l.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Check names and references.
     pub fn validate(&self) -> Result<()> {
         for (i, n) in self.nodes.iter().enumerate() {
@@ -679,7 +723,7 @@ impl Graph {
                                 "comp '{}' reads '{r}', which is not an earlier comp node",
                                 n.name
                             ),
-                            "inputs are `render`, an earlier node name, a number or r,g,b[,a]",
+                            "inputs are `render`, an earlier node name, a layer (depth, normal, color, glow, sky, shadow, mask:OBJECT, mat:MATERIAL), a number or r,g,b[,a]",
                         ));
                     }
                 }
@@ -786,6 +830,9 @@ fn src(k: &str, v: &str) -> Result<Src> {
     }
     if is_ident(v) {
         return Ok(Src::Node(v.to_string()));
+    }
+    if is_layer(v) {
+        return Ok(Src::Layer(v.to_string()));
     }
     let xs = v
         .split(',')
@@ -1012,7 +1059,11 @@ pub fn parse_comp(line: &str, prev: &Graph) -> Result<Node> {
         .last()
         .map_or(Src::Render, |n| Src::Node(n.name.clone()));
     let mut used = vec![false; kv.len()];
+    let mut known: Vec<String> = vec![];
     let mut get = |k: &str| -> Option<&str> {
+        if !known.iter().any(|x| x == k) {
+            known.push(k.to_string());
+        }
         let i = kv.iter().position(|(k2, _)| *k2 == k)?;
         used[i] = true;
         Some(kv[i].1)
@@ -1025,6 +1076,12 @@ pub fn parse_comp(line: &str, prev: &Graph) -> Result<Node> {
             }
         };
     }
+    // an earlier node may have the name of a layer
+    let src = |k: &str, v: &str| match src(k, v)? {
+        Src::Node(n) if n == "colour" && !prev.nodes.iter().any(|m| m.name == n) => Ok(Src::Layer("color".into())),
+        Src::Node(n) if is_layer(&n) && !prev.nodes.iter().any(|m| m.name == n) => Ok(Src::Layer(n)),
+        s => Ok(s),
+    };
     let input = opt!("in", src, default_in.clone());
     let op = match op {
         // halation and anamorphic are glare nodes with other defaults
@@ -1274,7 +1331,7 @@ pub fn parse_comp(line: &str, prev: &Graph) -> Result<Node> {
                 kv[i].0,
                 op.keyword()
             ),
-            "see docs/COMP.md for each op's keys",
+            format!("valid: {}", known.join(" ")),
         ));
     }
     let node = Node {
@@ -1299,7 +1356,7 @@ fn fmt_f(x: f32) -> String {
 fn fmt_src(s: &Src) -> String {
     match s {
         Src::Render => "render".into(),
-        Src::Node(n) => n.clone(),
+        Src::Node(n) | Src::Layer(n) => n.clone(),
         Src::Value(v) => fmt_f(*v),
         Src::Color(c) => c.iter().map(|x| fmt_f(*x)).collect::<Vec<_>>().join(","),
     }

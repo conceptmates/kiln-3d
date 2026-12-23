@@ -11,16 +11,35 @@ use kiln_ir::{GeoArg, GeoGraph, GeoNode};
 use std::f64::consts::TAU;
 
 /// Recipe names.
-pub const RECIPES: &[&str] = &["scatter", "array", "grid", "tube"];
+pub const RECIPES: &[&str] = &["scatter", "array", "grid", "tube", "place", "terrain", "curve", "lathe", "loft", "text", "svg"];
+
+const fn first<const N: usize>(all: &[(&'static str, &str)]) -> [&'static str; N] {
+    let mut o = [""; N];
+    let mut i = 0;
+    while i < N {
+        o[i] = all[i].0;
+        i += 1;
+    }
+    o
+}
+const PLACE: &[&str] = &first::<{ crate::place::KEYS.len() }>(crate::place::KEYS);
+const TERRAIN: &[&str] = &first::<{ crate::terrain::KEYS.len() }>(crate::terrain::KEYS);
+
+/// Recipes that are one node of kiln's own.
+fn own(recipe: &str) -> bool {
+    matches!(recipe, "place" | "terrain")
+}
 
 /// Keys each recipe takes (printing order).
 pub fn keys(recipe: &str) -> &'static [&'static str] {
     match recipe {
         "scatter" => &["on", "inst", "density", "seed", "scale", "rot_z", "align"],
+        "place" => PLACE,
+        "terrain" => TERRAIN,
         "array" => &["inst", "count", "step", "start", "seed", "scale", "rot_z"],
         "grid" => &["inst", "nx", "ny", "size", "seed", "scale", "rot_z"],
         "tube" => &["path", "r", "res", "from", "to", "thick", "sides", "caps"],
-        _ => &[],
+        r => crate::curves::keys(r),
     }
 }
 
@@ -95,8 +114,37 @@ pub fn expand(recipe: &str, args: &[(String, String)]) -> Result<GeoGraph, Strin
     }
     for (k, _) in args {
         if !ks.contains(&k.as_str()) {
-            return Err(format!("{recipe} takes {}", ks.join(" ")));
+            return Err(format!("no {k}= in {recipe}; {recipe} takes {}", ks.join(" ")));
         }
+    }
+    if crate::curves::is(recipe) {
+        let n = kiln_curves::node(recipe, args);
+        kiln_curves::check(&n)?;
+        return Ok(GeoGraph {
+            out: n.name.clone(),
+            nodes: vec![n],
+        });
+    }
+    if own(recipe) {
+        let args = ks.iter().filter_map(|k| args.iter().find(|a| a.0 == *k));
+        let arg = |v: &str| match nums(v) {
+            Some(n) => GeoArg::Num(n),
+            None => text(v),
+        };
+        let n = GeoNode {
+            name: "out".into(),
+            kind: recipe.into(),
+            args: args.map(|(k, v)| (k.clone(), arg(v))).collect(),
+        };
+        if recipe == "place" {
+            crate::place::Setup::new(&n)?;
+        } else {
+            crate::terrain::Setup::new(&n)?;
+        }
+        return Ok(GeoGraph {
+            nodes: vec![n],
+            out: "out".into(),
+        });
     }
     let get = |k: &str| -> Option<String> {
         args.iter()
@@ -294,6 +342,17 @@ fn ttext(a: Option<&GeoArg>) -> Option<String> {
 
 /// The recipe and arguments (non-default, printing order) that expand to exactly `g`.
 pub fn compact(g: &GeoGraph) -> Option<(String, Vec<(String, String)>)> {
+    if let [p] = &g.nodes[..] {
+        if own(&p.kind) || crate::curves::is(&p.kind) {
+            let v = |a: &GeoArg| match a {
+                GeoArg::Num(v) => v.iter().map(|x| fnum(*x)).collect::<Vec<_>>().join(","),
+                GeoArg::Text(t) => t.clone(),
+                GeoArg::Link { node, .. } => node.clone(),
+            };
+            let a = p.args.iter().map(|(k, a)| (k.clone(), v(a))).collect();
+            return Some((p.kind.clone(), a));
+        }
+    }
     let n = |k: &str| g.node(k);
     let mut a: Vec<(String, String)> = vec![];
     let mut put = |k: &str, v: Option<String>| {

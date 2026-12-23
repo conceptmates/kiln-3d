@@ -81,6 +81,7 @@ impl CamView {
         let a = aspect as f32;
         let pano = c.pano.map(|p| (p, if horizontal { [mm, mm / a] } else { [mm * a, mm] }));
         let m = world.get(&id).copied().unwrap_or(kiln_ir::math::IDENTITY);
+        let left = c.works_out().and_then(|_| anim.value(id, Prop::Focus, f));
         let focus = c.dof.as_ref().map(|d| {
             anim.value(id, Prop::Focus, f).unwrap_or(match d.focus_obj {
                 Some(t) => world
@@ -93,6 +94,7 @@ impl CamView {
                 None => d.focus,
             })
         });
+        let focus = left.or(focus);
         Some(CamView {
             id,
             name: o.name.clone(),
@@ -102,7 +104,7 @@ impl CamView {
             half,
             shift,
             pano,
-            clip: c.clip,
+            clip: [c.near(s.render.mode), c.clip[1]],
             res,
             lens,
             focus,
@@ -160,6 +162,12 @@ impl CamView {
         } else {
             (self.pos(), xdir(&self.m, [x as f32, y as f32, -1.0]))
         }
+    }
+
+    /// [`CamView::ray`] from the near plane: what `clip=` cuts away hides nothing.
+    pub fn ray_in(&self, u: f64, v: f64) -> (V3, V3) {
+        let (o, d) = self.ray(u, v);
+        (std::array::from_fn(|i| o[i] + self.clip[0] * d[i]), d)
     }
 }
 

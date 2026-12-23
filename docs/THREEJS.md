@@ -159,9 +159,10 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 | three.js | Kiln | status |
 |---|---|---|
 | Unreal bloom | `bloom threshold=0.8 strength=0.5 size=0.5` | native |
-| ACES, AgX, Neutral tone mapping, exposure | `render view=AgX exposure=0.5` | native |
+| ACES, AgX, Neutral tone mapping, exposure | `render view=aces exposure=0.5` (also AgX, khronos) | native |
 | Outline pass | `obj Inked mesh=Cube outline=0.02` | native |
-| Film grain, RGB shift, vignette, sobel, LUT-like colour | `comp` lines ([COMP.md](COMP.md)) | native, no row test |
+| Film grain, RGB shift, vignette, sobel | `comp` lines ([COMP.md](COMP.md)) | native, no row test |
+| LUT pass | `render lut="film.cube"` | native |
 | SSAO, GTAO, SSR, SSGI | `render mode=pt` traces the real thing | native |
 | FXAA, SMAA, TAA, SSAA | `render spp=128` | native |
 | God rays | a fog box: `world color=0.3,0.4,0.6 fog=0.07 fog_min=-9,-9,0 fog_max=9,9,7` | native |

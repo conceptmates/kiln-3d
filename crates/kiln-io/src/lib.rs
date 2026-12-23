@@ -9,22 +9,54 @@
 //! * [`prim`]: procedural primitive meshes.
 //!
 //! Units: metres, radians, linear colour, Z-up (Blender). glTF is Y-up: converted here, nowhere else.
+pub mod backdrop;
 pub mod bounds;
 pub mod code;
 pub mod conv;
+pub mod convert;
 pub mod export;
 pub mod extras;
+pub mod film;
+pub mod geo;
+pub mod gloss;
 pub mod glb;
 pub mod import;
 pub mod load;
+mod flap;
+mod gait;
+mod swing;
 pub mod moves;
+pub mod focus;
+pub mod gas;
+pub mod liquid;
+pub mod relief;
+pub mod rig;
+pub mod shots;
+pub mod stage;
+pub mod times;
+pub mod views;
+mod paint;
 pub mod phys;
 /// Baked particle systems (`Exported::clouds`).
 pub use kiln_phys::cloud;
 pub mod prim;
 pub mod sequence;
+pub mod carve;
+pub mod clouds;
+mod air;
+pub mod daylight;
+pub mod far;
+pub mod pano;
+pub mod reel;
+pub mod seen;
+pub mod like;
+pub mod deep;
+pub mod sky;
+pub mod smoke;
 pub mod tex2d;
+pub mod mask;
 pub mod webp;
+pub mod photo;
 
 /// I/O errors.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +73,8 @@ pub enum Error {
     Phys(String),
     /// A `code` block of the scene has a mistake.
     Code(String),
+    /// A camera's shot has nothing to film.
+    Shot(String),
 }
 
 impl std::fmt::Display for Error {
@@ -50,7 +84,7 @@ impl std::fmt::Display for Error {
             Error::Gltf(m) => write!(f, "glTF: {m}"),
             Error::Json(m) => write!(f, "json: {m}"),
             Error::Ref(m) => write!(f, "asset ref: {m}"),
-            Error::Phys(m) | Error::Code(m) => write!(f, "{m}"),
+            Error::Phys(m) | Error::Code(m) | Error::Shot(m) => write!(f, "{m}"),
         }
     }
 }

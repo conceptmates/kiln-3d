@@ -17,34 +17,44 @@
 //! assert_eq!(made.slots, vec!["top", "legs"]);
 //! assert!(made.glb().unwrap().starts_with(b"glTF"));
 //! ```
+pub mod bark;
 pub mod build;
 pub mod catalog;
 pub mod cli;
+mod feather;
+mod forest;
+mod gobo;
 pub mod params;
+mod eye;
+mod plant;
 pub mod rigs;
 pub mod scene;
+mod sprig;
+#[cfg(test)]
+mod version;
+mod step;
 
 pub use build::{Slot, Uv};
 pub use catalog::{catalog, find, Kind, PartDef};
 pub use params::{ParamSpec, Params, Ty, Val};
-pub use scene::{add_part, AddOpts, Added};
+pub use scene::{add_part, cover, AddOpts, Added};
 
 use sculta_core::{MeshInvariants, PolyMesh};
 use std::path::{Path, PathBuf};
 
 /// The compact agent-facing catalog (`kiln-parts list`): one line per part, `name: what | params`,
-/// then one line naming the metarigs ([`rigs`]). Budget: about 520 o200k tokens with the room parts
+/// then one line naming the metarigs ([`rigs`]). The card of a lamp (`gobo`) is not in it: `light .. pattern=` makes it. Budget: about 660 o200k tokens with the room parts, feathers and plants
 /// (only `inspect what=parts` returns it, not tools/list).
 ///
 /// ```
 /// let t = kiln_parts::list_text();
-/// assert_eq!(t.lines().count(), 2 + kiln_parts::catalog().len());
-/// assert!(t.len() <= 1830, "catalog listing grew: {} chars", t.len());
+/// assert_eq!(t.lines().count(), 1 + kiln_parts::catalog().len());
+/// assert!(t.len() <= 2420, "catalog listing grew: {} chars", t.len());
 /// ```
 pub fn list_text() -> String {
     let mut s =
         String::from("# metres, Z-up, front -Y, on z=0. name: what | params (describe <name>)\n");
-    for d in catalog() {
+    for d in catalog().iter().filter(|d| d.name != "gobo") {
         let keys: Vec<&str> = d.params.iter().map(|p| p.key).collect();
         if d.desc == d.name {
             s.push_str(&format!("{} | {}\n", d.name, keys.join(" ")));
@@ -57,8 +67,9 @@ pub fn list_text() -> String {
     s
 }
 
-/// Generator version: part of every content hash, so a geometry change never reuses a stale GLB.
-pub const GEN_VERSION: &str = "kiln-parts/1 sculta/bdf8553";
+/// Generator version: part of the name of every file that is kept (shapes, bark, leaves), so a change never uses a stale one.
+/// `cargo test -p kiln-parts` asks for a new one when a shape or a picture changes.
+pub const GEN_VERSION: &str = "kiln-parts/6 sculta/bdf8553+k03";
 
 /// Where part GLBs live, relative to the project (scene) directory.
 pub const PARTS_DIR: &str = "assets/parts";
@@ -109,6 +120,8 @@ pub struct Made {
     pub slots: Vec<&'static str>,
     /// Non-fatal notes (e.g. a union that fell back to separate shells).
     pub warnings: Vec<String>,
+    /// How each vertex of a plant hangs on it (see [`build::Sway`]); empty for all other parts.
+    pub sway: Vec<build::Sway>,
 }
 
 /// Canonical instance key: `table?d=0.6&h=0.75&...` (every param, sorted). Also the proposed
@@ -182,6 +195,7 @@ pub fn make_with(def: &'static PartDef, p: Params) -> Result<Made, PartError> {
         mesh: f.mesh,
         slots: f.slots,
         warnings: f.warnings,
+        sway: f.sway,
     })
 }
 
@@ -220,8 +234,12 @@ impl Made {
     /// assert_eq!(&g[..4], b"glTF");
     /// ```
     pub fn glb(&self) -> Result<Vec<u8>, PartError> {
-        sculta_core::export::write_glb_bytes(&self.mesh, true)
-            .map_err(|e| PartError::new("export", e, ""))
+        let e = |e: String| PartError::new("export", e, "");
+        let glb = sculta_core::export::write_glb_bytes(&self.mesh, true).map_err(e)?;
+        if self.sway.is_empty() {
+            return Ok(glb);
+        }
+        build::add_sway(&glb, &sculta_core::export::glb_sources(&self.mesh), &self.sway).map_err(e)
     }
 
     /// Sculta's topology and geometry invariants (watertight, manifold, volume, bbox, ...).

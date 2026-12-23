@@ -218,7 +218,59 @@ pub fn decimate(t: &[f32], v: &[f32], tol: f32) -> (Vec<f32>, Vec<f32>) {
     )
 }
 
-/// Sample a track at frame `f` (step/linear; cubic uses the values only).
+/// [`sample`] on the curve of cubic keys (glTF's: tangents per second), as every renderer plays them.
+///
+/// ```
+/// use kiln_ir::*;
+/// // flat at both ends: slow at first
+/// let t = Track { target: Id(1), prop: Prop::Focus, interp: Interp::Cubic, times: vec![0.0, 10.0],
+///     values: vec![0.0, 1.0, 0.0, 0.0, 2.0, 0.0] };
+/// assert_eq!(kiln_io::extras::sample_at(&t, 5.0, 30.0), vec![1.5]);
+/// assert!(kiln_io::extras::sample_at(&t, 1.0, 30.0)[0] < 1.03);
+/// ```
+pub fn sample_at(t: &Track, f: f32, fps: f32) -> Vec<f32> {
+    let i = t.times.partition_point(|x| *x <= f);
+    if t.interp != Interp::Cubic || i == 0 || i == t.times.len() {
+        return sample(t, f);
+    }
+    let w = t.width();
+    let at = |k: usize, part: usize, c: usize| t.values[(k * 3 + part) * w + c];
+    let frames = t.times[i] - t.times[i - 1];
+    let (u, dt) = ((f - t.times[i - 1]) / frames, frames / fps.max(1e-3));
+    let (u2, u3) = (u * u, u * u * u);
+    (0..w)
+        .map(|c| {
+            (2.0 * u3 - 3.0 * u2 + 1.0) * at(i - 1, 1, c)
+                + (u3 - 2.0 * u2 + u) * dt * at(i - 1, 2, c)
+                + (3.0 * u2 - 2.0 * u3) * at(i, 1, c)
+                + (u3 - u2) * dt * at(i, 0, c)
+        })
+        .collect()
+}
+
+/// The turn of a `quat` track between two linear keys, over the short way and evenly, as the renderer draws it; `None` for
+/// other tracks and outside of the keys, where [`sample_at`] is right.
+///
+/// ```
+/// use kiln_ir::*;
+/// // a quarter turn about z, its second key written with the other sign
+/// let h = 0.5f32.sqrt();
+/// let t = Track { target: Id(1), prop: Prop::Quat, interp: Interp::Linear, times: vec![0.0, 4.0], values: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -h, -h] };
+/// let q = kiln_io::extras::turn_at(&t, 1.0).unwrap();
+/// let a = std::f64::consts::FRAC_PI_2 / 4.0 / 2.0;
+/// assert!((q[2] - a.sin()).abs() < 1e-6 && (q[3] - a.cos()).abs() < 1e-6, "{q:?}");
+/// ```
+pub fn turn_at(t: &Track, f: f32) -> Option<[f64; 4]> {
+    let i = t.times.partition_point(|x| *x <= f);
+    if t.prop != Prop::Quat || t.interp != Interp::Linear || i == 0 || i == t.times.len() {
+        return None;
+    }
+    let key = |k: usize| kiln_ir::math::quat_normalize(std::array::from_fn(|c| f64::from(t.values[k * 4 + c])));
+    let u = f64::from((f - t.times[i - 1]) / (t.times[i] - t.times[i - 1]));
+    Some(crate::moves::slerp(key(i - 1), key(i), u))
+}
+
+/// Sample a track at frame `f` (step/linear; cubic uses the values only, see [`sample_at`]).
 ///
 /// ```
 /// use kiln_ir::*;
@@ -291,7 +343,7 @@ pub(crate) fn apply(s: &mut Scene, ex: &Value, cx: &mut Cx) -> Result<(), Error>
         let v = &top[k];
         match k {
             "scene" => {}
-            "color_management" => color_management(s, v),
+            "color_management" => color_management(s, v, cx),
             "render" => render(s, v, cx),
             "world" => world(s, v, cx),
             "area_lights" => arr(v).iter().for_each(|a| area_light(s, a, cx)),
@@ -336,9 +388,15 @@ pub(crate) fn apply(s: &mut Scene, ex: &Value, cx: &mut Cx) -> Result<(), Error>
     Ok(())
 }
 
-fn color_management(s: &mut Scene, v: &Value) {
+fn color_management(s: &mut Scene, v: &Value, cx: &mut Cx) {
     let r = &mut s.render;
-    r.view = v["view_transform"].as_str().unwrap_or(&r.view).to_string();
+    let view = v["view_transform"].as_str().unwrap_or(&r.view).to_string();
+    if kiln_lang::num::VIEWS.contains(&view.as_str()) {
+        r.view = view;
+    } else {
+        cx.drop(format!("view transform {view} (AgX instead)"));
+        r.view = "AgX".into();
+    }
     r.look = v["look"].as_str().unwrap_or(&r.look).to_string();
     r.exposure = num(&v["exposure"]).unwrap_or(r.exposure);
     r.gamma = num(&v["gamma"]).unwrap_or(r.gamma);
@@ -369,6 +427,7 @@ fn render(s: &mut Scene, v: &Value, cx: &mut Cx) {
                 }
             }
             "film_transparent" => s.render.transparent = x.as_bool().unwrap_or(false),
+            "round" => s.render.round = x.as_f64().map(|r| r as f32),
             "engine_in_blend" => match x.as_str().unwrap_or("") {
                 "BLENDER_EEVEE" | "BLENDER_EEVEE_NEXT" => s.render.engine = Engine::Eevee,
                 "CYCLES" => s.render.engine = Engine::Cycles,
@@ -381,7 +440,11 @@ fn render(s: &mut Scene, v: &Value, cx: &mut Cx) {
                 if let Some(n) = x["taa_render_samples"].as_u64() {
                     s.render.spp = n as u32;
                 }
-                let rest = non_default(x, &eevee_defaults(), &["taa_render_samples"]);
+                let mut rest = non_default(x, &eevee_defaults(), &["taa_render_samples"]);
+                // off is a choice where there is glass (`Scene::traces_glass`)
+                if x["use_raytracing"] == false && s.materials.iter().any(|m| m.transmission > 0.0) {
+                    rest.insert("use_raytracing".into(), json!(false));
+                }
                 if !rest.is_empty() {
                     s.render.extras.insert("eevee".into(), Value::Object(rest));
                 }
@@ -429,6 +492,7 @@ fn world(s: &mut Scene, v: &Value, cx: &mut Cx) {
             "rotation_euler_rad" => s.world.rot = fa::<3>(x).unwrap_or([0.0; 3]),
             // explicit `world reflect=` from a Kiln export (Blender's world extras never carry it)
             "reflect" => s.world.reflect = num(x),
+            "room_light" => s.world.room_light = x.as_bool().unwrap_or(true),
             // `world fog=` from a Kiln export (Blender's world extras never carry it)
             "fog" => {
                 let d = kiln_ir::Fog::default();
@@ -441,13 +505,25 @@ fn world(s: &mut Scene, v: &Value, cx: &mut Cx) {
                         bounds: fa::<3>(&x["bounds"][0])
                             .zip(fa::<3>(&x["bounds"][1]))
                             .map(|(a, b)| [a, b]),
+                        height: num(&x["height"]).unwrap_or(d.height),
+                        base: num(&x["base"]).unwrap_or(d.base),
+                        noise: serde_json::from_value(x["noise"].clone()).unwrap_or(d.noise),
                     });
+            }
+            "sky" => s.world.sky = serde_json::from_value(x.clone()).ok(),
+            "fog_bounces" => s.world.fog_bounces = x.as_u64().unwrap_or(0) as u32,
+            "fog_over" => {
+                s.world.fog_over = arr(x).iter().filter_map(|n| obj_by_name(s, n.as_str()?)).map(|i| s.objects[i].id).collect();
             }
             "mapping" => cx.drop("extras.world.mapping"),
             _ => {
                 s.world.extras.insert(k.clone(), x.clone());
             }
         }
+    }
+    // the picture of a sky is made again
+    if s.world.sky.is_some() {
+        s.world.hdri = None;
     }
 }
 
@@ -498,6 +574,8 @@ fn area_light(s: &mut Scene, a: &Value, cx: &mut Cx) {
             "size" => l.size = [num(x).unwrap_or(0.25); 2],
             "size_y" => {}
             "spread" => l.spread = num(x).unwrap_or(l.spread),
+            "soft" => l.soft = num(x).unwrap_or(l.soft),
+            "temp" | "own_color" => {}
             "animated" => {
                 if !x.is_null() {
                     cx.drop("extras.area_lights.animated (derived: the glb empty carries the animation)");
@@ -511,12 +589,20 @@ fn area_light(s: &mut Scene, a: &Value, cx: &mut Cx) {
     if let Some(y) = num(&a["size_y"]) {
         l.size[1] = y;
     }
+    warm(&mut l, a);
     let o = &mut s.objects[i];
     o.extras = extras;
     if !matches!(o.kind, ObjKind::Empty) {
         cx.drop("extras.area_lights (glb node was not an empty)");
     }
     o.kind = ObjKind::Light(l);
+}
+
+/// `temp=` and the colour before it: the colour in the file has it mixed in, and its keys do not.
+fn warm(l: &mut Light, j: &Value) {
+    if let (Some(t), Some(c)) = (num(&j["temp"]), fa::<3>(&j["own_color"])) {
+        (l.temp, l.color) = (Some(t), c);
+    }
 }
 
 fn punctual(s: &mut Scene, p: &Value, cx: &mut Cx) {
@@ -541,6 +627,7 @@ fn punctual(s: &mut Scene, p: &Value, cx: &mut Cx) {
             "spot_blend" => l.blend = num(x).unwrap_or(l.blend),
             "use_shadow" => l.shadow = x.as_bool().unwrap_or(true),
             "shadow_soft_size" => l.radius = num(x).unwrap_or(l.radius),
+            "temp" | "own_color" => {}
             "animated" => {
                 if !x.is_null() {
                     cx.drop("extras.punctual_lights_blender_units.animated (derived)");
@@ -551,6 +638,7 @@ fn punctual(s: &mut Scene, p: &Value, cx: &mut Cx) {
             }
         }
     }
+    warm(l, p);
 }
 
 fn camera(s: &mut Scene, c: &Value, cx: &mut Cx) {
@@ -590,7 +678,10 @@ fn camera(s: &mut Scene, c: &Value, cx: &mut Cx) {
                     _ => SensorFit::Auto,
                 }
             }
-            "clip" => cam.clip = fa::<2>(x).unwrap_or(cam.clip),
+            "clip" => {
+                cam.clip = fa::<2>(x).unwrap_or(cam.clip);
+                cam.clip_set = cam.clip != kiln_ir::Camera::default().clip;
+            }
             "ortho_scale" => cam.ortho_scale = num(x).unwrap_or(cam.ortho_scale),
             "dof" => {
                 let d = x;
@@ -980,7 +1071,30 @@ fn kiln(s: &mut Scene, v: &Value, cx: &mut Cx) -> Result<(), Error> {
             cx.drop(format!("extras.kiln.ir.obj.{o} (object missing)"));
             continue;
         };
+        let mut fur = vec![];
+        for x in arr(&e["strands"]) {
+            let mut x = x.clone();
+            let mat = x["mat"].as_str().and_then(|n| s.materials.iter().find(|m| m.name == n)).map(|m| m.id);
+            if mat.is_none() && x["mat"].is_string() {
+                cx.drop(format!("the material {} of the strands of {o}", x["mat"]));
+            }
+            x["mat"] = Value::Null;
+            match serde_json::from_value::<kiln_ir::strands::Strands>(x) {
+                Ok(x) => fur.push(kiln_ir::strands::Strands { mat, ..x }),
+                Err(e) => cx.drop(format!("strands of {o}: {e}")),
+            }
+        }
+        let only: Vec<Id> = arr(&e["only"]).iter().filter_map(|n| obj_by_name(s, n.as_str()?)).map(|i| s.objects[i].id).collect();
+        let mut coats = vec![];
+        for x in arr(&e["paint"]) {
+            match serde_json::from_value(x.clone()) {
+                Ok(x) => coats.push(x),
+                Err(e) => cx.drop(format!("paint on {o}: {e}")),
+            }
+        }
         let ob = &mut s.objects[i];
+        ob.strands = fur;
+        ob.paint = coats;
         if let Some(r) = e["src"].as_str() {
             ob.src = Some(AssetRef::parse(r));
         }
@@ -990,6 +1104,13 @@ fn kiln(s: &mut Scene, v: &Value, cx: &mut Cx) -> Result<(), Error> {
         match &mut ob.kind {
             ObjKind::Light(l) => {
                 l.soft_falloff = e["soft_falloff"].as_bool().unwrap_or(l.soft_falloff);
+                l.only = only;
+                l.sky = e["sky"].is_object() || e["sky"].as_bool().unwrap_or(l.sky);
+                // the lamp of the file has the light the sky left of it
+                if let Some(p) = e["sky"]["power"].as_f64() {
+                    l.power = p as f32;
+                    l.color = fa::<3>(&e["sky"]["color"]).unwrap_or(l.color);
+                }
             }
             ObjKind::Camera(c) => {
                 if let Some(h) = e["sensor_height"].as_f64() {
@@ -1022,6 +1143,10 @@ fn kiln(s: &mut Scene, v: &Value, cx: &mut Cx) -> Result<(), Error> {
         if let Some(x) = e["bevel"].as_f64() {
             mat.bevel = x as f32;
         }
+        if let Some(x) = e["vary"].as_f64() {
+            mat.vary = x as f32;
+        }
+        mat.clear_shadow = e["clear_shadow"].as_bool().unwrap_or(mat.clear_shadow);
         if let Some(x) = e["subsurface"].as_f64() {
             mat.subsurface = x as f32;
         }
@@ -1031,6 +1156,7 @@ fn kiln(s: &mut Scene, v: &Value, cx: &mut Cx) -> Result<(), Error> {
         if let Some(x) = e["subsurface_anisotropy"].as_f64() {
             mat.subsurface_anisotropy = x as f32;
         }
+        mat.volume = serde_json::from_value(e["volume"].clone()).ok();
     }
     for r in arr(&v["ramps"]) {
         let rid = add_ramp(s, r, "ramp");
@@ -1145,7 +1271,7 @@ fn camera_json(o: &Object, cam: &Camera, s: &Scene) -> Value {
         .collect();
     if let Some(t) = focus.first() {
         let pf: Vec<Value> = (s.timeline.start..=s.timeline.end)
-            .map(|f| json!((sample(t, f as f32)[0] as f64 * 1e5).round() / 1e5))
+            .map(|f| json!((sample_at(t, f as f32, s.timeline.fps)[0] as f64 * 1e5).round() / 1e5))
             .collect();
         dof["focus_distance_per_frame"] = Value::Array(pf);
         dof["animated"] = json!(["dof.focus_distance[0]"]);
@@ -1206,6 +1332,9 @@ pub fn build(s: &Scene, base: &Path) -> Value {
                         "exposure": f32v(r.exposure), "gamma": f32v(r.gamma), "sequencer_colorspace": "sRGB",
                         "use_curve_mapping": false});
     let mut eevee = eevee_defaults();
+    if let Some(e) = eevee.as_object_mut().filter(|_| s.traces_glass()) {
+        e.remove("use_raytracing"); // the scene does not say, and `false` would be a no
+    }
     eevee["taa_render_samples"] = json!(r.spp);
     let mut wb = workbench_defaults();
     let engine = match r.engine {
@@ -1217,6 +1346,9 @@ pub fn build(s: &Scene, base: &Path) -> Value {
         "resolution": [r.res[0], r.res[1], r.pct], "fps": s.timeline.fps.round() as i64, "frames": [s.timeline.start, s.timeline.end],
         "film_transparent": r.transparent, "use_compositing": true, "engine_in_blend": engine
     });
+    if let Some(m) = r.round {
+        render["round"] = f32v(m);
+    }
     if s.timeline.fps.fract() != 0.0 {
         render["fps"] = f32v(s.timeline.fps);
     }
@@ -1281,11 +1413,30 @@ pub fn build(s: &Scene, base: &Path) -> Value {
         // round-trips an explicit `world reflect=` (None = the automatic rule, nothing written)
         world["reflect"] = json!(f32v(r));
     }
+    if !w.room_light {
+        world["room_light"] = json!(false);
+    }
     if let Some(fg) = &w.fog {
         world["fog"] = json!({"density": f32v(fg.density), "color": fv(&fg.color), "anisotropy": f32v(fg.anisotropy)});
         if let Some([lo, hi]) = &fg.bounds {
             world["fog"]["bounds"] = json!([fv(lo), fv(hi)]);
         }
+        if fg.height > 0.0 {
+            world["fog"]["height"] = json!(f32v(fg.height));
+            world["fog"]["base"] = json!(f32v(fg.base));
+            if !w.fog_over.is_empty() {
+                world["fog_over"] = w.fog_over.iter().filter_map(|i| s.object(*i)).map(|o| json!(o.name)).collect();
+            }
+        }
+        if fg.noise.amount > 0.0 {
+            world["fog"]["noise"] = json!(fg.noise);
+        }
+    }
+    if let Some(y) = &w.sky {
+        world["sky"] = json!(y);
+    }
+    if w.fog_bounces > 0 {
+        world["fog_bounces"] = json!(w.fog_bounces);
     }
 
     let wm = s.world_matrices();
@@ -1308,9 +1459,30 @@ pub fn build(s: &Scene, base: &Path) -> Value {
         if let Some(p) = &o.pose {
             e.insert("pose".into(), json!(p));
         }
+        if !o.strands.is_empty() {
+            // materials by name: ids are made anew on import
+            let line = |x: &kiln_ir::strands::Strands| {
+                let mut v = json!(x);
+                v["mat"] = json!(x.mat.and_then(|m| s.material(m)).map(|m| &m.name));
+                v
+            };
+            e.insert("strands".into(), o.strands.iter().map(line).collect());
+        }
+        if !o.paint.is_empty() {
+            e.insert("paint".into(), json!(o.paint));
+        }
         match &o.kind {
-            ObjKind::Light(l) if !l.soft_falloff => {
-                e.insert("soft_falloff".into(), json!(false));
+            ObjKind::Light(l) => {
+                if l.sky {
+                    e.insert("sky".into(), json!(true));
+                }
+                if !l.soft_falloff {
+                    e.insert("soft_falloff".into(), json!(false));
+                }
+                if !l.only.is_empty() {
+                    let names = l.only.iter().filter_map(|i| s.object(*i)).map(|o| &o.name);
+                    e.insert("only".into(), json!(names.collect::<Vec<_>>()));
+                }
             }
             ObjKind::Camera(c) => {
                 if c.sensor_height != Camera::default().sensor_height {
@@ -1345,6 +1517,12 @@ pub fn build(s: &Scene, base: &Path) -> Value {
                     "matrix_world": mw, "animated": if animated { json!(["location"]) } else { Value::Null },
                     "use_shadow": l.shadow, "shadow_soft_size": f32v(l.radius), "shape": shape,
                     "size": f32v(l.size[0]), "size_y": f32v(l.size[1]), "spread": f32v(l.spread)});
+                if l.soft > 0.0 {
+                    a["soft"] = f32v(l.soft);
+                }
+                if let Some(t) = l.temp {
+                    (a["temp"], a["own_color"]) = (f32v(t), fv(&l.color));
+                }
                 merge(a.as_object_mut().unwrap(), &o.extras);
                 areas.push(a);
             }
@@ -1365,6 +1543,9 @@ pub fn build(s: &Scene, base: &Path) -> Value {
                 if l.kind == LightKind::Spot {
                     p["spot_size"] = f32v(l.cone);
                     p["spot_blend"] = f32v(l.blend);
+                }
+                if let Some(t) = l.temp {
+                    (p["temp"], p["own_color"]) = (f32v(t), fv(&l.color));
                 }
                 merge(p.as_object_mut().unwrap(), &o.extras);
                 puncts.push(p);
@@ -1482,6 +1663,12 @@ pub fn build(s: &Scene, base: &Path) -> Value {
         if m.bevel != 0.0 {
             e.insert("bevel".into(), json!(m.bevel as f64));
         }
+        if m.vary != 0.0 {
+            e.insert("vary".into(), json!(m.vary as f64));
+        }
+        if m.clear_shadow {
+            e.insert("clear_shadow".into(), json!(true));
+        }
         if m.subsurface != 0.0 {
             e.insert("subsurface".into(), json!(m.subsurface as f64));
         }
@@ -1490,6 +1677,9 @@ pub fn build(s: &Scene, base: &Path) -> Value {
         }
         if m.subsurface_anisotropy != 0.0 {
             e.insert("subsurface_anisotropy".into(), json!(m.subsurface_anisotropy as f64));
+        }
+        if let Some(v) = &m.volume {
+            e.insert("volume".into(), json!(v));
         }
         if !e.is_empty() {
             ir_mat.insert(m.name.clone(), Value::Object(e));
@@ -1558,6 +1748,11 @@ pub fn build(s: &Scene, base: &Path) -> Value {
     });
     if !toon.is_null() {
         ex["toon_shading"] = toon;
+    }
+    let name = |i: Id| s.object(i).map(|o| o.name.clone());
+    let only: Vec<Value> = s.lit_only().into_iter().map(|(l, on)| json!({"light": name(l), "objects": on.into_iter().map(name).collect::<Vec<_>>()})).collect();
+    if !only.is_empty() {
+        ex["light_only"] = json!(only);
     }
     if !hidden.is_empty() {
         ex["hidden_in_scene"] = json!(hidden);

@@ -3,7 +3,6 @@
 //! export cannot show an unsimulated scene; kiln-bridge calls it before it builds a Blender scene.
 use crate::glb::Assets;
 use crate::{load, Error};
-use kiln_ir::moves::Via;
 use kiln_ir::{Id, MeshData, MeshSrc, ObjKind, Scene};
 use kiln_phys::{Baked, Host};
 use std::borrow::Cow;
@@ -33,6 +32,30 @@ pub enum Cache {
 
 /// Simulate `s`, or read its bake.
 pub fn bake(s: &Scene, assets: &mut Assets, cache: Cache) -> Result<Baked, Error> {
+    hosted(s, assets, cache, &mut |h| kiln_phys::lower(s, h))
+}
+
+/// Is [`bake`] done in a moment ([`kiln_phys::soon`])?
+pub fn soon(s: &Scene, assets: &mut Assets) -> Result<bool, Error> {
+    hosted(s, assets, Cache::Use, &mut |h| kiln_phys::soon(s, h))
+}
+
+/// Can `s` be simulated? Its bodies, joints and cloth are set up as [`bake`] does it, and nothing runs.
+///
+/// ```
+/// let s = kiln_lang::parse("scene x\nobj Empty\nbody Empty passive").unwrap();
+/// let e = kiln_io::phys::check(&s, &mut kiln_io::glb::Assets::new(".")).unwrap_err();
+/// assert!(e.to_string().contains("has no visible mesh"));
+/// ```
+pub fn check(s: &Scene, assets: &mut Assets) -> Result<(), Error> {
+    let (s, _) = crate::code::lowered(s, assets).map_err(|e| Error::Code(e[0].to_string()))?;
+    if !s.has_phys() {
+        return Ok(());
+    }
+    hosted(&s, assets, Cache::Off, &mut |h| kiln_phys::setup::prepare(&s, h).map(|_| ()))
+}
+
+fn hosted<T>(s: &Scene, assets: &mut Assets, cache: Cache, run: &mut dyn FnMut(&mut Host) -> Result<T, kiln_phys::PhysError>) -> Result<T, Error> {
     let mut tracks = vec![];
     for c in &s.clips {
         tracks.extend(load::clip_tracks(s, c, assets)?.0);
@@ -54,19 +77,16 @@ pub fn bake(s: &Scene, assets: &mut Assets, cache: Cache) -> Result<Baked, Error
             MeshSrc::Inline(d) => Ok((**d).clone()),
         }
     };
-    kiln_phys::lower(
-        s,
-        &mut Host {
-            mesh: &mut mesh,
-            tracks,
-            sample: &crate::extras::sample,
-            cache: dir,
-            dir: assets_base,
-            puff,
-            fresh: cache == Cache::Fresh,
-        },
-    )
-    .map_err(|e| Error::Phys(e.to_string()))
+    let mut host = Host {
+        mesh: &mut mesh,
+        tracks,
+        sample: &|t, f| crate::extras::sample_at(t, f, s.timeline.fps),
+        cache: dir,
+        dir: assets_base,
+        puff,
+        fresh: cache == Cache::Fresh,
+    };
+    run(&mut host).map_err(|e| Error::Phys(e.to_string()))
 }
 
 /// Write the picture of the built-in smoke puffs once per project; its place relative to the scene.
@@ -104,38 +124,39 @@ pub fn lowered_all<'a>(
     assets: &mut Assets,
 ) -> Result<(Cow<'a, Scene>, Vec<kiln_phys::cloud::Cloud>), Error> {
     let (s, _) = crate::code::lowered(s, assets).map_err(|e| Error::Code(e[0].to_string()))?;
+    assets.gas.clear();
+    assets.liquid.clear();
     let (s, clouds) = if s.has_phys() {
-        let b = bake(&s, assets, Cache::Use)?;
+        let mut b = bake(&s, assets, Cache::Use)?;
+        assets.gas = crate::gas::lower(&s, &mut b.scene, assets)?;
+        assets.liquid = crate::liquid::lower(&s, &mut b.scene, assets)?;
         (Cow::Owned(b.scene), b.clouds)
     } else {
         (s, vec![])
     };
-    if !s.has_moves() {
-        return Ok((s, clouds));
-    }
     // after the physics: a camera can follow what was simulated
-    let (tracks, mids) = targets(&s, assets)?;
-    Ok((crate::moves::keyed(s, &tracks, &|id| mids.get(&id).copied().unwrap_or_default()), clouds))
+    // a shot goes round no box that stands for a liquid: `cam` and `check` know none either
+    let boxes: Vec<Id> = assets.liquid.iter().map(|f| f.object).collect();
+    let show = |s: &mut Cow<Scene>, on: &[Id], to: bool| {
+        if !on.is_empty() {
+            s.to_mut().objects.iter_mut().filter(|o| on.contains(&o.id)).for_each(|o| o.visible = to);
+        }
+    };
+    let mut s = s;
+    let seen: Vec<Id> = boxes.into_iter().filter(|i| s.object(*i).is_some_and(|o| o.visible)).collect();
+    show(&mut s, &seen, false);
+    let mut s = crate::stage::cameras(s, assets)?;
+    show(&mut s, &seen, true);
+    Ok((crate::pano::lit(crate::sky::lit(s, assets)?, assets)?, clouds))
 }
 
 /// Middles of meshes, in their own axes.
 type Mids = HashMap<Id, [f64; 3]>;
 
-/// All animation of `s`, and the middles (in their own axes) of the meshes its camera moves are about.
-pub(crate) fn targets(s: &Scene, assets: &mut Assets) -> Result<(Vec<kiln_ir::Track>, Mids), Error> {
-    let mut tracks = vec![];
-    for c in &s.clips {
-        tracks.extend(load::clip_tracks(s, c, assets)?.0);
-    }
+/// The middles (in their own axes) of the meshes the moves of `s` are about.
+pub(crate) fn mids(s: &Scene, assets: &mut Assets) -> Result<Mids, Error> {
     let mut mids = HashMap::new();
-    let moves = s.objects.iter().filter_map(|o| match &o.kind {
-        ObjKind::Camera(c) => Some(&c.moves),
-        _ => None,
-    });
-    for id in moves.flatten().flat_map(|m| m.of.into_iter().chain(m.via.iter().filter_map(|v| match v {
-        Via::Obj(i) => Some(*i),
-        _ => None,
-    }))) {
+    for id in s.objects.iter().flat_map(|o| &o.moves).flat_map(|m| m.names()) {
         let Some(ObjKind::Mesh(mi)) = s.object(id).map(|o| &o.kind) else { continue };
         let Some(m) = s.mesh(mi.mesh) else { continue };
         let d = match &m.src {
@@ -154,5 +175,5 @@ pub(crate) fn targets(s: &Scene, assets: &mut Assets) -> Result<(Vec<kiln_ir::Tr
             mids.insert(id, std::array::from_fn(|i| 0.5 * (f64::from(lo[i]) + f64::from(hi[i]))));
         }
     }
-    Ok((tracks, mids))
+    Ok(mids)
 }

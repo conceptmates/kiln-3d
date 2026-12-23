@@ -149,7 +149,7 @@ fn socket_types_convert_like_blender() {
 }
 
 fn shot(frame: f32) -> Shot {
-    Shot { frame, flares: vec![] }
+    Shot { frame, ..Default::default() }
 }
 
 /// Stops of grain on a grey frame at `frame`.
@@ -214,7 +214,7 @@ fn flare_follows_its_light_and_goes_with_it() {
     let px = frame(w, h, |_, _| [0.1, 0.1, 0.1, 1.0]);
     let g = Graph::parse("comp f flare strength=0.5").unwrap();
     let mut run = |at: [f32; 2], seen: f32| {
-        c.set_shot(Shot { frame: 0.0, flares: vec![("f".into(), FlareLight { at, seen, color: [1.0; 3] })] });
+        c.set_shot(Shot { frame: 0.0, flares: vec![("f".into(), FlareLight { at, seen, color: [1.0; 3] })], ..Default::default() });
         c.run(&g, &px, w, h).unwrap()
     };
     // y is up: a light at the top left is brightest there.

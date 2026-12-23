@@ -75,9 +75,14 @@ pub const SHEET_MAX: usize = 6;
 /// assert_eq!((s.w, s.h), (308, 2 * 56 + 4));
 /// ```
 pub fn sheet(frames: &[Image], tile: u32) -> Image {
+    grid(frames, tile, 3)
+}
+
+/// [`sheet`] with at most `cols` per row.
+pub fn grid(frames: &[Image], tile: u32, cols: usize) -> Image {
     const GAP: u32 = 4;
     let tiles: Vec<Image> = frames.iter().map(|f| downscale_w(f, tile)).collect();
-    let cols = tiles.len().clamp(1, 3) as u32;
+    let cols = tiles.len().clamp(1, cols.max(1)) as u32;
     let rows = (tiles.len() as u32).div_ceil(cols).max(1);
     let th = tiles.iter().map(|t| t.h).max().unwrap_or(1);
     let (w, h) = (cols * tile + (cols - 1) * GAP, rows * th + (rows - 1) * GAP);
@@ -97,6 +102,44 @@ pub fn sheet(frames: &[Image], tile: u32) -> Image {
         }
     }
     Image { w, h, rgba }
+}
+
+/// The picture with a number from 1 to 9 on a dark square in its upper left corner.
+///
+/// ```
+/// let mut f = kiln_mcp::backend::ramp(320, 180);
+/// kiln_mcp::preview::number(&mut f, 3);
+/// let at = |x: usize, y: usize| f.rgba[(y * 320 + x) * 4];
+/// assert!(at(1, 1) == 16 && (0..32).any(|x| at(x, 16) == 255));
+/// ```
+pub fn number(img: &mut Image, n: usize) {
+    // 5 x 7 dots, a row a byte
+    const DIGITS: [[u8; 7]; 10] = [
+        [14, 17, 19, 21, 25, 17, 14],
+        [4, 12, 4, 4, 4, 4, 14],
+        [14, 17, 1, 2, 4, 8, 31],
+        [31, 2, 4, 2, 1, 17, 14],
+        [2, 6, 10, 18, 31, 2, 2],
+        [31, 16, 30, 1, 1, 17, 14],
+        [6, 8, 16, 30, 17, 17, 14],
+        [31, 1, 2, 4, 8, 8, 8],
+        [14, 17, 17, 14, 17, 17, 14],
+        [14, 17, 17, 15, 1, 2, 12],
+    ];
+    let k = (img.w.min(img.h) / 60).max(2);
+    for y in 0..(11 * k).min(img.h) {
+        for x in 0..(9 * k).min(img.w) {
+            let (c, r) = ((x / k).wrapping_sub(2), (y / k).wrapping_sub(2));
+            let on = c < 5 && r < 7 && DIGITS[n % 10][r as usize] >> (4 - c) & 1 == 1;
+            let i = ((y * img.w + x) * 4) as usize;
+            img.rgba[i..i + 4].copy_from_slice(&if on { [255; 4] } else { [16, 16, 16, 255] });
+        }
+    }
+}
+
+/// Inline JPEG of a finished [`sheet`].
+pub fn sheet_image(sheet: &Image) -> Result<Vec<u8>, String> {
+    jpeg_max(sheet, SHEET_SIDE)
 }
 
 /// Inline JPEG of rendered frames: one as [`jpeg`], several as a [`sheet`] (at most [`SHEET_MAX`]).

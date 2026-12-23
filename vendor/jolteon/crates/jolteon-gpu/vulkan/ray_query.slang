@@ -100,7 +100,7 @@ bool hw_occluded(RaytracingAccelerationStructure accel, bool has_alpha_mask,
         }
         if (tri_passes_alpha_mask(query.CandidateInstanceIndex(), query.CandidatePrimitiveIndex(),
                                   query.CandidateTriangleBarycentrics(),
-                                  verts, tri_indices, tri_mats, instances, mats, descs, pixels, blend_xi, 0.0f, float3(0.0f),
+                                  verts, tri_indices, tri_mats, instances, mats, descs, pixels, blend_xi, 0.0f, KM_DIR(direction),
                                   query.CandidateTriangleRayT())) {
             query.CommitNonOpaqueTriangleHit();
             break;

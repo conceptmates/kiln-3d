@@ -1,0 +1,41 @@
+# look clay: a hand-made figure, matte, lumpy, lit by one big warm window
+# find: clay claymation plasticine stop motion handmade cute character figure puppet modelling
+# keep: matte skin with thumb-sized dents of colour; thick round shapes; one large soft lamp and a warm shadow
+# change: the figure, five colours at most, backdrop colour
+# check: f1: no sharp highlight anywhere, soft shadow edge as wide as an arm, colour changes over each part
+# risk: it looks like plastic: roughness under 0.6 or a small lamp; it moves like CG: use linear=off, keys on twos
+# without: mat skin rough=0.12 x={}; mat belly rough=0.12 x={}; mat green rough=0.12 x={}; mat floor rough=0.12 x={}; light LookWindow size=0.05
+# on all: mat @ rough=0.75 metal=0 clearcoat=0 x={"jolteon_shader":"base=base*(0.78+0.3*noise(pos*{f:9})+0.14*noise(pos*{f:70}));rough=0.65+0.25*noise(pos*{f:70})"}
+kiln 1
+scene look_clay
+timeline fps=24 frames=1..1
+extra style "clay"
+mat floor base=0.55,0.36,0.24 rough=0.8 x={"jolteon_shader":"base=base*(0.78+0.3*noise(pos*4)+0.14*noise(pos*45));rough=0.65+0.25*noise(pos*45)"}
+mat skin base=0.75,0.3,0.12 rough=0.75 x={"jolteon_shader":"base=base*(0.78+0.3*noise(pos*9)+0.14*noise(pos*70));rough=0.65+0.25*noise(pos*70)"}
+mat belly base=0.8,0.62,0.4 rough=0.75 x={"jolteon_shader":"base=base*(0.78+0.3*noise(pos*9)+0.14*noise(pos*70));rough=0.65+0.25*noise(pos*70)"}
+mat green base=0.2,0.36,0.12 rough=0.75 x={"jolteon_shader":"base=base*(0.78+0.3*noise(pos*9)+0.14*noise(pos*70));rough=0.65+0.25*noise(pos*70)"}
+mat eye base=0.04,0.03,0.03 rough=0.5
+mesh cloth plane size=5
+mesh ball sphere r=0.5 seg=128 rings=64
+mesh roll torus r=0.5 minor=0.2 seg=128 rings=64
+obj Floor mesh=cloth mat=floor
+obj Back mesh=cloth mat=floor pos=0,1.6,2.4 rot=90,0,0
+obj Body mesh=ball mat=skin pos=0,0,0.4 scale=0.86,0.76,0.86
+obj Belly mesh=ball mat=belly pos=0,-0.16,0.36 scale=0.62,0.52,0.64
+obj Head mesh=ball mat=skin pos=0.02,-0.04,0.95 scale=0.62,0.56,0.54 rot=0,6,0
+obj EarL mesh=ball mat=skin pos=-0.2,0,1.24 scale=0.18,0.12,0.26 rot=0,-22,0
+obj EarR mesh=ball mat=skin pos=0.26,0,1.22 scale=0.18,0.12,0.26 rot=0,28,0
+obj Snout mesh=ball mat=belly pos=0.02,-0.3,0.88 scale=0.26,0.2,0.18
+obj Nose mesh=ball mat=eye pos=0.02,-0.39,0.92 scale=0.09,0.07,0.07
+obj EyeL mesh=ball mat=eye pos=-0.11,-0.28,1.03 scale=0.06,0.05,0.075
+obj EyeR mesh=ball mat=eye pos=0.15,-0.28,1.02 scale=0.06,0.05,0.075
+obj ArmL mesh=ball mat=skin pos=-0.42,-0.14,0.5 scale=0.22,0.24,0.46 rot=0,34,0
+obj ArmR mesh=ball mat=skin pos=0.42,-0.16,0.46 scale=0.22,0.24,0.46 rot=0,-28,0
+obj FootL mesh=ball mat=skin pos=-0.22,-0.26,0.08 scale=0.28,0.4,0.18
+obj FootR mesh=ball mat=skin pos=0.24,-0.26,0.08 scale=0.28,0.4,0.18
+obj Scarf mesh=roll mat=green pos=0.01,-0.02,0.72 scale=0.44,0.42,0.34 rot=4,3,0
+cam Cam lens=60 pos=0,-4.6,1.1 rot=84.5,0,0
+# technique
+render mode=pt
+world color=0.09,0.075,0.07 strength=1
+light LookWindow area power=190 size=1.5 temp=4300 pos=-2,-1.7,2.3 rot=52,0,-50

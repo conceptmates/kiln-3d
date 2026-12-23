@@ -28,5 +28,7 @@ Patches are kept minimal; each is also stored as a diff in `patches/`.
 | patch | files | purpose |
 |---|---|---|
 | k01 | `Cargo.toml` (`patches/k01-workspace-members.patch`) | workspace `members` / `default-members` trimmed to `crates/sculta-core`, the only crate copied (upstream lists 8, which would not load) |
+| k02 | `crates/sculta-core/src/export.rs` (`patches/k02-glb-sources.patch`) | `glb_sources(mesh)`: the mesh vertex behind each written vertex, so `kiln-parts` can add its own vertex attributes (`_PIVOT`, `_SWAY`) |
+| k03 | `crates/sculta-core/src/ops.rs` (`patches/k03-bevel-outline.patch`), test `tests/k03_outline.rs` | a bevel is no longer shrunk for the whole solid because one helper triangle of a flat face would turn over: the outline of the face decides. The warning says the width the edges got, not that of the narrowest corner |
 
-No source file of `sculta-core` is changed.
+No other source file of `sculta-core` is changed.

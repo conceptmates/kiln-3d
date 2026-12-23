@@ -101,11 +101,13 @@ pub enum Draw {
     Trail,
     /// Copies of the `inst` objects.
     Inst,
+    /// A soft ball of fog; `mat volume=` gives density and colour.
+    Fog,
 }
 
 impl Draw {
-    pub const NAMES: [&'static str; 5] = ["dot", "card", "streak", "trail", "inst"];
-    pub const ALL: [Draw; 5] = [Draw::Dot, Draw::Card, Draw::Streak, Draw::Trail, Draw::Inst];
+    pub const NAMES: [&'static str; 6] = ["dot", "card", "streak", "trail", "inst", "fog"];
+    pub const ALL: [Draw; 6] = [Draw::Dot, Draw::Card, Draw::Streak, Draw::Trail, Draw::Inst, Draw::Fog];
 }
 
 /// Orientation of cards and instances.

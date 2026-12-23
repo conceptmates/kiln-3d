@@ -138,7 +138,7 @@ impl RigDoc {
                             return Err(err(
                                 line,
                                 format!("bone: unknown key '{k}'"),
-                                "see the bone line syntax",
+                                "valid: head tail roll parent connect inherit_rotation inherit_scale local_location deform stiffness",
                             ))
                         }
                     }
@@ -190,7 +190,7 @@ impl RigDoc {
                             return Err(err(
                                 line,
                                 format!("pose: unknown key '{k}'"),
-                                "loc, rot, order, quat, axis_angle, scale",
+                                "valid: loc rot order quat axis_angle scale",
                             ))
                         }
                     }
@@ -263,7 +263,11 @@ impl RigDoc {
                             return Err(err(
                                 line,
                                 format!("{kw}: unknown key '{k}'"),
-                                "see the ik / con line syntax",
+                                match kind {
+                                    None => "valid: target pole pole_angle chain tail iterations weight position rotation orient_weight head_tail influence",
+                                    Some(ConKind::TrackTo { .. }) => "valid: target track up target_z head_tail influence",
+                                    _ => "valid: target track head_tail influence",
+                                },
                             ))
                         }
                     }

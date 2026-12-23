@@ -2,7 +2,7 @@
 //! `add part=<name> k=v ... at=x,y,z rot=rx,ry,rz scale=s name=N parent=P mat.<slot>=M` (or
 //! `mat=M` for every slot): the part's GLB is made once under `assets/parts/` (content-addressed)
 //! and the slot materials, mesh and object join the edit's transaction. Slots without a material
-//! get a default IR material `<part>_<slot>`. `inspect what=parts` is the catalog, so it costs
+//! get a default IR material `<part>_<slot>` (trees and bushes: `oak_bark`, `birch_bark`, `fir_bark`). `inspect what=parts` is the catalog, so it costs
 //! tokens only when asked; `sel=<part>` there describes one part.
 use crate::out::ToolError;
 use kiln_ir::Scene;
@@ -16,19 +16,46 @@ pub type Kv = Vec<(String, String)>;
 ///
 /// ```
 /// let e = kiln_parts::PartError::new("unknown_part", "no part named 'bolt'", "parts: table chair");
-/// assert_eq!(kiln_mcp::parts::tool_error(e).to_string(), "E_PART: unknown_part: no part named 'bolt'; hint: parts: table chair");
+/// let t = kiln_mcp::parts::tool_error(e).to_string();
+/// assert!(t.starts_with("E_PART: unknown_part: no part named 'bolt'; hint: parts: table chair; other things: "), "{t}");
 /// ```
 pub fn tool_error(e: PartError) -> ToolError {
+    let more = match e.code.to_string().as_str() {
+        "unknown_part" => "; other things: your own shape in a `code` block, or a CC0 model (inspect what=assets sel=<words>)",
+        _ => "",
+    };
     // kiln-parts hints speak CLI flags; say it in edit words
     let hint = e
         .hint
         .replace("--name", "name=")
         .replace("--mat", "mat.<slot>=")
         .replace("--at", "at=");
-    ToolError::new("E_PART", format!("{}: {}", e.code, e.msg), hint)
+    ToolError::new("E_PART", format!("{}: {}", e.code, e.msg), hint + more)
 }
 
-/// The `key=value` words of an `add` statement (after the keyword), unquoted. Any other word is
+/// The parts a search word names, as lines that add them; `None` when there is none.
+///
+/// ```
+/// let t = kiln_mcp::parts::named("coffee mug").unwrap();
+/// assert!(t.contains("add part=mug name=Mug at=x,y,z"), "{t}");
+/// assert!(kiln_mcp::parts::named("oak bark").is_none());
+/// ```
+pub fn named(q: &str) -> Option<String> {
+    let v: Vec<String> = q
+        .split_whitespace()
+        .filter_map(|w| kiln_parts::find(&w.to_lowercase()).ok())
+        .map(|d| {
+            let up = d.name[..1].to_uppercase() + &d.name[1..];
+            format!("add part={} name={up} at=x,y,z", d.name)
+        })
+        .collect();
+    (!v.is_empty()).then(|| {
+        let v = v.join("; ");
+        format!("Kiln has a simple one built in (what=parts): {v}")
+    })
+}
+
+/// The `key=value` words of an `add` statement (after the keyword), unquoted; `as=` is `name=`. Any other word is
 /// an error at line `no`.
 ///
 /// ```
@@ -40,11 +67,15 @@ pub fn tool_error(e: PartError) -> ToolError {
 pub fn words(toks: &[crate::text::Tok], no: usize) -> Result<Vec<(String, String)>, ToolError> {
     toks.iter()
         .map(|t| match crate::text::kv(&t.text) {
+            Some(("as", v)) => Ok(("name".to_string(), crate::text::unquote(v))),
             Some((k, v)) => Ok((k.to_string(), crate::text::unquote(v))),
             None => Err(ToolError::new(
                 "E_EDIT",
                 format!("'{}' in add", t.text),
-                "add part=<name> k=v ... at=x,y,z",
+                match kiln_parts::find(&t.text) {
+                    Ok(_) => format!("add part={} at=x,y,z", t.text),
+                    Err(_) => "add part=<name> k=v ... at=x,y,z".into(),
+                },
             )
             .at(no, t.col)),
         })
@@ -138,6 +169,10 @@ pub fn split(kv: &[(String, String)]) -> Result<(String, Kv, AddOpts), ToolError
 /// Add one part to `scene` (GLB under `dir/assets/parts/`); returns the object name.
 pub fn add(scene: &mut Scene, dir: &Path, kv: &[(String, String)]) -> Result<String, ToolError> {
     let (part, params, o) = split(kv)?;
+    // `cover=Ground`: many of it, over that surface
+    if params.iter().any(|(k, _)| k == "cover") {
+        return kiln_parts::cover(scene, dir, &part, &params, &o).map_err(tool_error);
+    }
     kiln_parts::add_part(scene, dir, &part, &params, &o)
         .map(|a| a.name)
         .map_err(tool_error)
@@ -217,7 +252,7 @@ pub fn lookup(q: &str) -> String {
             .replace(" (describe <name>)", " (inspect what=parts sel=<name>,<name>)")
             + "add: edit `add part=<name> k=v at=x,y,z rot=rx,ry,rz name=N mat.<slot>=M`; \
                on=Obj drops it onto Obj's surface under at=x,y (z given: the first surface below z, \
-               e.g. a shelf board); many parts in one edit, one per line\n\
+               e.g. a shelf board); many parts in one edit, one per line; cover=Ground spreads many over a surface\n\
                photoreal: scanned CC0 models, PBR textures and skies instead of these simple shapes: inspect what=assets sel=sofa,armchair,plant,rug\n\
                room light in one line: `add lights=interior window=<Obj>` (sun through the window, window fill, warm lamp lights; sun= fill= lamp= scale them)";
     }
@@ -246,8 +281,12 @@ pub fn lookup(q: &str) -> String {
             lm.join(" "),
             bones.join(" ")
         );
-        if let Some(o) = t.optional {
+        for o in t.switches() {
             s += &format!("\nparams: {o}=on|off (default off)");
+        }
+        if let Some(f) = t.full {
+            let more = f.bones.iter().map(|b| b.name).filter(|n| !bones.contains(n)).collect::<Vec<_>>();
+            s += &format!("; full adds {}", more.join(" "));
         }
         return s + "\nflow: `add part=NAME name=Rig`; move landmarks onto the mesh (`obj Rig.knee_L pos=..`); `fit Rig`; `bind Body [Arm..] rig=Rig`; `key Rig.<bone> frame=N rot=..`";
     }
@@ -256,11 +295,17 @@ pub fn lookup(q: &str) -> String {
         Ok(d) => {
             let slots: Vec<&str> = d.slots.iter().map(|s| s.name).collect();
             let mut t = format!(
-                "{}: {} (metres, Z-up, front -Y, origin bottom centre)\nslots: {} (default mats {}_<slot>)",
+                "{}: {} (metres, Z-up, front -Y, origin bottom centre)\nslots: {} (default mats {}_<slot>{})",
                 d.name,
                 d.desc,
                 slots.join(" "),
-                d.name
+                d.name,
+                match d.name {
+                    "tree" => ", leaf oak_leaf birch_leaf fir_needles (oak and birch at mid, far: tree_leaf), bark <kind>_bark",
+                    "bush" => ", leaf birch_leaf (mid, far: bush_leaf), bark oak_bark",
+                    "trunk" => ", bark <kind>_bark",
+                    _ => "",
+                }
             );
             if !d.solid {
                 t += "\nopen overlapping shells (not watertight): fine to render, not for booleans or volume (mesh extras solid=false)";

@@ -1,6 +1,6 @@
 //! Rigid bodies: a rapier world stepped `substeps` times per frame.
 use crate::setup::{pose_of, Setup, V3};
-use crate::{BodyReport, Report};
+use crate::{BodyReport, Hit, Report};
 use kiln_ir::phys::{BodyKind, JointKind};
 use rapier3d_f64::prelude::*;
 use std::collections::HashMap;
@@ -87,8 +87,12 @@ impl crate::setup::JointSet {
     }
 }
 
-/// Run the whole range.
-pub fn simulate(set: &Setup) -> Rigid {
+/// Slowest meeting that counts as a hit (m/s), and the time before the same two can hit again (s).
+const HIT_SPEED: f64 = 0.2;
+const HIT_GAP: f64 = 0.05;
+
+/// Run the whole range, and the soft bodies with it: their points in the world, per body and frame.
+pub fn simulate(set: &Setup) -> (Rigid, Vec<Vec<Vec<V3>>>) {
     let ns = set.world.substeps.max(1) as usize;
     let nf = set.frames();
     let dt = 1.0 / (set.fps * ns as f64);
@@ -212,7 +216,12 @@ pub fn simulate(set: &Setup) -> Rigid {
         r.set_linvel(v + s.cross(com) + half, true);
         r.set_angvel(s, true);
     };
+    let mut met: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut softs = crate::soft::Softs::new(set, &shapes);
     for f in 0..nf {
+        if let Some(s) = &mut softs {
+            s.release(set, f);
+        }
         #[allow(clippy::needless_range_loop)]
         for i in 0..hs.len() {
             if set.bodies[i].body.kind == BodyKind::Active && set.bodies[i].release == f {
@@ -230,7 +239,56 @@ pub fn simulate(set: &Setup) -> Rigid {
                     w.bodies[hs[i]].set_next_kinematic_position(b.path[at.min(b.path.len() - 1)]);
                 }
             }
+            let poses: Vec<Pose> = match &softs {
+                Some(_) => hs.iter().map(|h| *w.bodies[*h].position()).collect(),
+                None => vec![],
+            };
+            // how the bodies move before the step takes it out of them
+            let was: Vec<[V3; 3]> = hs
+                .iter()
+                .map(|h| &w.bodies[*h])
+                .map(|r| [r.linvel(), r.angvel(), r.center_of_mass()])
+                .collect();
             w.step();
+            let now = (f * ns + k) as f64 + 0.5;
+            for p in w
+                .contact_pairs()
+                .filter(|p| p.total_impulse_magnitude() > 0.0)
+            {
+                let (Some(&a), Some(&b)) = (own.get(&p.collider1), own.get(&p.collider2)) else {
+                    continue;
+                };
+                let Some((m, c)) = p.find_deepest_contact() else {
+                    continue;
+                };
+                let on = m.subshape_pos1().map_or(c.local_p1, |s| *s * c.local_p1);
+                let at = *w.colliders[p.collider1].position() * on;
+                let speed_of = |i: usize| {
+                    let r = &w.bodies[hs[i]];
+                    let [v, s, com] = if r.is_dynamic() {
+                        was[i]
+                    } else {
+                        [r.linvel(), r.angvel(), r.center_of_mass()]
+                    };
+                    v + s.cross(at - com)
+                };
+                let speed = (speed_of(a) - speed_of(b)).dot(m.data.normal);
+                let key = (a.min(b), a.max(b));
+                // a contact that rests or rolls is not a hit, nor the rest of one that takes a few steps
+                if speed < HIT_SPEED || met.get(&key).is_some_and(|t| now - t < HIT_GAP / dt) {
+                    continue;
+                }
+                met.insert(key, now);
+                report.hits.push(Hit {
+                    frame: set.start as f64 + now / ns as f64,
+                    bodies: [a, b],
+                    speed,
+                    at: [at.x, at.y, at.z],
+                });
+            }
+            if let Some(s) = &mut softs {
+                press(s, &mut w, &hs, &poses, f, &mut report);
+            }
             // a bounce can fall between two frames
             for p in w.contact_pairs().filter(|p| p.has_any_active_contact()) {
                 for c in [p.collider1, p.collider2] {
@@ -246,6 +304,9 @@ pub fn simulate(set: &Setup) -> Rigid {
                     path[i].push(*w.bodies[hs[i]].position());
                 }
             }
+        }
+        if let Some(s) = &mut softs {
+            s.end(f + 1, set.start);
         }
         // contacts at the end of the frame
         let frame = set.start + f as i32 + 1;
@@ -288,10 +349,64 @@ pub fn simulate(set: &Setup) -> Rigid {
             }
         }
     }
-    Rigid {
+    let mut frames = vec![];
+    if let Some(s) = softs {
+        (frames, report.softs) = (s.frames, s.report);
+    }
+    let r = Rigid {
         path,
         shapes,
         report,
+    };
+    (r, frames)
+}
+
+/// The soft bodies' share of a rigid step, and what they do to the rigid ones.
+fn press(
+    s: &mut crate::soft::Softs,
+    w: &mut PhysicsWorld,
+    hs: &[RigidBodyHandle],
+    was: &[Pose],
+    f: usize,
+    report: &mut Report,
+) {
+    let meet: Vec<_> = hs
+        .iter()
+        .zip(was)
+        .map(|(h, from)| {
+            let b = &w.bodies[*h];
+            let mass = if b.is_dynamic() { b.mass() } else { 0.0 };
+            let i = &b.mass_properties().effective_world_inv_inertia;
+            let col = |x, y, z| {
+                if mass > 0.0 {
+                    V3::new(x, y, z)
+                } else {
+                    V3::ZERO
+                }
+            };
+            crate::soft::Meet {
+                from: *from,
+                to: *b.position(),
+                w: if mass > 0.0 { 1.0 / mass } else { 0.0 },
+                com: b.position().inverse_transform_point(b.center_of_mass()),
+                inv: [
+                    col(i.m11, i.m12, i.m13),
+                    col(i.m12, i.m22, i.m23),
+                    col(i.m13, i.m23, i.m33),
+                ],
+            }
+        })
+        .collect();
+    let frame = report.frames[0] + f as i32 + 1;
+    let felt = s.step(&meet, f);
+    for (((p, m), h), r) in felt.iter().zip(&meet).zip(hs).zip(&mut report.bodies) {
+        if p.impulse != V3::ZERO {
+            r.contact.get_or_insert(frame);
+            let b = &mut w.bodies[*h];
+            b.set_position(m.moved(m.to, p), true);
+            b.apply_impulse(p.impulse, true);
+            b.apply_torque_impulse(p.torque, true);
+        }
     }
 }
 

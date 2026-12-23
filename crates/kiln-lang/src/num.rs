@@ -140,6 +140,19 @@ pub fn look_name(view: &str, look: &str) -> String {
     }
 }
 
+/// The view transforms there are (Blender's, for an sRGB display).
+pub const VIEWS: [&str; 9] = [
+    "Standard",
+    "Khronos PBR Neutral",
+    "AgX",
+    "Filmic",
+    "Filmic Log",
+    "ACES 1.3",
+    "ACES 2.0",
+    "False Color",
+    "Raw",
+];
+
 /// Blender's spelling of a view transform name typed in any case, with `_`/`-` for spaces
 /// (`standard` -> `Standard`, `agx` -> `AgX`, `filmic_log` -> `Filmic Log`); unknown names are kept.
 ///
@@ -147,25 +160,22 @@ pub fn look_name(view: &str, look: &str) -> String {
 /// assert_eq!(kiln_lang::num::view_name("standard"), "Standard");
 /// assert_eq!(kiln_lang::num::view_name("AGX"), "AgX");
 /// assert_eq!(kiln_lang::num::view_name("khronos-pbr-neutral"), "Khronos PBR Neutral");
+/// assert_eq!(kiln_lang::num::view_name("aces"), "ACES 1.3");
+/// assert_eq!(kiln_lang::num::view_name("khronos"), "Khronos PBR Neutral");
 /// assert_eq!(kiln_lang::num::view_name("Mine"), "Mine");
 /// ```
 pub fn view_name(s: &str) -> String {
-    const VIEWS: [&str; 7] = [
-        "Standard",
-        "Khronos PBR Neutral",
-        "AgX",
-        "Filmic",
-        "Filmic Log",
-        "False Color",
-        "Raw",
-    ];
     let key = |x: &str| {
         x.chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
             .to_lowercase()
     };
-    let k = key(s);
+    let k = match key(s).as_str() {
+        "aces" => "aces13".into(),
+        "khronos" | "neutral" | "pbrneutral" => "khronospbrneutral".into(),
+        k => k.to_string(),
+    };
     VIEWS
         .iter()
         .find(|v| key(v) == k)

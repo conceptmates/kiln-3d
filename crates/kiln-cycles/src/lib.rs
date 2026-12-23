@@ -6,6 +6,7 @@
 pub mod color;
 pub mod eval;
 pub mod graph;
+pub mod matgraph;
 pub mod imgcache;
 pub mod standalone;
 pub mod xml;

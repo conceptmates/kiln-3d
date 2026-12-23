@@ -850,6 +850,19 @@ pub fn resolve_to_rgba8_look(
     auto_exposure: bool,
     transparent_bg: bool,
 ) -> Vec<u8> {
+    resolve_to_rgba8_lut(buf, tm, look, None, exposure_ev, auto_exposure, transparent_bg)
+}
+
+/// [`resolve_to_rgba8_look`] with a colour table on the display colours (kiln patch s02).
+pub fn resolve_to_rgba8_lut(
+    buf: &RenderBuffers,
+    tm: ToneMapper,
+    look: Option<u8>,
+    lut: Option<&jolteon_ir::KilnLut>,
+    exposure_ev: f32,
+    auto_exposure: bool,
+    transparent_bg: bool,
+) -> Vec<u8> {
     let look = if tm == ToneMapper::Agx { look } else { None };
     let w = buf.width as usize;
     let h = buf.height as usize;
@@ -862,14 +875,16 @@ pub fn resolve_to_rgba8_look(
     let out_ptr = out.as_mut_ptr() as usize;
     let beauty = &buf.beauty;
     let alpha = &buf.alpha;
-    let obj_id = &buf.obj_id;
 
     parallel_for_chunks(h, |y| {
         let row = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut u8).add(y * w * 4), w * 4) };
         for x in 0..w {
             let idx = y * w + x;
             let raw = beauty[idx];
-            let lin = if raw.is_finite() { raw * exp_scale } else { Vec3::ZERO };
+            // kiln patch k116: the colour by itself, not mixed with black by its alpha; fog covers the empty sky too
+            let a = alpha[idx].clamp(0.0, 1.0);
+            let straight = if transparent_bg && a > 1e-4 { exp_scale / a } else { exp_scale };
+            let lin = if raw.is_finite() { raw * straight } else { Vec3::ZERO };
             let mapped = if look.is_some() { crate::agx_exact::agx(lin, look) } else { apply_tonemap(lin, tm) };
             let d1 = interleaved_gradient_noise(x as u32, y as u32);
             let d2 = interleaved_gradient_noise(x as u32 + 17, y as u32 + 31);
@@ -877,14 +892,10 @@ pub fn resolve_to_rgba8_look(
             let sr = fast_linear_to_srgb(mapped.x);
             let sg = fast_linear_to_srgb(mapped.y);
             let sb = fast_linear_to_srgb(mapped.z);
+            let [sr, sg, sb] = lut.map_or([sr, sg, sb], |l| l.at([sr, sg, sb]));
             let r = (sr + tpdf * (sr * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
             let g = (sg + tpdf * (sg * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
             let b = (sb + tpdf * (sb * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let a = if transparent_bg && obj_id[idx] == 0 {
-                0.0
-            } else {
-                alpha[idx].clamp(0.0, 1.0)
-            };
             let o = x * 4;
             row[o] = (r * 255.0 + 0.5) as u8;
             row[o + 1] = (g * 255.0 + 0.5) as u8;

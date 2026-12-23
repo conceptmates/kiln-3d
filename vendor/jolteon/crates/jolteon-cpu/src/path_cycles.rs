@@ -255,13 +255,13 @@ pub(crate) fn sample_single_light(light: &Light, textures: &[jolteon_ir::Texture
             let wi = to_l * (1.0 / dist);
             let cos_s = (-wi).dot(light.dir.normalize());
             let cos_o = (outer_angle_rad * 0.5).cos();
-            let cos_i = (outer_angle_rad * 0.5 * (1.0 - blend.clamp(0.0, 0.99))).cos();
-            let falloff = ((cos_s - cos_o) / (cos_i - cos_o).max(1e-4)).clamp(0.0, 1.0);
+            // kiln patch k105: the edge as Blender Cycles
+            let falloff = ((cos_s - cos_o) / ((1.0 - cos_o) * blend).max(1e-5)).clamp(0.0, 1.0);
             if falloff <= 0.0 { return None; }
             Some(LightSample {
                 wi,
                 dist,
-                radiance: (light.radiance() / (dist2 + light.falloff_smooth)) * (falloff * falloff),
+                radiance: (light.radiance() / (dist2 + light.falloff_smooth)) * (falloff * falloff * (3.0 - 2.0 * falloff)),
                 pdf: 1.0,
                 is_delta: true,
             })

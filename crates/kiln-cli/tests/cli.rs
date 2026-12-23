@@ -162,10 +162,58 @@ fn version_and_help_list_every_command() {
     assert_eq!(code, 0);
     for c in [
         "import", "check", "print", "info", "export", "sel", "render", "view", "parts", "plugin",
-        "blender", "mcp", "doctor",
+        "blender", "mcp", "doctor", "guide", "edit", "inspect",
     ] {
         assert!(out.contains(&format!("kiln {c}")), "{c} missing: {out}");
     }
+}
+
+/// `kiln guide` alone teaches an agent with a shell: the commands on the card run, a word is explained, a wrong one is said.
+#[test]
+fn guide_prints_the_card_and_its_commands_run() {
+    let (code, card, _) = kiln(&["guide"]);
+    assert_eq!(code, 0);
+    let d = dir("cli_guide");
+    let _ = std::fs::remove_file(d.join("a.kiln"));
+    // the words of a command on the card, and what the reader fills in there
+    for (says, a) in [
+        (
+            "kiln edit a.kiln '<lines>'",
+            &[
+                "edit",
+                "a.kiln",
+                "add part=mug name=Hero; light Key aim=Hero",
+            ][..],
+        ),
+        (
+            "kiln inspect a.kiln what=<..>",
+            &["inspect", "a.kiln", "what=frame,contacts", "sel=Hero"],
+        ),
+        (
+            "kiln render a.kiln --frames 1 -o a.png",
+            &["render", "a.kiln", "--frames", "1", "-o", "a.png"],
+        ),
+    ] {
+        assert!(card.contains(says), "{says}: {card}");
+        let o = Command::new(env!("CARGO_BIN_EXE_kiln"))
+            .args(a)
+            .envs(STUB.iter().copied())
+            .current_dir(&d)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{says}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    assert!(d.join("a.png").is_file());
+    let (_, seq, err) = kiln(&["seq", "help"]);
+    assert!((seq + &err).contains("kiln seq render <file.kiln"));
+    let (code, t, _) = kiln(&["guide", "slow", "motion"]);
+    assert!(code == 0 && t.starts_with("time: "), "{t}");
+    let (code, _, err) = kiln(&["guide", "blob"]);
+    assert!(code == 2 && err.contains("nothing about 'blob'"), "{err}");
 }
 
 #[test]
@@ -210,6 +258,10 @@ fn doctor_text_and_json() {
 #[test]
 fn render_writes_png_and_mp4_stub() {
     let (d, f) = demo("cli_render_stub");
+    // of an earlier run
+    for old in ["renders", ".kiln"] {
+        let _ = std::fs::remove_dir_all(d.join(old));
+    }
     let png = d.join("out/x.png");
     std::fs::create_dir_all(d.join("out")).unwrap();
     let (code, out, err) = kiln_env(&["render", p(&f), "--mode", "fast", "-o", p(&png)], STUB);
@@ -253,6 +305,16 @@ fn render_writes_png_and_mp4_stub() {
     let (code, out, _) = kiln_env(&["render", p(&f), "--mode", "fast"], STUB);
     assert!(code == 0 && out.contains("renders/r0_fast_f0.png"), "{out}");
     assert!(d.join("renders/r0_fast_f0.png").is_file());
+    // the same state again: the same name; a changed file: another one
+    let again = |want: &str| {
+        let (_, out, _) = kiln_env(&["render", p(&f), "--mode", "fast"], STUB);
+        assert!(out.contains(want), "{out}");
+    };
+    again("renders/r0_fast_f0.png");
+    let t = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, t.clone() + "obj Later\n").unwrap();
+    again("renders/r1_fast_f0.png");
+    std::fs::write(&f, t).unwrap();
     assert_eq!(kiln_env(&["render", p(&f), "--bogus", "1"], STUB).0, 2);
     assert_eq!(kiln_env(&["render", "/nonexistent/x.kiln"], STUB).0, 2);
     assert_eq!(kiln(&["render", "--help"]).0, 0);
@@ -436,18 +498,27 @@ fn blender_without_feature() {
     assert!(code == 2 && err.contains("--features bridge"), "{err}");
 }
 
-/// The README quickstart, step 3 and 4 (stub render): its scene, parts on it, the bottle on the table.
+/// The quick starts of the front page and of docs/START.md (stub render): the scene, parts on it, what stands on the table.
 #[test]
 fn readme_quickstart_runs() {
-    let readme =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
-            .unwrap();
+    quickstart_runs("README.md", &["Mug"]);
+    quickstart_runs("docs/START.md", &["Bottle", "Mug"]);
+}
+
+/// The scene block of a page, its `kiln parts add` lines, check and render; `on_table` stand on the table.
+fn quickstart_runs(page: &str, on_table: &[&str]) {
+    let readme = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(page),
+    )
+    .unwrap();
     let start = readme
         .find("cat > demo.kiln <<'EOF'\n")
         .expect("scene block")
         + 24;
     let len = readme[start..].find("\nEOF\n").unwrap() + 1;
-    let d = dir("cli_readme");
+    let d = dir(&format!("cli_{}", page.replace(['/', '.'], "_")));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let f = d.join("demo.kiln");
@@ -476,7 +547,7 @@ fn readme_quickstart_runs() {
         STUB,
     );
     assert_eq!(code, 0, "{out}{err}");
-    // the quickstart puts the bottle on the table
+    // the page puts these on the table, and the table on the floor
     let s = kiln_lang::parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
     let g = kiln_oracle::Geo::build(
         &s,
@@ -485,10 +556,13 @@ fn readme_quickstart_runs() {
         0,
     );
     let idx = |n: &str| g.insts.iter().position(|i| i.name == n).unwrap();
-    assert_eq!(
-        kiln_oracle::support(&g, idx("Bottle")),
-        kiln_oracle::Support::On(vec![idx("Table")])
-    );
+    for x in on_table {
+        assert_eq!(
+            kiln_oracle::support(&g, idx(x)),
+            kiln_oracle::Support::On(vec![idx("Table")]),
+            "{page}: {x}"
+        );
+    }
     assert_eq!(
         kiln_oracle::support(&g, idx("Table")),
         kiln_oracle::Support::On(vec![idx("Floor")])
@@ -595,4 +669,53 @@ fn sim_says_when_there_is_nothing_to_do() {
     let (code, _, err) = kiln(&["sim", p(&f), "--bogus"]);
     assert_eq!(code, 2);
     assert!(err.contains("unknown option --bogus"), "{err}");
+}
+
+#[test]
+fn deep_check_names_the_line_of_a_missing_file() {
+    let d = dir("cli_deep");
+    let f = d.join("fur.kiln");
+    std::fs::write(
+        &f,
+        "kiln 1\nscene s\nmat fur base_tex=\"no.png\"\nmesh b sphere mat=fur\nobj \"A cat\" mesh=b\nstrands \"A cat\" count=9\n\
+         strands \"A cat\" count=9 map=\"gone.png\"\n",
+    )
+    .unwrap();
+    assert_eq!(kiln(&["check", p(&f)]).0, 0);
+    let (code, out, _) = kiln(&["check", "--deep", p(&f)]);
+    assert_eq!(code, 1);
+    let l: Vec<&str> = out
+        .lines()
+        .map(|l| l.strip_prefix(p(&f)).unwrap())
+        .collect();
+    assert!(
+        l.len() == 2 && l[0].starts_with(":3:1: mat fur: texture no.png not found"),
+        "{out}"
+    );
+    assert!(
+        l[1].starts_with(":7:1: strands A cat: map ") && l[1].contains("gone.png"),
+        "{out}"
+    );
+    let (_, out, _) = kiln(&["info", p(&f)]);
+    assert!(out.contains("gone.png"), "{out}");
+}
+
+#[test]
+fn check_says_what_the_renderer_leaves_out() {
+    let d = dir("cli_limits");
+    let f = d.join("fog.kiln");
+    let fogs: String = (1..=9).map(|i| format!("obj F{i} mesh=c\n")).collect();
+    let text = format!("kiln 1\nscene s\nrender mode=pt spp=2000\nmat fog volume=1\nmesh c cube mat=fog\nmesh b sphere\n{fogs}obj B mesh=b\n");
+    let bald = "strands B count=9\nstrands B count=900 near=0,0,9,0.1\n";
+    std::fs::write(&f, format!("{text}{bald}")).unwrap();
+    let (code, out, _) = kiln(&["check", "--deep", p(&f)]);
+    assert_eq!(code, 0, "{out}");
+    let l: Vec<&str> = out.lines().map(|l| l.strip_prefix(p(&f)).unwrap_or(l)).collect();
+    assert!(l[0].starts_with(":3:16: note: render: ") && l[0].contains("1..1024"), "{out}");
+    assert!(l[1].starts_with(":15:1: note: obj F9: fog body 9"), "{out}");
+    assert!(l[2].starts_with(":18:21: note: strands B: no strand grows"), "{out}");
+    assert!(l[3].starts_with("ok: "), "{out}");
+    std::fs::write(&f, format!("{text}strands B map=fur.tif count=9\n")).unwrap();
+    let (code, out, _) = kiln(&["check", p(&f)]);
+    assert!(code == 1 && out.contains(":17:11: strands B: fur.tif: "), "{out}");
 }

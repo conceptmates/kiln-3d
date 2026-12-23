@@ -3,13 +3,17 @@
 **Code**
 - [Jolteon](https://github.com/wrong-nebula/jolteon) (renderer, MIT) and [Sculta](https://github.com/wrong-nebula/sculta)
   (modelling, GPL-3.0-or-later) are in `vendor/` with our changes listed in `KILN_PATCHES.md`.
-- Parts of the renderer are ports from Blender (GPL-2.0-or-later), Cycles (Apache-2.0, BSD-3-Clause) and OpenEXR
-  (BSD-3-Clause). Texts and places: [LICENSES](../LICENSES/README.md). Blender is also what we measure against.
+- Parts of the renderer are ports from Blender (GPL-2.0-or-later), [Cycles](https://www.cycles-renderer.org) (Apache-2.0,
+  BSD-3-Clause: the nodes of material graphs, the bevel node, the subsurface walk, hair),
+  [Open Shading Language](https://github.com/AcademySoftwareFoundation/OpenShadingLanguage) (Sony Pictures Imageworks Inc.,
+  et al., BSD-3-Clause: Perlin noise and panorama projections, by way of Cycles) and OpenEXR (BSD-3-Clause). Texts and places: [LICENSES](../LICENSES/README.md). Blender is also what we measure against.
 - [Rapier](https://github.com/dimforge/rapier) (Apache-2.0) moves the solid bodies.
 - [Open Image Denoise](https://github.com/RenderKit/oidn) (Intel, Apache-2.0) is loaded when you install it; it is not
   included.
 
-**Pictures.** All third-party assets are CC0, from [Poly Haven](https://polyhaven.com/license) and [ambientCG](https://docs.ambientcg.com/license/), and are not in this repository:
+**Pictures.** All third-party assets are CC0, from [Poly Haven](https://polyhaven.com/license) if no other place is named, and are
+not in this repository, except one small photo for a test ([pine bark](https://wordpress.org/photos/photo/75768cf79b), Bigul
+Malayi, WordPress Photo Directory, CC0):
 
 | Asset | By | Seen in |
 |---|---|---|
@@ -42,6 +46,8 @@
 | [Leaves Forest Ground](https://polyhaven.com/a/leaves_forest_ground), [Roots](https://polyhaven.com/a/roots) | Dimitrios Savva, Dario Barresi | squirrel |
 | [Cracked Red Ground](https://polyhaven.com/a/cracked_red_ground), [Excavated Soil Wall](https://polyhaven.com/a/excavated_soil_wall) | Amal Kumar | squirrel |
 | [Shrub Sorrel 01](https://polyhaven.com/a/shrub_sorrel_01) | Rico Cilliers | squirrel |
-| [Leaf Set 030](https://ambientcg.com/a/LeafSet030), [Leaf Set 012](https://ambientcg.com/a/LeafSet012) | ambientCG | squirrel |
+| [Leaf Set 030](https://ambientcg.com/a/LeafSet030), [Leaf Set 012](https://ambientcg.com/a/LeafSet012), from [ambientCG](https://docs.ambientcg.com/license/) | ambientCG | squirrel |
+| [Rural Asphalt Road (360 picture)](https://polyhaven.com/a/rural_asphalt_road) | Alexander Scholten | 360 places: table on a road |
+| [Little Common Recreation Ground, Bexhill (360 picture)](https://commons.wikimedia.org/wiki/File:Little_Common_Recreation_Ground,_Bexhill_(360_panorama).jpg), Wikimedia Commons | Alexis Markwick | 360 places: table on a sports field |
 
 Everything else in the pictures is ours. Label font: DejaVu Sans.

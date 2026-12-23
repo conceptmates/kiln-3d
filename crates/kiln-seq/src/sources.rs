@@ -1,12 +1,13 @@
 //! Strip sources: what each strip uploads to its GPU texture per frame.
-//! - scene: rendered by `kiln-render` (Jolteon, GPU) at the output size;
+//! - scene: rendered at the output size by the caller's [`SceneRender`];
 //! - image / text: uploaded once (text rasterized once with ab_glyph: a small texture);
 //! - image sequence: the image for the source frame, decoded when it changes;
 //! - movie: ffmpeg decodes (hardware decoder when there is one) to NV12 at the sequence rate;
 //!   the GPU converts NV12 to RGB and scales.
 use crate::gpu::{Gpu, Op, Src, Tex, TexKind};
+use crate::scenes::SceneRender;
 use crate::timeline::Layer;
-use crate::{Error, Result};
+use crate::{Error, Options, Result};
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use kiln_ir::seq::{Sequence, Strip, StripKind};
 use kiln_ir::{ObjKind, Scene};
@@ -19,7 +20,7 @@ use std::time::Instant;
 /// Per-frame source timings (ms).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SourceTiming {
-    /// Scene renders (Jolteon, incl. its readback).
+    /// Scene renders (incl. their readback).
     pub scene_ms: f64,
     /// ... of which the renderer's own readback of the RGBA8 image to host memory.
     pub scene_readback_ms: f64,
@@ -46,7 +47,7 @@ enum Source {
     Scene {
         shot: usize,
         tex: Tex,
-        /// Source frame and shutter it holds.
+        /// Scene frame and shutter it holds.
         cur: Option<(f64, f64)>,
     },
 }
@@ -58,6 +59,8 @@ struct Movie {
     w: u32,
     h: u32,
     fps: f32,
+    /// Decode on the graphics card where it can (ffmpeg goes on in software where it can't).
+    card: bool,
     child: Option<(Child, ChildStdout)>,
     /// Index of the next frame the pipe yields.
     next: i64,
@@ -71,34 +74,61 @@ struct Movie {
     last: i64,
 }
 
+/// What a movie file says about itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MovieInfo {
+    /// Size as it is shown: a phone films upright with a wide picture and a note to turn it, and ffmpeg turns it.
+    pub w: u32,
+    pub h: u32,
+    /// Length in seconds, when the file says it.
+    pub secs: Option<f64>,
+}
+
+/// Size and length of a movie file.
+pub fn movie_info(ffprobe: &Path, file: &Path) -> Result<MovieInfo> {
+    let out = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,duration:stream_side_data=rotation:format=duration",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(file)
+        .output()
+        .map_err(|e| Error::new("E_MOVIE", format!("spawn ffprobe: {e}"), "install ffmpeg"))?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    // the length of the pictures comes before that of the file
+    let num = |k: &str| {
+        s.lines()
+            .filter_map(|l| l.trim().strip_prefix(k)?.strip_prefix('=')?.parse::<f64>().ok())
+            .next()
+    };
+    let (Some(w), Some(h)) = (num("width"), num("height")) else {
+        return Err(Error::new(
+            "E_MOVIE",
+            format!("{}: no video stream", file.display()),
+            "movie= needs a file with video (use sound for audio)",
+        ));
+    };
+    let turned = (num("rotation").unwrap_or(0.0).rem_euclid(180.0) - 90.0).abs() < 1.0;
+    let (w, h) = if turned { (h, w) } else { (w, h) };
+    Ok(MovieInfo {
+        w: w as u32,
+        h: h as u32,
+        secs: num("duration").filter(|s| *s > 0.0),
+    })
+}
+
 /// Memory for the frames of a movie played backwards.
 const BACK_BYTES: usize = 256 << 20;
 
 impl Movie {
     fn open(ffmpeg: &Path, ffprobe: &Path, file: &Path, fps: f32) -> Result<Movie> {
-        let out = Command::new(ffprobe)
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=width,height",
-                "-of",
-                "csv=p=0",
-            ])
-            .arg(file)
-            .output()
-            .map_err(|e| Error::new("E_MOVIE", format!("spawn ffprobe: {e}"), "install ffmpeg"))?;
-        let s = String::from_utf8_lossy(&out.stdout);
-        let mut it = s.trim().split(',').map(|v| v.trim().parse::<u32>());
-        let (Some(Ok(w)), Some(Ok(h))) = (it.next(), it.next()) else {
-            return Err(Error::new(
-                "E_MOVIE",
-                format!("{}: no video stream", file.display()),
-                "movie= needs a file with video (use sound for audio)",
-            ));
-        };
+        let MovieInfo { w, h, .. } = movie_info(ffprobe, file)?;
         if w % 2 != 0 || h % 2 != 0 {
             return Err(Error::new(
                 "E_MOVIE",
@@ -112,6 +142,7 @@ impl Movie {
             w,
             h,
             fps,
+            card: true,
             child: None,
             next: 0,
             buf: vec![0; (w * h * 3 / 2) as usize],
@@ -124,7 +155,9 @@ impl Movie {
 
     fn start(&mut self, from: i64) -> Result<()> {
         self.stop();
-        let hw: &[&str] = if cfg!(target_os = "macos") {
+        let hw: &[&str] = if !self.card {
+            &[]
+        } else if cfg!(target_os = "macos") {
             &["-hwaccel", "videotoolbox"]
         } else {
             &["-hwaccel", "cuda"]
@@ -257,25 +290,30 @@ impl Drop for Movie {
     }
 }
 
-/// A resident scene shot in the render session.
+/// A scene ready to render.
 struct Shot {
-    id: kiln_render::ShotId,
+    /// Its number in the renderer.
+    id: usize,
     /// first frame of the scene's timeline
     start: i32,
     /// The scene's shutter, frames.
     shutter: f64,
 }
 
+impl Shot {
+    /// The scene frame a layer shows, and how many scene frames the shutter is open for: it is open for a part of the
+    /// edit's frame, so at a quarter of the speed the scene moves a quarter as far in it, and a held frame is sharp.
+    fn time(&self, l: &Layer) -> (f64, f64) {
+        (f64::from(self.start) + l.src, self.shutter * l.rate.abs())
+    }
+}
+
 /// All strip sources of a sequence.
 pub struct Sources {
     srcs: Vec<Source>,
-    session: Option<kiln_render::Session>,
     shots: Vec<Shot>,
     last_shot: Option<(usize, f64)>,
-    req: kiln_render::RenderRequest,
     pub timing: SourceTiming,
-    /// Scene renderer device (when the sequence has scene strips).
-    pub scene_device: Option<String>,
 }
 
 /// Font search: a file path, else a family/file name in the system font dirs.
@@ -579,17 +617,15 @@ impl Sources {
         scene: Option<&Scene>,
         dir: &Path,
         fps: f32,
-        tools: &crate::Tools,
-        spp: u32,
+        opts: &Options,
+        scenes: &mut dyn SceneRender,
     ) -> Result<Sources> {
+        let tools = &opts.tools;
         let mut me = Sources {
             srcs: vec![],
-            session: None,
             shots: vec![],
             last_shot: None,
-            req: kiln_render::RenderRequest::fast_final(gpu.w, gpu.h, spp.max(1)),
             timing: SourceTiming::default(),
-            scene_device: None,
         };
         let mut shot_keys: HashMap<(String, Option<String>), usize> = HashMap::new();
         for st in &q.strips {
@@ -635,7 +671,13 @@ impl Sources {
                     let shot = match shot_keys.get(&key) {
                         Some(i) => *i,
                         None => {
-                            let i = me.load_shot(st, scene, dir)?;
+                            let (s, sdir) = strip_scene(st, scene, dir)?;
+                            me.shots.push(Shot {
+                                id: scenes.load(&s, &sdir, [gpu.w, gpu.h], opts)?,
+                                start: s.timeline.start,
+                                shutter: f64::from(s.shutter()),
+                            });
+                            let i = me.shots.len() - 1;
                             shot_keys.insert(key, i);
                             i
                         }
@@ -652,47 +694,35 @@ impl Sources {
         Ok(me)
     }
 
-    fn load_shot(&mut self, st: &Strip, own: Option<&Scene>, dir: &Path) -> Result<usize> {
-        let (scene, sdir) = strip_scene(st, own, dir)?;
-        if self.session.is_none() {
-            let s = kiln_render::Session::new().map_err(|e| {
-                Error::new(
-                    "E_NO_GPU",
-                    e.to_string(),
-                    "scene strips render on the GPU (Vulkan ray query / Metal)",
-                )
-            })?;
-            self.scene_device = Some(s.device_name().to_string());
-            self.session = Some(s);
+    /// Tell the renderer which pictures `frames` of the edit take, before the first one.
+    pub fn expect(&self, q: &Sequence, frames: std::ops::RangeInclusive<i32>, scenes: &mut dyn SceneRender) {
+        let mut cur = vec![None; self.srcs.len()];
+        let mut need = vec![(0, [f64::MAX, f64::MIN]); self.shots.len()];
+        for l in frames.flat_map(|f| crate::timeline::layers(q, f)) {
+            let Source::Scene { shot, .. } = self.srcs[l.strip] else {
+                continue;
+            };
+            let s = &self.shots[shot];
+            let (at, open) = s.time(&l);
+            if cur[l.strip].replace((at, open)) != Some((at, open)) {
+                let (n, [a, b]) = need[shot];
+                need[shot] = (n + 1, [a.min(at - open), b.max(at + open)]);
+            }
         }
-        let Some(sess) = self.session.as_mut() else {
-            return Err(Error::new("E_NO_GPU", "no render session", ""));
-        };
-        let mut assets = kiln_render::Assets::new(&sdir);
-        let mut o = kiln_render::IrOptions::default();
-        o.gltf.extras.glare = true;
-        let id = sess
-            .load_ir_with(&scene, &mut assets, &o)
-            .map_err(|e| Error::new("E_RENDER", e.to_string(), ""))?;
-        sess.warm(&self.req)
-            .map_err(|e| Error::new("E_RENDER", e.to_string(), ""))?;
-        self.shots.push(Shot {
-            id,
-            start: scene.timeline.start,
-            shutter: f64::from(scene.render.shutter),
-        });
-        Ok(self.shots.len() - 1)
+        for (s, (n, span)) in self.shots.iter().zip(need) {
+            if n > 0 {
+                scenes.expect(s.id, n, span);
+            }
+        }
     }
 
     /// Update the textures the frame's layers need (render, decode, upload).
-    pub fn prepare(&mut self, gpu: &Gpu, layers: &[Layer]) -> Result<()> {
+    pub fn prepare(&mut self, gpu: &Gpu, layers: &[Layer], scenes: &mut dyn SceneRender) -> Result<()> {
         for l in layers {
             let Sources {
                 srcs,
-                session,
                 shots,
                 last_shot,
-                req,
                 timing,
                 ..
             } = self;
@@ -730,38 +760,23 @@ impl Sources {
                     }
                 }
                 Source::Scene { shot, tex, cur } => {
-                    // the shutter is open for a part of the edit's frame: at a quarter of the speed
-                    // the scene moves a quarter as far in it, and a held frame is sharp
-                    let open = shots[*shot].shutter * l.rate.abs();
-                    if *cur == Some((l.src, open)) {
+                    let sh = &shots[*shot];
+                    let now = sh.time(l);
+                    if *cur == Some(now) {
                         continue;
                     }
-                    let sess = session
-                        .as_mut()
-                        .ok_or_else(|| Error::new("E_NO_GPU", "no render session", ""))?;
-                    let sh = &shots[*shot];
-                    let t0 = Instant::now();
-                    let re =
-                        |e: kiln_render::RenderError| Error::new("E_RENDER", e.to_string(), "");
-                    sess.activate(sh.id).map_err(re)?;
-                    let fps = sess.timeline().map_err(re)?.fps;
-                    let jump = match *last_shot {
+                    let cut = match *last_shot {
                         Some((s, f)) => s != *shot || (l.src - f).abs() > 1.5,
                         None => true,
                     };
-                    if jump {
-                        sess.reset_history();
-                    }
-                    sess.set_shutter(Some(open));
-                    sess.set_time((sh.start as f64 + l.src) / fps.max(1e-6))
-                        .map_err(re)?;
-                    let fr = sess.render(req).map_err(re)?;
+                    let t0 = Instant::now();
+                    let pic = scenes.picture(sh.id, now.0, now.1, cut)?;
                     timing.scene_ms += ms(t0);
-                    timing.scene_readback_ms += fr.timing.readback_ms;
+                    timing.scene_readback_ms += pic.readback_ms;
                     let t1 = Instant::now();
-                    gpu.upload_rgba(tex, &fr.rgba);
+                    gpu.upload_rgba(tex, &pic.rgba);
                     timing.upload_ms += ms(t1);
-                    *cur = Some((l.src, open));
+                    *cur = Some(now);
                     *last_shot = Some((*shot, l.src));
                 }
                 Source::Solid | Source::Adjust | Source::Static(_) => {}
@@ -832,4 +847,62 @@ impl Sources {
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Films with a note to turn or mirror them, as phones write it: the size and the first row of what is decoded.
+    fn turned(card: bool) {
+        let d = std::env::temp_dir().join(format!("kiln_turned_{card}_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ff = |args: &[&str], out: &str| {
+            let mut c = Command::new("ffmpeg");
+            c.args(["-v", "error", "-y"]).args(args).arg(d.join(out));
+            assert!(c.status().unwrap().success(), "{out}");
+        };
+        // 40 100 over 160 220
+        let four = "color=black:s=256x128:r=30:d=0.2,format=yuv420p,\
+                    geq=lum='40+60*gte(X,128)+120*gte(Y,64)':cb=128:cr=128";
+        ff(&["-f", "lavfi", "-i", four, "-c:v", "libx264", "-qp", "4"], "0.mp4");
+        let film = d.join("0.mp4").display().to_string();
+        for (name, note, size, row) in [
+            ("0", &[][..], (256, 128), [40, 100]),
+            // against the clock
+            ("90", &["-display_rotation", "90"], (128, 256), [100, 220]),
+            ("180", &["-display_rotation", "180"], (256, 128), [220, 160]),
+            ("270", &["-display_rotation", "270"], (128, 256), [160, 40]),
+            ("mirror", &["-display_hflip"], (256, 128), [100, 40]),
+        ] {
+            let file = format!("{name}.mp4");
+            if !note.is_empty() {
+                ff(&[note, &["-i", film.as_str(), "-c", "copy"][..]].concat(), &file);
+            }
+            let mut m = Movie::open("ffmpeg".as_ref(), "ffprobe".as_ref(), &d.join(&file), 30.0).unwrap();
+            m.card = card;
+            assert_eq!((m.w, m.h), size, "{name}");
+            let w = m.w as usize;
+            let got = m.frame(2).unwrap()[..w].to_vec();
+            for (x, y) in got.iter().enumerate() {
+                let want = row[x / (w / 2)];
+                // the step in the middle may ring
+                let edge = x.abs_diff(w / 2) < 3;
+                assert!(edge || i32::from(*y).abs_diff(want) < 6, "{name} x={x}: {y} instead of {want}");
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn turned_films_in_software() {
+        turned(false);
+    }
+
+    #[test]
+    fn turned_films_on_the_card() {
+        if std::env::var_os("KILN_REQUIRE_GPU").is_some() {
+            turned(true);
+        }
+    }
 }

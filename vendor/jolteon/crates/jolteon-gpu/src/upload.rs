@@ -8,7 +8,7 @@ use jolteon_cpu::env::BakedEnv;
 use jolteon_cpu::sampler::parallel_for_chunks;
 use jolteon_ir::{
     Camera, CameraProjection, DecalPreset, GrainKind, LightKind, Mat4, RenderConfig, Scene,
-    TextureMapping, Vec2, Vec3, WearSubstrate, LOBE_ALPHA_BLEND, LOBE_ALPHA_MASK, LOBE_CULL_BACK, LOBE_TRANSMISSION, LOBE_UNLIT, PI,
+    TextureMapping, Vec2, Vec3, WearSubstrate, LOBE_ALPHA_BLEND, LOBE_ALPHA_MASK, LOBE_CLEAR_SHADOW, LOBE_CULL_BACK, LOBE_TRANSMISSION, LOBE_UNLIT, PI,
 };
 
 /// TLAS hardware visibility masks (shared by Metal 3 and Vulkan 1.2).
@@ -50,16 +50,47 @@ pub struct GpuInstance {
     pub nrm_r0: [f32; 4],
     pub nrm_r1: [f32; 4],
     pub nrm_r2: [f32; 4],
-    /// `x = packed_oid (oid | no_shadow<<30 | shadow_catcher<<31)`,
+    /// `x = packed_oid (oid | holdout<<30 | shadow_catcher<<31)`,
     /// `y = flags (bit0=has_normals, bit1=has_tangents, bit2=has_alpha_mask, bit3=has_transmissive)`,
-    /// `z = blas_idx`, `w = hw_mask`.
+    /// `z = blas_idx`, `w = EEVEE thickness` (f32, kiln patch m07).
     pub meta: [u32; 4],
 }
 const _: () = assert!(std::mem::size_of::<GpuInstance>() == 112);
 
-/// kiln patch k84: does the scene need the `kernel_*_rich` variants (subsurface scattering)?
+/// kiln patch k84: does the scene need the `kernel_*_rich` variants (subsurface scattering, uneven fog, bodies of fog, strands, Gaussian splats)?
 pub fn kiln_rich(scene: &Scene) -> bool {
-    scene.materials.iter().any(|m| m.textures.kiln_sss[3] > 0.0)
+    let f = &scene.kiln_fog;
+    let world = scene.volume.is_active() && f.noise[0] > 0.0;
+    world || f.land.is_some() || f.clouds.is_some() || scene.kiln_splats || !scene.kiln_strands.is_empty() || !f.bodies.is_empty() || scene.materials.iter().any(|m| m.textures.kiln_sss[3] > 0.0)
+}
+
+/// Materials whose triangles are looked at one by one: their objects are in the alpha groups of the ray masks.
+const ALPHA_GROUP: u32 = LOBE_ALPHA_MASK | LOBE_ALPHA_BLEND | LOBE_CULL_BACK | LOBE_UNLIT | LOBE_CLEAR_SHADOW;
+
+/// kiln patch k142: is all that `build_instanced_scene_plan` puts in the alpha groups made of BLEND materials?
+pub fn kiln_blend_only(scene: &Scene) -> bool {
+    let any = |f: u32| scene.materials.iter().any(|m| m.pbr.flags & f != 0);
+    let last = scene.materials.len().saturating_sub(1) as u32;
+    // more than 1.5: the camera ray takes it for solid (`tri_passes_alpha_mask` with 2.5)
+    let blends = |m: &jolteon_ir::Material| m.pbr.flags & LOBE_ALPHA_BLEND != 0 && m.pbr.opacity <= 1.5;
+    // (in an alpha group, all BLEND) of the materials in use
+    let of = |ms: &[u32]| {
+        ms.iter().filter_map(|&m| scene.materials.get(m.min(last) as usize)).fold((false, true), |(a, b), m| {
+            (a || m.pbr.flags & ALPHA_GROUP != 0, b && blends(m))
+        })
+    };
+    let mut meshes: Vec<Option<(bool, bool)>> = vec![None; scene.meshes.len()];
+    any(LOBE_ALPHA_BLEND)
+        && scene.objects.iter().all(|o| {
+            let (alpha, blend) = match (o.material_override, scene.meshes.get(o.mesh_idx)) {
+                (Some(m), _) => of(&[m]),
+                (None, None) => return true,
+                (None, Some(mesh)) if mesh.tri_materials.is_empty() => of(&[0]),
+                (None, Some(mesh)) => *meshes[o.mesh_idx].get_or_insert_with(|| of(&mesh.tri_materials)),
+            };
+            // a shadow catcher is never in the alpha groups (k117)
+            !alpha || blend && !o.is_shadow_catcher
+        })
 }
 
 /// Unique mesh slice descriptor for building one BLAS per referenced mesh.
@@ -157,7 +188,7 @@ pub struct GpuDecal {
 const _: () = assert!(std::mem::size_of::<GpuDecal>() == 96);
 
 /// 16-byte descriptor into the flat mipmapped RGBA8 texture heap.
-/// `is_srgb` packs `(is_srgb_flag & 1) | (mip_count << 8)`.
+/// `is_srgb` packs `(is_srgb_flag & 1) | sampler bits 1..5 (kiln patch m18, `Texture2D::sampler`) | (mip_count << 8)`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuTexDesc {
@@ -178,26 +209,201 @@ pub struct GpuLight {
     pub up_sx: [f32; 4],     // xyz = up/right, w = size_x or radius
     pub color_sy: [f32; 4],  // rgb = color/rad, w = size_y or outer_angle or area
     pub extra: [f32; 4],     // sun/point/spot: [ang/blend, rad, prob, area]; area: [lu.xyz, prob]
-    pub cdf_info: [f32; 4],  // x = pick_prob, y = cumulative_cdf, z = power_weight, w = 0
-    pub shape: [f32; 4],     // x = feather (0..0.98), y = spread_rad, z = 0, w = 1 shares a shadow ray (k90)
+    pub cdf_info: [f32; 4],  // x = pick_prob, y = cumulative_cdf, z = power_weight, w = set of objects it is for, 0 = all (k104)
+    pub shape: [f32; 4],     // x = feather (0..0.98), y = spread_rad, z = 1 casts no shadow (k100), w = 1 shares a shadow ray (k90)
 }
 const _: () = assert!(std::mem::size_of::<GpuLight>() == 128);
 
-/// 272-byte GPU environment + world-volume header (L2 SH9 + dimensions + rotation + spec mips + fog + fog box).
+/// kiln patch k86: a body of fog.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuVolume {
+    pub rows: [[f32; 4]; 3], // world -> unit shape (-1..1)
+    pub col: [f32; 4],       // rgb = albedo, w = density
+    pub par: [f32; 4],       // anisotropy, shape, soft edge, noise amount
+    pub nse: [f32; 4],       // drift (m), 1 / noise size
+}
+
+/// kiln patch k86: the part of [`GpuEnvHeader`] that follows the scene's time and moving objects.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuFog {
+    pub noise: [f32; 4], // world fog: drift (m), noise amount
+    pub more: [f32; 4],  // 1 / noise size, number of bodies, bounces beyond the first, 0
+    pub bodies: [GpuVolume; jolteon_ir::KilnFog::MAX_BODIES],
+    pub glow_info: [f32; 4], // kiln patch k115: number of `glow`; k118: 1 = there is clear glass; k119: where the table of sharp edges is in the triangle materials (bits, 0 = off); k120: where the splats start in the sky's pixels (bits, 0 = none)
+    pub glow: [GpuGlow; MAX_GLOWS],
+    pub drift: [f32; 4],       // kiln patch k125: how far the clouds have drifted, x and y
+}
+
+/// kiln patch k115: a sphere around an object that glows; rays from fog aim at it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuGlow {
+    pub ball: [f32; 4],  // middle, radius
+    pub light: [f32; 4], // brightness
+}
+
+/// More glowing objects than this share the last sphere.
+pub const MAX_GLOWS: usize = 16;
+
+/// kiln patch k115: the spheres around everything that glows, the strongest first; none without fog. A sphere only says where
+/// to look: what is outside of one (a deformed mesh, a copy) is still found, with more grain.
+fn pack_glows(scene: &Scene) -> Vec<GpuGlow> {
+    let fog = scene.volume.density > 0.0 || scene.kiln_fog.bodies.iter().any(|b| b.visible && b.volume[0] > 0.0);
+    let own = |m: &jolteon_ir::Material| m.pbr.emission_luminance.max(0.0) * m.pbr.emission_color.iter().fold(0.0f32, |a, c| a.max(*c));
+    // kiln patch m22: a graph that makes the emission leaves the material's own as it was, mostly black
+    let glow = |m: &jolteon_ir::Material| m.kiln_graph.as_ref().and_then(|g| g.light).unwrap_or_else(|| own(m));
+    let of: Vec<f32> = if fog { scene.materials.iter().map(glow).collect() } else { vec![] };
+    if !of.iter().any(|g| *g > 1e-5) {
+        return vec![];
+    }
+    let of = |m: u32| of.get(m as usize).copied().unwrap_or(0.0);
+    let mut by_mesh = std::collections::HashMap::new();
+    let mut all: Vec<GpuGlow> = vec![];
+    for (i, o) in scene.objects.iter().enumerate().filter(|(_, o)| o.visible) {
+        let Some(mesh) = scene.meshes.get(o.mesh_idx) else { continue };
+        let own = || *by_mesh.entry(o.mesh_idx).or_insert_with(|| mesh.tri_materials.iter().fold(0.0f32, |a, m| a.max(of(*m))));
+        let light = o.material_override.map_or_else(own, of);
+        let b = scene.object_bounds(i);
+        let r = 0.5 * (b.max - b.min).len();
+        if light > 1e-5 && r > 0.0 && r.is_finite() {
+            let c = (b.min + b.max) * 0.5;
+            all.push(GpuGlow { ball: [c.x, c.y, c.z, r], light: [light, 0.0, 0.0, 0.0] });
+        }
+    }
+    let power = |g: &GpuGlow| g.light[0] * g.ball[3] * g.ball[3];
+    all.sort_by(|a, b| power(b).total_cmp(&power(a)));
+    if all.len() > MAX_GLOWS {
+        let rest = all.split_off(MAX_GLOWS - 1);
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for g in &rest {
+            (0..3).for_each(|a| (lo[a], hi[a]) = (lo[a].min(g.ball[a] - g.ball[3]), hi[a].max(g.ball[a] + g.ball[3])));
+        }
+        let r = 0.5 * (0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f32>().sqrt();
+        let c = [0, 1, 2].map(|a| 0.5 * (lo[a] + hi[a]));
+        let light = rest.iter().map(power).sum::<f32>() / (r * r);
+        all.push(GpuGlow { ball: [c[0], c[1], c[2], r], light: [light, 0.0, 0.0, 0.0] });
+    }
+    all
+}
+
+/// kiln patch k102: `float4`s of one grid of densities, and the step in which `GpuEnvHeader::vol_box_max.w` counts.
+pub const GRID_PIXELS: usize = jolteon_ir::KilnFogGrid::SIDE.pow(3) / 4;
+pub const GRID_ALIGN: usize = 1024;
+
+/// kiln patch k118: whether light rays have to ask for the tint of glass on their way.
+pub fn kiln_clear_glass(scene: &Scene) -> bool {
+    scene.materials.iter().any(|m| m.pbr.flags & LOBE_CLEAR_SHADOW != 0)
+}
+
+/// kiln patch k86: the fog of `scene` at its `kiln_fog.time`.
+pub fn pack_fog(scene: &Scene) -> GpuFog {
+    let f = &scene.kiln_fog;
+    // amount, size, wind -> drift, 1 / size
+    let noise = |n: &[f32]| [n[2] * f.time, n[3] * f.time, n[4] * f.time, 1.0 / n[1].max(1e-3)];
+    let w = noise(&f.noise);
+    let mut g = GpuFog { noise: [w[0], w[1], w[2], f.noise[0].clamp(0.0, 1.0)], ..Default::default() };
+    let mut n = 0;
+    for (i, b) in f.bodies.iter().enumerate().filter(|(_, b)| b.visible && b.volume[0] > 0.0).take(g.bodies.len()) {
+        let mut v = b.volume;
+        // kiln patch s03: a box of cells with smoke and heat
+        if let Some(gi) = f.gas.iter().position(|x| x.body == i) {
+            let x = &f.gas[gi];
+            let most = x.peak[0] + x.flame * x.peak[1];
+            if x.cells.is_empty() || most <= 0.0 {
+                continue;
+            }
+            let at: usize = f.gas[..gi].iter().map(|x| jolteon_ir::KilnGrid::words(x.cells.len())).sum();
+            g.bodies[n] = GpuVolume {
+                rows: x.unit_rows(&b.transform),
+                col: [v[1].clamp(0.0, 1.0), v[2].clamp(0.0, 1.0), v[3].clamp(0.0, 1.0), most],
+                par: [v[4].clamp(-0.95, 0.95), 4.0, x.flame, 0.0],
+                // whole numbers a float holds exactly: at most 256 cells a side
+                nse: [at as f32, ((x.n[0] - 1) | (x.n[1] - 1) << 8 | (x.n[2] - 1) << 16) as f32, x.peak[0], x.peak[1]],
+            };
+            n += 1;
+            continue;
+        }
+        let mut soft = v[5].clamp(0.0, 1.0);
+        if let Some(k) = b.grid {
+            if k.peak <= 0.0 {
+                continue;
+            }
+            v[0] *= k.peak;
+            (0..3).for_each(|c| v[1 + c] *= k.rgb[c]);
+            // 6 bits a side and the slot: a whole number that a float holds exactly
+            let side = |a: usize| k.dims[a].clamp(1, jolteon_ir::KilnFogGrid::SIDE as u32) - 1;
+            soft = (side(0) | side(1) << 6 | side(2) << 12 | k.slot << 18) as f32;
+        }
+        g.bodies[n] = GpuVolume {
+            rows: b.unit_rows(),
+            col: [v[1].clamp(0.0, 1.0), v[2].clamp(0.0, 1.0), v[3].clamp(0.0, 1.0), v[0]],
+            par: [v[4].clamp(-0.95, 0.95), b.shape as f32, soft, v[6].clamp(0.0, 1.0)],
+            nse: noise(&v[6..11]),
+        };
+        n += 1;
+    }
+    if let Some(c) = &f.clouds {
+        g.drift = [c.wind[0] * f.time % c.tile, c.wind[1] * f.time % c.tile, 0.0, 0.0];
+    }
+    // how far the world's fog reaches from its middle, like `kiln_body_reach` in shaders.metal (height fog: as a layer
+    // with the same fog above each other)
+    let vol = &scene.volume;
+    let mut inv = vol.bounds.map_or([0.0f32; 3], |(lo, hi)| (hi - lo).to_array().map(|l| 2.0 / l.max(1e-3)));
+    inv[2] = inv[2].max(2.0 * vol.height_falloff);
+    let reach = 3.0 / inv.iter().sum::<f32>().max(1e-6);
+    g.more = [w[3], n as f32, f.bounces as f32, reach.min(vol.effective_max_distance())];
+    let glows = pack_glows(scene);
+    g.glow_info[0] = glows.len() as f32;
+    g.glow_info[1] = f32::from(u8::from(kiln_clear_glass(scene)));
+    g.glow[..glows.len()].copy_from_slice(&glows);
+    g
+}
+
+/// kiln patch s03: what follows the environment block in its buffer: per grid the colours of its heat, then its cells.
+pub fn pack_grids(scene: &Scene) -> Vec<u32> {
+    let mut w = Vec::with_capacity(scene.kiln_fog.room);
+    for g in &scene.kiln_fog.gas {
+        w.extend(g.ramp.iter().flatten().map(|v| v.to_bits()));
+        w.extend(g.cells.chunks(2).map(|c| {
+            let b = c.get(1).copied().unwrap_or_default();
+            u32::from_le_bytes([c[0][0], c[0][1], b[0], b[1]])
+        }));
+    }
+    w
+}
+
+const _: () = assert!(std::mem::size_of::<GpuEnvHeader>() == 440 * 4, "`kv_word` in shaders.metal starts behind the header");
+
+/// kiln patch s03: room for the environment block, and the grids behind it.
+fn env_words(scene: &Scene) -> Vec<u32> {
+    let mut w = vec![0; std::mem::size_of::<GpuEnvHeader>() / 4];
+    w.extend(pack_grids(scene));
+    w.resize(w.len().max(std::mem::size_of::<GpuEnvHeader>() / 4 + scene.kiln_fog.room), 0);
+    w
+}
+
+/// 1760-byte GPU environment + world-volume header (L2 SH9 + dimensions + rotation + spec mips + fog + fog box + bodies + glows).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuEnvHeader {
     pub sh_l2: [[f32; 4]; 9], // 144 B
     pub dims: [u32; 4],       // width, height, total_weight_bits, rotation_rad_bits
     pub mip_info: [u32; 4],   // mip0_offset, mip0_w, mip0_h, num_mips
-    pub _pad: [u32; 4],       // bg_blur_bits, bg_exposure_scale_bits, 0, 0
+    pub _pad: [u32; 4],       // bg_blur_bits, bg_exposure_scale_bits, kiln_world_reflect bits, kiln_graph_parts
     pub vol_sigma: [f32; 4],  // rgb = scatter_albedo (0..1), w = extinction density sigma_t (m^-1)
     pub vol_params: [f32; 4], // x = anisotropy g, y = max_distance, z = height_falloff k, w = height_base z0
-    pub vol_emit: [f32; 4],   // rgb = volumetric emission radiance/m, w = 0
+    pub vol_emit: [f32; 4],   // rgb = volumetric emission radiance/m, w = 1 when the scene has strands (kiln k87)
     pub vol_box_min: [f32; 4], // kiln patch k72: xyz = fog box min, w = 1 when the medium is confined to the box
     pub vol_box_max: [f32; 4], // kiln patch k72: xyz = fog box max
+    pub fog: GpuFog,           // kiln patch k86
+    pub land: [f32; 4],        // kiln patch k123: where the map of the ground starts in the sky's pixels (bits, 0 = none), no haze above this height
+    pub land_map: [f32; 4],    // kiln patch k123: x, y of its corner, cells per metre in x and y
+    pub cloud: [[f32; 4]; 6],  // kiln patch k125: see `GpuEnvHeader` in shaders.metal
+    pub lit: [f32; 4],         // kiln patch k128: z = 1 + index of the sun whose disc is seen; k132: x = where the room starts in the sky's pixels (bits, 0 = none)
 }
-const _: () = assert!(std::mem::size_of::<GpuEnvHeader>() == 272);
+const _: () = assert!(std::mem::size_of::<GpuEnvHeader>() == 1760);
 
 /// 256-byte per-frame uniform block (matches `GpuFrameParams` in `shaders.metal`).
 #[repr(C)]
@@ -265,6 +471,8 @@ pub struct PackedNonGeometryArrays {
     pub decals: Vec<GpuDecal>,
     pub num_decals: u32,
     pub env_header: GpuEnvHeader,
+    /// kiln patch s03: what the buffer of `env_header` is made of, the grids of smoke behind it.
+    pub env_words: Vec<u32>,
     pub env_pixels: Vec<[f32; 4]>,
     pub env_row_cdf: Vec<f32>,
     pub env_cond_cdf: Vec<f32>,
@@ -318,8 +526,8 @@ pub fn plan_instanced_scene_dyn(
     let mat_is_alpha: Vec<bool> = scene
         .materials
         .iter()
-        // kiln patch k42: unlit surfaces take the per-triangle path too (transparent to shadow rays).
-        .map(|m| (m.pbr.flags & (LOBE_ALPHA_MASK | LOBE_ALPHA_BLEND | LOBE_CULL_BACK | LOBE_UNLIT)) != 0)
+        // kiln patch k42: unlit surfaces take the per-triangle path too (transparent to shadow rays); k118: clear glass.
+        .map(|m| (m.pbr.flags & ALPHA_GROUP) != 0)
         .collect();
     let mat_is_trans: Vec<bool> = scene
         .materials
@@ -390,20 +598,31 @@ pub fn plan_instanced_scene_dyn(
     // kiln patch k83: a subsurface walk stays inside its own instance, so those objects keep one too.
     let sss = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_some_and(|m| m.textures.kiln_sss[3] > 0.0);
     let mut own = vec![false; scene.objects.len()];
-    let mut closed: Vec<Option<bool>> = vec![None; scene.meshes.len()];
     let mut solid = vec![false; scene.objects.len()];
+    // kiln patch k138: a mesh is looked through once, not once for each object that has it; the closed ones all at once
+    let mut mats: Vec<Option<Vec<u32>>> = vec![None; scene.meshes.len()];
+    let mut ask = vec![false; scene.meshes.len()];
     for &oi in &visible_objs {
         let obj = &scene.objects[oi];
-        let mesh = &scene.meshes[obj.mesh_idx];
+        let mats = mats[obj.mesh_idx].get_or_insert_with(|| kiln_mesh_mats(&scene.meshes[obj.mesh_idx]));
         let uses = |f: &dyn Fn(u32) -> bool| match obj.material_override {
             Some(ov) => f(ov),
-            None if mesh.tri_materials.is_empty() => f(0),
-            None => mesh.tri_materials.iter().any(|&m| f(m)),
+            None if mats.is_empty() => f(0),
+            None => mats.iter().any(|&m| f(m)),
         };
-        let any = uses(&transl);
+        solid[oi] = uses(&transl);
+        ask[obj.mesh_idx] |= solid[oi];
         own[oi] = uses(&sss);
-        solid[oi] = any && *closed[obj.mesh_idx].get_or_insert_with(|| kiln_is_closed(&mesh.positions, &mesh.indices));
     }
+    let ask: Vec<usize> = (0..ask.len()).filter(|&i| ask[i]).collect();
+    let found: Vec<std::sync::OnceLock<bool>> = ask.iter().map(|_| Default::default()).collect();
+    parallel_for_chunks(ask.len(), |k| {
+        let mesh = &scene.meshes[ask[k]];
+        let _ = found[k].set(kiln_is_closed(&mesh.positions, &mesh.indices));
+    });
+    let mut closed = vec![false; scene.meshes.len()];
+    ask.iter().zip(&found).for_each(|(&i, f)| closed[i] = f.get() == Some(&true));
+    visible_objs.iter().for_each(|&oi| solid[oi] &= closed[scene.objects[oi].mesh_idx]);
 
     // 2. Bucket single-use objects by `(mask, has_normals, has_tangents)` to coalesce `>= 4` into static BLASes.
     let can_pack_16 = mat_cap < 65_535 && visible_objs.len() * 2 < 65_535;
@@ -425,7 +644,10 @@ pub fn plan_instanced_scene_dyn(
             (m_alpha, m_trans, m_coll)
         };
         let eff_shadow = obj.casts_shadow && !inst_coll;
-        let mask = if !obj.visible_camera {
+        let mask = if obj.is_shadow_catcher && obj.visible_camera {
+            // kiln patch k117: it shades others, but the rays that look for shadows on catchers leave out this bit
+            MASK_OPAQUE_NOSHADOW | if eff_shadow { MASK_FLAG_SHADOW } else { 0 }
+        } else if !obj.visible_camera {
             if eff_shadow { MASK_FLAG_SHADOW } else { MASK_BOUNCE_ONLY }
         } else {
             match (inst_alpha, inst_trans, eff_shadow) {
@@ -524,9 +746,10 @@ pub fn plan_instanced_scene_dyn(
             | u32::from(has_tangents) * inst::TANGENTS
             | u32::from(inst_alpha) * inst::ALPHA
             | u32::from(inst_trans) * inst::TRANSMISSIVE
-            | u32::from(solid[oi]) * inst::SOLID; // kiln patch k82
-        let shadow_flag = if obj.casts_shadow { 0 } else { 1u32 << 30 };
-        let packed_oid = obj.id | shadow_flag | if obj.is_shadow_catcher { 1u32 << 31 } else { 0 };
+            | u32::from(solid[oi]) * inst::SOLID // kiln patch k82
+            | obj.kiln_vary << crate::flags::ROW_SHIFT; // kiln patch m19
+        let holdout = u32::from(obj.kiln_holdout) << 30; // kiln patch k117
+        let packed_oid = obj.id | holdout | if obj.is_shadow_catcher { 1u32 << 31 } else { 0 };
         let mat_ov = obj.material_override.map(|v| v.min(mat_cap)).unwrap_or(u32::MAX);
 
         obj_tlas[oi] = tlas_instances.len() as u32;
@@ -543,7 +766,7 @@ pub fn plan_instanced_scene_dyn(
             nrm_r0: [inv[0][0], inv[0][1], inv[0][2], f32::from_bits(desc.vert_offset as u32)],
             nrm_r1: [inv[1][0], inv[1][1], inv[1][2], f32::from_bits(desc.tri_offset as u32)],
             nrm_r2: [inv[2][0], inv[2][1], inv[2][2], f32::from_bits(mat_ov)],
-            meta: [packed_oid, inst_flags, blas_idx as u32, mask],
+            meta: [packed_oid, inst_flags, obj.light_sets, kiln_thickness(mesh_ext(mesh), &obj.transform).to_bits()],
         });
     }
 
@@ -566,16 +789,21 @@ pub fn plan_instanced_scene_dyn(
             let obj = &scene.objects[oi];
             let mesh = &scene.meshes[obj.mesh_idx];
             let oid_slot = (tlas_total_final + extra_oid_records.len()) as u32;
-            let shadow_flag = if obj.casts_shadow { 0 } else { 1u32 << 30 };
-            let packed_oid = obj.id | shadow_flag | if obj.is_shadow_catcher { 1u32 << 31 } else { 0 };
+            let holdout = u32::from(obj.kiln_holdout) << 30; // kiln patch k117
+            let packed_oid = obj.id | holdout | if obj.is_shadow_catcher { 1u32 << 31 } else { 0 };
             // kiln patch k30: the record also keeps the object's world transform, so per-object data (EEVEE's
             // blend order by object origin) survives the merge into one world-space BLAS.
             let m = obj.transform.cols;
+            let inv = obj.inv_transform.cols;
             extra_oid_records.push(GpuInstance {
                 xform_r0: [m[0][0], m[1][0], m[2][0], m[3][0]],
                 xform_r1: [m[0][1], m[1][1], m[2][1], m[3][1]],
                 xform_r2: [m[0][2], m[1][2], m[2][2], m[3][2]],
-                meta: [packed_oid, 0, 0, mask],
+                // kiln patch m19: the inverse and the object's number, for a pattern in the object's own space
+                nrm_r0: [inv[0][0], inv[0][1], inv[0][2], 0.0],
+                nrm_r1: [inv[1][0], inv[1][1], inv[1][2], 0.0],
+                nrm_r2: [inv[2][0], inv[2][1], inv[2][2], 0.0],
+                meta: [packed_oid, obj.kiln_vary << crate::flags::ROW_SHIFT, obj.light_sets, kiln_thickness(mesh_ext(mesh), &obj.transform).to_bits()], // kiln patches m07, k104
                 ..GpuInstance::default()
             });
             pack_slices.push(MeshPackSlice {
@@ -792,8 +1020,11 @@ pub fn pack_unique_meshes_into(
                 ),
             )
         };
+        // kiln patch m13: a mirroring transform turns the triangles of a baked object round; keep their outer side
+        let turned = s_desc.static_obj_idx.is_some_and(|oi| kiln_mirrors(&scene.objects[oi].transform));
         let tris = &mesh.indices[ch.src_start..ch.src_start + ch.count];
         for (k, &[a, b, c]) in tris.iter().enumerate() {
+            let (b, c) = if turned { (c, b) } else { (b, c) };
             idx_dst[k * 3] = v_base + a.min(max_v);
             idx_dst[k * 3 + 1] = v_base + b.min(max_v);
             idx_dst[k * 3 + 2] = v_base + c.min(max_v);
@@ -830,6 +1061,23 @@ fn kiln_mip_tail_bytes(w: u32, h: u32) -> usize {
         n += (w as usize) * (h as usize) * 4;
     }
     n
+}
+
+/// kiln patch k134: what a texture takes in the heap.
+pub(crate) fn kiln_heap_bytes(d: &GpuTexDesc) -> usize {
+    let mips = if (d.is_srgb >> 8) > 1 { kiln_mip_tail_bytes(d.width, d.height) } else { 0 };
+    d.width as usize * d.height as usize * 4 + mips
+}
+
+/// kiln patch k134: the pixels of an sRGB picture (RGBA8) and after them its smaller copies, as they lie in the heap.
+///
+/// ```
+/// assert_eq!(jolteon_gpu::upload::kiln_with_mips(vec![9; 32], [4, 2]), [9; 32 + 8 + 4]);
+/// ```
+pub fn kiln_with_mips(mut rgba: Vec<u8>, [w, h]: [u32; 2]) -> Vec<u8> {
+    rgba.resize(rgba.len() + kiln_mip_tail_bytes(w, h), 0);
+    kiln_build_mips(&mut rgba, w, h, true);
+    rgba
 }
 
 /// kiln patch k15: fill levels 1.. after level 0 in `px` with 2x2 box-filtered mips (sRGB textures averaged in
@@ -896,18 +1144,20 @@ pub fn plan_texture_heap(scene: &Scene) -> TextureHeapPlan {
     let mut offset = kiln_table_bytes(scene);
     let first = offset;
     for tex in &scene.textures {
+        offset = offset.next_multiple_of(4); // kiln patch k142: `fetch_texel` reads whole texels
         let byte_len = if !tex.rgba8.is_empty() {
             tex.rgba8.len()
         } else {
             (tex.width as usize) * (tex.height as usize) * 4
         };
-        let full = byte_len > 0 && byte_len == (tex.width as usize) * (tex.height as usize) * 4;
+        // nearest reads the picture itself, as Blender's Closest does, never a smaller copy
+        let full = byte_len > 0 && byte_len == (tex.width as usize) * (tex.height as usize) * 4 && tex.sampler & 2 == 0;
         let levels = if full { kiln_mip_levels(tex.width, tex.height) } else { 1 };
         descs.push(GpuTexDesc {
             offset: offset as u32,
             width: tex.width,
             height: tex.height,
-            is_srgb: u32::from(tex.is_srgb) | (levels << 8),
+            is_srgb: u32::from(tex.is_srgb) | tex.sampler | (levels << 8),
         });
         offset += byte_len + if full { kiln_mip_tail_bytes(tex.width, tex.height) } else { 0 };
     }
@@ -980,6 +1230,24 @@ pub fn pack_scene_non_geometry_only(
     packed
 }
 
+/// kiln patch m13: the transform mirrors (an odd number of negative scales).
+pub fn kiln_mirrors(m: &jolteon_ir::Mat4) -> bool {
+    let c = |i: usize| Vec3::new(m.cols[i][0], m.cols[i][1], m.cols[i][2]);
+    c(0).cross(c(1)).dot(c(2)) < 0.0
+}
+
+/// kiln patch m07: local size of a mesh, zero without valid bounds.
+pub fn mesh_ext(mesh: &jolteon_ir::Mesh) -> Vec3 {
+    if mesh.bounds.is_valid() { mesh.bounds.max - mesh.bounds.min } else { Vec3::ZERO }
+}
+
+/// kiln patch m07: EEVEE's thickness of an object: the smallest side of its box in the world.
+pub fn kiln_thickness(ext: Vec3, m: &jolteon_ir::Mat4) -> f32 {
+    let side = |i: usize| Vec3::new(m.cols[i][0], m.cols[i][1], m.cols[i][2]).len();
+    let t = (ext.x * side(0)).min(ext.y * side(1)).min(ext.z * side(2));
+    if t.is_finite() { t.max(0.0) } else { 0.0 }
+}
+
 /// kiln patch k49: Blender EEVEE's default refraction thickness per material, used by the fast mode's
 /// raytraced refraction (0 for materials without transmission).
 ///
@@ -1010,16 +1278,17 @@ pub fn pack_scene_non_geometry_only(
 pub fn kiln_refraction_thickness(scene: &Scene) -> Vec<f32> {
     let mut t = vec![f32::INFINITY; scene.materials.len()];
     let refractive = |m: usize| {
-        scene.materials.get(m).is_some_and(|mat| (mat.pbr.flags & LOBE_TRANSMISSION) != 0 && mat.pbr.transmission_weight > 1e-4)
+        scene.materials.get(m).is_some_and(|mat| {
+            (mat.pbr.flags & LOBE_TRANSMISSION) != 0 && (mat.pbr.transmission_weight > 1e-4 || mat.kiln_graph.as_ref().is_some_and(|g| g.glass))
+        })
     };
+    let mut mats: Vec<Option<Vec<u32>>> = vec![None; scene.meshes.len()]; // k138
     for obj in scene.objects.iter().filter(|o| o.visible) {
         let Some(mesh) = scene.meshes.get(obj.mesh_idx) else { continue };
         if !mesh.bounds.is_valid() {
             continue;
         }
-        let ext = mesh.bounds.max - mesh.bounds.min;
-        let col = |i: usize| Vec3::new(obj.transform.cols[i][0], obj.transform.cols[i][1], obj.transform.cols[i][2]).len();
-        let thick = (ext.x * col(0)).min(ext.y * col(1)).min(ext.z * col(2));
+        let thick = kiln_thickness(mesh_ext(mesh), &obj.transform);
         let mut apply = |m: usize| {
             if refractive(m) {
                 t[m] = t[m].min(thick);
@@ -1028,13 +1297,8 @@ pub fn kiln_refraction_thickness(scene: &Scene) -> Vec<f32> {
         match obj.material_override {
             Some(m) => apply(m as usize),
             None => {
-                let mut seen: Vec<u32> = Vec::new();
-                for &m in &mesh.tri_materials {
-                    if !seen.contains(&m) {
-                        seen.push(m);
-                        apply(m as usize);
-                    }
-                }
+                let mats = mats[obj.mesh_idx].get_or_insert_with(|| kiln_mesh_mats(mesh));
+                mats.iter().for_each(|&m| apply(m as usize));
             }
         }
     }
@@ -1054,7 +1318,7 @@ pub fn pack_materials(scene: &Scene) -> (Vec<GpuMaterial>, Vec<jolteon_ir::SvmOp
         if (p.flags & LOBE_TRANSMISSION) != 0 && p.transmission_weight > 0.3 {
             has_transmissive = true;
         }
-        if (p.flags & (LOBE_ALPHA_MASK | LOBE_ALPHA_BLEND | LOBE_CULL_BACK | LOBE_UNLIT)) != 0 {
+        if (p.flags & ALPHA_GROUP) != 0 {
             has_alpha_mask = true;
         }
         let mt = &mat.textures;
@@ -1156,7 +1420,8 @@ pub fn pack_materials(scene: &Scene) -> (Vec<GpuMaterial>, Vec<jolteon_ir::SvmOp
             det10: [
                 (tid(mt.kiln_transl_weight) + 1) as u32,
                 (tid(mt.kiln_transl_color) + 1) as u32,
-                u32::from(mt.kiln_transl_rgb.is_none()),
+                // kiln patch m19: bits 8..15 = `mat vary=` x 255
+                u32::from(mt.kiln_transl_rgb.is_none()) | ((det.kiln_vary * 255.0).round() as u32) << 8,
                 mt.kiln_sss[4].to_bits(),
             ],
             det11: [mt.kiln_sss[0], mt.kiln_sss[1], mt.kiln_sss[2], mt.kiln_sss[3]],
@@ -1167,6 +1432,26 @@ pub fn pack_materials(scene: &Scene) -> (Vec<GpuMaterial>, Vec<jolteon_ir::SvmOp
     }
 
     (materials, shader_ops, has_transmissive, has_alpha_mask)
+}
+
+/// kiln patch k106: the chance of each lamp to be the one a sample goes to. Suns light everything and other lamps what is
+/// near, so where both are on each kind gets a quarter, and the other half goes by brightness; in a kind, half is the same
+/// for every lamp that is on and half goes by brightness. By brightness alone a sun beside a strong lamp was taken once in
+/// 64 samples: pixels that had not met it yet looked calm, were finished early and stayed too dark.
+fn kiln_pick_chances(scene: &Scene, weights: &[f32]) -> Vec<f32> {
+    let dark = weights.iter().all(|&w| w <= 1e-4);
+    let sun = |i: usize| usize::from(matches!(scene.lights[i].kind, LightKind::Sun { .. }));
+    let (mut sum, mut n) = ([0.0f32; 2], [0.0f32; 2]);
+    for (i, &w) in weights.iter().enumerate().filter(|(_, &w)| dark || w > 1e-4) {
+        sum[sun(i)] += w;
+        n[sun(i)] += 1.0;
+    }
+    let share = |k: usize| if n[1 - k] == 0.0 { 1.0 } else { 0.25 + 0.5 * sum[k] / (sum[0] + sum[1]) };
+    let chance = |(i, &w): (usize, &f32)| {
+        let k = sun(i);
+        if dark || w > 1e-4 { share(k) * 0.5 * (w / sum[k] + 1.0 / n[k]) } else { 0.0 }
+    };
+    weights.iter().enumerate().map(chance).collect()
 }
 
 /// kiln patch k02: GPU lights with the power-weighted CDF, and whether any area light is present.
@@ -1185,14 +1470,14 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
             w.max(1e-4)
         })
         .collect();
-    let total_w: f32 = weights.iter().sum::<f32>().max(1e-5);
+    let probs = kiln_pick_chances(scene, &weights);
     let mut cdf_acc = 0.0f32;
     let n_lights = scene.lights.len();
     for (li, l) in scene.lights.iter().enumerate() {
-        let prob = (weights[li] / total_w).max(1e-6);
+        let prob = probs[li];
         cdf_acc += prob;
         let cdf = if li + 1 == n_lights { 1.0 } else { cdf_acc.min(1.0) };
-        let cdf_info = [prob, cdf, weights[li], 0.0];
+        let cdf_info = [prob, cdf, weights[li], l.only as f32];
         let rad = l.radiance();
         let (id, scale) = l.angular_profile.map_or((-1.0, 0.0), |(id, scale)| (id as f32, scale));
         let profile = [id, scale, u8::from(l.visible_camera) as f32, l.falloff_smooth];
@@ -1206,7 +1491,7 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
                 color_sy: [l.color.x * l.power, l.color.y * l.power, l.color.z * l.power, 0.0],
                 extra: [angular_diameter_rad, 0.0, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, 0.0, l.shadow_group as u8 as f32],
+                shape: [0.0, PI, l.no_shadow as u8 as f32, (l.shadow_group && !l.no_shadow) as u8 as f32],
             }),
             LightKind::Point { radius } => lights.push(GpuLight {
                 profile,
@@ -1216,7 +1501,7 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
                 color_sy: [rad.x, rad.y, rad.z, 0.0],
                 extra: [0.0, radius, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, 0.0, l.shadow_group as u8 as f32],
+                shape: [0.0, PI, l.no_shadow as u8 as f32, (l.shadow_group && !l.no_shadow) as u8 as f32],
             }),
             LightKind::Spot { radius, outer_angle_rad, blend } => lights.push(GpuLight {
                 profile,
@@ -1226,7 +1511,7 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
                 color_sy: [rad.x, rad.y, rad.z, outer_angle_rad],
                 extra: [blend, radius, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, 0.0, l.shadow_group as u8 as f32],
+                shape: [0.0, PI, l.no_shadow as u8 as f32, (l.shadow_group && !l.no_shadow) as u8 as f32],
             }),
             LightKind::AreaRect { size_x, size_y, spread_rad } => {
                 has_area_lights = true;
@@ -1239,7 +1524,7 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
                     color_sy: [rad.x, rad.y, rad.z, size_y],
                     extra: [lu.x, lu.y, lu.z, prob],
                     cdf_info,
-                    shape: [feather, spread_rad, 0.0, l.shadow_group as u8 as f32],
+                    shape: [feather, spread_rad, l.no_shadow as u8 as f32, (l.shadow_group && !l.no_shadow) as u8 as f32],
                 });
             }
             LightKind::AreaDisk { radius, spread_rad } => {
@@ -1253,7 +1538,7 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
                     color_sy: [rad.x, rad.y, rad.z, PI * radius * radius],
                     extra: [lu.x, lu.y, lu.z, prob],
                     cdf_info,
-                    shape: [feather, spread_rad, 0.0, l.shadow_group as u8 as f32],
+                    shape: [feather, spread_rad, l.no_shadow as u8 as f32, (l.shadow_group && !l.no_shadow) as u8 as f32],
                 });
             }
         }
@@ -1285,21 +1570,56 @@ pub fn pack_scene_metadata_only(
     for i in 0..9 {
         sh_l2[i] = [env.sh_l2[i].x, env.sh_l2[i].y, env.sh_l2[i].z, 0.0];
     }
+    sh_l2[0][3] = env.sun_clamp; // kiln patch m08
     let skip_env_nee = matches!(scene.env.preset, jolteon_ir::EnvPreset::Solid(_))
         || env.pixels.iter().all(|p| p.luminance() <= 1e-5);
     let env_tw = if skip_env_nee { 0.0f32 } else { env.total_weight };
-    let mip0_offset = env.pixels.len() as u32;
     let (mip0_w, mip0_h) = env.spec_mips.first().map_or((0, 0), |m| (m.0 as u32, m.1 as u32));
+    // kiln patch m08: mip 0 is the map itself and is not stored twice; its offset is where it would start.
+    let mip0_offset = (env.pixels.len() as u32).wrapping_sub(mip0_w * mip0_h);
     let num_mips = env.spec_mips.len() as u32;
-    let total_mip_px: usize = env.spec_mips.iter().map(|m| m.2.len()).sum();
+    let total_mip_px: usize = env.spec_mips.iter().skip(1).map(|m| m.2.len()).sum();
     let mut env_pixels: Vec<[f32; 4]> = Vec::with_capacity(env.pixels.len() + total_mip_px);
     for c in &env.pixels {
         env_pixels.push([c.x, c.y, c.z, 0.0]);
     }
-    for (_, _, mip_pix) in &env.spec_mips {
+    for (_, _, mip_pix) in env.spec_mips.iter().skip(1) {
         for c in mip_pix {
             env_pixels.push([c.x, c.y, c.z, 0.0]);
         }
+    }
+    // kiln patch k123: the map of the ground, for haze by height above it
+    let (mut land, mut land_map) = ([0.0; 4], [0.0; 4]);
+    if let Some(l) = scene.kiln_fog.land.as_ref().filter(|_| scene.volume.height_falloff > 0.0) {
+        land = [f32::from_bits(env_pixels.len() as u32), l.top + scene.volume.height_base + 9.0 / scene.volume.height_falloff, 0.0, 0.0];
+        land_map = [l.min[0], l.min[1], l.per_metre[0], l.per_metre[1]];
+        env_pixels.extend(l.heights.as_chunks::<4>().0);
+    }
+    let lit = [0.0, 0.0, f32::from_bits(scene.kiln_fog.sun_disc.map_or(0, |i| i + 1)), 0.0]; // kiln patch k128
+    // kiln patch k125: the clouds: cells, small billows, the clear sky
+    let mut cloud = [[0.0f32; 4]; 6];
+    if let Some(c) = &scene.kiln_fog.clouds {
+        let cells = env_pixels.len() as u32;
+        env_pixels.extend(c.packed());
+        let fine = env_pixels.len() as u32;
+        env_pixels.extend(c.fine.as_chunks::<4>().0);
+        let clear = env_pixels.len() as u32;
+        env_pixels.extend(c.clear.iter().map(|x| [x[0], x[1], x[2], 0.0]));
+        let with = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
+        cloud = [
+            [f32::from_bits(cells), c.base, c.thick, c.tile],
+            with(c.to_sun, f32::from_bits(fine)),
+            with(c.sun, f32::from_bits(clear)),
+            with(c.above, c.fine_tile),
+            with(c.below, 0.0),
+            with(c.air, 0.0),
+        ];
+    }
+    // kiln patch k102: room for grids of densities behind the sky, from a multiple of `GRID_ALIGN` on
+    let grids = scene.kiln_fog.grids as usize;
+    let grids_at = env_pixels.len().next_multiple_of(GRID_ALIGN);
+    if grids > 0 {
+        env_pixels.resize(grids_at + grids * GRID_PIXELS, [0.0; 4]);
     }
     let vol = scene.volume;
     let vol_col = vol.clamped_color();
@@ -1313,7 +1633,7 @@ pub fn pack_scene_metadata_only(
         ],
         mip_info: [mip0_offset, mip0_w, mip0_h, num_mips],
         // kiln patch k48: z = the world's reflect sky strength (`shaders.metal` kiln_reflect_sky; 0 = off).
-        _pad: [env.bg_blur.to_bits(), env.bg_exposure_scale.to_bits(), scene.kiln_world_reflect.max(0.0).to_bits(), 0],
+        _pad: [env.bg_blur.to_bits(), env.bg_exposure_scale.to_bits(), scene.kiln_world_reflect.max(0.0).to_bits(), scene.kiln_graph_parts()],
         vol_sigma: [vol_col.x, vol_col.y, vol_col.z, vol.density.max(0.0)],
         vol_params: [
             vol.clamped_anisotropy(),
@@ -1321,9 +1641,17 @@ pub fn pack_scene_metadata_only(
             vol.height_falloff.max(0.0),
             vol.height_base,
         ],
-        vol_emit: [vol.emission.x.max(0.0), vol.emission.y.max(0.0), vol.emission.z.max(0.0), 0.0],
+        vol_emit: [vol.emission.x.max(0.0), vol.emission.y.max(0.0), vol.emission.z.max(0.0), if scene.kiln_strands.is_empty() { 0.0 } else { 1.0 }],
         vol_box_min: vol.bounds.map_or([0.0; 4], |(lo, _)| [lo.x, lo.y, lo.z, 1.0]),
-        vol_box_max: vol.bounds.map_or([0.0; 4], |(_, hi)| [hi.x, hi.y, hi.z, 0.0]),
+        vol_box_max: {
+            let at = if grids > 0 { (grids_at / GRID_ALIGN) as f32 } else { 0.0 };
+            vol.bounds.map_or([0.0, 0.0, 0.0, at], |(_, hi)| [hi.x, hi.y, hi.z, at])
+        },
+        fog: pack_fog(scene),
+        land,
+        land_map,
+        cloud,
+        lit,
     };
 
     // 3b. World-space OBB Decals
@@ -1400,6 +1728,7 @@ pub fn pack_scene_metadata_only(
         decals,
         num_decals,
         env_header,
+        env_words: env_words(scene),
         env_pixels,
         env_row_cdf: env.row_cdf.clone(),
         env_cond_cdf: env.cond_cdf.clone(),
@@ -1455,7 +1784,9 @@ pub fn build_frame_params(
     } else {
         (cam.pos, r, u, f, half_w, half_h)
     };
-    let adaptive_thr = if cfg.spp >= 16 && cfg.adaptive_threshold > 0.0 {
+    // kiln patch k152: no early stop with lens blur. Most samples of a pixel in the disc of a small light miss it, and a
+    // pixel that has not met it yet looks calm: it stopped after 8 samples, black.
+    let adaptive_thr = if cfg.spp >= 16 && cfg.adaptive_threshold > 0.0 && cam.aperture_radius() <= 0.0 {
         cfg.adaptive_threshold
     } else {
         0.0
@@ -1481,7 +1812,8 @@ pub fn build_frame_params(
         opts: [
             u32::from(has_transmissive) * frame::TRANSMISSIVE
                 | u32::from(has_alpha_mask) * frame::ALPHA_MASK
-                | u32::from(has_area_lights) * frame::AREA_LIGHTS,
+                | u32::from(has_area_lights) * frame::AREA_LIGHTS
+                | u32::from(cfg.kiln_eye_is_surface) * frame::EYE_IS_SURFACE,
             u32::from(cfg.transparent_bg),
             use_ortho,
             ortho_scale.to_bits(),
@@ -1509,6 +1841,25 @@ pub struct KilnDeformParams {
     pub _pad: [u32; 4],
 }
 const _: () = assert!(std::mem::size_of::<KilnDeformParams>() == 64);
+
+/// kiln patch k87: parameters of `kernel_kiln_strands` (`GpuKilnStrands` in `shaders.metal`), one per strand object.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KilnStrandParams {
+    /// Strands, segments, first vertex of the ribbons, first vertex of the mesh they follow.
+    pub counts: [u32; 4],
+    /// `x`: 1 = blades, 2 = the mesh deforms, 4 = fewer, wider strands where they are finer than a pixel.
+    pub flags: [u32; 4],
+    /// Camera seen from the object's origin, `w` = pixel width at distance 1 (orthographic: direction to it, 0).
+    pub cam: [f32; 4],
+    /// Main light seen from there too, `w`: 0 none, 1 position, 2 direction to it.
+    pub light: [f32; 4],
+    /// Colour factor at root and tip, smallest width in pixels, orthographic pixel width.
+    pub look: [f32; 4],
+    /// Rows of the object's 3x3 matrix (`[0][3]` = its scale, the geometric mean), then of its inverse transpose.
+    pub rows: [[f32; 4]; 6],
+}
+const _: () = assert!(std::mem::size_of::<KilnStrandParams>() == 176);
 
 /// kiln patch k81: an instance one shutter slice earlier (`GpuKilnPrev` in `shaders.metal`).
 #[repr(C)]
@@ -1588,16 +1939,50 @@ mod kiln_mip_tests {
     }
 }
 
+/// kiln patch k138: a quick hash for numbers of our own, many of them.
+#[derive(Default)]
+struct KilnHasher(u64);
+
+type KilnHash = std::hash::BuildHasherDefault<KilnHasher>;
+
+impl std::hash::Hasher for KilnHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes.chunks(4) {
+            let mut w = [0; 4];
+            w[..b.len()].copy_from_slice(b);
+            self.write_u32(u32::from_le_bytes(w));
+        }
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.0 = (self.0.rotate_left(26) ^ u64::from(x)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write_usize(&mut self, _: usize) {} // the length of an array, always the same
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
+
+/// kiln patch k138: the materials of a mesh, each once, in the order they come.
+fn kiln_mesh_mats(mesh: &jolteon_ir::Mesh) -> Vec<u32> {
+    let mut seen: Vec<u32> = Vec::new();
+    for &m in &mesh.tri_materials {
+        if seen.last() != Some(&m) && !seen.contains(&m) {
+            seen.push(m);
+        }
+    }
+    seen
+}
+
 /// kiln patch k82: does the mesh enclose a volume? Edges are matched by position (exports split vertices along seams) and
 /// up to 5 % of them may be open (a head without a neck); leaf cards and sheets have far more.
 fn kiln_is_closed(pos: &[Vec3], tris: &[[u32; 3]]) -> bool {
     let key = |v: u32| pos.get(v as usize).map_or([0; 3], |p| [p.x + 0.0, p.y + 0.0, p.z + 0.0].map(f32::to_bits));
-    let mut ids = std::collections::HashMap::new();
+    let mut ids: std::collections::HashMap<_, _, KilnHash> = std::collections::HashMap::with_capacity_and_hasher(pos.len(), KilnHash::default());
     let mut id = |v: u32| {
         let n = ids.len() as u32;
         *ids.entry(key(v)).or_insert(n)
     };
-    let mut edges: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+    let mut edges: std::collections::HashMap<(u32, u32), u32, KilnHash> = std::collections::HashMap::with_capacity_and_hasher(tris.len() * 3 / 2, KilnHash::default());
     for t in tris {
         let [a, b, c] = t.map(&mut id);
         for (a, b) in [(a, b), (b, c), (c, a)] {
@@ -1633,5 +2018,44 @@ mod kiln_toon_tests {
         assert!((((w >> 16) & 0xFF) as f32 / 255.0 - 0.3).abs() < 0.5 / 255.0);
         assert_eq!(kiln_toon_bits(7, 1.0) >> 24, 0);
         assert!(!f32::from_bits(kiln_toon_bits(65534, 1.0)).is_nan());
+    }
+}
+
+#[cfg(test)]
+mod kiln_pick_tests {
+    use super::pack_lights;
+    use jolteon_ir::{Light, Scene};
+
+    /// The chances add up to one, are what the table of sums gives, and leave no lamp that is on far behind.
+    #[test]
+    fn every_lamp_gets_its_turn() {
+        let mut many = vec![2.0; 200];
+        many[0] = 0.4;
+        let all: [(usize, &[f32]); 8] = [
+            (1, &[25.0]), (1, &[1e-6]), (2, &[1e-6, 1e-6]), (1, &[25.0, 0.0]), (4, &[8.0, 0.02, 0.0, 300.0]), (2, &[0.0, 0.0]),
+            (1, &[0.4, 500.0]), (1, &many),
+        ];
+        for (suns, powers) in all {
+            let mut s = Scene::default();
+            let (o, one) = (jolteon_ir::Vec3::ZERO, jolteon_ir::Vec3::ONE);
+            for (i, &p) in powers.iter().enumerate() {
+                let up = jolteon_ir::Vec3::new(0.0, 1.0, 2.0);
+                s.lights.push(if i < suns { Light::sun("S", up, one, p, 0.5) } else { Light::area_rect("A", up, o, 1.0, 1.0, one, p) });
+            }
+            let l = pack_lights(&s).0;
+            let mut below = 0.0;
+            for g in &l {
+                assert!((g.cdf_info[1] - below - g.cdf_info[0]).abs() < 1e-5, "{powers:?}");
+                below = g.cdf_info[1];
+            }
+            assert_eq!(below, 1.0, "{powers:?}");
+            for (i, (&p, g)) in powers.iter().zip(&l).enumerate().filter(|(_, (&p, _))| p > 0.001) {
+                let kind = if i < suns { suns } else { powers.len() - suns };
+                assert!(g.cdf_info[0] >= 0.125 / kind as f32, "lamp {i} of {p}: {}", g.cdf_info[0]);
+            }
+            if suns == 1 && powers.len() > 1 && powers[1] > 0.0 {
+                assert!(l[0].cdf_info[0] >= 0.25);
+            }
+        }
     }
 }

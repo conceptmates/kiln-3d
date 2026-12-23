@@ -257,37 +257,149 @@ fn inputs(scene: &Scene, q: &Sequence, dir: &Path, out: &mut Vec<Item>) {
         }
     }
     for s in &q.sounds {
-        if !dir.join(&s.file).is_file() {
+        if !(s.hits.is_some() && s.file.is_empty()) && !dir.join(&s.file).is_file() {
             out.push(missing("sound", &s.name, &s.file));
         }
     }
 }
 
-/// Scene strips that run past the end of their scene's timeline (the last frame holds).
+/// What a strip plays, as far as it has an end.
+struct Clip {
+    /// `scene Room`, `film.mp4`.
+    name: String,
+    /// First and last source frame, at the edit's rate.
+    first: i32,
+    last: i32,
+    /// Frames past the end that are no fault yet: the length of a film is rounded.
+    slack: f64,
+}
+
+fn clip(scene: &Scene, q: &Sequence, dir: &Path, st: &Strip) -> Option<Clip> {
+    if let Some(sc) = shot_scene(scene, dir, st) {
+        let sc = sc.ok()?;
+        return Some(Clip {
+            name: format!("scene {}", sc.name),
+            first: sc.timeline.start,
+            last: sc.timeline.end,
+            slack: 0.5,
+        });
+    }
+    #[cfg(feature = "render")]
+    {
+        let (file, m) = media(st, dir)?;
+        let n = match m.frames {
+            // one picture is a still, meant to stand
+            Some(1) => return None,
+            Some(n) => n as f64,
+            None => (m.secs? * f64::from(fps(scene, q))).round(),
+        };
+        (n >= 1.0).then(|| Clip {
+            name: file.to_string(),
+            first: 0,
+            last: n as i32 - 1,
+            slack: if m.frames.is_some() { 0.5 } else { 1.5 },
+        })
+    }
+    #[cfg(not(feature = "render"))]
+    {
+        let _ = q;
+        None
+    }
+}
+
+/// Size of a file a strip shows, and how much there is of it.
+#[cfg(feature = "render")]
+#[derive(Clone, Copy)]
+struct Media {
+    size: [u32; 2],
+    /// Pictures of a row.
+    frames: Option<usize>,
+    /// Length of a film.
+    secs: Option<f64>,
+}
+
+/// The file or row a strip shows; films are asked once for each state of the file.
+#[cfg(feature = "render")]
+fn media<'a>(st: &'a Strip, dir: &Path) -> Option<(&'a str, Media)> {
+    use std::sync::Mutex;
+    type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static FILMS: Mutex<Vec<(Key, Option<kiln_seq::sources::MovieInfo>)>> = Mutex::new(vec![]);
+    let still = |p: &Path| image::image_dimensions(p).ok().map(|(w, h)| [w, h]);
+    match &st.kind {
+        StripKind::Image { file } => Some((
+            file,
+            Media {
+                size: still(&dir.join(file))?,
+                frames: Some(1),
+                secs: None,
+            },
+        )),
+        StripKind::Images { pattern } => {
+            let v = kiln_seq::sources::sequence_files(pattern, dir).ok()?;
+            Some((
+                pattern,
+                Media {
+                    size: still(v.first()?)?,
+                    frames: Some(v.len()),
+                    secs: None,
+                },
+            ))
+        }
+        StripKind::Movie { file } => {
+            let p = dir.join(file);
+            let m = std::fs::metadata(&p).ok()?;
+            let key: Key = (p.clone(), m.len(), m.modified().ok());
+            let mut films = FILMS.lock().ok()?;
+            let known = films.iter().find(|x| x.0 == key).map(|x| x.1);
+            let i = known.unwrap_or_else(|| {
+                let i = kiln_seq::sources::movie_info(Path::new("ffprobe"), &p).ok();
+                films.retain(|x| x.0 .0 != p);
+                films.push((key, i));
+                i
+            })?;
+            Some((
+                file,
+                Media {
+                    size: [i.w, i.h],
+                    frames: None,
+                    secs: i.secs,
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Strips that run past the end of what they play: a scene's timeline, a film, a row of pictures (the last frame
+/// holds).
 fn ranges(scene: &Scene, q: &Sequence, dir: &Path, out: &mut Vec<Item>) {
     for st in &q.strips {
-        let Some(Ok(sc)) = shot_scene(scene, dir, st) else {
+        let Some(c) = clip(scene, q, dir, st) else {
             continue;
         };
-        let (start, end) = (sc.timeline.start, sc.timeline.end);
+        let (start, end) = (c.first, c.last);
         let sp = st.speed as f64;
         let len = (end - start) as f64;
         if !st.clock().is_plain() {
-            out.extend(keyed_range(st, &sc.name, len));
+            out.extend(keyed_range(st, &c.name, len));
             continue;
         }
         let last = start as f64 + st.clock().at(st.frames[1] as f64);
-        if last <= end as f64 + 0.5 {
+        if last <= end as f64 + c.slack {
             continue;
         }
         let first = start + st.trim;
         let avail = (end - first) as f64;
+        let has = match st.kind {
+            StripKind::Scene { .. } => "its timeline ends at",
+            _ => "it ends at",
+        };
         let mut it = Item::new(
             "E_SEQ_RANGE",
             format!(
-                "strip {} plays scene {} f{first}..{} but its timeline ends at f{end}: the last {} frames hold still",
+                "strip {} plays {} f{first}..{} but {has} f{end}: the last {} frames hold still",
                 st.name,
-                sc.name,
+                c.name,
                 last.round(),
                 ((last - end as f64) / sp).round()
             ),
@@ -311,6 +423,74 @@ fn ranges(scene: &Scene, q: &Sequence, dir: &Path, out: &mut Vec<Item>) {
     }
 }
 
+/// Films and pictures of another shape than the edit, with nothing under them: the background shows as bars. One who
+/// placed or scaled the strip, or named the background, has decided.
+#[cfg(feature = "render")]
+fn bars(scene: &Scene, q: &Sequence, dir: &Path, out: &mut Vec<Item>) {
+    if q.bg.is_some() {
+        return;
+    }
+    let [fw, fh] = res(scene, q).map(f64::from);
+    let mut found: Vec<([u32; 2], Vec<&str>)> = vec![];
+    for st in &q.strips {
+        let under =
+            |b: &&Strip| b.ch < st.ch && b.frames[0] <= st.frames[1] && st.frames[0] <= b.frames[1];
+        if st.scale != 1.0
+            || st.offset != [0.0, 0.0]
+            || st.blend != Blend::Over
+            || picture(q).any(|b| under(&b))
+        {
+            continue;
+        }
+        let Some((_, m)) = media(st, dir) else {
+            continue;
+        };
+        // a logo or a cut-out is no full picture
+        if let StripKind::Image { file } = &st.kind {
+            if !image_alpha(&dir.join(file)).is_some_and(|a| a.2) {
+                continue;
+            }
+        }
+        match found.iter_mut().find(|x| x.0 == m.size) {
+            Some(x) => x.1.push(&st.name),
+            None => found.push((m.size, vec![&st.name])),
+        }
+    }
+    for ([w, h], names) in found {
+        let (kx, ky) = (fw / f64::from(w), fh / f64::from(h));
+        let k = kx.min(ky);
+        let side = (fw - f64::from(w) * k) / 2.0;
+        let (px, at) = match side > 0.5 {
+            true => (side, "left and right"),
+            false => ((fh - f64::from(h) * k) / 2.0, "above and below"),
+        };
+        // 1366x768 in 16:9: nobody sees that
+        if px < 0.005 * fw.max(fh) {
+            continue;
+        }
+        let fill = kx.max(ky) / k;
+        let cut = 100.0 * (1.0 - 1.0 / fill);
+        let mut it = Item::new(
+            "E_SEQ_BARS",
+            format!(
+                "strip {}: {w}x{h} in a {fw}x{fh} edit leaves bars of {px:.0} px {at}",
+                names.join(", ")
+            ),
+        );
+        if cut <= 35.0 {
+            let fill = num((fill * 1000.0).ceil() / 1000.0);
+            it.text += &format!("; scale={fill} fills the picture and cuts {cut:.0} % off");
+            for n in names {
+                it = it.fix(format!("strip {n} scale={fill}"));
+            }
+        } else {
+            it.text += "; put a picture or colour under it (a lower ch=)";
+        }
+        it.text += "; seq bg=#000000 keeps them";
+        out.push(it);
+    }
+}
+
 /// The first and last frame of the longest run of `frames` on which `ok` holds.
 fn longest(frames: [i32; 2], ok: impl Fn(i32) -> bool) -> Option<[i32; 2]> {
     let (mut best, mut from) = (None::<[i32; 2]>, None);
@@ -326,8 +506,8 @@ fn longest(frames: [i32; 2], ok: impl Fn(i32) -> bool) -> Option<[i32; 2]> {
     best
 }
 
-/// A scene strip with speed keys, `time=` or reverse that asks for frames its scene (`0..len`) does not have.
-fn keyed_range(st: &Strip, scene: &str, len: f64) -> Option<Item> {
+/// A strip with speed keys, `time=` or reverse that asks for frames its source (`0..len`) does not have.
+fn keyed_range(st: &Strip, source: &str, len: f64) -> Option<Item> {
     let has = |v: f64| (-0.5..=len + 0.5).contains(&v);
     let c = st.clock();
     let bad = (st.frames[0]..=st.frames[1])
@@ -340,7 +520,7 @@ fn keyed_range(st: &Strip, scene: &str, len: f64) -> Option<Item> {
     let it = Item::new(
         "E_SEQ_RANGE",
         format!(
-            "strip {} goes to source frames {}..{} but scene {scene} has 0..{}: {bad} frames hold still",
+            "strip {} goes to source frames {}..{} but {source} has 0..{}: {bad} frames hold still",
             st.name,
             num(lo),
             num(hi),
@@ -467,7 +647,7 @@ fn coverage(scene: &Scene, q: &Sequence, dir: &Path, out: &mut Vec<Item>) {
             if !ch_free(q, s.ch, a, b, &s.name) || matches!(s.kind, StripKind::Text { .. }) {
                 return false;
             }
-            // a scene strip only as far as its scene's timeline reaches
+            // only as far as its scene, film or row reaches
             let mut t = s.clone();
             t.frames = [s.frames[0].min(a), s.frames[1].max(b)];
             let one = Sequence {
@@ -598,7 +778,7 @@ fn coverage(scene: &Scene, q: &Sequence, dir: &Path, out: &mut Vec<Item>) {
 }
 
 /// Every check that needs no GPU and no audio decode (plus text boxes where fonts are
-/// available): inputs, scene ranges, black gaps, hidden strips, title placement.
+/// available): inputs, clips that end early, black gaps, hidden strips, bars, title placement.
 pub fn check(scene: &Scene, q: &Sequence, dir: &Path) -> Vec<Item> {
     let mut out = vec![];
     if q.strips.is_empty() && q.sounds.is_empty() {
@@ -609,7 +789,10 @@ pub fn check(scene: &Scene, q: &Sequence, dir: &Path) -> Vec<Item> {
     rates(scene, q, dir, &mut out);
     coverage(scene, q, dir, &mut out);
     #[cfg(feature = "render")]
-    text::boxes(scene, q, dir, &mut out);
+    {
+        bars(scene, q, dir, &mut out);
+        text::boxes(scene, q, dir, &mut out);
+    }
     out
 }
 
@@ -749,7 +932,13 @@ pub fn summary(
     for (i, s) in q.sounds.iter().enumerate() {
         t += &format!(
             "\nsound {} {} f{}..{}",
-            s.name, s.file, s.frames[0], s.frames[1]
+            s.name,
+            match &s.hits {
+                Some(h) => format!("hits of {h}"),
+                None => s.file.clone(),
+            },
+            s.frames[0],
+            s.frames[1]
         );
         if let Some(a) = audio.and_then(|a| a.secs.get(i)) {
             t += &format!(", file {} s", num(*a));
@@ -1000,6 +1189,8 @@ strip c color=#000000 / images=f_####.png / movie=clip.mp4 / adjust gain= lift= 
 transitions: fade=N (cross, both ends) fade_in= fade_out= in=/out=wipe|wipe_left|wipe_up|wipe_down|black:N
 sound music file=music.wav frames=1..300 vol=0.8 (or 1:0,30:0.8 keys) pan=-1..1 fade_in= fade_out= trim=, time as clips; keep_pitch=1; follow=clip1 (same time as that strip); loop=1 pitch=1.2 lowpass=800 (keys too)
 sound from motion of an object or camera on screen: vol_from=\"Car.speed 0:0.1,20:1\" pitch_from=\"Car.height 0:0.8,5:1.4\" lowpass_from=\"Car.dist 2:12000,40:800\"
+sound from a place: at=Car (or at=3,0,1) near=2: pans and gets quieter from 2 m on, heard from the camera
+sound of physics hits: sound knocks hits=Ball,Box* frames=1..240 (built from the material; kind=wood|metal|glass|stone|plastic|rubber|soft, or file=knock.wav)
 seq loudness=-14 peak=-1: LUFS and true-peak limit of the mix
 higher ch draws on top; frames inclusive; text pos 0..1 from top-left. render (no Blender, GPU encode): no frames or a range = the MP4 with AAC audio, reviewed (scene strips 8 samples; mode=fast out=x.mp4 = 1-sample draft); listed frames or mode=fast = a contact sheet. inspect what=seq: the edit per channel, sounds, mix peak and every item with its fix.";
 
@@ -1291,7 +1482,17 @@ impl AudioCache {
         let ff = std::path::PathBuf::from("ffmpeg");
         let mut srcs = vec![];
         let mut secs = vec![];
+        let hit = |s: &Sound, clip: Option<&[f32]>| {
+            kiln_seq::hits::sound(q, s, Some(scene), dir, fps(scene, q), clip)
+                .map(std::sync::Arc::new)
+                .map_err(|e| Item::hard(e.code, format!("{} ({})", e.msg, e.hint)))
+        };
         for s in &q.sounds {
+            if s.hits.is_some() && s.file.is_empty() {
+                srcs.push(hit(s, None)?);
+                secs.push(f64::from(s.len()) / f64::from(fps(scene, q)));
+                continue;
+            }
             let p = dir.join(&s.file);
             let md = std::fs::metadata(&p).map_err(|_| {
                 Item::hard(
@@ -1309,6 +1510,10 @@ impl AudioCache {
                     self.files.insert(p.clone(), (stamp.0, stamp.1, d.clone()));
                     d
                 }
+            };
+            let data = match &s.hits {
+                Some(_) => hit(s, Some(&data))?,
+                None => data,
             };
             secs.push(data.len() as f64 / 2.0 / kiln_seq::audio::RATE as f64);
             srcs.push(data);
@@ -1332,6 +1537,7 @@ impl AudioCache {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(feature = "render"), allow(clippy::needless_update))] // `Audio` has fewer fields there
 mod tests {
     use super::*;
 
@@ -1364,6 +1570,89 @@ mod tests {
         let mut v = vec![];
         coverage(&scene(), s, &std::env::temp_dir(), &mut v);
         v
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn a_clip_that_ends_early_or_leaves_bars_is_said() {
+        let d = std::env::temp_dir().join(format!("kiln_strips_{}", std::process::id()));
+        std::fs::create_dir_all(d.join("row")).unwrap();
+        for i in 0..12 {
+            let p = d.join(format!("row/f_{i:04}.png"));
+            image::RgbImage::from_pixel(80, 34, image::Rgb([i * 9, 90, 200]))
+                .save(p)
+                .unwrap();
+        }
+        let film = |out: &str, more: &[&str]| {
+            let ok = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y"])
+                .args(more)
+                .arg(d.join(out))
+                .status()
+                .unwrap();
+            assert!(ok.success(), "{out}");
+        };
+        let row = d.join("row/f_%04d.png").display().to_string();
+        film(
+            "film.mp4",
+            &["-framerate", "30", "-i", &row, "-c:v", "mpeg4"],
+        );
+        let wide = d.join("film.mp4").display().to_string();
+        film(
+            "up.mp4",
+            &["-display_rotation", "90", "-i", &wide, "-c", "copy"],
+        );
+        let with = |head: &str, line: &str| {
+            check(
+                &scene(),
+                &q(&format!("seq fps=30 res=1920x1080{head}\n{line}")),
+                &d,
+            )
+        };
+        let at = |line: &str| with("", line);
+
+        for src in ["movie=film.mp4", "images=row/f_####.png"] {
+            let v = at(&format!("strip a {src} frames=1..20 scale=1.4"));
+            assert_eq!(codes(&v), ["E_SEQ_RANGE"], "{src}");
+            assert!(
+                v[0].text
+                    .contains("ends at f11: the last 8 frames hold still"),
+                "{}",
+                v[0].text
+            );
+            assert_eq!(v[0].fixes, ["strip a frames=1..12"]);
+            // as long as it is, and slower
+            assert!(at(&format!("strip a {src} frames=1..12 scale=1.4")).is_empty());
+            assert!(at(&format!("strip a {src} frames=1..20 speed=0.5 scale=1.4")).is_empty());
+
+            let v = at(&format!("strip a {src} frames=1..12"));
+            assert_eq!(codes(&v), ["E_SEQ_BARS"], "{src}");
+            assert!(
+                v[0].text.contains("bars of 132 px above and below"),
+                "{}",
+                v[0].text
+            );
+            assert_eq!(v[0].fixes, ["strip a scale=1.324"]);
+            assert!(
+                at(&v[0].fixes[0].replace("strip a", &format!("strip a {src} frames=1..12")))
+                    .is_empty()
+            );
+        }
+        // upright in a wide edit: filling it would cut most of it off
+        let v = at("strip a movie=up.mp4 frames=1..12");
+        assert_eq!(codes(&v), ["E_SEQ_BARS"]);
+        assert!(
+            v[0].text.contains("34x80") && v[0].fixes.is_empty(),
+            "{}",
+            v[0].text
+        );
+        // decided: a named background, something under it
+        assert!(with(" bg=#000000", "strip a movie=up.mp4 frames=1..12").is_empty());
+        assert!(
+            at("strip b color=#203040 frames=1..12\nstrip a movie=up.mp4 frames=1..12 ch=2")
+                .is_empty()
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

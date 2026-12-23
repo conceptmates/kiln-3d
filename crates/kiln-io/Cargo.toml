@@ -10,14 +10,30 @@ rust-version.workspace = true
 kiln-ir = { path = "../kiln-ir" }
 # `body` / `cloth` / `joint` lines baked before export
 kiln-phys = { path = "../kiln-phys" }
+# OBJ, STL, PLY, FBX and BVH
+kiln-files = { path = "../kiln-files" }
 # `code` blocks run before that
 kiln-code = { path = "../kiln-code" }
 kiln-lang = { path = "../kiln-lang" }
+# geo graphs and rigs as they are drawn, for the cameras (`stage`, `rig`)
+kiln-geo = { path = "../kiln-geo" }
+# `smoke` lines; their cells are kept zipped (flate2: MIT OR Apache-2.0, in the tree already through png)
+kiln-fluid = { path = "../kiln-fluid" }
+flate2 = "1"
+kiln-mat = { path = "../kiln-mat" }
+kiln-rig = { path = "../kiln-rig" }
+# the renderer's own AgX, to read it backwards for photos (`pano`)
+jolteon-cpu = { path = "../../vendor/jolteon/crates/jolteon-cpu" }
+jolteon-ir = { path = "../../vendor/jolteon/crates/jolteon-ir" }
 serde_json = { version = "1", features = ["raw_value"] }
 # `tex` lines: generated images written as PNG (MIT/Apache-2.0)
 png = "0.18"
+# pictures under `paint` lines and 360 pictures: PNG, JPEG, OpenEXR, Radiance (MIT OR Apache-2.0)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "exr", "hdr"] }
 # EXT_texture_webp: pure-Rust WebP decoder (MIT OR Apache-2.0)
 image-webp = "0.2"
+# photos with other colours than sRGB (BSD-3-Clause OR Apache-2.0); `image` brings it already
+moxcms = "0.8"
 gltf = { version = "1.4", default-features = false, features = [
     "utils",
     "names",
@@ -31,6 +47,7 @@ gltf = { version = "1.4", default-features = false, features = [
     "KHR_materials_unlit",
     "KHR_texture_transform",
 ] }
+rayon = "1"
 
 [dev-dependencies]
 kiln-skip = { path = "../kiln-skip" }

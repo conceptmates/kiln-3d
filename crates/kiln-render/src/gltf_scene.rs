@@ -8,6 +8,7 @@
 use crate::anim::{affine_rows, Interp, NodeGraph, NodeLocal, Track};
 use crate::error::{input_err, load_err, Result};
 use crate::extras::{self, ExtrasOptions, Glb};
+use crate::lamps::AreaNode;
 use crate::source::{DeformSpec, FrameDeltas, LightState, SceneSnapshot, SceneSource, Timeline};
 use gltf::animation::util::ReadOutputs;
 use gltf::animation::Interpolation;
@@ -34,6 +35,9 @@ pub struct GltfOptions {
     /// Keep every mesh object as its own TLAS instance (no coalescing) so any object can be moved later with
     /// [`GltfScene::set_node_local`]. Costs some render speed on scenes with many small static objects.
     pub dynamic_all: bool,
+    /// Nodes that stay instances of their own without it, because something else than the file changes them (keys that
+    /// hide and show).
+    pub dynamic_nodes: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +80,7 @@ pub struct GltfScene {
     camera: Option<(usize, Camera)>,
     focus: Option<(Value, Value)>,
     lights: Vec<(u32, usize)>,
-    area: Vec<(u32, usize)>,
+    area: Vec<usize>,
     scratch: Vec<f32>,
     yup: Mat4,
     /// Every `(object, node)` pair, the camera node and every light binding, animated or not (for edits).
@@ -84,7 +88,7 @@ pub struct GltfScene {
     skinned: Vec<bool>,
     camera_all: Option<(usize, Camera)>,
     lights_all: Vec<(u32, usize)>,
-    area_all: Vec<(u32, usize)>,
+    area_all: Vec<AreaNode>,
 }
 
 fn interp(i: Interpolation) -> Interp {
@@ -115,6 +119,14 @@ pub fn scene_files(path: &Path, extras_path: Option<&Path>) -> (PathBuf, Option<
 impl GltfScene {
     pub(crate) fn snapshot_mut(&mut self) -> &mut SceneSnapshot {
         &mut self.snap
+    }
+
+    /// Where its camera starts to see: a file has Blender's near value even when nobody asked for one.
+    pub(crate) fn see_from(&mut self, near: f32) {
+        self.snap.scene.camera.z_near = near;
+        for (_, c) in [&mut self.camera, &mut self.camera_all].into_iter().flatten() {
+            c.z_near = near;
+        }
     }
 
     /// Load `path` (a scene directory holding `scene.glb` [+ `extras.json`], or a `.glb` file).
@@ -279,9 +291,12 @@ impl GltfScene {
                 node_by_name(nm).map(|ni| extras::zup_translation(&world0[ni].cols))
             });
         }
-        let mut scene = Scene::default();
+        warnings.append(&mut extras::tint_glass(&mut glb.json));
+        let mut scene = Scene { kiln_no_edges: true, ..Scene::default() };
+        let t = kiln_io::times::step("jolteon loader");
         let (_, mut map) = jolteon_cpu::loaders::load_glb_mapped(&mut scene, &glb.to_bytes(), name)
             .map_err(load_err)?;
+        drop(t);
         // Blender's glTF importer parks `occlusionTexture` in an unconnected "glTF Material Output" group, so
         // EEVEE and Cycles render without it; Jolteon would multiply it into the world light.
         for m in &mut scene.materials {
@@ -347,7 +362,7 @@ impl GltfScene {
             if moving[ni] && skin.is_none() {
                 moving_objects.push((oi as u32, ni));
             }
-            dynamic[oi] = opts.dynamic_all || moving[ni] || skin.is_some() || morphed;
+            dynamic[oi] = opts.dynamic_all || opts.dynamic_nodes.contains(&ni) || moving[ni] || skin.is_some() || morphed;
             skinned[oi] = skin.is_some();
             if skin.is_none() && !morphed {
                 continue;
@@ -516,6 +531,8 @@ impl GltfScene {
             .filter(|&&(_, ni)| moving[ni])
             .map(|&(li, ni)| (li as u32, ni))
             .collect();
+        let mut rest = Vec::new();
+        graph.world(&rest_local, &mut rest);
         let mut area = Vec::new();
         let mut area_all = Vec::new();
         for a in ex
@@ -534,10 +551,10 @@ impl GltfScene {
                 node_by_name(nm),
                 scene.lights.iter().position(|l| l.name == nm),
             ) {
-                area_all.push((li as u32, ni));
-                if animated {
-                    area.push((li as u32, ni));
+                if animated || moving[ni] {
+                    area.push(area_all.len());
                 }
+                area_all.push(AreaNode::new(li as u32, ni, &scene.lights[li], &(yup * rest[ni])));
             }
         }
 
@@ -557,7 +574,7 @@ impl GltfScene {
             Some(f) if f.len() == 2 => (f[0].as_i64().unwrap_or(0), f[1].as_i64().unwrap_or(0)),
             _ => (0, (t_max as f64 * fps).round() as i64),
         };
-        let snap = SceneSnapshot {
+        let mut snap = SceneSnapshot {
             name: name.to_string(),
             scene,
             dynamic,
@@ -565,6 +582,8 @@ impl GltfScene {
             timeline: Timeline { fps, start, end },
             warnings,
         };
+        let mask = snap.deform_mask();
+        crate::vary::attach(&mut snap.scene, &mask);
         let node_weights = morphs.iter().map(|m| m.defaults.clone()).collect();
         Ok(Self {
             snap,
@@ -589,6 +608,16 @@ impl GltfScene {
             lights_all,
             area_all,
         })
+    }
+
+    /// Whether fast mode traces refracted rays (`kiln_ir::Scene::traces_glass`).
+    pub(crate) fn trace_glass(&mut self, on: bool) {
+        self.snap.scene.kiln_refraction = on;
+    }
+
+    pub(crate) fn attach_graphs(&mut self, mats: &[kiln_ir::Material], assets: &kiln_io::glb::Assets) {
+        let s = &mut self.snap;
+        crate::matgraph::attach(mats, assets, &mut s.scene, &mut s.warnings);
     }
 
     /// Every `(scene object, glTF node)` pair.
@@ -664,9 +693,9 @@ impl GltfScene {
             }
             moved += 1;
         }
-        for &(li, ni) in self.area_all.iter().filter(|&&(_, ni)| sub[ni]) {
-            if !self.area.contains(&(li, ni)) {
-                self.area.push((li, ni));
+        for k in (0..self.area_all.len()).filter(|&k| sub[self.area_all[k].node]) {
+            if !self.area.contains(&k) {
+                self.area.push(k);
             }
             moved += 1;
         }
@@ -833,25 +862,13 @@ impl SceneSource for GltfScene {
                 LightState {
                     pos: m.transform_point(Vec3::ZERO),
                     dir: m.transform_vector(Vec3::new(0.0, 0.0, -1.0)).normalize(),
-                    up: l.up,
-                    color: l.color,
-                    power: l.power,
+                    ..LightState::of(l)
                 },
             ));
         }
-        for &(li, ni) in &self.area {
-            let l = &self.snap.scene.lights[li as usize];
-            let p = extras::zup_translation(&self.world[ni].cols);
-            out.lights.push((
-                li,
-                LightState {
-                    pos: Vec3::from_array(p),
-                    dir: l.dir,
-                    up: l.up,
-                    color: l.color,
-                    power: l.power,
-                },
-            ));
+        for a in self.area.iter().map(|&k| &self.area_all[k]) {
+            let l = &self.snap.scene.lights[a.light as usize];
+            out.lights.push((a.light, a.at(l, &(self.yup * self.world[a.node]))));
         }
     }
 }

@@ -365,7 +365,7 @@ pub fn info(s: &Scene, dir: &Path, sel: Option<&str>) -> String {
             }
         }
     }
-    if let Some(h) = &s.world.hdri {
+    if let Some(h) = s.world.hdri.as_ref().or(s.world.pano.as_ref().map(|p| &p.file)) {
         if want.is_empty() || want.contains(&"world") {
             let p = dir.join(h);
             let head = std::fs::File::open(&p).and_then(|f| {

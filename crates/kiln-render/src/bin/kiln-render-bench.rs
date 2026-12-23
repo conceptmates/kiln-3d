@@ -229,6 +229,18 @@ fn load_kiln(s: &mut Session, path: &Path, opts: &GltfOptions) -> Result<(ShotId
     })?;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut assets = kiln_render::Assets::new(path.parent().unwrap_or(Path::new(".")));
+    // `code` blocks and graphs first, as `kiln render` does
+    let scene = kiln_io::code::lowered(&scene, &mut assets)
+        .map_err(|e| format!("{}: {}", path.display(), e[0]))?
+        .0
+        .into_owned();
+    let mut low = kiln_io::geo::lowered(&scene, &mut assets).0;
+    let t1 = Instant::now();
+    for r in kiln_io::geo::raised(&scene, &mut low, &mut assets) {
+        eprintln!("relief {}: {:.3} m, {:.1} px at {:.1} m, {} triangles, {:.0} ms {}", r.obj, r.deep, r.px, r.dist, r.tris, r.ms, r.why.unwrap_or(""));
+    }
+    eprintln!("relief in all {:.0} ms", t1.elapsed().as_secs_f64() * 1000.0);
+    let scene = low;
     let ir_opts = kiln_render::IrOptions {
         gltf: opts.clone(),
         ..Default::default()
@@ -383,6 +395,8 @@ fn run(a: &Args, t_main: Instant) -> Result<(), String> {
         let mut den: Vec<f64> = vec![];
         let mut den_name = "none";
         let mut blur: Vec<kiln_render::MotionStats> = vec![];
+        // per stage: its ms in every warm frame
+        let mut stages: Vec<(&'static str, Vec<f64>)> = vec![];
         // --seeds: per saved frame, the sum of every loop's pixels and the last frame (for its label).
         let mut acc: Vec<(String, i64, Vec<u32>, Frame)> = vec![];
         for lp in 0..a.loops {
@@ -400,6 +414,15 @@ fn run(a: &Args, t_main: Instant) -> Result<(), String> {
                         .render_frame(f, &req)
                         .map_err(|e| format!("{} frame {f}: {e}", c.name))?;
                     let wall = t0.elapsed().as_secs_f64() * 1000.0;
+                    let st = s.take_stages();
+                    if first.is_some() {
+                        for (n, ms) in st {
+                            match stages.iter_mut().find(|e| e.0 == n) {
+                                Some(e) => e.1.push(ms),
+                                None => stages.push((n, vec![ms])),
+                            }
+                        }
+                    }
                     if first.is_none() {
                         first = Some(wall);
                         println!(
@@ -457,6 +480,11 @@ fn run(a: &Args, t_main: Instant) -> Result<(), String> {
             println!("denoise={den_name} denoise_ms={:.2} (median)", median(&den));
             out["denoise"] = json!(den_name);
             out["denoise_ms"] = json!(r2(median(&den)));
+        }
+        if a.mode == Mode::Pt && !stages.is_empty() {
+            let line: Vec<String> = stages.iter().map(|(n, v)| format!("{n}={:.1}", median(v))).collect();
+            println!("stages_ms {} (medians)", line.join(" "));
+            out["stages_ms"] = stages.iter().map(|(n, v)| (n.to_string(), json!(r2(median(v))))).collect::<serde_json::Map<_, _>>().into();
         }
         if !blur.is_empty() {
             let of = |f: fn(&kiln_render::MotionStats) -> f64| median(&blur.iter().map(f).collect::<Vec<_>>());

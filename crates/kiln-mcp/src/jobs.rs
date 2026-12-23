@@ -1,8 +1,11 @@
 //! Job table (async renders, one blocking `wait`) and the backend worker threads.
 use crate::backend::*;
+use crate::expose::Probe;
 use crate::out::ToolError;
+use kiln_io::film::{self, Parts};
 use kiln_ir::Scene;
 use kiln_oracle::Image;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -32,6 +35,10 @@ pub struct Film {
     pub fast: Option<f64>,
     /// Another render takes its place: stop at the next frame.
     pub stop: bool,
+    /// The film itself renders with fast (a video edit).
+    pub quick: bool,
+    /// Frames an earlier render of it had finished.
+    pub kept: usize,
 }
 
 impl Film {
@@ -56,9 +63,19 @@ impl Film {
             .map(|f| format!("; fast about {}", span(f * n as f64)))
             .unwrap_or_default();
         Some(format!(
-            "pt, {n} frames, about {}{fast}",
+            "{}, {n} frames, about {}{fast}",
+            self.mode(),
             span(s * n as f64)
         ))
+    }
+
+    /// `pt`, or `fast` for a [`Film::quick`] one.
+    pub fn mode(&self) -> &'static str {
+        if self.quick {
+            "fast"
+        } else {
+            "pt"
+        }
     }
 }
 
@@ -87,6 +104,36 @@ pub fn span(secs: f64) -> String {
     }
 }
 
+/// What pictures wait for: the graphics driver, at the first one on this machine, or a liquid that is simulated. For how
+/// long already, and the words for it.
+pub(crate) fn preparing() -> Option<(Duration, String)> {
+    #[cfg(feature = "render")]
+    if let Some((t, w)) = kiln_render::preparing() {
+        return Some((t, w.into()));
+    }
+    kiln_io::liquid::simulating()
+}
+
+/// Times a picture: without what the graphics driver took to compile the renderer, minutes at the first one.
+pub(crate) struct Clock(Instant, f64);
+
+impl Clock {
+    pub(crate) fn start() -> Clock {
+        Clock(Instant::now(), Clock::driver())
+    }
+
+    fn driver() -> f64 {
+        #[cfg(feature = "render")]
+        return kiln_render::prepared_secs();
+        #[cfg(not(feature = "render"))]
+        0.0
+    }
+
+    pub(crate) fn secs(&self) -> f64 {
+        (self.0.elapsed().as_secs_f64() - (Clock::driver() - self.1)).max(0.0)
+    }
+}
+
 /// One job.
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -100,6 +147,8 @@ pub struct Job {
     pub secs: f64,
     /// A pt film of [`FILM_MIN`] frames or more.
     pub film: Option<Film>,
+    /// Told to stop (`wait stop=true`).
+    pub stop: bool,
 }
 
 impl Job {
@@ -107,10 +156,15 @@ impl Job {
     ///
     /// ```
     /// use kiln_mcp::jobs::*;
-    /// let j = Job { id: 2, what: "pt x 2f".into(), total: 2, done: 1, state: JobState::Running, t0: std::time::Instant::now(), secs: 0.0, film: None };
+    /// let j = Job { id: 2, what: "pt x 2f".into(), total: 2, done: 1, state: JobState::Running, t0: std::time::Instant::now(), secs: 0.0, film: None, stop: false };
     /// assert!(j.line().starts_with("job 2 running 1/2f "));
     /// ```
     pub fn line(&self) -> String {
+        self.line_with(preparing().map(|p| p.1).as_deref())
+    }
+
+    /// `wait`: what the first picture waits for ([`preparing`]).
+    fn line_with(&self, wait: Option<&str>) -> String {
         match &self.state {
             JobState::Queued => format!("job {} queued {}", self.id, self.what),
             JobState::Running => {
@@ -120,6 +174,11 @@ impl Job {
                     .and_then(|f| f.line(self.total.saturating_sub(self.done)))
                     .map(|l| format!("; left: {l}"))
                     .unwrap_or_default();
+                let kept = self.film.as_ref().map_or(0, |f| f.kept);
+                let left = match wait.filter(|_| self.done <= kept) {
+                    Some(w) => format!("; {w}"),
+                    None => left,
+                };
                 format!(
                     "job {} running {}/{}f {:.1}s {}{left}",
                     self.id,
@@ -211,6 +270,7 @@ impl Jobs {
             t0: Instant::now(),
             secs: 0.0,
             film: None,
+            stop: false,
         });
         id
     }
@@ -227,8 +287,10 @@ impl Jobs {
     /// Mark running.
     pub fn start(&self, id: u32) {
         self.with(id, |j| {
-            j.state = JobState::Running;
-            j.t0 = Instant::now();
+            if !j.finished() {
+                j.state = JobState::Running;
+                j.t0 = Instant::now();
+            }
         });
     }
 
@@ -242,7 +304,7 @@ impl Jobs {
         });
     }
 
-    fn with_film(&self, id: u32, f: impl FnOnce(&mut Film)) {
+    pub(crate) fn with_film(&self, id: u32, f: impl FnOnce(&mut Film)) {
         self.with(id, |j| {
             if let Some(x) = &mut j.film {
                 f(x);
@@ -268,7 +330,14 @@ impl Jobs {
             if j.finished() || now >= end || j.film.as_ref().is_none_or(|f| f.known()) {
                 return Some(j);
             }
-            v = self.cv.wait_timeout(v, end - now).unwrap().0;
+            // the driver compiles, or a liquid is simulated: that takes minutes, so the reply says it instead of waiting
+            if j.film.as_ref().is_some_and(|f| f.frame.is_none())
+                && preparing().is_some_and(|p| p.0 > Duration::from_secs(5))
+            {
+                return Some(j);
+            }
+            let look = (end - now).min(Duration::from_millis(500));
+            v = self.cv.wait_timeout(v, look).unwrap().0;
         }
     }
 
@@ -294,20 +363,54 @@ impl Jobs {
         ids
     }
 
-    /// Was the film `id` told to stop?
-    fn stopped(&self, id: Option<u32>) -> Result<(), BackendError> {
-        let v = self.m.lock().unwrap();
-        let stop = v
-            .iter()
-            .any(|j| Some(j.id) == id && j.film.as_ref().is_some_and(|f| f.stop));
-        if stop {
-            return Err(BackendError::new(
-                "E_STOPPED",
-                "a fast render of the same frames took its place",
-                "",
-            ));
+    /// Stop the jobs `ids` that are not finished: one that did not begin ends at once, a running one after the frame it
+    /// is at.
+    ///
+    /// ```
+    /// use kiln_mcp::jobs::*;
+    /// let j = Jobs::default();
+    /// let id = j.add("pt".into(), 20);
+    /// j.stop(&[id]);
+    /// assert!(j.get(&[id])[0].line().contains("E_STOPPED: stopped before it began"));
+    /// j.start(id); // its turn comes: it stays stopped
+    /// assert!(j.get(&[id])[0].finished());
+    /// ```
+    pub fn stop(&self, ids: &[u32]) {
+        let mut v = self.m.lock().unwrap();
+        for j in v
+            .iter_mut()
+            .filter(|j| ids.contains(&j.id) && !j.finished())
+        {
+            j.stop = true;
+            if j.state == JobState::Queued {
+                j.state =
+                    JobState::Failed(ToolError::new("E_STOPPED", "stopped before it began", ""));
+            }
         }
-        Ok(())
+        drop(v);
+        self.cv.notify_all();
+    }
+
+    /// Was the job `id` told to stop?
+    pub(crate) fn stopped(&self, id: Option<u32>) -> Result<(), BackendError> {
+        let v = self.m.lock().unwrap();
+        let why = v.iter().find(|j| Some(j.id) == id).and_then(|j| {
+            let fast = j.film.as_ref().is_some_and(|f| f.stop);
+            match (j.stop, fast) {
+                (true, _) => Some("stopped"),
+                (_, true) => Some("a fast render of the same frames took its place"),
+                _ => None,
+            }
+        });
+        why.map_or(Ok(()), |w| Err(BackendError::new("E_STOPPED", w, "")))
+    }
+
+    /// End the job that stopped with `e` before its turn came.
+    fn ended(&self, id: Option<u32>, e: BackendError) -> bool {
+        if let Some(id) = id {
+            self.finish(id, Err(e.into()));
+        }
+        true
     }
 
     /// Frames done so far.
@@ -318,6 +421,9 @@ impl Jobs {
     /// Finish with a result summary or an error.
     pub fn finish(&self, id: u32, r: Result<String, ToolError>) {
         self.with(id, |j| {
+            if j.finished() {
+                return;
+            }
             j.secs = j.t0.elapsed().as_secs_f64();
             j.state = match r {
                 Ok(s) => {
@@ -396,10 +502,14 @@ pub struct NativeDone {
     /// How the frames were denoised ([`crate::backend::denoise_txt`]).
     pub denoised: String,
     pub files: Vec<PathBuf>,
+    /// Files and folders of picture layers.
+    pub layers: Vec<PathBuf>,
     pub ms: f64,
     pub image: Option<Image>,
     /// Inline JPEG of the first frame (stills with `inline`).
     pub jpeg: Option<Vec<u8>>,
+    /// What the camera made of the light ([`NativeWork::probe`]) and what was simulated for it, as reply lines.
+    pub said: String,
 }
 
 /// Work for the native render thread.
@@ -417,10 +527,44 @@ pub struct NativeWork {
     pub inline: bool,
     /// With `video`: also write these frames as PNGs (frame, path) from the same pass.
     pub stills: Vec<(i32, PathBuf)>,
+    /// Picture layers beside every PNG; with an EXR as `out`, instead of it.
+    pub layers: Option<crate::layerfile::Ask>,
     pub job: Option<u32>,
     pub reply: Option<Sender<Result<NativeDone, BackendError>>>,
     /// The review a final or check carries (as a Blender render's): read on the rendered frame.
     pub review: Option<crate::review::Review>,
+    /// Measured before the first frame: the exposure of a scene that sets none. Without `frames` it is all there is to do.
+    pub probe: Option<Probe>,
+}
+
+/// Measures the exposure of the scene of `w` and puts it in; what to say about it.
+fn settle(
+    b: &mut dyn RenderBackend,
+    w: &mut NativeWork,
+    jobs: &Jobs,
+    between: &mut dyn FnMut(&mut dyn RenderBackend, &NativeWork) -> Result<bool, BackendError>,
+) -> String {
+    let Some(p) = w.probe.take() else {
+        return String::new();
+    };
+    let _ = b.layers(None);
+    p.run(&w.scene, &mut |s, f| {
+        jobs.stopped(w.job).ok()?;
+        between(b, w).ok()?;
+        b.sync(s, &w.dir).ok()?;
+        b.frame(f, &p.req).ok()
+    });
+    p.apply(&mut w.scene)
+}
+
+/// `render far=`: puts the picture of the far world into the scene of `w`; what to say about it.
+fn distant(b: &mut dyn RenderBackend, w: &mut NativeWork, jobs: &Jobs) -> Result<String, BackendError> {
+    let (job, layers) = (w.job, w.layers.is_some());
+    let done = crate::far::run(b, &w.scene, &w.dir, &w.frames, &w.req, layers, &mut || jobs.stopped(job))?;
+    Ok(done.map_or(String::new(), |d| {
+        w.scene = d.scene;
+        d.said
+    }))
 }
 
 /// Frame-tone lines on the written stills plus the review read on the frame it names: the tail
@@ -466,6 +610,8 @@ pub enum BridgeWork {
         job: u32,
         /// What the reply reviews ([`crate::review`]).
         review: crate::review::Review,
+        /// The exposure, and the native render thread's word that it is measured.
+        probe: Option<(Probe, Receiver<Result<NativeDone, BackendError>>)>,
     },
     Run {
         scene: Arc<Scene>,
@@ -706,9 +852,15 @@ pub fn render_worker(factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork
                 let wait = GpuLocks::wait_from_env();
                 let mut factory = Some(factory);
                 let mut be = None;
-                for w in rx {
-                    // inline calls (a reply waiting) give up on a busy GPU; queued jobs wait
-                    let r = match locks.acquire(w.reply.is_some().then_some(wait)) {
+                // jobs that came in while a film ran, in their order
+                let mut later = VecDeque::new();
+                while let Some(mut w) = later.pop_front().or_else(|| rx.recv().ok()) {
+                    if jobs.stopped(w.job).is_err_and(|e| jobs.ended(w.job, e)) {
+                        continue;
+                    }
+                    // inline calls (a reply waiting) give up on a busy GPU; queued jobs wait, and what is measured for one
+                    let inline = w.reply.is_some() && !w.frames.is_empty();
+                    let r = match locks.acquire(inline.then_some(wait)) {
                         None => Err(locks.busy(wait)),
                         Some(_held) => {
                             if let Some(j) = w.job {
@@ -719,10 +871,29 @@ pub fn render_worker(factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork
                                 Some(f) => f(),
                                 None => Err(BackendError::new("E_RENDER", "no backend", "")),
                             });
-                            match b.as_mut() {
+                            // a liquid of its scene stops with it
+                            let (all, id) = (jobs.clone(), w.job);
+                            let draw = || match b.as_mut() {
                                 Err(e) => Err(e.clone()),
-                                Ok(b) => run_native(b.as_mut(), &w, &jobs, t0),
-                            }
+                                Ok(b) => {
+                                    let mut next = |b: &mut dyn RenderBackend, w: &NativeWork| {
+                                        checks(b, w, &rx, &mut later, &jobs)
+                                    };
+                                    let mut said = settle(b.as_mut(), &mut w, &jobs, &mut next);
+                                    let whole = w.scene.clone();
+                                    let far = distant(b.as_mut(), &mut w, &jobs);
+                                    let r = far.and_then(|t| {
+                                        said += &t;
+                                        let mut between = |b: &mut dyn RenderBackend| next(b, &w);
+                                        run_native(b.as_mut(), &w, &jobs, t0, &mut between)
+                                    });
+                                    // what is said about the scene is about all of it
+                                    w.scene = whole;
+                                    r.map(|d| NativeDone { said: said + &d.said, ..d })
+                                }
+                            };
+                            let r = kiln_io::liquid::stoppable(move || all.stopped(id).is_err(), draw);
+                            r.map_err(|e| if e.code == "E_STOPPED" { e } else { jobs.stopped(id).err().unwrap_or(e) })
                         }
                     };
                     if let Some(j) = w.job {
@@ -733,14 +904,18 @@ pub fn render_worker(factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork
                             j,
                             r.as_ref()
                                 .map(|d| {
+                                    let faster = crate::far::hint(&w.scene, &w.dir, &w.frames, &w.req, w.layers.is_some());
                                     let tail = w.review.as_ref().map(|rv| {
                                         review_tail(
                                             &w.scene, &d.files, &w.frames, w.video, &w.stills, rv,
                                         )
                                     });
                                     done_txt(&w.dir, &d.files, &w.stills)
+                                        + &crate::layerfile::txt(&w.dir, &d.layers)
                                         + &d.denoised
+                                        + &d.said
                                         + &tail.unwrap_or_default()
+                                        + &faster
                                 })
                                 .map_err(|e| e.clone().into()),
                         );
@@ -813,15 +988,99 @@ pub fn files_txt(dir: &std::path::Path, files: &[PathBuf]) -> String {
 /// Samples of the PNG stills of a `pt` video (`render stills=`).
 pub const STILL_SPP: u32 = 256;
 
+/// Between two frames of the film `w`: answer the checks that wait (a caller blocks on them) and put the scene of the
+/// film back; every other job goes to `later`. `true`: a check was answered.
+fn checks(
+    b: &mut dyn RenderBackend,
+    w: &NativeWork,
+    rx: &Receiver<NativeWork>,
+    later: &mut VecDeque<NativeWork>,
+    jobs: &Jobs,
+) -> Result<bool, BackendError> {
+    let mut any = false;
+    while let Ok(mut x) = rx.try_recv() {
+        if x.reply.is_none() || x.video || x.job.is_some() {
+            later.push_back(x);
+            continue;
+        }
+        let t0 = Instant::now();
+        let said = settle(b, &mut x, jobs, &mut |_, _| Ok(false));
+        let r = run_native(b, &x, jobs, t0, &mut |_| Ok(false));
+        if let Some(tx) = &x.reply {
+            let _ = tx.send(r.map(|d| NativeDone { said: said + &d.said, ..d }));
+        }
+        any = true;
+    }
+    if any {
+        b.sync(&w.scene, &w.dir)?;
+        b.layers(w.layers.as_ref())?;
+    }
+    Ok(any)
+}
+
+/// What the pictures of the film `w` depend on, and the call that asks for it again.
+fn film_parts(w: &NativeWork, out: &std::path::Path) -> Result<Parts, BackendError> {
+    // samples and size count as this render takes them, not as the scene or the call says them
+    let mut s = (*w.scene).clone();
+    (s.render.spp, s.render.spp_set, s.rev) = (0, false, 0);
+    let text = format!(
+        "{}\n{:?} {} {:?}",
+        kiln_lang::print(&s),
+        w.req,
+        w.fps,
+        (w.frames.first(), w.frames.last())
+    );
+    let (a, b) = (
+        w.frames.first().unwrap_or(&0),
+        w.frames.last().unwrap_or(&0),
+    );
+    let to = out.strip_prefix(&w.dir).unwrap_or(out).display();
+    let r = &w.req;
+    let call = format!(
+        "render mode=pt frames={a}..{b} res={}x{} spp={} out={to}",
+        r.w, r.h, r.spp
+    );
+    Parts::open(out, film::key(&text, &w.dir), &call, w.frames.len()).map_err(|e| parts_err(out, e))
+}
+
+/// An error of the folder that keeps the parts of `out`.
+pub(crate) fn parts_err(out: &std::path::Path, e: std::io::Error) -> BackendError {
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        return BackendError::new(
+            "E_BUSY",
+            e.to_string(),
+            "wait for that render, or give this one another out=",
+        );
+    }
+    io_err(out, e)
+}
+
+/// `e` ended a film: say what is kept.
+fn with_kept(mut e: BackendError, parts: &Parts) -> BackendError {
+    if parts.done() > 0 {
+        let more = format!(
+            "{} of {} frames are kept: the same render goes on there",
+            parts.done(),
+            parts.total()
+        );
+        e.msg = format!("{}; {more}", e.msg);
+    }
+    e
+}
+
 fn run_native(
     b: &mut dyn RenderBackend,
     w: &NativeWork,
     jobs: &Jobs,
     t0: Instant,
+    between: &mut Between,
 ) -> Result<NativeDone, BackendError> {
     jobs.stopped(w.job)?;
+    let _all = kiln_io::times::step("job");
     b.sync(&w.scene, &w.dir)?;
-    let mut files = vec![];
+    // for every job: the one before may have asked for some
+    b.layers(w.layers.as_ref())?;
+    let (mut files, mut layers) = (vec![], vec![]);
     let mut image = None;
     let mut jpeg = None;
     let job = w.job;
@@ -835,12 +1094,22 @@ fn run_native(
             if let Some(p) = out.parent() {
                 std::fs::create_dir_all(p).map_err(|e| io_err(p, e))?;
             }
-            let mut n = 0;
+            let n = std::cell::Cell::new(0);
             let mut first = None;
             let mut stills: Vec<Image> = vec![];
             let film = w
                 .job
                 .filter(|_| w.req.mode == NativeMode::Pt && w.frames.len() >= FILM_MIN);
+            let mut parts = match film {
+                Some(_) => Some(film_parts(w, out)?),
+                None => None,
+            };
+            let kept = parts.as_ref().map_or(0, |p| p.done());
+            n.set(kept);
+            if let Some(j) = film {
+                jobs.with_film(j, |x| x.kept = kept);
+                prog(kept);
+            }
             // what fast would take, on this scene and machine: the second frame (the first one
             // builds pipelines)
             if let (Some(j), Some(f)) = (film, w.frames.first()) {
@@ -857,36 +1126,86 @@ fn run_native(
                     }
                 }
             }
-            let start = Instant::now();
-            let mut one = start;
-            let r = b.video(&w.frames, w.fps, &w.req, out, &mut |f, img| {
-                jobs.stopped(film)?;
+            let mut one = Clock::start();
+            let mut each = |f: i32, img: &Image| {
+                // a film keeps this frame: it stops after it
+                if film.is_none() {
+                    jobs.stopped(w.job)?;
+                }
                 if let Some((_, p)) = w.stills.iter().find(|s| s.0 == f) {
                     crate::backend::write_file(p, &crate::backend::png_bytes(img))?;
                     if w.inline {
                         stills.push(img.clone());
                     }
                 }
-                if n == 0 && w.inline {
+                if n.get() == 0 && w.inline {
                     first = crate::preview::jpeg(img).ok();
                 }
-                n += 1;
+                n.set(n.get() + 1);
+                let new = n.get() - kept;
                 if let Some(j) = film {
-                    let s = if n == 1 {
-                        one = Instant::now();
-                        (one - start).as_secs_f64()
-                    } else {
-                        one.elapsed().as_secs_f64() / (n - 1) as f64
-                    };
-                    jobs.with_film(j, |x| x.frame = Some((s, n)));
+                    let s = one.secs() / (new.max(2) - 1) as f64;
+                    if new == 1 {
+                        one = Clock::start();
+                    }
+                    jobs.with_film(j, |x| x.frame = Some((s, new)));
                 }
-                prog(n);
+                prog(n.get());
                 Ok(())
-            });
-            if r.as_ref().is_err_and(|e| e.code == "E_STOPPED") {
-                let _ = std::fs::remove_file(out);
+            };
+            match parts.take() {
+                None => {
+                    let r = b.video(&w.frames, w.fps, &w.req, out, &mut each, between);
+                    if r.as_ref().is_err_and(|e| e.code == "E_STOPPED") {
+                        let _ = std::fs::remove_file(out);
+                    }
+                    r?;
+                }
+                Some(mut parts) => {
+                    while n.get() < w.frames.len() {
+                        jobs.stopped(film).map_err(|e| with_kept(e, &parts))?;
+                        let (from, t) = (n.get(), Instant::now());
+                        let mut cut = |b: &mut dyn RenderBackend| {
+                            let r = between(b)?;
+                            if jobs.stopped(film).is_err()
+                                || Parts::full(n.get() - from, t.elapsed())
+                            {
+                                return Err(BackendError::new(CUT, "", ""));
+                            }
+                            Ok(r)
+                        };
+                        b.video(
+                            &w.frames[from..],
+                            w.fps,
+                            &w.req,
+                            &parts.next(),
+                            &mut each,
+                            &mut cut,
+                        )
+                        .map_err(|e| with_kept(e, &parts))?;
+                        parts.add(n.get() - from).map_err(|e| parts_err(out, e))?;
+                    }
+                    parts
+                        .finish(out, |p, to| b.join(p, f64::from(w.fps), to))
+                        .map_err(|e| parts_err(out, e))?;
+                }
             }
-            r?;
+            // pictures the reply shows, from frames an earlier render made
+            if kept > 0 && w.inline && w.stills.is_empty() {
+                first = crate::preview::jpeg(&b.frame(w.frames[0], &w.req)?).ok();
+            }
+            if kept > 0 && w.req.spp >= STILL_SPP {
+                let mut early = vec![];
+                for (f, p) in w.stills.iter().filter(|s| w.frames[..kept].contains(&s.0)) {
+                    let img = b.frame(*f, &w.req)?;
+                    crate::backend::write_file(p, &crate::backend::png_bytes(&img))?;
+                    early.push(img);
+                }
+                if w.inline {
+                    early.append(&mut stills);
+                    stills = early;
+                }
+            }
             jpeg = first;
             files.push(out.clone());
             // pt stills are hero frames: rendered again at 256+ spp (rm6 spent 6 calls setting
@@ -903,6 +1222,7 @@ fn run_native(
                     )?;
                     crate::backend::write_file(p, &crate::backend::png_bytes(&img))?;
                     imgs.push(img);
+                    between(b)?;
                 }
                 stills = imgs;
             }
@@ -914,14 +1234,20 @@ fn run_native(
         (out, _) => {
             let many = w.frames.len() > 1;
             for (i, f) in w.frames.iter().enumerate() {
+                jobs.stopped(w.job)?;
                 let img = b.frame(*f, &w.req)?;
                 if let Some(out) = out {
                     let p = frame_path(out, *f, many);
                     if let Some(d) = p.parent() {
                         std::fs::create_dir_all(d).map_err(|e| io_err(d, e))?;
                     }
-                    std::fs::write(&p, b.png(&img)).map_err(|e| io_err(&p, e))?;
-                    files.push(p);
+                    if let Some(ask) = &w.layers {
+                        layers.extend(b.save_layers([img.w, img.h], &p, ask)?);
+                    }
+                    if !crate::layerfile::is(&p) {
+                        std::fs::write(&p, b.png(&img)).map_err(|e| io_err(&p, e))?;
+                        files.push(p);
+                    }
                 }
                 if i == 0 && w.inline {
                     jpeg = crate::preview::jpeg(&img).ok();
@@ -930,6 +1256,9 @@ fn run_native(
                     image = Some(img);
                 }
                 prog(i + 1);
+                if many {
+                    between(b)?;
+                }
             }
         }
     }
@@ -938,9 +1267,11 @@ fn run_native(
         engine: b.engine(w.req.mode),
         denoised: b.denoised(&w.req),
         files,
+        layers,
         ms: t0.elapsed().as_secs_f64() * 1000.0,
         image,
         jpeg,
+        said: b.told(),
     })
 }
 
@@ -955,7 +1286,24 @@ pub fn bridge_worker(factory: BridgeFactory, jobs: Arc<Jobs>) -> Lazy<BridgeWork
                 let locks = GpuLocks::from_env();
                 let wait = GpuLocks::wait_from_env();
                 let mut be = factory();
-                for w in rx {
+                for mut w in rx {
+                    let mut said = String::new();
+                    if let BridgeWork::Render {
+                        scene, probe, job, ..
+                    } = &mut w
+                    {
+                        if jobs
+                            .stopped(Some(*job))
+                            .is_err_and(|e| jobs.ended(Some(*job), e))
+                        {
+                            continue;
+                        }
+                        // before the locks: the thread that measures takes them too
+                        if let Some((p, measured)) = probe {
+                            let _ = measured.recv();
+                            said = p.apply(scene);
+                        }
+                    }
                     // inline calls (Run, Frame) give up on a busy GPU; queued renders wait
                     let inline = !matches!(w, BridgeWork::Render { .. });
                     let Some(_held) = locks.acquire(inline.then_some(wait)) else {
@@ -978,6 +1326,7 @@ pub fn bridge_worker(factory: BridgeFactory, jobs: Arc<Jobs>) -> Lazy<BridgeWork
                             req,
                             job,
                             review,
+                            probe: _,
                         } => {
                             jobs.start(job);
                             let r = match be.as_mut() {
@@ -1001,14 +1350,17 @@ pub fn bridge_worker(factory: BridgeFactory, jobs: Arc<Jobs>) -> Lazy<BridgeWork
                                 if let Some(j) = d.jpeg {
                                     jobs.set_image(job, j);
                                 }
-                                let f = done_txt(&dir, &files, &req.stills);
+                                let exr: Vec<PathBuf> =
+                                    files.iter().filter(|_| !req.layers.is_empty()).map(|f| f.with_extension("exr")).collect();
+                                let f = done_txt(&dir, &files, &req.stills) + &crate::layerfile::txt(&dir, &exr);
                                 let f = if d.note.is_empty() {
                                     f
                                 } else {
                                     format!("{f}; {}", d.note)
                                 };
                                 // a black / blown / flat frame, said before a final
-                                f + &jobs.view_change(job, &crate::look::view_key(&scene))
+                                f + &said
+                                    + &jobs.view_change(job, &crate::look::view_key(&scene))
                                     + &review_tail(
                                         &scene,
                                         &files,
@@ -1059,5 +1411,22 @@ pub fn bridge_worker(factory: BridgeFactory, jobs: Arc<Jobs>) -> Lazy<BridgeWork
                 locks.hold(move || drop(be));
             })
         })),
+    }
+}
+
+#[cfg(test)]
+mod first_picture {
+    use super::*;
+
+    #[test]
+    fn a_job_says_what_its_first_picture_waits_for() {
+        let jobs = Jobs::default();
+        let id = jobs.add("pt".into(), 20);
+        let line = |w| jobs.get(&[id])[0].line_with(w);
+        jobs.start(id);
+        assert!(line(Some("preparing")).ends_with("pt; preparing"));
+        assert!(line(None).ends_with("pt"));
+        jobs.progress(id, 1);
+        assert!(line(Some("preparing")).ends_with("pt"));
     }
 }

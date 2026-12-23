@@ -105,6 +105,34 @@ pub struct EncodeOptions {
     pub audio: Option<(PathBuf, AudioCodec)>,
 }
 
+impl EncodeOptions {
+    /// ffmpeg arguments that put the parts of a film together, pictures untouched, with its sound.
+    ///
+    /// ```
+    /// use kiln_seq::encode::*;
+    /// let o = EncodeOptions { w: 64, h: 32, fps: 30.0, codec: "hevc_nvenc".into(), cq: None, audio: None };
+    /// assert_eq!(o.join_args(None).join(" "), "-c:v copy -tag:v hvc1");
+    /// let a = o.join_args(Some(("m.wav".as_ref(), AudioCodec::Aac))).join(" ");
+    /// assert!(a.starts_with("-i m.wav -map 0:v:0 -map 1:a:0 -c:v copy") && a.contains("-c:a aac"));
+    /// ```
+    pub fn join_args(&self, audio: Option<(&Path, AudioCodec)>) -> Vec<String> {
+        let mut a: Vec<String> = vec![];
+        if let Some((wav, _)) = audio {
+            a.extend(["-i".to_string(), wav.to_string_lossy().to_string()]);
+            a.extend(["-map", "0:v:0", "-map", "1:a:0"].map(String::from));
+        }
+        a.extend(["-c:v", "copy"].map(String::from));
+        if self.codec.starts_with("hevc") {
+            a.extend(["-tag:v", "hvc1"].map(String::from));
+        }
+        if let Some((_, c)) = audio {
+            a.extend(c.args());
+            a.extend(["-ar", "48000"].map(String::from));
+        }
+        a
+    }
+}
+
 /// Check that `codec` is a GPU encoder.
 ///
 /// ```
@@ -137,7 +165,7 @@ pub fn check_codec(codec: &str) -> Result<()> {
 /// let a = args(&o, std::path::Path::new("o.mp4"));
 /// let has = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
 /// assert!(has("-c:v", "h264_nvenc") && has("-c:a", "aac") && has("-pix_fmt", "yuv420p"));
-/// assert!(has("-s", "64x32") && has("-cq", "19") && has("-colorspace", "bt709"));
+/// assert!(has("-s", "64x32") && has("-cq", "19") && a.iter().any(|x| x.contains("colorspace=bt709")));
 /// assert!(!a.iter().any(|s| s.contains("x264") || s.contains("x265")));
 /// ```
 pub fn args(o: &EncodeOptions, out: &Path) -> Vec<String> {
@@ -185,19 +213,8 @@ pub fn args(o: &EncodeOptions, out: &Path) -> Vec<String> {
     if o.codec.starts_with("hevc") {
         a.extend(["-tag:v", "hvc1"].map(String::from));
     }
-    a.extend(
-        [
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            "tv",
-        ]
-        .map(String::from),
-    );
+    // the frames are BT.709 already: only say so
+    a.extend(["-vf", "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"].map(String::from));
     if let Some((_, c)) = &o.audio {
         a.extend(c.args());
         a.extend(["-ar", "48000"].map(String::from));

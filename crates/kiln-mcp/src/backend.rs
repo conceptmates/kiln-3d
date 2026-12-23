@@ -51,6 +51,15 @@ impl NativeMode {
             NativeMode::Pt => "pt",
         }
     }
+
+    /// The native mode of a scene's or a call's mode; `blender` has none.
+    pub fn of(m: kiln_ir::Mode) -> Option<NativeMode> {
+        match m {
+            kiln_ir::Mode::Fast => Some(NativeMode::Fast),
+            kiln_ir::Mode::Pt => Some(NativeMode::Pt),
+            kiln_ir::Mode::Blender => None,
+        }
+    }
 }
 
 /// One native frame request.
@@ -73,19 +82,28 @@ pub struct FrameReq {
 /// assert_eq!(denoise_txt(Oidn, "oidn-cuda", None), "; denoise oidn-cuda");
 /// assert_eq!(denoise_txt(Kiln, "kiln", None), "; denoise kiln");
 /// assert_eq!(denoise_txt(Oidn, "none", None), "");
-/// let why = "libOpenImageDenoise.so.2 not found (set KILN_OIDN to the OIDN install dir)";
-/// assert_eq!(denoise_txt(Oidn, "kiln", Some(why)), format!("; denoise kiln\nwarn: denoised without OIDN: {why}"));
+/// let why = "Open Image Denoise is not on this computer; to get it, install Blender";
+/// let said = denoise_txt(Oidn, "kiln", Some(why));
+/// assert_eq!(said, format!("; denoise kiln\nwarn: Kiln's own denoiser ran, which leaves grain in fur, hair and leaves: {why}"));
 /// ```
 pub fn denoise_txt(asked: kiln_ir::Denoise, ran: &str, why: Option<&str>) -> String {
     match (ran, why) {
         ("none", _) => String::new(),
         ("kiln", Some(w)) if asked == kiln_ir::Denoise::Oidn => {
-            let w = crate::out::clip(w, 200);
-            format!("; denoise {ran}\nwarn: denoised without OIDN: {w}")
+            let w = crate::out::clip(w, 300);
+            format!("; denoise {ran}\nwarn: Kiln's own denoiser ran, which leaves grain in fur, hair and leaves: {w}")
         }
         _ => format!("; denoise {ran}"),
     }
 }
+
+/// Called between two frames of a film with the backend itself, so that a check need not wait for the film's end.
+/// `true`: something else was drawn, and the film's scene is resident again.
+/// An error with the code [`CUT`] ends the file after this frame.
+pub type Between<'a> = dyn FnMut(&mut dyn RenderBackend) -> Result<bool, BackendError> + 'a;
+
+/// Not a failure: the film is cut here, and what was drawn so far is a complete file.
+pub const CUT: &str = "E_CUT";
 
 /// Native renderer (`kiln-render` resident session, or a stub).
 pub trait RenderBackend {
@@ -97,12 +115,16 @@ pub trait RenderBackend {
     fn denoised(&self, _req: &FrameReq) -> String {
         String::new()
     }
+    /// What simulations of the synced scene had to say, once each, as reply lines.
+    fn told(&mut self) -> String {
+        String::new()
+    }
     /// Bring the resident scene up to `scene` (first call loads; later calls apply the diff).
     fn sync(&mut self, scene: &Scene, dir: &Path) -> Result<(), BackendError>;
     /// Render one frame of the synced scene.
     fn frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError>;
     /// Encode frames to an MP4, calling `each(frame, image)` once per rendered frame (progress,
-    /// stills, inline preview) before it is encoded.
+    /// stills, inline preview) before it is encoded, and `between` after it.
     fn video(
         &mut self,
         frames: &[i32],
@@ -110,7 +132,31 @@ pub trait RenderBackend {
         req: &FrameReq,
         out: &Path,
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
+        between: &mut Between,
     ) -> Result<(), BackendError>;
+    /// Make these layers with the next frames, or none ([`crate::layerfile`]).
+    fn layers(&mut self, ask: Option<&crate::layerfile::Ask>) -> Result<(), BackendError> {
+        match ask {
+            Some(_) => Err(BackendError::new("E_LAYERS", "this renderer has no picture layers", "leave layers= out")),
+            None => Ok(()),
+        }
+    }
+    /// Write the layers of the last frame beside `out`.
+    fn save_layers(&self, _size: [u32; 2], _out: &Path, _ask: &crate::layerfile::Ask) -> Result<Vec<PathBuf>, BackendError> {
+        Ok(vec![])
+    }
+    /// The light of the last frame, before exposure and view, when [`RenderBackend::layers`] asked for `picture`.
+    fn light(&self) -> Option<Vec<[f32; 4]>> {
+        None
+    }
+    /// Put the parts of a film (file, frames) together as `out`.
+    fn join(&self, parts: &[(PathBuf, usize)], _fps: f64, out: &Path) -> std::io::Result<()> {
+        let mut all = vec![];
+        for (p, _) in parts {
+            all.extend(std::fs::read(p)?);
+        }
+        std::fs::write(out, all)
+    }
     /// PNG bytes of a frame.
     fn png(&self, img: &Image) -> Vec<u8> {
         png_stored(img)
@@ -134,6 +180,8 @@ pub struct BlenderReq {
     pub inline: bool,
     /// With `video`: also keep these frames as PNGs (frame, path) from the same pass.
     pub stills: Vec<(i32, PathBuf)>,
+    /// Blender's passes of these layers, as an EXR beside every PNG ([`crate::layerfile`]).
+    pub layers: Vec<String>,
 }
 
 /// What a Blender render reports besides its files.
@@ -195,10 +243,15 @@ impl RenderBackend for StubRender {
         req: &FrameReq,
         out: &Path,
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
+        between: &mut Between,
     ) -> Result<(), BackendError> {
         for f in frames {
             let img = self.frame(*f, req)?;
             each(*f, &img)?;
+            match between(self) {
+                Err(e) if e.code == CUT => break,
+                r => r?,
+            };
         }
         std::fs::write(out, b"stub video\n").map_err(|e| io_err(out, e))
     }
@@ -249,6 +302,7 @@ impl RenderBackend for NoRender {
         _: &FrameReq,
         _: &Path,
         _: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
+        _: &mut Between,
     ) -> Result<(), BackendError> {
         Err(self.0.clone())
     }
@@ -363,6 +417,72 @@ pub fn frame_path(out: &Path, frame: i32, many: bool) -> PathBuf {
         .map(|x| x.to_string_lossy())
         .unwrap_or_default();
     out.with_file_name(format!("{stem}_{frame:04}.{ext}"))
+}
+
+/// May a render write `path`? Only a `.png` (a picture) or an `.mp4` (`film`), and never over a file that is
+/// neither picture nor film by its first bytes, whatever its name or the link to it says: a scene stays whole.
+///
+/// ```
+/// let d = std::env::temp_dir().join(format!("kiln-out-{}", std::process::id()));
+/// std::fs::create_dir_all(&d).unwrap();
+/// let may = |f: &str, film| kiln_mcp::backend::may_write(&d.join(f), film);
+/// assert!(may("new.png", false).is_ok() && may("new.MP4", true).is_ok());
+/// assert!(may("s.kiln", false).is_err() && may("new.png", true).is_err());
+/// std::fs::write(d.join("text.png"), "kiln 1\n").unwrap();
+/// assert_eq!(may("text.png", false).unwrap_err().code, "E_KEEP");
+/// std::fs::remove_dir_all(d).unwrap();
+/// ```
+pub fn may_write(path: &Path, film: bool) -> Result<(), BackendError> {
+    use std::io::Read;
+    let name = path.display();
+    let end = if film { "mp4" } else { "png" };
+    let what = if film { "a film is" } else { "a picture is" };
+    let has = path.extension().map(|x| x.to_string_lossy().to_lowercase());
+    if has.as_deref() != Some(end) {
+        let to = path.with_extension(end);
+        let to = to.file_name().unwrap_or_default().to_string_lossy();
+        return Err(BackendError::new(
+            "E_ARG",
+            format!("out={name}: {what} written as .{end} only"),
+            format!("out={to}"),
+        ));
+    }
+    let Ok(at) = std::fs::metadata(path) else {
+        return Ok(()); // nothing there
+    };
+    let mut head = vec![];
+    if at.is_file() {
+        let mut f = std::fs::File::open(path).map_err(|e| io_err(path, e))?;
+        f.by_ref()
+            .take(12)
+            .read_to_end(&mut head)
+            .map_err(|e| io_err(path, e))?;
+    }
+    let starts = |m: &[&[u8]]| m.iter().any(|m| head.starts_with(m));
+    let picture = starts(&[
+        b"\x89PNG",
+        b"\xff\xd8\xff",
+        b"GIF8",
+        b"RIFF",
+        b"II*\0",
+        b"MM\0*",
+        b"BM",
+        b"v/1\x01",
+    ]);
+    let movie = head.get(4..8) == Some(b"ftyp") || starts(&[b"\x1a\x45\xdf\xa3", b"stub video"]);
+    if at.is_file() && (head.is_empty() || picture || movie) {
+        return Ok(());
+    }
+    let is = if at.is_file() {
+        "a file that is no picture or film"
+    } else {
+        "a folder"
+    };
+    Err(BackendError::new(
+        "E_KEEP",
+        format!("out={name} is {is}: nothing written"),
+        format!("another name, e.g. out=renders/new.{end}"),
+    ))
 }
 
 /// Write `data` to `p`, creating its directory.

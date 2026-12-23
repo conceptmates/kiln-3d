@@ -73,3 +73,30 @@ fn bounds_match_oracle_for_prims_and_glb() {
     }
     check(&t, &d);
 }
+
+/// `vis` keys decide over `hide=`, both ways.
+#[test]
+fn vis_keys_win_over_hide() {
+    let s = kiln_lang::parse(&format!("{SRC}clip c\ntrack c Crate.vis step 0:0 5:1\ntrack c Floor.vis step 0:1 5:0\n").replace("0.5,1,0.5\n", "0.5,1,0.5 hide=true\n")).unwrap();
+    let anim = Anim::load(&s, &mut Assets::new("."));
+    let mut cache = MeshCache::new(Path::new("."));
+    for (f, crate_, floor) in [(1, false, true), (6, true, false)] {
+        let g = Geo::build(&s, &anim, &mut cache, f);
+        let has = |n: &str| g.insts.iter().any(|i| i.name == n);
+        assert_eq!((has("Crate"), has("Floor")), (crate_, floor), "frame {f}");
+    }
+}
+
+/// A box that was kept is the box a new look gives, also after its object moved or got another mesh.
+#[test]
+fn kept_boxes_are_the_right_ones() {
+    let scene = |a: &str, m: &str| {
+        kiln_lang::parse(&format!("kiln 1\nscene s\nmesh b cube size=1\nmesh c sphere r=2\nobj A mesh={m} {a}\nobj B mesh=b pos=4,0,0 rot=10,20,30\n")).unwrap()
+    };
+    let mut kept = kiln_oracle::MeshCache::new(".");
+    for (a, m) in [("", "b"), ("pos=1,2,3", "b"), ("pos=1,2,3 rot=0,0,45", "b"), ("pos=1,2,3 rot=0,0,45", "c"), ("", "b")] {
+        let s = scene(a, m);
+        let boxes = |c: &mut kiln_oracle::MeshCache| kiln_oracle::Geo::build(&s, &kiln_oracle::Anim::default(), c, 0).insts.iter().map(|i| i.bb).collect::<Vec<_>>();
+        assert_eq!(boxes(&mut kept), boxes(&mut kiln_oracle::MeshCache::new(".")), "{a} {m}");
+    }
+}

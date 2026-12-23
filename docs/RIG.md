@@ -159,9 +159,11 @@ For scale: Blender's whole `frame_set` on the same files takes 0.095 ms (charact
 ## Metarigs
 
 kiln-parts ships BoneDry's generators (MIT OR Apache-2.0) as rig parts: `biped_rig` (pelvis,
-spine, chest, head, legs with feet, arms; `tail=on` adds BoneDry's tail), `quadruped_rig` (spine,
+spine, chest, head, legs with feet, arms; `tail=on` adds BoneDry's tail, `full=on` a neck,
+hands and toes), `quadruped_rig` (spine,
 neck, head, tail, four two-bone legs) and `arm_rig` (BoneDry's 3-joint SDLS robot arm, with
-`ik wrist target=<Rig>.target chain=3`). `add part=biped_rig` adds an empty `<Rig>` with one child
+`ik wrist target=<Rig>.target chain=3`). `bird_rig` is Kiln's own: body, neck, head, tail, wings of three bones,
+legs with feet. `add part=biped_rig` adds an empty `<Rig>` with one child
 empty per named landmark (`<Rig>.hips`, `<Rig>.knee_L`, `<Rig>.wrist_R`, …). The agent moves the
 landmarks onto its mesh; `kiln-parts rig <scene> <Rig>` fits the bones (head / tail on landmarks,
 roll kept to the template's axis) and prints `bone` / `ik` lines; `--bind <Mesh> --weights w.json`
@@ -173,7 +175,7 @@ landmarks and the flow; kiln-mcp `rigbind`, test `tests/rig.rs` `agent_rig_flow`
 
 ```text
 add part=biped_rig name=Rig                     # landmark empties Rig.hips, Rig.knee_L, ...
-obj Rig.knee_L pos=0.11,-0.03,0.46              # move landmarks onto the mesh
+obj Rig.knee_L pos=0.11,-0.04,0.48              # move landmarks onto the mesh; knees stay a little to the front, or `ik` cannot bend them
 fit Rig                                          # landmarks -> bone / ik lines (the empties go)
 bind Body ArmL rig=Rig                           # automatic weights -> armature=Rig
 key Rig.upper_arm_L frame=30 rot=0,0,-80         # bone keys; renders deform the meshes
@@ -201,5 +203,5 @@ above 1/255; Blender against itself 1.00000; rigid-weights control 0.99788, 11,8
   X-mirror, weight-paint selection masks. Envelope weights are not ported.
 - Skins: the importer's "Temperance" / "Fortune" heuristics, armature-object scale, bones the
   importer adds for non-joint nodes outside the joints' common ancestor.
-- Metarigs: BoneDry's biped has no hands, toes, neck or clavicles; no IK controls on biped and
+- Metarigs: BoneDry's biped has no clavicles (neck, hands and toes are Kiln's, with `full=on`); no IK controls on biped and
   quadruped legs yet; no mirror-move of landmarks.

@@ -23,7 +23,7 @@ viewer = ["dep:kiln-viewer"]
 # `kiln plugin`, and `run code=plugin:` in `kiln mcp` (kiln-plugin, wasmtime).
 plugins = ["kiln-mcp/plugins", "dep:kiln-plugin"]
 # `kiln seq`: the video sequencer and audio mix (kiln-seq: wgpu compositor, NVENC / VideoToolbox).
-seq = ["dep:kiln-seq"]
+seq = ["render", "dep:kiln-seq"]
 
 [dependencies]
 kiln-ir = { path = "../kiln-ir" }
@@ -32,6 +32,8 @@ kiln-io = { path = "../kiln-io" }
 kiln-code = { path = "../kiln-code" }
 kiln-parts = { path = "../kiln-parts" }
 kiln-phys = { path = "../kiln-phys" }
+kiln-oracle = { path = "../kiln-oracle" }
+kiln-track = { path = "../kiln-track" }
 kiln-mcp = { path = "../kiln-mcp", default-features = false }
 kiln-render = { path = "../kiln-render", optional = true }
 kiln-bridge = { path = "../kiln-bridge", optional = true }
@@ -42,4 +44,3 @@ serde_json = "1"
 
 [dev-dependencies]
 kiln-skip = { path = "../kiln-skip" }
-kiln-oracle = { path = "../kiln-oracle" }

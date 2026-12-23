@@ -51,7 +51,7 @@ fn word(st: &St, what: &str, opts: &[&str], errs: &mut Vec<Error>) -> Option<usi
 }
 
 /// A value that must lie in `lo..=hi`.
-fn within(c: &mut C, k: &str, lo: f32, hi: f32) -> Option<f32> {
+pub(super) fn within(c: &mut C, k: &str, lo: f32, hi: f32) -> Option<f32> {
     c.get(k, |t, no| {
         let v = p_num(t, no)?;
         if v >= lo && v <= hi {
@@ -132,13 +132,13 @@ pub(super) fn line(st: &St, names: &Names, s: &mut Scene, acc: &mut Acc, errs: &
     };
     match st.kw.as_str() {
         "body" => {
-            let kinds = [BodyKind::Active, BodyKind::Passive, BodyKind::Animated];
+            let kinds = [BodyKind::Active, BodyKind::Passive, BodyKind::Animated, BodyKind::Soft];
             let kind = word(st, "body type", &BodyKind::NAMES, errs).map_or(kinds[0], |i| kinds[i]);
             extra_pos(
                 st,
                 2,
                 errs,
-                "body <obj> active|passive|animated key=value ...",
+                "body <obj> active|passive|animated|soft key=value ...",
             );
             let mut c = C::new(st, names, errs);
             let d = Body::default();
@@ -164,8 +164,19 @@ pub(super) fn line(st: &St, names: &Names, s: &mut Scene, acc: &mut Acc, errs: &
                 vel: c.v3("vel").unwrap_or(d.vel),
                 spin: c.ang3("spin").unwrap_or(d.spin),
                 start: c.int("start").map(|v| v as i32),
+                stiffness: within(&mut c, "stiffness", 1.0, 1e9),
+                detail: within(&mut c, "detail", 1e-4, f32::MAX),
             };
-            if kind != BodyKind::Active {
+            let not = match kind {
+                BodyKind::Soft => &["shape", "bounce"][..],
+                _ => &["stiffness", "detail"],
+            };
+            if let Some((t, _)) = st.kv.iter().find(|(t, _)| not.contains(&t.text.as_str())) {
+                let hint = "stiffness= and detail= are for a soft body, shape= and bounce= for the others";
+                let msg = format!("'{}' has no effect on a body that is {}", t.text, kind.name());
+                c.errs.push(Error::new(st.no, t.col, msg, hint));
+            }
+            if !matches!(kind, BodyKind::Active | BodyKind::Soft) {
                 for k in ["mass", "density", "vel", "spin", "start", "damping"] {
                     if let Some((t, _)) = st.kv.iter().find(|(t, _)| t.text == k) {
                         c.errs.push(Error::new(
@@ -427,6 +438,11 @@ pub(crate) fn print(s: &Scene) -> String {
         }
         if let Some(f) = b.start {
             t += &format!(" start={f}");
+        }
+        for (k, v) in [("stiffness", b.stiffness), ("detail", b.detail)] {
+            if let Some(v) = v {
+                t += &format!(" {k}={}", fmt_f32(v));
+            }
         }
         t.push('\n');
     }

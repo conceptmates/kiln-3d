@@ -63,6 +63,33 @@ pub fn mesh_bounds(assets: &mut Assets, r: &AssetRef) -> Result<Option<[[f32; 3]
     Ok(out)
 }
 
+/// The Gaussian splats a mesh of a `.glb` stands for: its own triangles are only the box around them
+/// ([`kiln_files::splat`]). `None` for any other mesh.
+pub fn splats(assets: &mut Assets, r: &AssetRef) -> Result<Option<kiln_files::splat::Splats>, Error> {
+    let Some(s) = splat_info(assets, r)? else { return Ok(None) };
+    let a = assets.get(&r.file)?;
+    let view = s["view"].as_u64().and_then(|i| a.doc.views().nth(i as usize));
+    let bytes = view.and_then(|v| a.buffers.get(v.buffer().index())?.get(v.offset()..v.offset() + v.length()));
+    let read = bytes.and_then(|b| kiln_files::splat::Splats::packed(s["degree"].as_u64()? as u32, b));
+    read.map(Some).ok_or_else(|| Error::Ref(format!("{}: its Gaussian splats are damaged; import the scan again", r.file)))
+}
+
+/// What the mesh says about its splats (`view`, `degree`, `count`), when it stands for some.
+pub fn splat_info(assets: &mut Assets, r: &AssetRef) -> Result<Option<serde_json::Value>, Error> {
+    let (a, f) = asset_and(assets, r)?;
+    let mesh = match f {
+        Frag::Node(i) => a.doc.nodes().nth(i).and_then(|n| n.mesh()),
+        Frag::Mesh(i) => a.doc.meshes().nth(i),
+        _ => None,
+    };
+    let Some(x) = mesh.and_then(|m| m.extras().as_ref().map(|x| x.get().to_string())).filter(|x| x.contains("kiln_splats"))
+    else {
+        return Ok(None);
+    };
+    let x: serde_json::Value = serde_json::from_str(&x).unwrap_or_default();
+    Ok(x.get("kiln_splats").cloned())
+}
+
 /// Mesh data of a reference (`file#Node` = that node's mesh, or `file#mesh:Name`), converted to Z-up.
 ///
 /// ```no_run
@@ -120,6 +147,21 @@ pub fn mesh_data(assets: &mut Assets, r: &AssetRef) -> Result<MeshData, Error> {
             .read_colors(0)
             .map(|it| it.into_rgba_f32().collect())
             .unwrap_or_default();
+        for (sem, acc) in p.attributes() {
+            use gltf::accessor::{DataType, Dimensions, Iter};
+            let buf = |b: gltf::Buffer| a.buffers.get(b.index()).map(|v| v.as_slice());
+            let kind = (acc.data_type(), acc.dimensions());
+            match sem.to_string().as_str() {
+                "_PIVOT" if kind == (DataType::F32, Dimensions::Vec3) => {
+                    let it = Iter::<[f32; 3]>::new(acc, buf);
+                    pd.pivot = it.map_or(vec![], |i| i.map(conv::pos_g2b).collect());
+                }
+                "_SWAY" if kind == (DataType::U8, Dimensions::Vec4) => {
+                    pd.sway = Iter::new(acc, buf).map_or(vec![], |i| i.collect());
+                }
+                _ => {}
+            }
+        }
         pd.joints = rd
             .read_joints(0)
             .map(|it| it.into_u16().collect())

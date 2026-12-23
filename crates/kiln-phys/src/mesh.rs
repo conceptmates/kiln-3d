@@ -1,7 +1,8 @@
 //! Cloth meshes: subdivision, welding of render vertices into simulated points, pins, normals.
-use crate::setup::{soup, vec, weld, ClothSet, Follow, Geo, Hier, Setup, V3};
+use crate::setup::{soup, vec, weld, ClothSet, Follow, Geo, Hier, Setup, SoftSet, V3};
 use crate::{Host, PhysError};
 use kiln_ir::math::{self, Mat4};
+use kiln_ir::phys::{BodyKind, Cloth};
 use kiln_ir::{Id, Mesh, MeshData, MeshInst, ObjKind, PrimData, Scene};
 use rapier3d_f64::prelude::Pose;
 use std::collections::HashMap;
@@ -47,23 +48,44 @@ fn mix<const N: usize>(v: &mut Vec<[f32; N]>, n: usize, e: &[(u32, u32)], unit: 
     }
 }
 
-/// Split every triangle into four. `w`: extra per-vertex weights carried along.
-fn split4(p: &mut PrimData, w: &mut [Vec<[f32; 1]>]) {
+/// Split the edges `long` picks at their middle: a triangle becomes two, three or four. `w`: extra per-vertex weights
+/// carried along.
+fn split(p: &mut PrimData, w: &mut [Vec<[f32; 1]>], long: impl Fn([f32; 3], [f32; 3]) -> bool) {
     let n = p.positions.len();
-    let mut mid: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut mid: HashMap<(u32, u32), Option<u32>> = HashMap::new();
     let mut edges = vec![];
     let mut out = Vec::with_capacity(p.indices.len() * 4);
     for t in p.indices.as_chunks::<3>().0 {
-        let m: [u32; 3] = std::array::from_fn(|k| {
+        let m: [Option<u32>; 3] = std::array::from_fn(|k| {
             let (a, b) = (t[k], t[(k + 1) % 3]);
-            *mid.entry((a.min(b), a.max(b))).or_insert_with(|| {
-                edges.push((a.min(b), a.max(b)));
-                (n + edges.len() - 1) as u32
+            let e = (a.min(b), a.max(b));
+            *mid.entry(e).or_insert_with(|| {
+                long(p.positions[e.0 as usize], p.positions[e.1 as usize]).then(|| {
+                    edges.push(e);
+                    (n + edges.len() - 1) as u32
+                })
             })
         });
-        out.extend([
-            t[0], m[0], m[2], m[0], t[1], m[1], m[2], m[1], t[2], m[0], m[1], m[2],
-        ]);
+        // the triangle turned so that its edges come in the order of the pattern
+        let turn = |k: usize| std::array::from_fn::<u32, 3, _>(|i| t[(k + i) % 3]);
+        match m {
+            [Some(x), Some(y), Some(z)] => {
+                out.extend([t[0], x, z, x, t[1], y, z, y, t[2], x, y, z])
+            }
+            [None, None, None] => out.extend(t),
+            _ => {
+                let one = m.iter().flatten().count() == 1;
+                let k = (0..3)
+                    .find(|&k| m[k].is_some() && (one || m[(k + 1) % 3].is_some()))
+                    .unwrap_or(0);
+                let [a, b, c] = turn(k);
+                match (m[k], m[(k + 1) % 3]) {
+                    (Some(x), Some(y)) => out.extend([x, b, y, a, x, y, a, y, c]),
+                    (Some(x), None) => out.extend([a, x, c, x, b, c]),
+                    _ => {}
+                }
+            }
+        }
     }
     p.indices = out;
     mix(&mut p.positions, n, &edges, 0);
@@ -212,12 +234,17 @@ pub fn prepare(s: &Scene, host: &mut Host, h: &Hier, set: &mut Setup) -> Result<
     let none = |_: Id| None;
     let t0 = set.start as f64;
     for o in &s.objects {
-        let Some(c) = o.phys.as_ref().and_then(|p| p.cloth.clone()) else {
-            continue;
+        let Some(p) = &o.phys else { continue };
+        let soft = p.body.as_ref().filter(|b| b.kind == BodyKind::Soft);
+        let c = match (&p.cloth, soft) {
+            (Some(c), _) => c.clone(),
+            (None, Some(_)) => Cloth::default(),
+            _ => continue,
         };
-        let err = |m: String, hint: &str| PhysError::new(format!("cloth '{}': {m}", o.name), hint);
+        let kind = if soft.is_some() { "soft body" } else { "cloth" };
+        let err = |m: String, hint: &str| PhysError::new(format!("{kind} '{}': {m}", o.name), hint);
         let ObjKind::Mesh(mi) = &o.kind else {
-            return Err(err("has no mesh".into(), "cloth goes on an obj with mesh="));
+            return Err(err("has no mesh".into(), "it goes on an obj with mesh="));
         };
         let Some(m) = s.mesh(mi.mesh) else { continue };
         let mut d = (host.mesh)(m).map_err(|e| err(e, "check the mesh reference"))?;
@@ -268,20 +295,33 @@ pub fn prepare(s: &Scene, host: &mut Host, h: &Hier, set: &mut Setup) -> Result<
             .collect();
         let lo = pts.iter().fold(V3::splat(f64::MAX), |a, b| a.min(*b));
         let hi = pts.iter().fold(V3::splat(f64::MIN), |a, b| a.max(*b));
-        let detail = c
-            .detail
-            .map_or((hi - lo).length() / CELLS * 1.5, |x| x as f64)
-            .max(1e-5);
+        let detail = match soft {
+            Some(b) => crate::soft::edge(hi - lo, b.detail),
+            None => c
+                .detail
+                .map_or((hi - lo).length() / CELLS * 1.5, |x| x as f64),
+        }
+        .max(1e-5);
         // `detail` is the longest edge; the diagonal of a square cell is the longest one
-        while longest(&d) > detail * 1.001 {
-            if d.prims.iter().map(|p| p.positions.len()).sum::<usize>() * 4 > MAX_POINTS {
+        let limit = detail * 1.001;
+        loop {
+            let n: usize = d.prims.iter().map(|p| p.positions.len()).sum();
+            let more = longest(&d) > limit;
+            let most = if soft.is_some() { n } else { 4 * n };
+            if (more || soft.is_some()) && most > MAX_POINTS {
                 return Err(err(
                     format!("detail={detail} needs more than {MAX_POINTS} points"),
                     "use a larger detail= (0.02 suits a blanket)",
                 ));
             }
+            if !more {
+                break;
+            }
             for (p, w) in d.prims.iter_mut().zip(&mut gw) {
-                split4(p, w);
+                // cloth stretches along its triangles and wants them even; a soft body only carries them
+                split(p, w, |a, b| {
+                    soft.is_none() || (at(a) - at(b)).length() > limit
+                });
             }
         }
         // weld render vertices that share a position
@@ -416,7 +456,14 @@ pub fn prepare(s: &Scene, host: &mut Host, h: &Hier, set: &mut Setup) -> Result<
                     .map(|k| h.world(id, t0 + k as f64 / set.world.substeps.max(1) as f64, &none)),
             );
         }
-        set.cloths.push(ClothSet {
+        // in a film a cloth without a pin falls from the first frame on, also when another one settles before
+        let film = s.timeline.start < s.timeline.end;
+        let falls = film && c.pin.is_empty() && set.world.frames.is_none();
+        let release = match falls {
+            true => (s.timeline.start - set.start).max(0) as usize,
+            false => 0,
+        };
+        let base = ClothSet {
             id: o.id,
             name: o.name.clone(),
             cloth: c,
@@ -428,7 +475,24 @@ pub fn prepare(s: &Scene, host: &mut Host, h: &Hier, set: &mut Setup) -> Result<
                 cell,
             },
             x,
+            release,
             pins,
+        };
+        let Some(b) = soft else {
+            set.cloths.push(base);
+            continue;
+        };
+        crate::soft::check(&base.x, &base.mesh.tris, b)
+            .map_err(|e| err(e, "use a larger detail= (its cells, in metres)"))?;
+        let last = set.frames() as i32;
+        let release = b
+            .start
+            .or(set.world.frames.is_none().then_some(s.timeline.start))
+            .map_or(0, |f| (f - set.start).clamp(0, last) as usize);
+        set.softs.push(SoftSet {
+            base,
+            body: b.clone(),
+            release,
         });
     }
     Ok(())
@@ -512,4 +576,62 @@ impl ClothMesh {
 /// World matrix from a pose with no scale.
 pub fn rigid_mat(p: &Pose) -> Mat4 {
     crate::setup::mat_of(p, &[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unit square with two thin rims, as a bevel leaves them.
+    #[test]
+    fn only_long_edges_are_split() {
+        let at = [0.0f32, 0.001, 0.003, 0.997, 0.999, 1.0];
+        let n = at.len() as u32;
+        let mut p = PrimData::default();
+        for y in at {
+            p.positions.extend(at.map(|x| [x, y, 0.0]));
+        }
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let [a, b, c, d] = [y * n + x, y * n + x + 1, y * n + n + x + 1, y * n + n + x];
+                p.indices.extend([a, b, c, a, c, d]);
+            }
+        }
+        let len = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        let (limit, mut all) = (0.06, p.clone());
+        let mut rounds = 0;
+        loop {
+            let q = &p.positions;
+            let (mut area, mut worst, mut edges) = (0.0, 0f32, HashMap::new());
+            for t in p.indices.as_chunks::<3>().0 {
+                let [a, b, c] = t.map(|i| q[i as usize]);
+                let twice = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+                assert!(twice > 0.0, "turned over or flat: {a:?} {b:?} {c:?}");
+                area += f64::from(twice) / 2.0;
+                for k in 0..3 {
+                    let (i, j) = (t[k], t[(k + 1) % 3]);
+                    worst = worst.max(len(q[i as usize], q[j as usize]));
+                    *edges.entry((i.min(j), i.max(j))).or_insert(0) += 1;
+                }
+            }
+            assert!((area - 1.0).abs() < 1e-5, "{area}");
+            // no gaps: only the outline has edges with one triangle
+            let rim: f32 = edges
+                .iter()
+                .filter(|e| *e.1 == 1)
+                .map(|(e, _)| len(q[e.0 as usize], q[e.1 as usize]))
+                .sum();
+            assert!((rim - 4.0).abs() < 1e-3, "{rim}");
+            if worst <= limit {
+                break;
+            }
+            rounds += 1;
+            assert!(rounds < 12);
+            split(&mut p, &mut [], |a, b| len(a, b) > limit);
+            split(&mut all, &mut [], |_, _| true);
+        }
+        // the rims stay as they are: splitting every edge as often takes many times the points
+        let (few, many) = (p.positions.len(), all.positions.len());
+        assert!(few * 5 < many, "{few} {many}");
+    }
 }

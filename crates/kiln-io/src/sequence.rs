@@ -105,6 +105,7 @@ pub fn import_sequence(v: &Value, name: &str) -> Result<Imported, Error> {
     Ok(Imported {
         scene: s,
         dropped: dropped.into_iter().collect(),
+        own: true,
     })
 }
 

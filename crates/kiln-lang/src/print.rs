@@ -192,7 +192,15 @@ pub fn print(s: &Scene) -> String {
     if r.denoise != d.denoise {
         kv.push(("denoise".into(), r.denoise.as_str().into()));
     }
-    nd!(kv, "shutter", r.shutter, d.shutter, f);
+    if r.shutter != d.shutter || r.shutter_set {
+        kv.push(("shutter".into(), f(&r.shutter)));
+    }
+    if r.still {
+        kv.push(("still".into(), "auto".into()));
+    }
+    if let Some(px) = r.lod {
+        kv.push(("lod".into(), f(&px)));
+    }
     if let Some(b) = r.bounces {
         let n = b[0];
         let one = b == [n, n.min(4), n, n, n];
@@ -209,9 +217,21 @@ pub fn print(s: &Scene) -> String {
         d.transparent,
         |v: &bool| b(*v)
     );
+    if let Some(m) = r.far {
+        kv.push(("far".into(), if m > 0.0 { f(&m) } else { "auto".into() }));
+    }
+    if let Some(m) = r.round {
+        kv.push(("round".into(), if m > 0.0 { f(&m) } else { "auto".into() }));
+    }
     nd!(kv, "view", r.view, d.view, |v: &String| name(v));
     nd!(kv, "look", r.look, d.look, |v: &String| name(v));
-    nd!(kv, "exposure", r.exposure, d.exposure, f);
+    if let Some(l) = &r.lut {
+        kv.push(("lut".into(), quote(l)));
+    }
+    nd!(kv, "lut_mix", r.lut_mix, d.lut_mix, f);
+    if r.exposure != d.exposure || r.exposure_set {
+        kv.push(("exposure".into(), f(&r.exposure)));
+    }
     nd!(kv, "gamma", r.gamma, d.gamma, f);
     if !r.extras.is_empty() {
         kv.push(("x".into(), json(&r.extras)));
@@ -237,16 +257,38 @@ pub fn print(s: &Scene) -> String {
 
     let w = &s.world;
     let mut kv: Kv = vec![];
-    if w.hdri.is_none() || w.color != World::default().color {
+    if (w.hdri.is_none() && w.pano.is_none()) || w.color != World::default().color {
         kv.push(("color".into(), nums(&w.color)));
     }
     kv.push(("strength".into(), f(&w.strength)));
     if let Some(h) = &w.hdri {
         kv.push(("hdri".into(), quote(h)));
     }
+    if let Some(a) = &w.pano {
+        kv.push(("pano".into(), quote(&a.file)));
+        kv.extend([("ground", a.ground), ("dome", a.dome)].into_iter().filter_map(|(k, v)| Some((k.into(), f(&v?)))));
+        kv.extend(a.at.map(|p| ("pano_at".into(), nums(&p))));
+    }
     nd!(kv, "rot", w.rot, [0.0; 3], |v: &[f32; 3]| degs(v));
     if let Some(r) = w.reflect {
         kv.push(("reflect".into(), f(&r)));
+    }
+    if !w.room_light {
+        kv.push(("room_light".into(), "false".into()));
+    }
+    if let Some(y) = &w.sky {
+        kv.push(("sky".into(), "true".into()));
+        nd!(kv, "sky_air", y.air, 1.0, f);
+        nd!(kv, "sky_dust", y.dust, 1.0, f);
+        nd!(kv, "sky_ozone", y.ozone, 1.0, f);
+        if let Some(c) = &y.clouds {
+            let d = kiln_ir::Clouds::default();
+            let word = kiln_ir::Clouds::NAMES.iter().find(|n| n.1 == c.cover);
+            kv.push(("clouds".into(), word.map_or_else(|| f(&c.cover), |n| n.0.into())));
+            nd!(kv, "clouds_height", c.height, d.height, f);
+            nd!(kv, "clouds_wind", c.wind, d.wind, |v: &[f32; 2]| nums(v));
+            nd!(kv, "clouds_seed", c.seed, d.seed, |n: &u32| n.to_string());
+        }
     }
     if let Some(fg) = &w.fog {
         let d = kiln_ir::Fog::default();
@@ -257,6 +299,17 @@ pub fn print(s: &Scene) -> String {
             kv.push(("fog_min".into(), nums(lo)));
             kv.push(("fog_max".into(), nums(hi)));
         }
+        nd!(kv, "fog_height", fg.height, d.height, f);
+        if fg.height > 0.0 {
+            nd!(kv, "fog_base", fg.base, d.base, f);
+            if !w.fog_over.is_empty() {
+                kv.push(("fog_over".into(), w.fog_over.iter().map(|i| p.n(*i)).collect::<Vec<_>>().join(",")));
+            }
+        }
+        fog_noise(&mut kv, "fog", &fg.noise);
+    }
+    if w.fog_bounces != 0 {
+        kv.push(("fog_bounces".into(), w.fog_bounces.to_string()));
     }
     if !w.extras.is_empty() {
         kv.push(("x".into(), json(&w.extras)));
@@ -337,6 +390,7 @@ pub fn print(s: &Scene) -> String {
         ));
     }
 
+    p.out += &crate::matgraph::print_defs(s);
     for m in &s.materials {
         let d = Material::new(m.id, &m.name);
         let mut kv: Kv = vec![("base".into(), col(&m.base))];
@@ -370,13 +424,16 @@ pub fn print(s: &Scene) -> String {
         );
         nd!(kv, "emit", m.emit, d.emit, |v: &[f32; 3]| nums(v));
         nd!(kv, "emit_strength", m.emit_strength, d.emit_strength, f);
-        if m.alpha != d.alpha {
+        // next to a graph that sets alpha, no `alpha=` means blend
+        let blends = m.toon.is_none() && m.graph.as_ref().is_some_and(|g| g.out("alpha").is_some());
+        if m.alpha != if blends { AlphaMode::Blend } else { d.alpha } {
             kv.push(("alpha".into(), format!("{:?}", m.alpha).to_lowercase()));
         }
         nd!(kv, "cutoff", m.cutoff, d.cutoff, f);
         nd!(kv, "cull", m.cull, d.cull, |v: &bool| b(*v));
         nd!(kv, "unlit", m.unlit, d.unlit, |v: &bool| b(*v));
         nd!(kv, "normal_scale", m.normal_scale, d.normal_scale, f);
+        nd!(kv, "relief", m.relief, d.relief, f);
         nd!(kv, "ao", m.ao, d.ao, f);
         nd!(kv, "vcol", m.vertex_color, d.vertex_color, |v: &bool| b(*v));
         nd!(
@@ -391,6 +448,8 @@ pub fn print(s: &Scene) -> String {
         }
         nd!(kv, "rim", m.rim, d.rim, f);
         nd!(kv, "bevel", m.bevel, d.bevel, f);
+        nd!(kv, "vary", m.vary, d.vary, f);
+        nd!(kv, "shadow", m.clear_shadow, d.clear_shadow, |c: &bool| if *c { "clear" } else { "full" }.to_string());
         nd!(kv, "translucency", m.translucency, d.translucency, f);
         if let Some(c) = &m.translucency_color {
             kv.push(("translucency_color".into(), nums(c)));
@@ -399,7 +458,21 @@ pub fn print(s: &Scene) -> String {
         if m.subsurface_radius != d.subsurface_radius {
             kv.push(("subsurface_radius".into(), nums(&m.subsurface_radius)));
         }
-        nd!(kv, "subsurface_anisotropy", m.subsurface_anisotropy, d.subsurface_anisotropy, f);
+        nd!(
+            kv,
+            "subsurface_anisotropy",
+            m.subsurface_anisotropy,
+            d.subsurface_anisotropy,
+            f
+        );
+        if let Some(v) = &m.volume {
+            let d = kiln_ir::Volume::default();
+            kv.push(("volume".into(), f(&v.density)));
+            nd!(kv, "volume_color", v.color, d.color, |v: &[f32; 3]| nums(v));
+            nd!(kv, "volume_aniso", v.anisotropy, d.anisotropy, f);
+            nd!(kv, "volume_soft", v.soft, d.soft, f);
+            fog_noise(&mut kv, "volume", &v.noise);
+        }
         for t in &m.tex {
             let k = t.slot.key();
             kv.push((format!("{k}_tex"), quote(&t.src.to_string())));
@@ -428,7 +501,7 @@ pub fn print(s: &Scene) -> String {
         if !m.extras.is_empty() {
             kv.push(("x".into(), json(&m.extras)));
         }
-        p.emit("mat", format!("mat {}", name(&m.name)), kv);
+        p.emit("mat", crate::matgraph::head(m), kv);
     }
 
     for m in &s.meshes {
@@ -478,10 +551,12 @@ pub fn print(s: &Scene) -> String {
             ObjKind::Empty | ObjKind::Mesh(_) => {
                 if let ObjKind::Mesh(mi) = &o.kind {
                     kv.push(("mesh".into(), p.n(mi.mesh)));
-                    if !o.mats.is_empty() {
-                        let m: Vec<String> = o.mats.iter().map(|i| p.n(*i)).collect();
-                        kv.push(("mat".into(), m.join(",")));
-                    }
+                }
+                if !o.mats.is_empty() {
+                    let m: Vec<String> = o.mats.iter().map(|i| p.n(*i)).collect();
+                    kv.push(("mat".into(), m.join(",")));
+                }
+                if let ObjKind::Mesh(mi) = &o.kind {
                     if let Some(sk) = mi.skin {
                         kv.push(("skin".into(), p.n(sk)));
                     }
@@ -530,6 +605,40 @@ pub fn print(s: &Scene) -> String {
                 if !o.camera {
                     kv.push(("camera".into(), b(false)));
                 }
+                if o.shadow_catcher {
+                    kv.push(("shadow_catcher".into(), b(true)));
+                }
+                if o.holdout {
+                    kv.push(("holdout".into(), b(true)));
+                }
+                if let Some(u) = &o.subsurf {
+                    kv.push(("subsurf".into(), u.levels.to_string()));
+                    if u.crease != 1.0 {
+                        kv.push(("crease".into(), nums(&[u.angle, u.crease])));
+                    } else if u.angle < 180.0 {
+                        kv.push(("crease".into(), nums(&[u.angle])));
+                    }
+                }
+                match o.uv {
+                    Some(kiln_ir::UvMap::Auto) => kv.push(("uv".into(), "auto".into())),
+                    Some(kiln_ir::UvMap::Box(1.0)) => kv.push(("uv".into(), "box".into())),
+                    Some(kiln_ir::UvMap::Box(s)) => {
+                        kv.push(("uv".into(), format!("box,{}", nums(&[s]))));
+                    }
+                    None => {}
+                }
+                if let Some(x) = &o.disp {
+                    let bump = x.src == "bump";
+                    kv.push(("disp".into(), if bump { x.src.clone() } else { quote(&x.src) }));
+                    if x.mid != 0.0 {
+                        kv.push(("height".into(), nums(&[x.height, x.mid])));
+                    } else if x.height != kiln_ir::Disp::new(&x.src).height {
+                        kv.push(("height".into(), nums(&[x.height])));
+                    }
+                    if x.dice != 4.0 {
+                        kv.push(("dice".into(), nums(&[x.dice])));
+                    }
+                }
                 p.emit("obj", format!("obj {}", name(&o.name)), kv);
             }
             ObjKind::Light(l) => {
@@ -548,9 +657,17 @@ pub fn print(s: &Scene) -> String {
                 if l.shape != d.shape {
                     kv.push(("shape".into(), format!("{:?}", l.shape).to_lowercase()));
                 }
-                nd!(kv, "size", l.size, d.size, |v: &[f32; 2]| nums(v));
+                nd!(kv, "size", l.size, d.size, |v: &[f32; 2]| if v[0] == v[1] { f(&v[0]) } else { nums(v) });
                 nd!(kv, "spread", l.spread, d.spread, |v: &f32| fmt_deg(*v));
+                nd!(kv, "soft", l.soft, d.soft, f);
                 nd!(kv, "shadow", l.shadow, d.shadow, |v: &bool| b(*v));
+                if l.sky {
+                    kv.push(("sky".into(), "true".into()));
+                }
+                let only: Vec<String> = l.only.iter().map(|i| p.n(*i)).chain(l.only_made.iter().map(|n| name(n))).collect();
+                if !only.is_empty() {
+                    kv.push(("only".into(), only.join(",")));
+                }
                 if let Some(rg) = l.range {
                     kv.push(("range".into(), f(&rg)));
                 }
@@ -576,6 +693,9 @@ pub fn print(s: &Scene) -> String {
                     kv.push(("ray".into(), quote(r)));
                 }
                 let deg = |v: &[f32; 2]| format!("{}..{}", fmt_deg(v[0]), fmt_deg(v[1]));
+                if let Some(t) = &c.shot {
+                    kv.extend(crate::parse::shots::print(t, &|i| p.n(i)));
+                }
                 if let Some(p) = &c.pano {
                     use kiln_ir::camera::Pano;
                     kv.push(("pano".into(), p.name().into()));
@@ -599,7 +719,17 @@ pub fn print(s: &Scene) -> String {
                         Pano::Mirror | Pano::Face => {}
                     }
                 }
-                kv.push(("lens".into(), f(&c.lens)));
+                if c.shot.as_ref().is_none_or(|s| s.lens() * c.sensor / 36.0 != c.lens) {
+                    kv.push(("lens".into(), f(&c.lens)));
+                }
+                if let Some(b) = c.blur {
+                    kv.push(("blur".into(), kiln_ir::shot::Blur::NAMES[b as usize].into()));
+                }
+                match c.sharp {
+                    Some(kiln_ir::shot::Sharp::On(o)) => kv.push(("sharp".into(), p.n(o))),
+                    Some(kiln_ir::shot::Sharp::At(v)) => kv.push(("sharp".into(), f(&v))),
+                    None => {}
+                }
                 nd!(kv, "shift", c.shift, d.shift, |v: &[f32; 2]| v.map(fmt_f32).join(","));
                 if let Some(s) = &c.stereo {
                     let d = kiln_ir::camera::Stereo::default();
@@ -618,15 +748,16 @@ pub fn print(s: &Scene) -> String {
                 if c.fit != d.fit {
                     kv.push(("fit".into(), format!("{:?}", c.fit).to_lowercase()));
                 }
-                nd!(kv, "clip", c.clip, d.clip, |v: &[f32; 2]| format!(
-                    "{}..{}",
-                    fmt_f32(v[0]),
-                    fmt_f32(v[1])
-                ));
+                if c.clip != d.clip || c.clip_set {
+                    kv.push(("clip".into(), format!("{}..{}", fmt_f32(c.clip[0]), fmt_f32(c.clip[1]))));
+                }
                 if let Some(dof) = &c.dof {
                     let dd = Dof::default();
-                    kv.push(("fstop".into(), f(&dof.fstop)));
-                    nd!(kv, "focus", dof.focus, dd.focus, f);
+                    let own = c.shot.is_none() && c.blur.is_none() && c.sharp.is_none();
+                    if own || dof.fstop > 0.0 {
+                        kv.push(("fstop".into(), f(&dof.fstop)));
+                    }
+                    nd!(kv, "focus", dof.focus, if own { dd.focus } else { 0.0 }, f);
                     if let Some(fo) = dof.focus_obj {
                         kv.push(("focus_obj".into(), p.n(fo)));
                     }
@@ -686,18 +817,22 @@ pub fn print(s: &Scene) -> String {
         p.emit("clip", head, kv);
         for t in &c.tracks {
             let interp = format!("{:?}", t.interp).to_lowercase();
+            let lux = t.prop == Prop::Power
+                && matches!(s.object(t.target).map(|o| &o.kind), Some(ObjKind::Light(l)) if l.kind == LightKind::Sun);
             let mut line = format!(
                 "track {} {}.{} {}",
                 name(&c.name),
                 p.n(t.target),
-                t.prop.key(),
+                if lux { "strength" } else { t.prop.key() },
                 interp
             );
             let w = t.width();
             let per = if t.interp == Interp::Cubic { 3 } else { 1 };
             let vf = |v: &[f32]| {
-                if t.prop == Prop::Rot {
+                if t.prop.is_angle() {
                     degs(v)
+                } else if lux {
+                    v.iter().map(|x| fmt_sun(*x)).collect::<Vec<_>>().join(",")
                 } else {
                     nums(v)
                 }
@@ -764,7 +899,11 @@ pub fn print(s: &Scene) -> String {
     }
     p.out += &crate::parse::moves::print(s);
     p.out += &crate::parse::phys::print(s);
+    p.out += &crate::parse::strands::print(s);
+    p.out += &crate::parse::paint::print(s);
     p.out += &crate::parse::particles::print(s);
+    p.out += &crate::parse::smoke::print(s);
+    p.out += &crate::parse::liquid::print(s);
     p.out += &crate::code::print(s);
     let _ = p.s;
     p.out
@@ -791,5 +930,19 @@ pub(crate) fn prim_vals(p: &Prim) -> Vec<f32> {
         Prim::Star { r, inner, points } => vec![r, inner, points as f32],
         Prim::Poly { r, sides } => vec![r, sides as f32],
         Prim::Rrect { w, h, round } => vec![w, h, round],
+    }
+}
+
+/// `<p>_noise=`, `<p>_noise_size=`, `<p>_wind=` (see `parse::fog_noise`).
+fn fog_noise(kv: &mut Vec<(String, String)>, p: &str, n: &kiln_ir::FogNoise) {
+    let d = kiln_ir::FogNoise::default();
+    if n.amount != d.amount {
+        kv.push((format!("{p}_noise"), fmt_f32(n.amount)));
+    }
+    if n.size != d.size {
+        kv.push((format!("{p}_noise_size"), fmt_f32(n.size)));
+    }
+    if n.wind != d.wind {
+        kv.push((format!("{p}_wind"), nums(&n.wind)));
     }
 }

@@ -86,7 +86,7 @@ pub(crate) fn shot(
     resident: &ResidentScene,
     probe: &mut Option<GpuRealtimeSession>,
 ) -> Result<Shot> {
-    let mut out = Shot { frame, flares: vec![] };
+    let mut out = Shot { frame, ..Default::default() };
     for n in &g.nodes {
         let Op::Flare { flare, .. } = &n.op else { continue };
         if flare.at.is_some() {

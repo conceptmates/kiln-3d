@@ -156,6 +156,21 @@ fn ms_txt(ms: f64) -> String {
 /// Sync summary, rendered `(frame, png)` files, mean wall ms per frame.
 type Frames = (String, Vec<(i32, PathBuf)>, f64);
 
+/// Notes of the compiler and warnings of the Blender side as lines for a reply: the first four, then a count.
+fn told(notes: &[String], warn: &[String], n_warn: usize) -> String {
+    const MOST: usize = 4;
+    let mut t = String::new();
+    for l in notes.iter().chain(warn).take(MOST) {
+        let short: String = l.chars().take(240).collect();
+        t += &format!("\nnote: {}{}", short.replace('\n', " "), if short.len() < l.len() { "..." } else { "" });
+    }
+    let all = notes.len() + n_warn.max(warn.len());
+    if all > MOST {
+        t += &format!("\nnote: {} more", all - MOST);
+    }
+    t
+}
+
 /// Whether a `run` snippet looks like it changes Blender data (an attribute or item assignment,
 /// an operator, a data-block new/remove/link, a keyframe), not only reads it.
 ///
@@ -220,6 +235,8 @@ pub struct KilnBridge {
     pub crashes: u32,
     /// Last sync, e.g. `apply 0.8ms` (for tests and logs).
     pub last_sync: String,
+    /// What the last load or edit could not carry over to Blender, as `note:` lines.
+    told: String,
     /// Rest meshes of `armature=` objects (vertex groups for Blender's Armature modifier).
     rigs: crate::riglower::RigCache,
     /// The loaded scene had per-object material overrides (lowered to mesh copies): the next
@@ -249,6 +266,7 @@ impl KilnBridge {
             noted: false,
             crashes: 0,
             last_sync: String::new(),
+            told: String::new(),
             over: false,
             rigs: Default::default(),
         }
@@ -297,8 +315,9 @@ impl KilnBridge {
         let frames = render.and_then(|f| crate::geolower::span(scene, f));
         let render = render.is_some();
         let (geo, _) = crate::geolower::lowered_at(scene, dir, frames);
+        let geo = crate::geolower::raised(scene, geo, dir);
         // rigs: Blender poses them; skinned meshes go over with their rest mesh and weights
-        let (geo, _) = crate::riglower::for_bridge(&geo, dir, &mut self.rigs);
+        let (geo, unrigged) = crate::riglower::for_bridge(&geo, dir, &mut self.rigs);
         let geo = geo.into_owned();
         let scene: &Scene = &geo;
         let over = scene.objects.iter().any(|o| !o.mats.is_empty());
@@ -349,6 +368,10 @@ impl KilnBridge {
                     self.stale = false;
                     self.noted = false;
                 }
+                self.told = l.as_ref().map_or(String::new(), |l| {
+                    let notes: Vec<String> = unrigged.iter().chain(&l.notes).cloned().collect();
+                    told(&notes, &l.warn, l.n_warn)
+                });
                 parts.push(match l {
                     None => "warm".into(),
                     Some(l) => match (&l.reloaded, load) {
@@ -380,6 +403,9 @@ impl KilnBridge {
     ) -> Result<Frames, BackendError> {
         let sync = self.sync(scene, dir, Some(&req.frames))?;
         let mut files = vec![];
+        if let Some(s) = self.sess.as_mut() {
+            s.layers.clone_from(&req.layers);
+        }
         let t = Instant::now();
         for (i, f) in req.frames.iter().enumerate() {
             let r = self.sess.as_mut().expect("session").render(
@@ -474,6 +500,7 @@ impl BlenderBridge for KilnBridge {
             "\n({} in Blender, {sync})",
             ms_txt(v["ms"].as_f64().unwrap_or(0.0))
         ));
+        out.push_str(&self.told);
         Ok(out)
     }
 }
@@ -493,18 +520,22 @@ impl KilnBridge {
         // bridge session does it for Blender)
         let made = if req.standalone {
             let at = crate::geolower::span(s, &req.frames);
-            let geo = crate::geolower::lowered_at(s, dir, at).0.into_owned();
+            let geo = crate::geolower::raised(s, crate::geolower::lowered_at(s, dir, at).0, dir).into_owned();
             let mut assets = kiln_io::glb::Assets::new(dir);
-            let baked = kiln_io::phys::lowered_all(&geo, &mut assets).map_err(|e| {
+            let dry = kiln_io::liquid::without(&geo);
+            let baked = kiln_io::phys::lowered_all(&dry, &mut assets).map_err(|e| {
                 BackendError::new("E_RENDER", e.to_string(), "engine=cycles is Blender Cycles")
             })?;
-            Some((baked.0.into_owned(), !baked.1.is_empty()))
+            let mut s = baked.0.into_owned();
+            kiln_io::gas::hide(&assets.gas, &mut s);
+            Some((s, !baked.1.is_empty()))
         } else {
             None
         };
         let (s, particles) = made.as_ref().map_or((s, false), |m| (&m.0, m.1));
         // standalone Cycles and shot sequences bind materials per mesh: lower overrides first
         let lowered = s.lower_mat_overrides();
+        let mut said = String::new();
         let (note, files): (String, Vec<(i32, PathBuf)>) = if s
             .timeline
             .shots
@@ -561,6 +592,7 @@ impl KilnBridge {
                 }
                 None => {
                     let (sync, files, per) = self.bridge_frames(s, dir, req, spp, tmp, progress)?;
+                    said.clone_from(&self.told);
                     (
                         format!("blender-bridge spp={spp}; {sync}; {:.2}s/f", per / 1000.0),
                         files,
@@ -602,8 +634,28 @@ impl KilnBridge {
             for (f, p) in &files {
                 let dst = frame_path(&req.out, *f, n > 1);
                 std::fs::rename(p, &dst).map_err(|e| io_err(&dst, e))?;
+                if !req.layers.is_empty() {
+                    let dst = dst.with_extension("exr");
+                    std::fs::rename(p.with_extension("exr"), &dst).map_err(|e| io_err(&dst, e))?;
+                }
             }
         }
-        Ok(BridgeDone { note, jpeg })
+        Ok(BridgeDone { note: note + &said, jpeg })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What Blender cannot carry over reaches the reply: a few lines, then a count.
+    #[test]
+    fn notes_become_lines_of_the_reply() {
+        let l = |n: usize| (0..n).map(|i| format!("thing {i}\nis left out")).collect::<Vec<_>>();
+        assert_eq!(told(&[], &[], 0), "");
+        assert_eq!(told(&l(1), &["W".into()], 1), "\nnote: thing 0 is left out\nnote: W");
+        let t = told(&l(3), &l(5), 9);
+        assert!(t.matches("\nnote: ").count() == 5 && t.ends_with("\nnote: 8 more"), "{t}");
+        assert!(told(&["x".repeat(900)], &[], 0).ends_with("x..."));
     }
 }

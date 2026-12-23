@@ -338,8 +338,10 @@ impl Session {
     }
 }
 
+const ABI: &str = "export memory, kiln_abi() -> i32 (1), kiln_reserve(len: i32) -> i32 (where the input goes) and kiln_call(len: i32) -> i64 (output address << 32 | length)";
+
 const PARTICLE_ABI: &str =
-    "particle code exports kiln_particles_init, kiln_particles_block and kiln_particles_step (docs/PARTICLES.md)";
+    "particle code exports kiln_particles_init, kiln_particles_block and kiln_particles_step";
 
 /// Limits and grants for one call.
 pub(crate) struct CallSpec<'a> {
@@ -430,7 +432,7 @@ impl WasmPlugin {
                 return Err(PluginError::new(
                     "E_ABI",
                     format!("module does not export '{need}'"),
-                    "export memory, kiln_abi, kiln_reserve and kiln_call (docs/PLUGINS.md)",
+                    ABI,
                 ));
             }
         }
@@ -547,8 +549,7 @@ impl WasmPlugin {
     ) -> Result<(Vec<u8>, String), PluginError> {
         let _tick = eng.ticker.enter();
         let (mut store, inst) = self.instance(eng, spec)?;
-        let abi =
-            |m: String| PluginError::new("E_ABI", m, "see the ABI section of docs/PLUGINS.md");
+        let abi = |m: String| PluginError::new("E_ABI", m, ABI);
         let reserve = inst
             .get_typed_func::<i32, i32>(&mut store, "kiln_reserve")
             .map_err(|e| abi(format!("kiln_reserve: {e}")))?;

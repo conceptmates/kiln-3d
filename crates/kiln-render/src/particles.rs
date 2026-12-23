@@ -15,7 +15,7 @@ use std::time::Instant;
 
 /// A baked system and the snapshot objects that stand for it.
 pub(crate) struct Bound {
-    cloud: Cloud,
+    pub cloud: Cloud,
     draw: Draw,
 }
 
@@ -24,6 +24,8 @@ enum Draw {
     Quads(usize),
     /// Per source object: its versions, fine to coarse.
     Copies(Vec<Vec<Level>>),
+    /// The object that stands for a grid of densities (`draw=fog`).
+    Smoke(usize),
 }
 
 /// One version of a source object.
@@ -52,7 +54,12 @@ pub(crate) fn bind(
         for l in &mut snap.scene.lights {
             l.shadow_group |= cloud.lamps.contains(&l.name);
         }
-        let draw = if cloud.protos.is_empty() {
+        let draw = if cloud.p.draw == kiln_ir::particles::Draw::Fog {
+            let Some(&oi) = objects_of(cloud.host).first() else {
+                continue; // hidden
+            };
+            Draw::Smoke(oi)
+        } else if cloud.protos.is_empty() {
             let Some(&oi) = objects_of(cloud.host).first() else {
                 continue; // hidden
             };
@@ -217,15 +224,48 @@ fn coarser(src: &[Arc<Mesh>], cells: f32) -> (Vec<Mesh>, f32) {
 pub(crate) fn quads(all: &[Bound]) -> impl Iterator<Item = usize> + '_ {
     all.iter().filter_map(|b| match b.draw {
         Draw::Quads(o) => Some(o),
-        Draw::Copies(_) => None,
+        Draw::Copies(_) | Draw::Smoke(_) => None,
     })
+}
+
+/// Objects that stand for particles drawn as fog.
+pub(crate) fn smoke(all: &[Bound]) -> impl Iterator<Item = usize> + '_ {
+    all.iter().filter_map(|b| match b.draw {
+        Draw::Smoke(o) => Some(o),
+        _ => None,
+    })
+}
+
+/// Fill the grids of the particles drawn as fog for `time` (seconds) and put their bodies in place.
+pub(crate) fn fill(all: &[Bound], r: &mut ResidentScene, fog: &mut jolteon_ir::KilnFog, time: f64) -> Result<bool> {
+    let mut any = false;
+    for b in all {
+        let Draw::Smoke(o) = b.draw else { continue };
+        let Some(body) = fog.bodies.iter_mut().find(|f| f.object == o) else { continue };
+        let Some(g) = &mut body.grid else { continue };
+        let bad = |e| input_err(format!("particles '{}': {e}", b.cloud.name));
+        let t = Instant::now();
+        match kiln_io::smoke::grid(&b.cloud, time * b.cloud.fps as f64).map_err(bad)? {
+            Some(n) => {
+                r.write_fog_grid(g.slot, &n.values).map_err(bad)?;
+                (g.peak, g.rgb, g.dims) = (n.peak, n.rgb, n.dims.map(|d| d as u32));
+                let half = n.dims.map(|d| 0.5 * d as f32 * n.cell);
+                body.half = Vec3::new(half[0], half[1], half[2]);
+                body.center = Vec3::new(n.lo[0], n.lo[1], n.lo[2]) + body.half;
+            }
+            None => g.peak = 0.0,
+        }
+        any = true;
+        split("smoke", t);
+    }
+    Ok(any)
 }
 
 /// Mesh copies the fullest frames can need.
 pub(crate) fn pool(all: &[Bound]) -> usize {
     all.iter()
         .map(|b| match &b.draw {
-            Draw::Quads(_) => 0,
+            Draw::Quads(_) | Draw::Smoke(_) => 0,
             Draw::Copies(p) => {
                 b.cloud.peak() * p.iter().map(|l| l[0].objects.len()).max().unwrap_or(0)
             }
@@ -241,6 +281,7 @@ pub(crate) fn prepare(
 ) -> std::result::Result<(), String> {
     for b in all {
         match &b.draw {
+            Draw::Smoke(_) => {}
             Draw::Quads(o) => r.set_particle_quads(*o, b.cloud.round(), b.cloud.p.soft, b.cloud.lit)?,
             Draw::Copies(p) => {
                 for o in p.iter().flatten().flat_map(|l| &l.objects) {
@@ -311,7 +352,8 @@ fn view(c: &Camera) -> View {
 /// `time`, and whether any particle moves.
 pub(crate) fn paths(all: &[Bound], time: f64, len: f64, max: usize) -> Result<Vec<[Vec3; 3]>> {
     let mut out = vec![];
-    for b in all {
+    // fog keeps the shape it has in the middle of the shutter: it is blurred enough
+    for b in all.iter().filter(|b| !matches!(b.draw, Draw::Smoke(_))) {
         let fps = b.cloud.fps as f64;
         let bad = |e| input_err(format!("particles '{}': {e}", b.cloud.name));
         let now = b.cloud.at(time * fps).map_err(bad)?;
@@ -349,6 +391,7 @@ pub(crate) fn update(
     for b in all {
         let f = time * b.cloud.fps as f64;
         match &b.draw {
+            Draw::Smoke(_) => {}
             Draw::Quads(o) => {
                 // the object's own space (glTF's axes)
                 let inv = scene.objects[*o].transform.inverse();

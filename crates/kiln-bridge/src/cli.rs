@@ -110,7 +110,9 @@ fn load_scene(p: &Path) -> Result<(Scene, PathBuf), BridgeError> {
         .and_then(|c| c.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     // `geo` lines: evaluated by kiln-geo, as the native renderer sees them
-    let s = crate::geo::lowered(&s, &base).0.into_owned();
+    let mut low = crate::geo::lowered(&s, &base).0.into_owned();
+    kiln_io::geo::raised(&s, &mut low, &mut kiln_io::glb::Assets::new(&base));
+    let s = low;
     Ok((s, base))
 }
 

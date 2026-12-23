@@ -2,8 +2,16 @@
 //! render (fast/pt/blender), view, parts, plugin, blender, mcp and doctor, each the library entry
 //! of its crate. Features `render`, `bridge`, `viewer`, `plugins` (all default) allow a lean build.
 //! Output is compact and capped.
+mod cam;
 mod doctor;
+#[cfg(all(feature = "render", feature = "seq"))]
+mod farm;
+#[cfg(all(feature = "render", feature = "seq"))]
+#[cfg(all(feature = "render", feature = "seq"))]
+mod farm_plan;
+mod limits;
 mod render;
+mod warm;
 mod sim;
 
 use kiln_io::glb::{self, Assets};
@@ -13,21 +21,29 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "usage:
-  kiln import <scene.glb|sequence.json> [--extras extras.json] [-o scene.kiln]
+  kiln import <file.glb|gltf|obj|stl|ply|fbx|bvh|spz|sequence.json> [--scale N] [--up y|z] [--extras extras.json] [-o scene.kiln]
   kiln check <scene.kiln> [--deep]      errors as file:line:col: msg (hint); exit 1 on error
   kiln print <scene.kiln> [--all] [-o out.kiln]
   kiln info <scene.kiln>
-  kiln export <scene.kiln> -o <out.glb|sequence.json>   (+ extras.json next to the glb)
+  kiln edit <scene.kiln> '<lines>'      change it as the MCP tool `edit` does: add, import, key, aim=, undo; replies the same
+  kiln inspect <scene.kiln> what=..     measure it as the MCP tool `inspect` does (what=help lists what)
+  kiln export <scene.kiln> -o <out.glb|obj|stl|ply|sequence.json>   (+ extras.json next to the glb)
   kiln sel <scene.kiln> <selector>
   kiln render <scene.kiln> [--mode fast|pt|blender] [--frames 0..59] [-o out.png|out.mp4] ...
+  kiln render <film.kiln> --hosts local,mini [-o out.mp4]   one film on several machines (ssh + rsync)
   kiln sim <scene.kiln> [--json]        bake rigid bodies and cloth, report contacts, rest and overlap
+  kiln cam <scene.kiln> [Cam] [check|places|sheet|use N]   what a camera shows, what goes wrong, better places
+  kiln look <real.jpg|mp4> [at=s] [vs=mine.png] [depth=f]   what a real picture shows, what yours does otherwise (kiln look --help)
+  kiln track <clip.mp4> [-o clip.kiln]   the camera and the lens of a real clip (kiln track --help)
   kiln seq render <edit.kiln> <out.mp4>  video sequencer + audio mix (kiln seq help)
   kiln view <scene.kiln> [--mode fast|pt] [--once --out f.png]   live viewer (kiln view --help)
   kiln parts list|describe|make|add|bench ...   standard parts library
   kiln plugin list|install|run|run-script ...   plugins and scripts
   kiln blender render|script|bench|check ...    Blender-identical mode, JSON out
   kiln blender import <f.blend> -o <s.kiln>     a .blend as .kiln (+ .glb), drops listed
+  kiln guide [word]                     start here: what you want and the line that does it; a word explained
   kiln mcp [--project scene.kiln]       stdio MCP server for agents (docs/MCP setup in README)
+  kiln warm [--graphs]                  compile the GPU kernels now (once per machine and driver, takes minutes)
   kiln doctor [--json]                  what works here: GPU, Blender, Cycles, ffmpeg, Python, KILN_HOME
   kiln --version";
 
@@ -44,17 +60,28 @@ fn not_built(feature: &str, cmd: &str) -> ExitCode {
 fn delegate(cmd: &str, rest: &[String]) -> Option<ExitCode> {
     let rest = rest.to_vec();
     Some(match cmd {
+        #[cfg(all(feature = "render", feature = "seq"))]
+        "render" if rest.iter().any(|a| a == "--hosts") => farm::run_film(&rest),
+        #[cfg(all(feature = "render", feature = "seq"))]
+        "farm-part" => farm::run_part(&rest),
         "render" => render::run(&rest),
         "doctor" => doctor::run(&rest),
+        "warm" => warm::run(&rest),
         "sim" => sim::run(&rest),
+        "cam" => cam::run(&rest),
+        "look" => look(&rest),
+        "track" => kiln_track::cli::run(&rest),
         "mcp" => kiln_mcp::cli::run(rest),
+        "guide" => guide(&rest),
+        "edit" => kiln_mcp::cli::edit(rest),
+        "inspect" => kiln_mcp::cli::inspect(rest),
         "parts" => kiln_parts::cli::run(rest),
         #[cfg(feature = "viewer")]
         "view" => kiln_viewer::cli::run(rest),
         #[cfg(not(feature = "viewer"))]
         "view" => not_built("viewer", cmd),
         #[cfg(feature = "seq")]
-        "seq" => kiln_seq::cli::run(rest),
+        "seq" => kiln_seq::cli::run(rest, &mut kiln_mcp::gpu::EditScenes::printing()),
         #[cfg(not(feature = "seq"))]
         "seq" => not_built("seq", cmd),
         #[cfg(feature = "plugins")]
@@ -82,6 +109,40 @@ fn delegate(cmd: &str, rest: &[String]) -> Option<ExitCode> {
     })
 }
 
+/// `kiln look real.jpg [vs=mine.png]`: what a real picture or film shows, and what a render does otherwise.
+fn look(words: &[String]) -> ExitCode {
+    use kiln_mcp::likeness::{run, Ask, USAGE};
+    if words.is_empty() || words.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return if words.is_empty() { ExitCode::from(2) } else { ExitCode::SUCCESS };
+    }
+    match Ask::parse(words).and_then(|a| run(&a, Path::new("."), None)) {
+        Ok(t) => {
+            println!("{t}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("kiln look: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `kiln guide [word ..]`: the text of the MCP call `inspect what=help sel=<word>`; without a word the card.
+fn guide(words: &[String]) -> ExitCode {
+    let q = match words {
+        [] => "guide".to_string(),
+        w => w.join(" "),
+    };
+    let t = kiln_mcp::tools::help(Some(&q));
+    if t.starts_with("no help topic") {
+        eprintln!("kiln guide: nothing about '{q}'; `kiln guide` lists all words at its end");
+        return ExitCode::from(2);
+    }
+    println!("{t}");
+    ExitCode::SUCCESS
+}
+
 const PRINT_CAP: usize = 200;
 const ERR_CAP: usize = 20;
 
@@ -89,6 +150,7 @@ struct Args {
     pos: Vec<String>,
     out: Option<String>,
     extras: Option<String>,
+    how: kiln_io::convert::How,
     flags: Vec<String>,
 }
 
@@ -97,6 +159,7 @@ fn args(raw: &[String]) -> Result<Args, String> {
         pos: vec![],
         out: None,
         extras: None,
+        how: Default::default(),
         flags: vec![],
     };
     let mut it = raw.iter();
@@ -104,6 +167,17 @@ fn args(raw: &[String]) -> Result<Args, String> {
         match x.as_str() {
             "-o" | "--out" => a.out = Some(it.next().ok_or("-o needs a path")?.clone()),
             "--extras" => a.extras = Some(it.next().ok_or("--extras needs a path")?.clone()),
+            "--scale" => {
+                let v = it.next().and_then(|v| v.parse().ok()).filter(|s: &f64| *s > 0.0);
+                a.how.scale = Some(v.ok_or("--scale needs metres per unit, e.g. 0.01")?);
+            }
+            "--up" => {
+                a.how.up = Some(match it.next().map(String::as_str) {
+                    Some("y") => kiln_io::convert::Up::Y,
+                    Some("z") => kiln_io::convert::Up::Z,
+                    _ => return Err("--up y or --up z".into()),
+                })
+            }
             f if f.starts_with("--") => a.flags.push(f.to_string()),
             _ => a.pos.push(x.clone()),
         }
@@ -155,7 +229,7 @@ fn load(path: &str) -> Result<Scene, ExitCode> {
         }
         ExitCode::from(1)
     })?;
-    for n in kiln_ir::camera::idle_keys(&s) {
+    for n in kiln_ir::keys::idle(&s).iter().chain(&kiln_ir::matgraph::idle_channels(&s)) {
         eprintln!("warning: {n}");
     }
     Ok(s)
@@ -201,7 +275,7 @@ fn cmd_import(a: &Args) -> Result<ExitCode, String> {
         .as_deref()
         .map(dir_of)
         .unwrap_or_else(|| PathBuf::from("."));
-    let r = if input.ends_with(".json") {
+    let mut r = if input.ends_with(".json") {
         let v: serde_json::Value =
             serde_json::from_str(&read(input)?).map_err(|e| format!("{input}: {e}"))?;
         let name = dir_of(input)
@@ -232,8 +306,9 @@ fn cmd_import(a: &Args) -> Result<ExitCode, String> {
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned());
         }
-        kiln_io::import::import_gltf(Path::new(input), &o).map_err(|e| format!("{input}: {e}"))?
+        kiln_io::convert::import_file(Path::new(input), &o, a.how).map_err(|e| format!("{input}: {e}"))?
     };
+    let gloss = kiln_io::gloss::after_import(&mut r);
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     let text = kiln_lang::print(&r.scene);
     match &a.out {
@@ -251,6 +326,9 @@ fn cmd_import(a: &Args) -> Result<ExitCode, String> {
     if !r.dropped.is_empty() {
         eprintln!("dropped: {}", capped(&r.dropped, 12));
     }
+    if let Some(g) = gloss {
+        eprintln!("{g}");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -266,18 +344,18 @@ fn cmd_check(a: &Args) -> Result<ExitCode, String> {
         for m in &s.meshes {
             if let MeshSrc::Ref(r) = &m.src {
                 if let Err(e) = kiln_io::load::mesh_data(&mut assets, r) {
-                    errs.push(format!("mesh {}: {e}", m.name));
+                    errs.push(("mesh", &m.name, 0, e.to_string()));
                 }
             }
         }
         for c in &s.clips {
             if let Err(e) = kiln_io::load::clip_tracks(&s, c, &mut assets) {
-                errs.push(format!("clip {}: {e}", c.name));
+                errs.push(("clip", &c.name, 0, e.to_string()));
             }
         }
         for k in &s.skins {
             if let Err(e) = kiln_io::load::skin_ibm(&s, k, &mut assets) {
-                errs.push(format!("skin {}: {e}", k.name));
+                errs.push(("skin", &k.name, 0, e.to_string()));
             }
         }
         for m in &s.materials {
@@ -291,27 +369,83 @@ fn cmd_check(a: &Args) -> Result<ExitCode, String> {
                         .is_ok()
                 };
                 if !ok {
-                    errs.push(format!(
-                        "mat {}: texture {}#{} not found",
-                        m.name, t.src.file, t.src.frag
-                    ));
+                    errs.push(("mat", &m.name, 0, format!("texture {} not found", t.src)));
+                }
+            }
+        }
+        for o in &s.objects {
+            for (i, r) in o.strands.iter().enumerate().filter_map(|(i, x)| Some((i, x.map.as_ref()?))) {
+                if let Err(e) = kiln_io::mask::Mask::load(&mut assets, r) {
+                    errs.push(("strands", &o.name, i, e));
                 }
             }
         }
         if !errs.is_empty() {
-            for e in errs.iter().take(ERR_CAP) {
-                println!("{path}:0:0: {e} (fix the asset path or fragment)");
+            let src = read(path).unwrap_or_default();
+            for (kw, name, nth, e) in errs.iter().take(ERR_CAP) {
+                let at = line_of(&src, kw, name, *nth);
+                println!("{path}:{at}: {kw} {name}: {e} (fix the asset path or fragment)");
             }
             return Ok(ExitCode::from(1));
         }
     }
     match run_code(&s, path) {
         Ok(st) => {
+            let film = kiln_io::stage::Film::new(&s, &mut Assets::quick(dir_of(path)));
+            let bad = film.map(|f| f.bad).unwrap_or_default();
+            if !bad.is_empty() {
+                let name = |i| s.object(i).map_or("?", |o| o.name.as_str());
+                bad.iter().for_each(|(i, why)| println!("{path}:0:0: cam {}: {why}", name(*i)));
+                return Ok(ExitCode::from(1));
+            }
+            let mut l = limits::of(&s);
+            if a.flags.iter().any(|f| f == "--deep") {
+                l.extend(limits::bald(&s, &mut Assets::new(dir_of(path))));
+            }
+            let src = read(path).unwrap_or_default();
+            for x in l.iter().take(ERR_CAP) {
+                let at = key_of(&src, x);
+                let kind = if x.fails { "" } else { "note: " };
+                let name = if x.name.is_empty() { String::new() } else { format!(" {}", x.name) };
+                println!("{path}:{at}: {kind}{}{name}: {}", x.kw, x.say);
+            }
+            if l.iter().any(|x| x.fails) {
+                return Ok(ExitCode::from(1));
+            }
+            // what a near limit takes out of the picture goes without a trace otherwise
+            for (id, say) in kiln_io::views::cuts(&s, &mut Assets::quick(dir_of(path))).unwrap_or_default() {
+                let name = s.object(id).map_or("", |o| o.name.as_str());
+                println!("{path}:{}: note: cam {say}", line_of(&src, "cam", name, 0));
+            }
             println!("ok: {}", counts(&s));
             st.iter().for_each(|x| println!("{x}"));
             Ok(ExitCode::SUCCESS)
         }
         Err(c) => Ok(c),
+    }
+}
+
+/// `line:col` of the `nth` statement `kw name ...` in a scene file (`0:0` when code or an import made it).
+fn line_of(src: &str, kw: &str, name: &str, nth: usize) -> String {
+    let is = |l: &str| {
+        let rest = l.trim_start().strip_prefix(kw).filter(|r| r.starts_with([' ', '\t']));
+        rest.map(str::trim_start).is_some_and(|r| {
+            let (quoted, plain) = (format!("\"{name}\""), r.split_whitespace().next());
+            name.is_empty() || r.starts_with(&quoted) || plain == Some(name)
+        })
+    };
+    let found = src.lines().enumerate().filter(|(_, l)| is(l)).nth(nth);
+    found.map_or("0:0".into(), |(i, l)| format!("{}:{}", i + 1, l.len() - l.trim_start().len() + 1))
+}
+
+/// `line:col` of the `key=` a limit is about, else of its line.
+fn key_of(src: &str, l: &limits::Limit) -> String {
+    let at = line_of(src, l.kw, &l.name, l.nth);
+    let line = at.split(':').next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+    let text = src.lines().nth(line.wrapping_sub(1)).unwrap_or("");
+    match text.find(&format!(" {}=", l.key)).filter(|_| !l.key.is_empty()) {
+        Some(c) => format!("{line}:{}", text[..c].chars().count() + 2),
+        None => at,
     }
 }
 
@@ -397,6 +531,7 @@ fn cmd_info(a: &Args) -> Result<ExitCode, String> {
                 .iter()
                 .flat_map(|m| m.tex.iter().map(|t| t.src.file.clone())),
         )
+        .chain(s.objects.iter().flat_map(|o| &o.strands).filter_map(|x| Some(x.map.as_ref()?.file.clone())))
         .collect();
     files.sort();
     files.dedup();
@@ -424,6 +559,18 @@ fn cmd_export(a: &Args) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let mut assets = Assets::new(dir_of(path));
+    if [".obj", ".stl", ".ply"].iter().any(|e| out.to_lowercase().ends_with(e)) {
+        // `geo` graphs run in kiln-mcp; glTF export leaves them to the renderer
+        let (s, _) = kiln_mcp::geolower::lowered(&s, &dir_of(path));
+        let f = kiln_io::convert::export_mesh(&s, &mut assets, Path::new(out)).map_err(|e| format!("{path}: {e}"))?;
+        println!("{} in {:.1} ms", f.join(" "), t0.elapsed().as_secs_f64() * 1e3);
+        let phys = |o: &&kiln_ir::Object| o.phys.as_ref().is_some_and(|p| p.liquid.is_some() || p.smoke.is_some());
+        let wet: Vec<String> = s.objects.iter().filter(phys).map(|o| o.name.clone()).collect();
+        if !wet.is_empty() {
+            eprintln!("dropped: liquid and smoke ({}): only fast and pt draw them", capped(&wet, 12));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let r = kiln_io::export::export_glb(&s, &mut assets, Path::new(out))
         .map_err(|e| format!("{path}: {e}"))?;
     println!(
@@ -466,6 +613,7 @@ fn cmd_sel(a: &Args) -> Result<ExitCode, String> {
 fn main() -> ExitCode {
     #[cfg(feature = "plugins")]
     kiln_plugin::particles::register();
+    kiln_mcp::first::search_path();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = raw.split_first() else {
         eprintln!("{USAGE}");

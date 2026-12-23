@@ -7,11 +7,11 @@ const USAGE: &str = "kiln-plugin: drop-in Kiln plugins (WASM, Python) and script
 usage:
   kiln-plugin list [--project DIR] [--dir DIR]...
   kiln-plugin install <dir|file.zip|script.py> [--project DIR] [--force]
-  kiln-plugin run <plugin[.op]> <scene.kiln> [--args JSON] [--sel SEL] [-o OUT] [--dry-run] [--project DIR] [--dir DIR]...
+  kiln-plugin run <plugin[.op]> <scene.kiln> [--args JSON] [--sel SEL] [-o OUT] [--dry-run] [--rewrite] [--project DIR] [--dir DIR]...
   kiln-plugin run-script <file.py> <scene.kiln> [--args JSON] [--sel SEL] [-o OUT] [--dry-run]
 roots: --dir DIRs, then <project>/plugins (default ./plugins), then $KILN_HOME/plugins (~/.kiln/plugins).
 install goes to $KILN_HOME/plugins, or <project>/plugins with --project.
-run writes the scene back in place unless -o or --dry-run; prints `ok rev N: ...` or errors.";
+run writes the scene back in place unless -o or --dry-run, only the lines that change; prints `ok rev N: ...` or errors.";
 
 #[derive(Default)]
 struct Opts {
@@ -22,6 +22,7 @@ struct Opts {
     sel: Option<String>,
     out: Option<PathBuf>,
     dry: bool,
+    anew: bool,
     force: bool,
 }
 
@@ -41,6 +42,7 @@ fn parse(argv: &[String]) -> Result<Opts, String> {
             "--sel" => o.sel = Some(val("--sel")?),
             "-o" | "--out" => o.out = Some(val("-o")?.into()),
             "--dry-run" => o.dry = true,
+            "--rewrite" => o.anew = true,
             "--force" => o.force = true,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
@@ -81,7 +83,7 @@ fn run_cmd(o: &Opts, host: &mut Host, target: &str, scene_path: &Path) -> ExitCo
             )])
         }
     };
-    let mut scene = match kiln_lang::parse(&text) {
+    let mut scene = match kiln_lang::seq::parse_scene(&text) {
         Ok(s) => s,
         Err(errs) => {
             let e: Vec<PluginError> = errs
@@ -134,14 +136,9 @@ fn run_cmd(o: &Opts, host: &mut Host, target: &str, scene_path: &Path) -> ExitCo
     };
     let dest = o.out.clone().unwrap_or_else(|| scene_path.to_path_buf());
     if !out.changes.is_empty() || o.out.is_some() {
-        let tmp = dest.with_extension("kiln.tmp");
-        let text = kiln_lang::print(&scene);
-        if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &dest)) {
-            return fail(&[PluginError::new(
-                "E_IO",
-                format!("write {}: {e}", dest.display()),
-                "",
-            )]);
+        match kiln_lang::filetext::update(scene_path, &text, &scene, &dest, o.anew) {
+            Ok(note) => note.iter().for_each(|n| println!("! {n}")),
+            Err((code, msg, hint)) => return fail(&[PluginError::new(code, msg, hint)]),
         }
     }
     println!("{} -> {}", out.summary(&scene), dest.display());

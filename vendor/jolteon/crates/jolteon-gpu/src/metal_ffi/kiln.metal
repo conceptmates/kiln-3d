@@ -476,6 +476,34 @@ static inline float aperture_edge(float2 o, float r, uint blades, float turn) {
     return r * cos(t) / cos(0.5f * s);
 }
 
+// kiln patch k142: cos and sin of q * 2.39996323 (the golden angle)
+constant float2 KILN_SPIRAL[96] = {
+    float2(1.0f, 0.0f), float2(-0.737368822f, 0.675490379f), float2(0.087425545f, -0.996171057f), float2(0.608439267f, 0.79360044f),
+    float2(-0.984713554f, -0.174181595f), float2(0.843755186f, -0.536728203f), float2(-0.259603322f, 0.965715349f), float2(-0.460907787f, -0.887448013f),
+    float2(0.939321518f, 0.343037963f), float2(-0.924345315f, 0.381556928f), float2(0.423845619f, -0.90573442f), float2(0.29928413f, 0.954164028f),
+    float2(-0.865212202f, -0.501405835f), float2(0.976675391f, -0.214721262f), float2(-0.575128019f, 0.818063438f), float2(-0.128512248f, -0.991707921f),
+    float2(0.764649928f, 0.644445896f), float2(-0.999145985f, 0.041319102f), float2(0.708828628f, -0.705380738f), float2(-0.046190467f, 0.99893266f),
+    float2(-0.640709758f, -0.767783165f), float2(0.991069496f, 0.133346319f), float2(-0.820858061f, 0.571132302f), float2(0.219480991f, -0.975616753f),
+    float2(0.497184396f, 0.867644906f), float2(-0.952693939f, -0.303931266f), float2(0.907789588f, -0.419425935f), float2(-0.386057764f, 0.922474623f),
+    float2(-0.338455528f, -0.940982401f), float2(0.885190964f, 0.465227842f), float2(-0.966969192f, 0.254893243f), float2(0.540835202f, -0.841128588f),
+    float2(0.169378981f, 0.985551f), float2(-0.790624857f, -0.612300873f), float2(0.996585488f, -0.082567632f), float2(-0.679077566f, 0.734066486f),
+    float2(0.004876018f, -0.999988139f), float2(0.671886742f, 0.740653932f), float2(-0.995732903f, -0.092282332f), float2(0.796558321f, -0.604561687f),
+    float2(-0.178981945f, 0.983852386f), float2(-0.5326069f, -0.84636277f), float2(0.964437544f, 0.264310926f), float2(-0.88968575f, 0.456573397f),
+    float2(0.347615808f, -0.937637031f), float2(0.377043515f, 0.926195562f), float2(-0.903656185f, -0.428258687f), float2(0.9556126f, -0.294626206f),
+    float2(-0.505615354f, 0.862758994f), float2(-0.209960148f, -0.977709949f), float2(0.815251589f, 0.579106987f), float2(-0.992322266f, 0.123678923f),
+    float2(0.648163795f, -0.761500955f), float2(0.036450572f, 0.999335468f), float2(-0.70191884f, -0.712256968f), float2(0.998695731f, 0.051056921f),
+    float2(-0.77089572f, 0.636961401f), float2(0.138173416f, -0.990408063f), float2(0.567126095f, 0.823630989f), float2(-0.974535823f, -0.224231794f),
+    float2(0.870058894f, -0.492947817f), float2(-0.308573008f, 0.951200664f), float2(-0.414994538f, -0.909823895f), float2(0.920581222f, 0.39055118f),
+    float2(-0.942621529f, 0.333863258f), float2(0.46953851f, -0.88291198f), float2(0.250175238f, 0.968200564f), float2(-0.838481426f, -0.54493016f),
+    float2(0.986365199f, -0.164571404f), float2(-0.61614871f, 0.787629843f), float2(-0.077707283f, -0.996976197f), float2(0.730746567f, 0.682648838f),
+    float2(-0.999952435f, -0.009751921f), float2(0.74392122f, -0.66826731f), float2(-0.097136445f, 0.995271087f), float2(-0.600670457f, -0.79949671f),
+    float2(0.982967913f, 0.183777109f), float2(-0.848949671f, 0.528473675f), float2(0.269010395f, -0.963137269f), float2(0.452229857f, 0.891901433f),
+    float2(-0.935930908f, -0.35218361f), float2(0.928022981f, -0.372522861f), float2(-0.432659835f, 0.901557267f), float2(-0.289963126f, -0.957037807f),
+    float2(0.860279441f, 0.509822726f), float2(-0.978723645f, 0.20518285f), float2(0.583081484f, -0.812413692f), float2(0.118831299f, 0.992914438f),
+    float2(-0.758326471f, -0.651874959f), float2(0.999501526f, -0.031569734f), float2(-0.715676367f, 0.698432028f), float2(0.055933591f, -0.998434484f),
+    float2(0.633189023f, 0.773997188f), float2(-0.989721477f, -0.143008575f), float2(0.826390803f, -0.56309706f), float2(-0.228988409f, 0.973429143f),
+};
+
 // Gather: the disc of pixels sized by the 3 x 3 tile max, scatter-as-gather weights; replaces the beauty rgb.
 // params[0] = w, h, tiles x, tiles y; [1] = blades, their turn, width / height of the blur.
 kernel void kernel_kiln_dof_gather(
@@ -522,31 +550,43 @@ kernel void kernel_kiln_dof_gather(
     float4 near = float4(0.0f);
     float4 same = float4(0.0f);
     float4 far = float4(0.0f);
+    bool plain = wide == 1.0f && blades < 3u; // kiln patch k142: a round aperture needs no shape
+    int ix = 0, iy = 0;
     for (int k = 0; k < min(inner + outer, 217); ++k) {
-        int ox = k % side - g;
-        int oy = k / side - g;
+        int ox = ix - g;
+        int oy = iy - g;
+        if (++ix == side) {
+            ix = 0;
+            ++iy;
+        }
         float px = 1.0f;
         if (k >= inner) {
             float q = float(k - inner);
             float r = sqrt(rg * rg + ring * (q + 0.5f) / float(outer));
-            float a = q * 2.39996323f;
-            ox = int(rint(r * cos(a) * wide));
-            oy = int(rint(r * sin(a)));
+            float2 a = KILN_SPIRAL[k - inner];
+            ox = int(rint(r * a.x * wide));
+            oy = int(rint(r * a.y));
             // an oval ring reaches into the pixels already taken
             if (wide != 1.0f && max(abs(ox), abs(oy)) <= g) continue;
             px = ring_px;
         }
+        float d = sqrt(float(ox * ox + oy * oy));
+        if (plain && reach - d + 0.5f <= 0.0f) continue; // kiln patch k142: no blur here is that wide
         int sx = clamp(int(tid.x) + ox, 0, int(w) - 1);
         int sy = clamp(int(tid.y) + oy, 0, int(h) - 1);
         float4 s = prep[uint(sy) * w + uint(sx)];
-        float d = sqrt(float(ox * ox + oy * oy));
         float coc_s = fabs(s.w);
         // the blur of a point is the aperture, upside down in front of the focus
-        float2 o = float2(-float(ox) / wide, float(oy));
-        float r = length(o);
-        float f = d / max(r, 1e-6f); // pixels in one step across the aperture, this way
-        float ds = aperture_edge(s.w < 0.0f ? -o : o, r, blades, turn);
-        float dc = aperture_edge(c.w < 0.0f ? -o : o, r, blades, turn);
+        float f = 1.0f; // pixels in one step across the aperture, this way
+        float ds = d;
+        float dc = d;
+        if (!plain) {
+            float2 o = float2(-float(ox) / wide, float(oy));
+            float r = length(o);
+            f = d / max(r, 1e-6f);
+            ds = aperture_edge(s.w < 0.0f ? -o : o, r, blades, turn);
+            dc = aperture_edge(c.w < 0.0f ? -o : o, r, blades, turn);
+        }
         float ws = (d < 0.5f ? 1.0f : saturate((coc_s - ds) * f + 0.5f)) * px / max(max(area * coc_s * coc_s, 1.0f), px);
         float kn = saturate(c.w - s.w - 0.5f);
         float kf = saturate(s.w - c.w - 0.5f);

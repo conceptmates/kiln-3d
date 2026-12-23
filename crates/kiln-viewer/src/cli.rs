@@ -22,6 +22,7 @@ kiln-view <scene.kiln> [options]       window: orbit / scrub / play, live reload
   --hud            burn the HUD into dumped PNGs
   --log FILE       JSON lines: every frame's timings and every live edit
 keys: drag orbit | shift-drag / right-drag pan | wheel / pinch zoom | c scene/viewer cam | f home
+      click select | drag the selection: w move (ctrl/alt: up and down), e turn, t size | k key | z undo, shift-z redo | esc
       space play | left/right step (shift x10) | home/end | 1 fast | 2 pt | h HUD | r reload | s PNG | q quit";
 
 /// Parsed command line.

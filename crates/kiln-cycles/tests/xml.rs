@@ -67,3 +67,35 @@ cam Cam pos=0,-6,1.5 rot=80,0,0
     );
     assert!(!x.contains(&format!("from=\"{node} normal\"")));
 }
+
+/// `vis` keys decide over `hide=`, both ways, as in the other renderers.
+#[test]
+fn vis_keys_win_over_hide() {
+    let s = kiln_lang::parse(
+        "kiln 1\nscene t\ntimeline fps=24 frames=0..10\nmesh Box cube size=1\nobj A mesh=Box hide=true\nobj B mesh=Box pos=3,0,0\nobj C mesh=Box pos=6,0,0 hide=true\n\
+         cam Cam pos=0,-9,1 rot=90,0,0\nclip c\ntrack c A.vis step 0:0 5:1\ntrack c B.vis step 0:1 5:0\n",
+    )
+    .unwrap();
+    let tmp = std::env::temp_dir().join("kiln-cycles-xml-vis");
+    let mut ex = Exporter::new(&s, Path::new("."), &tmp, &tmp).unwrap();
+    let id = |n: &str| s.objects.iter().find(|o| o.name == n).unwrap().id.0;
+    for (f, seen) in [(1, "B"), (6, "A")] {
+        let r = ex.frame(f).unwrap();
+        assert!(r.objects == 1 && r.xml.contains(&format!("name=\"o{}_0\"", id(seen))), "frame {f} shows {seen}");
+    }
+}
+
+/// What this exporter does not draw is said, so the scene goes to Blender's own Cycles.
+#[test]
+fn what_is_not_drawn_is_named() {
+    let no = |lines: &str| {
+        let t = format!("kiln 1\nscene t\nmesh Box cube size=1\n{lines}cam Cam pos=0,-9,1 rot=90,0,0\n");
+        kiln_cycles::xml::unsupported(&kiln_lang::parse(&t).unwrap())
+    };
+    let plain = "obj A mesh=Box\nlight L area power=60 pos=0,0,3\n";
+    assert!(no(plain).is_empty());
+    assert_eq!(no(&plain.replace("power=60", "power=60 only=A")), ["only= of L"]);
+    assert_eq!(no(&plain.replace("obj A mesh=Box", "obj A mesh=Box shadow_catcher=true")), ["shadow_catcher= or holdout= of A"]);
+    assert_eq!(no(&plain.replace("obj A mesh=Box", "obj A mesh=Box holdout=true")), ["shadow_catcher= or holdout= of A"]);
+    assert_eq!(no(&format!("render round=auto\n{plain}")), ["rounded edges (render round=)"]);
+}

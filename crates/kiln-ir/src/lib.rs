@@ -20,18 +20,27 @@
 //! ```
 pub mod camera;
 pub mod code;
+pub mod keys;
 pub use code::Code;
 pub mod moves;
 pub mod expr;
 pub mod math;
+pub mod matgraph;
 pub mod noise;
+pub mod paint;
 pub mod particles;
 pub mod phys;
 mod scene;
 mod select;
+pub mod shot;
 pub mod seq;
+pub mod smoke;
+pub mod liquid;
+pub mod strands;
+pub mod sun;
 mod tx;
 
+pub use matgraph::*;
 pub use scene::*;
 pub use select::{glob, select, Selector};
 pub use tx::{diff, Change, ChangeSet, History, Issue, Tx};

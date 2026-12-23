@@ -1,0 +1,36 @@
+# look studio-metal: a product on brushed metal between two long softboxes, dark room
+# find: product studio packshot advert metal steel watch bottle flask perfume phone cosmetics premium dark commercial
+# keep: two tall softboxes a little behind the product; the dark room; the brushed plate that mirrors it
+# change: the product, plate colour, strip width (wider = softer highlight), key colour
+# check: f1: one bright unbroken line down each side of the product, and its reflection in the plate
+# risk: a strip in the picture or its line broken: move it further to the side, never make it smaller
+# without: light LookStripL shape=square size=0.03; light LookStripR shape=square size=0.03
+# on ground: mat @ metal=1 rough=0.3 aniso=0.7
+kiln 1
+scene look_studio_metal
+timeline fps=24 frames=1..1
+extra style "studio-metal"
+mat plate base=0.42,0.43,0.45 metal=1 rough=0.3 aniso=0.7 bevel=0.002
+mat enamel base=0.03,0.09,0.08 rough=0.22 bevel=0.002 clearcoat=0.6 clearcoat_rough=0.05
+mat steel base=0.72,0.72,0.74 metal=1 rough=0.2 bevel=0.002
+mat brass base=0.8,0.55,0.25 metal=1 rough=0.24
+mesh plate cylinder r=0.5 depth=0.02 verts=192
+mesh body cylinder r=0.075 depth=0.3 verts=192
+mesh ring torus r=0.075 minor=0.006 seg=192 rings=24
+mesh neck cone r1=0.075 r2=0.045 depth=0.05 verts=192
+mesh cap cylinder r=0.046 depth=0.09 verts=192
+mesh dome sphere r=0.046 seg=128 rings=64
+obj Plate mesh=plate mat=plate pos=0,0,-0.01
+obj Flask mesh=body mat=enamel pos=0,0,0.15
+obj FootRing mesh=ring mat=brass pos=0,0,0.008
+obj TopRing mesh=ring mat=brass pos=0,0,0.3
+obj Shoulder mesh=neck mat=steel pos=0,0,0.325
+obj Cap mesh=cap mat=steel pos=0,0,0.395
+obj CapTop mesh=dome mat=steel pos=0,0,0.44 scale=1,1,0.35
+cam Cam lens=85 pos=0,-2,0.42 rot=84.5,0,0
+# technique
+render mode=pt look="AgX - Medium High Contrast"
+world color=0.012,0.013,0.016 strength=1
+light LookStripL area power=26 shape=rectangle size=0.18,1.1 temp=5200 pos=-0.75,0.2,0.45 rot=90,0,-105
+light LookStripR area power=16 shape=rectangle size=0.1,1.1 temp=7500 pos=0.75,0.35,0.45 rot=90,0,115
+light LookTop area power=5 size=0.5 temp=5600 pos=0,-0.1,1.3

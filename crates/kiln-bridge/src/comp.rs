@@ -84,6 +84,9 @@ impl Spec<'_> {
                     self.links.insert(sock.into(), json!([self.ends[i], o]));
                 }
             }
+            Src::Layer(l) => {
+                self.links.insert(sock.into(), json!(format!("layer:{l}")));
+            }
             Src::Value(v) => {
                 let v = match k {
                     Kind::Color => json!([v, v, v, 1.0]),
@@ -125,6 +128,8 @@ fn curve(pts: &[[f32; 2]]) -> Value {
 /// assert_eq!(s["nodes"][2][3]["Factor_Float"], serde_json::json!([1, "Value"]));
 /// assert_eq!(s["nodes"][2][3]["A_Color"], serde_json::json!([0, "Image"]));
 /// assert_eq!(s["out"], "Result_Color");
+/// let g = kiln_comp::Graph::parse("comp up exposure in=render ev=1\ncomp out mix in=render b=up fac=mask:Chair").unwrap();
+/// assert_eq!(kiln_bridge::comp::spec(&g)["nodes"][1][3]["Factor_Float"], "layer:mask:Chair");
 /// ```
 pub fn spec(g: &Graph) -> Value {
     let mut nodes = vec![];

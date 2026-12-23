@@ -91,6 +91,9 @@ pub mod sk {
     pub const SHADER: Sock = s("Shader", "closure");
     pub const CAMERA_RAY: Sock = s("Is Camera Ray", "is_camera_ray");
     pub const SHADOW_RAY: Sock = s("Is Shadow Ray", "is_shadow_ray");
+    pub const SINGULAR_RAY: Sock = s("Is Singular Ray", "is_singular_ray");
+    pub const BACKFACING: Sock = s("Backfacing", "backfacing");
+    pub const FRESNEL: Sock = s("Fresnel", "fresnel");
     pub const RAMP_FAC: Sock = s("Fac", "fac");
     pub const S2R_IN: Sock = s("Shader", "closure");
     pub const BLEND: Sock = s("Blend", "blend");
@@ -161,11 +164,15 @@ pub enum Kind {
     Translucent,
     MixShader,
     LightPath,
+    /// `ShaderNodeNewGeometry`.
+    Geometry,
     Diffuse,
     ShaderToRgb,
     Ramp(RampInterp, Vec<Stop>),
     /// `ShaderNodeBevel` (render-time bevel; Cycles only, EEVEE passes the normal through).
     Bevel,
+    /// A node of a material graph (`mat X { ... }`): `bl_idname` and properties. Blender only.
+    Raw(&'static str, Vec<(&'static str, crate::matgraph::Prop)>),
 }
 
 /// Samples of the Bevel node (`mat bevel=`): Blender's default is 4; 8 keeps 1-spp noise down.
@@ -195,10 +202,12 @@ impl Kind {
             Kind::Translucent => "ShaderNodeBsdfTranslucent",
             Kind::MixShader => "ShaderNodeMixShader",
             Kind::LightPath => "ShaderNodeLightPath",
+            Kind::Geometry => "ShaderNodeNewGeometry",
             Kind::Diffuse => "ShaderNodeBsdfDiffuse",
             Kind::ShaderToRgb => "ShaderNodeShaderToRGB",
             Kind::Ramp(..) => "ShaderNodeValToRGB",
             Kind::Bevel => "ShaderNodeBevel",
+            Kind::Raw(id, _) => id,
         }
     }
 
@@ -225,10 +234,11 @@ impl Kind {
             Kind::Translucent => "translucent_bsdf",
             Kind::MixShader => "mix_closure",
             Kind::LightPath => "light_path",
+            Kind::Geometry => "geometry",
             Kind::Diffuse => "diffuse_bsdf",
             Kind::Ramp(..) => "rgb_ramp",
             Kind::Bevel => "bevel",
-            Kind::ShaderToRgb => return None,
+            Kind::ShaderToRgb | Kind::Raw(..) => return None,
         })
     }
 }
@@ -272,11 +282,27 @@ pub struct Graph {
     pub shadowless: bool,
 }
 
-type Pin = (String, Sock);
+pub(crate) type Pin = (String, Sock);
+
+/// Where a material graph (`mat X { ... }`) reads and writes in the plain graph.
+#[derive(Default)]
+pub(crate) struct Hooks {
+    /// The Principled BSDF, if the material has one.
+    pub bsdf: Option<String>,
+    /// The base colour: on the Principled, the Translucent it comes through to, or the Emission of unlit, toon and ink.
+    pub base: Vec<Pin>,
+    pub alpha: Option<Pin>,
+    /// The material's own alpha before `alpha=mask` cuts it.
+    pub own_alpha: Option<Pin>,
+    pub normal: Vec<Pin>,
+}
 
 struct B<'a> {
     g: Graph,
     m: &'a Material,
+    h: Hooks,
+    /// The material graph sets or reads the alpha: the pin gets it uncut, `matgraph::add` applies `alpha=`.
+    raw_alpha: bool,
 }
 
 impl B<'_> {
@@ -421,13 +447,14 @@ impl B<'_> {
     /// `base_color()`, times the vertex colours with `vcol=true`.
     fn base_color(&mut self, color: Pin, alpha: Option<Pin>) {
         let m = self.m;
+        let mode = if self.raw_alpha { AlphaMode::Blend } else { m.alpha };
         let color = self.vertex_color(color);
         let cf = [m.base[0], m.base[1], m.base[2]];
         let af = m.base[3];
         let Some(t) = m.tex(TexSlot::Base).cloned() else {
             self.set(&color, Val::Rgba([cf[0], cf[1], cf[2], 1.0]));
             if let Some(a) = alpha {
-                let v = match m.alpha {
+                let v = match mode {
                     AlphaMode::Opaque => 1.0,
                     AlphaMode::Mask => {
                         if af >= m.cutoff {
@@ -443,13 +470,13 @@ impl B<'_> {
             return;
         };
         let mut alpha = alpha;
-        if m.alpha == AlphaMode::Opaque {
+        if mode == AlphaMode::Opaque {
             if let Some(a) = &alpha {
                 self.set(a, Val::F(1.0));
             }
             alpha = None;
         }
-        if m.alpha == AlphaMode::Mask {
+        if mode == AlphaMode::Mask {
             if let Some(a) = alpha.clone() {
                 if m.cutoff == 0.0 {
                     self.set(&a, Val::F(1.0));
@@ -512,9 +539,18 @@ pub fn is_ink(s: &Scene, m: Id) -> bool {
 /// assert!(!g.cull && !g.blend);
 /// ```
 pub fn material(s: &Scene, m: &Material) -> Graph {
+    let (mut g, h) = plain(s, m);
+    crate::matgraph::add(&mut g, &h, m);
+    g
+}
+
+/// The node graph without the material's own graph.
+fn plain(s: &Scene, m: &Material) -> (Graph, Hooks) {
     let mut b = B {
         g: Graph::default(),
         m,
+        h: Hooks::default(),
+        raw_alpha: m.graph.as_ref().is_some_and(|g| g.out("alpha").is_some() || g.nodes.iter().any(|n| n.kind == "mat_alpha")),
     };
     b.g.cull = m.cull;
     b.g.blend = m.alpha == AlphaMode::Blend;
@@ -575,7 +611,8 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
         }
         b.link(&em, sk::EMISSION, &(out, sk::SURFACE));
         b.g.viewport = Some([rgb[0], rgb[1], rgb[2], 1.0]);
-        return b.g;
+        b.h.base = vec![(mul, sk::MIX_B)];
+        return (b.g, b.h);
     }
     if is_ink(s, m.id) {
         // ink: emission of the ink colour for camera rays (it occludes like the builder's hull),
@@ -596,7 +633,8 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
         b.link(&mix, sk::SHADER, &(out, sk::SURFACE));
         b.g.viewport = Some([rgb[0], rgb[1], rgb[2], 1.0]);
         b.g.shadowless = true;
-        return b.g;
+        b.h.base = vec![(em, sk::COLOR)];
+        return (b.g, b.h);
     }
     if m.unlit {
         // KHR_materials_unlit: emission for camera rays, transparent for everything else
@@ -619,8 +657,12 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
             b.link(&mix2, sk::SHADER, &(out, sk::SURFACE));
             Some((mix2, sk::FAC))
         };
-        b.base_color((em, sk::COLOR), alpha);
-        return b.g;
+        b.h.base = vec![(em.clone(), sk::COLOR)];
+        b.h.alpha = alpha.clone();
+        // an opaque surface has no place for its alpha, but a graph may read it
+        b.h.own_alpha = alpha.or_else(|| b.raw_alpha.then(|| (b.add(Kind::Math("ADD"), vec![(sk::V2, Val::F(0.0))]), sk::V1)));
+        b.base_color((em, sk::COLOR), b.h.own_alpha.clone());
+        return (b.g, b.h);
     }
     // pbrMetallicRoughness
     let p = b.add(Kind::Principled, vec![]);
@@ -648,16 +690,50 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
         b.scalar((mix, sk::FAC), m.translucency, TexSlot::Translucency, 4);
         match m.translucency_color {
             Some(c) => b.color((t.clone(), sk::COLOR), c, TexSlot::TranslucencyColor),
-            None => b.base_color((t.clone(), sk::COLOR), None),
+            None => {
+                b.h.base.push((t.clone(), sk::COLOR));
+                b.base_color((t.clone(), sk::COLOR), None)
+            }
         }
         Some(t)
+    } else if m.clear_shadow && m.transmission > 0.0 {
+        // `mat shadow=clear`: the glass for the camera and sharp reflections, for all other rays (light rays, matt and glossy
+        // bounces) a Transparent BSDF with the tint of the glass less what a face mirrors. Layer Weight gives that part; on
+        // back faces it needs the inverse index, or straight rays would meet total reflection.
+        let lp = b.add(Kind::LightPath, vec![]);
+        let sharp = b.add(Kind::Math("MAXIMUM"), vec![]);
+        let geo = b.add(Kind::Geometry, vec![]);
+        let front = 1.0 - 1.0 / m.ior.max(1e-3);
+        let turn = b.add(Kind::Math("MULTIPLY"), vec![(sk::V2, Val::F((1.0 - m.ior) - front))]);
+        let blend = b.add(Kind::Math("ADD"), vec![(sk::V2, Val::F(front))]);
+        let lw = b.add(Kind::LayerWeight, vec![]);
+        let tint = |c: f32| c.clamp(0.0, 1.0).sqrt() * m.transmission.min(1.0);
+        let left = b.add(
+            Kind::MixMul,
+            vec![(sk::MIX_A, Val::Rgba([tint(rgb[0]), tint(rgb[1]), tint(rgb[2]), 1.0])), (sk::MIX_B, Val::Rgba([0.0, 0.0, 0.0, 1.0]))],
+        );
+        let tr = b.add(Kind::Transparent, vec![]);
+        let mix = b.add(Kind::MixShader, vec![]);
+        b.link(&lp, sk::CAMERA_RAY, &(sharp.clone(), sk::V1));
+        b.link(&lp, sk::SINGULAR_RAY, &(sharp.clone(), sk::V2));
+        b.link(&geo, sk::BACKFACING, &(turn.clone(), sk::V1));
+        b.link(&turn, sk::VALUE, &(blend.clone(), sk::V1));
+        b.link(&blend, sk::VALUE, &(lw.clone(), sk::BLEND));
+        b.link(&lw, sk::FRESNEL, &(left.clone(), sk::FAC));
+        b.link(&left, sk::MIX_OUT, &(tr.clone(), sk::COLOR));
+        b.link(&sharp, sk::VALUE, &(mix.clone(), sk::FAC));
+        b.link(&tr, sk::BSDF, &(mix.clone(), sk::SH1));
+        b.link(&p, sk::BSDF, &(mix.clone(), sk::SH2));
+        b.link(&mix, sk::SHADER, &(out, sk::SURFACE));
+        b.g.shadowless = true;
+        None
     } else {
         b.link(&p, sk::BSDF, &(out, sk::SURFACE));
         None
     };
-    // emission (grey factor folded into strength)
+    // emission (grey factor folded into strength, unless a graph sets or reads one of the two)
     let (mut ef, mut es) = (m.emit, m.emit_strength);
-    if ef[0] == ef[1] && ef[1] == ef[2] {
+    if ef[0] == ef[1] && ef[1] == ef[2] && !m.graph.as_ref().is_some_and(|g| kiln_mat::emits(g, m)) {
         es *= ef[0];
         ef = [1.0; 3];
     }
@@ -669,6 +745,9 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
         b.set(&pin(sk::SSS_SCALE), Val::F(1.0));
         b.set(&pin(sk::SSS_G), Val::F(m.subsurface_anisotropy));
     }
+    b.h.bsdf = Some(p.clone());
+    b.h.base.insert(0, pin(sk::BASE));
+    (b.h.alpha, b.h.own_alpha) = (Some(alpha.clone()), Some(alpha.clone()));
     b.base_color(pin(sk::BASE), Some(alpha));
     // metallic / roughness
     if let Some(t) = m.tex(TexSlot::Mr).cloned() {
@@ -700,8 +779,10 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
     } else {
         pin(sk::NORMAL)
     };
+    b.h.normal.push(normal.clone());
     b.normal_map(normal, TexSlot::Normal, m.normal_scale);
     if let Some(t) = transl {
+        b.h.normal.push((t.clone(), sk::TRANSL_NORMAL));
         b.normal_map((t, sk::TRANSL_NORMAL), TexSlot::Normal, m.normal_scale);
     }
     // clearcoat
@@ -730,7 +811,7 @@ pub fn material(s: &Scene, m: &Material) -> Graph {
         Val::F(m.aniso_rot / (2.0 * std::f32::consts::PI)),
     );
     b.set(&pin(sk::IOR), Val::F(m.ior));
-    b.g
+    (b.g, b.h)
 }
 
 #[cfg(test)]
@@ -746,6 +827,25 @@ mod tests {
             wrap: Default::default(),
             filter: Default::default(),
         }
+    }
+
+    /// `mat shadow=clear`: glass for the camera and sharp reflections, transparent for the rest.
+    #[test]
+    fn clear_glass_is_transparent_to_light_rays() {
+        let s = Scene::new("s");
+        let mut m = Material::new(Id(1), "m");
+        m.transmission = 1.0;
+        let plain = material(&s, &m);
+        assert!(!plain.shadowless && !plain.nodes.iter().any(|n| n.kind == Kind::Transparent));
+        m.clear_shadow = true;
+        let g = material(&s, &m);
+        assert!(g.shadowless);
+        let key = |k: &Kind| g.nodes.iter().find(|n| n.kind == *k).unwrap().key.clone();
+        let (mix, glass, clear, out) = (key(&Kind::MixShader), key(&Kind::Principled), key(&Kind::Transparent), key(&Kind::Output));
+        let has = |a: &str, b: &str, at: Sock| g.links.iter().any(|l| l.from == a && l.to == b && l.inp == at);
+        assert!(has(&clear, &mix, sk::SH1) && has(&glass, &mix, sk::SH2) && has(&mix, &out, sk::SURFACE));
+        m.transmission = 0.0; // nothing to see through
+        assert!(!material(&s, &m).shadowless);
     }
 
     #[test]

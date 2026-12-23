@@ -13,10 +13,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// Usage line.
-pub const USAGE: &str = "usage: kiln render <scene.kiln> [--mode fast|pt|blender] [--engine cycles|eevee|kiln-cycles] [--frames 0..59|0,30] [--res WxH|N%] [-o out.png|out.mp4] [--stills 0,30] [--spp N] [--denoise oidn|kiln|off]
+pub const USAGE: &str = "usage: kiln render <scene.kiln> [--mode fast|pt|blender] [--engine cycles|eevee|kiln-cycles] [--frames 0..59|0,30] [--res WxH|N%] [-o out.png|out.mp4] [--stills 0,30] [--spp N] [--denoise oidn|kiln|off] [--cam Name]
   default mode: fast (eevee scene) or pt (cycles) when they keep the whole scene, else blender; default out: renders/ next to the scene
   --engine: eevee / cycles = Blender EEVEE / Blender Cycles in blender mode (always Blender); kiln-cycles = the standalone Cycles build in KILN_CYCLES (Cycles XML, not Blender; implies --mode blender)
-  --spp: samples per pixel of this render (default: fast 32, pt/blender the scene's render spp)";
+  --spp: samples per pixel of this render (default: fast 32, pt/blender the scene's render spp)
+  --layers all|depth,object,...: the picture taken apart, as passes in <out>.exr beside it; --layers-as png: as pictures (docs/LAYERS.md)
+  --hosts local,mini: the frames of an .mp4 on several machines; hosts: $KILN_HOME/hosts or ssh names (docs/CLI.md)";
 
 /// Parsed `kiln render` arguments: the scene and the MCP `render` arguments.
 #[derive(Debug, PartialEq)]
@@ -45,6 +47,9 @@ pub fn parse(raw: &[String], cwd: &std::path::Path) -> Result<Args, String> {
             "--stills" => "stills",
             "--spp" | "--samples" => "spp",
             "--denoise" => "denoise",
+            "--cam" | "--camera" => "cam",
+            "--layers" => "layers",
+            "--layers-as" => "layers_as",
             f if f.starts_with('-') => return Err(format!("unknown flag {f}")),
             _ => {
                 if scene.replace(x.clone()).is_some() {
@@ -174,7 +179,14 @@ pub fn run(raw: &[String]) -> ExitCode {
     let _ = crate::load(&a.scene);
     #[cfg(feature = "oidn")]
     let default_denoiser = !a.tool.contains_key("denoise");
-    let (mut t, err) = srv.call("render", &Value::Object(a.tool));
+    // the renderer itself says when it has to be prepared first
+    let every = std::time::Duration::from_secs(10);
+    let mut say = |l: &str| {
+        if !l.contains("preparing") {
+            eprintln!("{l}");
+        }
+    };
+    let (mut t, err) = srv.call_telling("render", &Value::Object(a.tool), every, &mut say);
     if err {
         eprintln!("{t}");
         return ExitCode::FAILURE;
@@ -184,8 +196,7 @@ pub fn run(raw: &[String]) -> ExitCode {
         eprintln!("{l}");
     }
     while running(&t) {
-        eprintln!("{}", t.lines().next().unwrap_or(""));
-        t = srv.call("wait", &serde_json::json!({"timeout": 3600})).0;
+        t = srv.call_telling("wait", &serde_json::json!({}), every, &mut say).0;
     }
     println!("{t}");
     if states(&t).any(|s| s == "failed") {
@@ -195,7 +206,9 @@ pub fn run(raw: &[String]) -> ExitCode {
     #[cfg(feature = "oidn")]
     if default_denoiser && t.contains(" pt jolteon") {
         if let Err(e) = kiln_render::oidn_status() {
-            eprintln!("denoiser: Kiln's own, Open Image Denoise is not available ({e}); see kiln doctor");
+            eprintln!(
+                "denoiser: Kiln's own, Open Image Denoise is not available ({e}); see kiln doctor"
+            );
         }
     }
     let r = renderer(&t);

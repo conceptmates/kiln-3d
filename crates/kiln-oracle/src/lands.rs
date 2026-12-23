@@ -1,6 +1,6 @@
 //! Where a light lands in the camera view: what it lights and what shades it.
 
-use crate::bvh::{dot, sub, V3};
+use crate::bvh::{cross, dot, sub, V3};
 use crate::camera::CamView;
 use crate::geo::{Geo, RayOpts};
 use crate::report;
@@ -33,6 +33,8 @@ pub struct Lands {
     pub away: usize,
     /// Samples outside a spot cone or behind an area light.
     pub outside: usize,
+    /// Samples on things that the light's `only=` leaves out.
+    pub left_out: usize,
     /// Lit objects, most lit samples first.
     pub on: Vec<LitObj>,
     /// Shadow casters `(instance, samples they shade)`, most first.
@@ -64,6 +66,17 @@ fn along(p: V3, d: V3, t: f32) -> V3 {
 /// assert_eq!(g.insts[r.on[0].inst].name, "Floor");
 /// assert_eq!(g.insts[r.by[0].0].name, "Box"); // the box shades the floor
 /// assert!(r.away > 0); // the box's far side
+/// // the same light with shadow=off: nothing shades, and what looks away stays dark
+/// let mut t = s.clone();
+/// if let kiln_ir::ObjKind::Light(l) = &mut t.objects[2].kind { l.shadow = false; }
+/// let q = kiln_oracle::lands(&t, &g, &cam, sun, 48).unwrap();
+/// assert!(q.by.is_empty() && q.lit > r.lit, "{q:?}");
+/// assert!(q.away > 0 && q.lit + q.away == q.n, "{q:?}");
+/// // `only=` the box: the floor gets nothing
+/// let b = s.objects.iter().find(|o| o.name == "Box").unwrap().id;
+/// if let kiln_ir::ObjKind::Light(l) = &mut t.objects[2].kind { (l.shadow, l.only) = (true, vec![b]); }
+/// let q = kiln_oracle::lands(&t, &g, &cam, sun, 48).unwrap();
+/// assert!(q.on.len() == 1 && g.insts[q.on[0].inst].name == "Box" && q.left_out > q.lit, "{q:?}");
 /// ```
 pub fn lands(s: &Scene, geo: &Geo, cam: &CamView, light: Id, w: usize) -> Option<Lands> {
     let ObjKind::Light(l) = &s.object(light)?.kind else {
@@ -73,7 +86,7 @@ pub fn lands(s: &Scene, geo: &Geo, cam: &CamView, light: Id, w: usize) -> Option
     let casts: Vec<bool> = geo
         .insts
         .iter()
-        .map(|i| s.object(i.id).is_none_or(|o| o.shadow))
+        .map(|i| l.shadow && s.object(i.id).is_none_or(|o| o.shadow))
         .collect();
     let w = w.max(2);
     let h = ((w as f64 * cam.res[1] as f64 / cam.res[0].max(1) as f64).round() as usize).max(2);
@@ -83,6 +96,8 @@ pub fn lands(s: &Scene, geo: &Geo, cam: &CamView, light: Id, w: usize) -> Option
         opaque_only: true,
         ..Default::default()
     };
+    let eye = RayOpts { seen_only: true, ..opts };
+    let only = s.lit_only().into_iter().find(|(i, _)| *i == light).map(|(_, on)| on);
     let cos_cone = (l.cone as f64 * 0.5).cos() as f32;
     let mut r = Lands::default();
     // per instance: lit, seen, sum uv, sum point
@@ -91,14 +106,18 @@ pub fn lands(s: &Scene, geo: &Geo, cam: &CamView, light: Id, w: usize) -> Option
     for j in 0..h {
         for i in 0..w {
             let (u, v) = ((i as f64 + 0.5) / w as f64, (j as f64 + 0.5) / h as f64);
-            let (o, d) = cam.ray(u, v);
+            let (o, d) = cam.ray_in(u, v);
             let d = norm(d);
-            let Some((k, t)) = geo.ray(o, d, 1e5, opts) else {
+            let Some((k, t)) = geo.ray(o, d, 1e5, eye) else {
                 continue;
             };
             let p = along(o, d, t);
             r.n += 1;
             on.entry(k).or_default().1 += 1;
+            if only.as_ref().is_some_and(|v| !v.contains(&geo.insts[k].id)) {
+                r.left_out += 1;
+                continue;
+            }
             let (to, tmax) = if l.kind == LightKind::Sun {
                 ([-aim[0], -aim[1], -aim[2]], 1e5)
             } else {
@@ -117,6 +136,11 @@ pub fn lands(s: &Scene, geo: &Geo, cam: &CamView, light: Id, w: usize) -> Option
                 }
                 (to, dist)
             };
+            // a light without shadow passes through everything, but lights only what faces it
+            if !l.shadow && faces_away(geo, cam, k, (o, d, p), (u, v), (0.25 / w as f64, 0.25 / h as f64), to) {
+                r.away += 1;
+                continue;
+            }
             let eps = (t * 1e-4).max(1e-3);
             // first shadow caster toward the light (shadow=off objects let it through)
             let (mut q, mut left) = (along(p, to, eps), tmax - eps);
@@ -170,7 +194,7 @@ pub fn lands(s: &Scene, geo: &Geo, cam: &CamView, light: Id, w: usize) -> Option
 /// of the view, faces turned away, outside a spot or area beam).
 ///
 /// ```
-/// let r = kiln_oracle::Lands { n: 100, lit: 40, away: 10, outside: 0, by: vec![(1, 50)],
+/// let r = kiln_oracle::Lands { n: 100, lit: 40, away: 10, outside: 0, left_out: 0, by: vec![(1, 50)],
 ///     on: vec![kiln_oracle::LitObj { inst: 0, lit: 40, seen: 60, uv: [0.5, 0.75], at: [1.0, 2.0, 0.0] }] };
 /// let t = kiln_oracle::lands_text(&r, &|i| ["Table", "Outside"][i].to_string());
 /// assert_eq!(t, "lands: 40% of view lit; on Table 67% c=50,75 at 1,2,0; shaded by Outside 50%, facing away 10%");
@@ -210,8 +234,28 @@ pub fn lands_text(r: &Lands, name: &dyn Fn(usize) -> String) -> String {
     if pct(r.outside) >= 1.0 {
         sh.push(format!("outside its beam {}%", pct(r.outside)));
     }
+    if pct(r.left_out) >= 1.0 {
+        sh.push(format!("left out by only= {}%", pct(r.left_out)));
+    }
     if !sh.is_empty() {
         t += &format!("; shaded by {}", sh.join(", "));
     }
     t
+}
+
+/// Whether the surface seen at `p` (instance `k`, picture place `at`) looks away from `to`: its slope from two rays a
+/// quarter of a sample aside.
+fn faces_away(geo: &Geo, cam: &CamView, k: usize, (_, d, p): (V3, V3, V3), at: (f64, f64), step: (f64, f64), to: V3) -> bool {
+    let opts = RayOpts { opaque_only: true, ..Default::default() };
+    let side = |u: f64, v: f64| {
+        let (o, d) = cam.ray(u, v);
+        let d = norm(d);
+        geo.ray(o, d, 1e5, opts).filter(|h| h.0 == k).map(|h| sub(along(o, d, h.1), p))
+    };
+    let (Some(a), Some(b)) = (side(at.0 + step.0, at.1), side(at.0, at.1 + step.1)) else {
+        return false;
+    };
+    let n = cross(a, b);
+    // towards the camera
+    dot(n, to) * -dot(n, d).signum() < 0.0
 }

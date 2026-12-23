@@ -76,10 +76,12 @@ impl VideoOptions {
             &fps,
             "-i",
             "pipe:0",
+            "-vf",
+            kiln_io::film::TO_VIDEO,
             "-c:v",
             &self.codec,
         ];
-        let tail = ["-pix_fmt", "yuv420p", "-movflags", "+faststart", &out];
+        let tail = ["-movflags", "+faststart", &out];
         head.iter()
             .chain(rate)
             .chain(tail.iter())
@@ -143,8 +145,13 @@ impl Mp4Writer {
         })
     }
 
-    /// Queue one RGBA8 frame (blocks only when the encoder is 2 frames behind).
-    pub fn push(&mut self, rgba: Vec<u8>) -> Result<()> {
+    /// Queue one RGBA8 frame (blocks only when the encoder is 2 frames behind). Where it is transparent it goes on black.
+    pub fn push(&mut self, mut rgba: Vec<u8>) -> Result<()> {
+        for p in rgba.as_chunks_mut::<4>().0.iter_mut().filter(|p| p[3] < 255) {
+            let a = u32::from(p[3]);
+            (0..3).for_each(|c| p[c] = ((u32::from(p[c]) * a + 127) / 255) as u8);
+            p[3] = 255;
+        }
         if rgba.len() != self.frame_bytes {
             return Err(enc_err(format!(
                 "frame has {} bytes, expected {}",

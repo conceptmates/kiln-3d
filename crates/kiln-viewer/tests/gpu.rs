@@ -244,3 +244,160 @@ fn headless_script_dumps_pngs() {
     kiln_viewer::run::headless(&a).unwrap();
     assert!(std::fs::metadata(&once).unwrap().len() > 100);
 }
+
+#[test]
+fn click_drag_and_undo() {
+    let d = dir("edit");
+    let p = d.join("t.kiln");
+    let src = SCENE.replace(
+        "obj A mesh=box pos=0,0,0.5",
+        "obj A mesh=box pos=0,0,0.5 # mine",
+    );
+    std::fs::write(&p, &src).unwrap();
+    let o = Options {
+        width: 160,
+        height: 90,
+        ..Options::default()
+    };
+    let Some(mut v) = open(&p, &o) else { return };
+    let before = v.render().unwrap();
+    assert!(v.marks().is_empty() && !v.grab([80.0, 45.0]).unwrap());
+    assert_eq!(v.click([80.0, 45.0]).unwrap().as_deref(), Some("A"));
+    assert_eq!(v.marks().len(), 12);
+
+    // the picture follows the drag, the file does not; letting go of it puts everything back
+    assert!(v.grab([80.0, 45.0]).unwrap());
+    v.drag_to([110.0, 45.0], false).unwrap();
+    let moved = v.render().unwrap();
+    assert!(mad(&before.rgba, &moved.rgba) > 1.0);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), src);
+    v.release(false).unwrap();
+    assert!(mad(&before.rgba, &v.render().unwrap().rgba) < 1.0);
+
+    // dropped: one line changed, the comment kept, the same picture as during the drag
+    assert!(v.grab([80.0, 45.0]).unwrap());
+    v.drag_to([110.0, 45.0], false).unwrap();
+    assert!(v.release(true).unwrap().unwrap().starts_with("obj A pos="));
+    let now = std::fs::read_to_string(&p).unwrap();
+    assert!(now.contains("# mine") && now != src, "{now}");
+    assert!(mad(&moved.rgba, &v.render().unwrap().rgba) < 1.0);
+    let at = v
+        .scene()
+        .objects
+        .iter()
+        .find(|o| o.name == "A")
+        .unwrap()
+        .xf
+        .pos[0];
+    assert!(at > 0.1);
+    let hud = v.hud(1.0, 60.0, false);
+    let here = hud.iter().find(|l| l.starts_with("move: obj A")).unwrap();
+    assert!(
+        !here.contains("pos=0,"),
+        "the place before the move: {here}"
+    );
+
+    // undo and redo, also from the viewer camera
+    v.undo(false).unwrap().unwrap();
+    assert!(mad(&before.rgba, &v.render().unwrap().rgba) < 1.0);
+    v.home();
+    assert_eq!(v.click([80.0, 45.0]).unwrap().as_deref(), Some("A"));
+    v.undo(true).unwrap().unwrap();
+    assert!(v.deselect() && v.marks().is_empty());
+    assert!(v.select("Nobody").is_err());
+}
+
+#[test]
+fn sliders_and_keys() {
+    let d = dir("sliders");
+    let p = d.join("t.kiln");
+    std::fs::write(&p, SCENE).unwrap();
+    let o = Options {
+        width: 160,
+        height: 90,
+        ..Options::default()
+    };
+    let Some(mut v) = open(&p, &o) else { return };
+    let red = mean_rgb(&v.render().unwrap().rgba);
+    assert!(v.sliders().is_empty() && v.slide("red", 0.0).is_err());
+
+    // the picture follows the slider, the file does not; Esc puts it back
+    v.select("A").unwrap();
+    v.slide("red", 0.0).unwrap();
+    let dark = mean_rgb(&v.render().unwrap().rgba);
+    assert!(red[0] > dark[0] + 1.0, "{red:?} -> {dark:?}");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), SCENE);
+    v.slid(false).unwrap();
+    assert!((mean_rgb(&v.render().unwrap().rgba)[0] - red[0]).abs() < 0.5);
+
+    // let go: one line
+    v.slide("red", 0.0).unwrap();
+    v.slid(true).unwrap().unwrap();
+    let now = std::fs::read_to_string(&p).unwrap();
+    assert!(now.contains("mat red base=0,0.1,0.1"), "{now}");
+    assert_eq!(kiln_lang::parse(&now).unwrap().materials[0].rough, 0.5);
+    assert!((mean_rgb(&v.render().unwrap().rgba)[0] - dark[0]).abs() < 0.5);
+    v.select("Sun").unwrap();
+    v.slide("strength", 0.1).unwrap();
+    v.slid(true).unwrap().unwrap();
+    assert!(mean_rgb(&v.render().unwrap().rgba)[1] < dark[1] - 1.0);
+
+    // two keys: it moves in between, and the time bar shows them
+    v.undo(false).unwrap().unwrap();
+    v.select("A").unwrap();
+    v.key().unwrap().unwrap();
+    v.set_frame(9);
+    v.nudge(kiln_viewer::edit::Tool::Move, [1.0, 0.0, 0.0])
+        .unwrap()
+        .unwrap();
+    let last = v.render().unwrap();
+    v.set_frame(0);
+    assert!(mad(&last.rgba, &v.render().unwrap().rgba) > 1.0);
+    assert_eq!(v.over(Some(vec![])).bar, Some((0.0, vec![0.0, 1.0])));
+}
+
+/// A camera placed by its shot, and one that moves, are seen as `kiln render` draws them, also after looking around.
+#[test]
+fn a_shot_is_seen_as_it_is_rendered() {
+    let d = dir("shot");
+    let sharp = "cam C shot=portrait of=B";
+    let moving = "cam C lens=35 pos=0,-5,1 rot=80,0,0\nmove C orbit of=B by=90";
+    for (i, cam) in [sharp, moving].into_iter().enumerate() {
+        let p = d.join(format!("t{i}.kiln"));
+        let head = SCENE.split("cam C").next().unwrap();
+        std::fs::write(&p, format!("{head}{cam}\n")).unwrap();
+        let o = Options { width: 160, height: 90, start_frame: Some(5), ..Options::default() };
+        let Some(mut v) = open(&p, &o) else { return };
+        let seen = v.render().unwrap().rgba;
+        v.set_viewer_cam(true);
+        v.rotate(1.0, 0.3);
+        assert!(mad(&v.render().unwrap().rgba, &seen) > 3.0, "{cam}: the other camera sees something else");
+        v.set_viewer_cam(false);
+        let again = v.render().unwrap().rgba;
+
+        let film = film(&p);
+        assert!(mad(&seen, &film) < 1.0, "{cam}: {}", mad(&seen, &film));
+        assert!(mad(&again, &film) < 1.0, "{cam}, back again: {}", mad(&again, &film));
+
+        // an edit moves the camera with its subject, without loading the scene again for a shot
+        edit_file(&p, "pos=1.5,0,0.25", "pos=0.9,-0.8,0.25").unwrap();
+        let r = v.reload(false).unwrap().unwrap();
+        assert!(r.error.is_none() && (i == 1 || !r.reloaded), "{cam}: {r:?}");
+        let (now, then) = (v.render().unwrap().rgba, self::film(&p));
+        assert!(mad(&now, &seen) > 1.0, "{cam}: nothing moved");
+        assert!(mad(&now, &then) < 1.5, "{cam}, edited: {}", mad(&now, &then));
+    }
+}
+
+/// Frame 5 as `kiln render` loads and draws it.
+fn film(p: &Path) -> Vec<u8> {
+    let s = kiln_lang::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let mut r = kiln_render::Session::new().unwrap();
+    let mut opts = kiln_render::IrOptions::default();
+    opts.gltf.aspect = Some(160.0 / 90.0);
+    let mut assets = kiln_render::Assets::new(p.parent().unwrap());
+    r.load_ir_with(&s, &mut assets, &opts).unwrap();
+    r.set_frame(5).unwrap();
+    let f = r.render(&kiln_render::RenderRequest::fast(160, 90));
+    f.unwrap().rgba
+}

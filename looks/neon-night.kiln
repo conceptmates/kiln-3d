@@ -1,0 +1,43 @@
+# look neon-night: coloured signs at night doubled in a wet street
+# find: neon night city street cyberpunk rain wet reflection sign bar club alley glow synthwave
+# keep: a dark world; each sign has a lamp of its own colour; a floor with puddles (smooth and rough patches)
+# change: signs, colours (two strong hues, no third), how wet the floor is
+# check: f1: the signs stand upside down in the floor, broken where it is dry; walls near a sign take its colour
+# risk: glowing signs that light nothing: give every sign a lamp; bloom over 0.4 eats the tubes
+# without: mat street rough=0.95 x={}
+# on ground: mat @ base=0.02,0.02,0.024 rough=0.5 x={"jolteon_shader":"rough=0.04+0.5*min(max(noise(pos*{f:1.3})*3-1.1,0),1)"}
+# lamps: keep
+kiln 1
+scene look_neon_night
+timeline fps=24 frames=1..1
+extra style "neon"
+mat street base=0.02,0.02,0.024 rough=0.5 x={"jolteon_shader":"rough=0.04+0.5*min(max(noise(pos*1.3)*3-1.1,0),1);base=base*(0.6+0.8*noise(pos*9))"}
+mat wall base=0.09,0.085,0.09 rough=0.8 bevel=0.02 x={"jolteon_shader":"base=base*(0.6+0.8*noise(pos*rgb(1,1,9)))"}
+mat shutter base=0.12,0.13,0.15 metal=1 rough=0.4 bevel=0.01 x={"jolteon_shader":"rough=0.3+0.4*noise(pos*rgb(1,1,40))"}
+mat pink base=0.2,0.02,0.1 emit=1,0.05,0.35 emit_strength=14
+mat cyan base=0.02,0.15,0.2 emit=0.05,0.7,1 emit_strength=12
+mat crate base=0.12,0.07,0.04 rough=0.7 bevel=0.01 x={"jolteon_shader":"base=base*(0.6+0.8*noise(pos*rgb(4,4,30)))"}
+mesh ground plane size=1
+mesh box cube size=1
+mesh ring torus r=0.5 minor=0.022 seg=192 rings=24
+mesh tube cylinder r=0.022 depth=1 verts=48
+obj Street mesh=ground mat=street pos=0,-3,0 scale=16,18,1
+obj WallBack mesh=box mat=wall pos=0,2.6,2 scale=9,0.3,4
+obj Pier mesh=box mat=wall pos=-1.9,2.2,2 scale=0.5,0.6,4
+obj PierR mesh=box mat=wall pos=2.1,2.2,2 scale=0.5,0.6,4
+obj Shutter mesh=box mat=shutter pos=0.1,2.44,0.6 scale=2.4,0.06,1.2
+obj Ring mesh=ring mat=pink pos=-0.55,2.3,1.95 rot=90,0,0
+obj RingIn mesh=ring mat=cyan pos=-0.55,2.3,1.95 rot=90,0,0 scale=0.6,0.6,0.6
+obj Bar1 mesh=tube mat=cyan pos=0.85,2.3,2.15 rot=0,90,0 scale=1,1,1.3
+obj Bar2 mesh=tube mat=pink pos=0.85,2.3,1.95 rot=0,90,0 scale=1,1,1.3
+obj Bar3 mesh=tube mat=cyan pos=0.85,2.3,1.75 rot=0,90,0 scale=1,1,1.3
+obj CrateA mesh=box mat=crate pos=1.3,1.7,0.25 scale=0.5,0.5,0.5 rot=0,0,14
+obj CrateB mesh=box mat=crate pos=1.36,1.74,0.68 scale=0.36,0.36,0.36 rot=0,0,-9
+obj Bin mesh=tube mat=shutter pos=-1.25,1.9,0.42 scale=11,11,0.84
+cam Cam lens=30 pos=0.4,-4.6,0.85 rot=87,0,4
+# technique
+render mode=pt look="AgX - Medium High Contrast"
+bloom strength=0.25 threshold=1 size=0.5
+world color=0.004,0.006,0.016 strength=1
+light LookSignA point power=170 color=1,0.07,0.38 radius=0.02 pos=-0.55,1.95,1.95
+light LookSignB point power=150 color=0.06,0.65,1 radius=0.02 pos=0.85,1.95,1.95

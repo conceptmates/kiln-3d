@@ -1,8 +1,11 @@
 //! `aim=<object|x,y,z>` on a `light` or `cam` edit line: the server turns it into the `rot=` that
-//! points the light or camera (local -Z, +Y up, no roll) at the target, from the line's `pos=` or
-//! the object's current position. Agent test P2 motion: 3 of 4 runs tried `aim=` / `target=` on a
+//! points the light or camera (local -Z, +Y up, no roll) at the target, both where they stand after the
+//! whole edit. Agent test P2 motion: 3 of 4 runs tried `aim=` / `target=` on a
 //! light and paid an error plus a manual `rot=` each.
-use kiln_ir::Scene;
+use crate::text;
+use kiln_ir::math::{euler_to_quat, mat3_to_euler, mat4_decompose, quat_to_mat3, Mat4};
+use kiln_ir::{Id, Scene};
+use std::collections::HashMap;
 
 /// Euler XYZ degrees (Blender) that point local -Z from `from` at `to`, +Y up.
 ///
@@ -29,102 +32,131 @@ pub fn rot_to(from: [f64; 3], to: [f64; 3]) -> [f64; 3] {
     [r(a), 0.0, r(c)]
 }
 
-fn v3(v: &str) -> Option<[f64; 3]> {
+/// `x,y,z`.
+pub(crate) fn v3(v: &str) -> Option<[f64; 3]> {
     let n: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
     (n.len() == 3).then(|| [n[0], n[1], n[2]])
 }
 
-/// A `light` / `cam` statement with `aim=` (also `target=`, `look_at=`): the statement with it
-/// replaced by `rot=`, or an error message. Other statements come back unchanged.
+/// Words for `aim`.
+const WORDS: &[&str] = &["aim", "target", "look_at", "lookat", "lookAt"];
+
+/// A `light` / `cam` statement with `aim=` (also `target=`, `look_at=`): the statement without it and without the `rot=` it
+/// replaces, the name, and what it aims at. `None` for every other statement.
 ///
 /// ```
-/// let s = kiln_lang::parse("kiln 1\nscene s\nmesh b cube\nobj Box mesh=b pos=0,0,0\n").unwrap();
-/// let st = kiln_mcp::aim::rewrite("light Key area power=300 pos=0,-4,0 aim=Box", &s).unwrap();
-/// assert_eq!(st, "light Key area power=300 pos=0,-4,0 rot=90,0,0");
-/// assert!(kiln_mcp::aim::rewrite("light Key area aim=Nope", &s).is_err());
-/// assert_eq!(kiln_mcp::aim::rewrite("obj Box aim=0,0,0", &s).unwrap(), "obj Box aim=0,0,0");
-/// // under a parent turned 90° about Z: pos= is parent space, rot= comes out local
-/// let s = kiln_lang::parse("kiln 1\nscene s\nmesh b cube\nobj Box mesh=b pos=0,0,0\nobj Rig pos=0,0,0 rot=0,0,90\n").unwrap();
-/// let st = kiln_mcp::aim::rewrite("light Key area pos=-4,0,0 parent=Rig aim=Box", &s).unwrap();
-/// assert_eq!(st, "light Key area pos=-4,0,0 parent=Rig rot=90,0,-90"); // Rz90 * Rz-90 Rx90 = Rx90
+/// let t = kiln_mcp::aim::taken("light Key area power=300 pos=0,-4,0 aim=Box").unwrap();
+/// assert_eq!(t, ("light Key area power=300 pos=0,-4,0".into(), "Key".into(), "Box".into()));
+/// assert!(kiln_mcp::aim::taken("obj Box aim=0,0,0").is_none());
 /// ```
-pub fn rewrite(st: &str, s: &Scene) -> Result<String, String> {
-    let toks = crate::text::tokens(st);
-    let kw = toks.first().map(|t| crate::text::keyword(&t.text));
-    if !matches!(kw.as_deref(), Some("light") | Some("cam")) {
-        return Ok(st.to_string());
+pub fn taken(st: &str) -> Option<(String, String, String)> {
+    let toks = text::tokens(st);
+    let kw = text::keyword(&toks.first()?.text);
+    if !matches!(kw.as_str(), "light" | "cam") {
+        return None;
     }
-    let aim = toks.iter().position(|t| {
-        crate::text::kv(&t.text).is_some_and(|(k, _)| matches!(k, "aim" | "target" | "look_at"))
-    });
-    let Some(ai) = aim else {
-        return Ok(st.to_string());
-    };
-    let name = toks
-        .get(1)
-        .map(|t| crate::text::unquote(&t.text))
-        .unwrap_or_default();
-    let world = kiln_oracle::Anim::default().pose(s, s.timeline.start as f32);
-    let at = |n: &str| {
-        s.objects
-            .iter()
-            .find(|o| o.name == n)
-            .and_then(|o| world.get(&o.id))
-            .map(|m| [m[0][3], m[1][3], m[2][3]])
-    };
-    let (_, tv) = crate::text::kv(&toks[ai].text).unwrap_or_default();
-    let target = v3(tv)
-        .or_else(|| at(&crate::text::unquote(tv)))
-        .ok_or_else(|| format!("aim={tv}: no object or x,y,z by that name"))?;
-    // a parent (the line's parent= or the object's): pos= is in its space and rot= is local,
-    // so aim from the world position and undo the parent's rotation (mcp5 follow-up)
-    let parent = toks
-        .iter()
-        .find_map(|t| match crate::text::kv(&t.text) {
-            Some(("parent", v)) => Some(crate::text::unquote(v)),
-            _ => None,
-        })
-        .and_then(|p| s.objects.iter().find(|o| o.name == p).map(|o| o.id))
-        .or_else(|| {
-            s.objects
-                .iter()
-                .find(|o| o.name == name)
-                .and_then(|o| o.parent)
-        })
-        .and_then(|id| world.get(&id).copied());
-    let local_pos = toks.iter().find_map(|t| match crate::text::kv(&t.text) {
-        Some(("pos" | "location" | "loc" | "position", v)) => v3(v),
-        _ => None,
-    });
-    let from = match (local_pos, &parent) {
-        (Some(p), Some(m)) => kiln_ir::math::mat4_point(m, p),
-        (Some(p), None) => p,
-        (None, _) => at(&name).unwrap_or([0.0; 3]),
-    };
+    let key = |t: &text::Tok| text::kv(&t.text).map(|x| x.0.trim_end_matches('+').to_string());
+    let is = |t: &text::Tok, k: &[&str]| key(t).is_some_and(|x| k.contains(&x.as_str()));
+    let to = toks.iter().find(|t| is(t, WORDS)).and_then(|t| Some(text::kv(&t.text)?.1.to_string()))?;
+    let name = text::unquote(&toks.get(1)?.text);
+    let rest = toks.iter().filter(|t| !is(t, WORDS) && !is(t, &["rot", "rotation"]));
+    Some((rest.map(|t| t.text.clone()).collect::<Vec<_>>().join(" "), name, to))
+}
+
+/// `focus=` or `sharp=` of a camera on a thing that only a `code` block makes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sharp {
+    pub cam: String,
+    pub to: String,
+    /// `sharp=`, else `focus=`.
+    front: bool,
+}
+
+/// A `cam` line whose `focus=`, `focus_obj=` or `sharp=` is a name that `made` knows: the line with a distance of 1 m in its
+/// place, and what to measure.
+///
+/// ```
+/// let (st, a) = kiln_mcp::aim::sharp("cam Cam lens=50 focus=Row.1", &|n| n == "Row.1").unwrap();
+/// assert_eq!((st.as_str(), a.cam.as_str(), a.to.as_str()), ("cam Cam lens=50 focus=1", "Cam", "Row.1"));
+/// assert!(kiln_mcp::aim::sharp("cam Cam focus=Box", &|_| false).is_none());
+/// ```
+pub fn sharp(st: &str, made: &dyn Fn(&str) -> bool) -> Option<(String, Sharp)> {
+    let toks = text::tokens(st);
+    if text::keyword(&toks.first()?.text) != "cam" {
+        return None;
+    }
+    let mut found = None;
+    let mut out = vec![];
+    for t in &toks {
+        let kv = text::kv(&t.text).filter(|(k, v)| {
+            matches!(*k, "focus" | "focus_obj" | "sharp") && v.trim().parse::<f64>().is_err() && made(&text::unquote(v))
+        });
+        out.push(match kv {
+            Some((k, v)) => {
+                found = Some((text::unquote(v), k == "sharp"));
+                format!("{}=1", if k == "sharp" { k } else { "focus" })
+            }
+            None => t.text.clone(),
+        });
+    }
+    let (to, front) = found?;
+    Some((out.join(" "), Sharp { cam: text::unquote(&toks.get(1)?.text), to, front }))
+}
+
+impl Sharp {
+    /// Focus the camera at `d` metres.
+    pub fn set(&self, s: &mut Scene, d: f32) {
+        let d = (d * 1000.0).round() / 1000.0;
+        let cam = s.objects.iter_mut().find(|o| o.name == self.cam);
+        let Some(kiln_ir::ObjKind::Camera(c)) = cam.map(|o| &mut o.kind) else { return };
+        match &mut c.dof {
+            _ if self.front => c.sharp = Some(kiln_ir::shot::Sharp::At(d)),
+            Some(f) => (f.focus, f.focus_obj) = (d, None),
+            None => {}
+        }
+    }
+}
+
+/// Turn the light or camera `name` so that it looks at `to` (`<object>` or `x,y,z`) in the scene `s` whose objects stand at
+/// `world`: with everything the same edit made and moved. A parent carries it. `mid`: the middle of the thing called `to`, which
+/// it looks at then; an object without a mesh is looked at where it stands.
+///
+/// ```
+/// let turned = |src: &str| {
+///     let mut s = kiln_lang::parse(&format!("kiln 1\nscene s\nmesh b cube\nobj Box mesh=b\nobj Rig rot=0,0,90\n{src}\n")).unwrap();
+///     let w = kiln_oracle::Anim::default().pose(&s, 0.0);
+///     kiln_mcp::aim::turn(&mut s, &w, "Key", "Box", None).unwrap();
+///     kiln_lang::print(&s).lines().find(|l| l.starts_with("light")).unwrap().to_string()
+/// };
+/// assert!(turned("light Key area pos=0,-4,0").contains("rot=90,0,0"));
+/// assert!(turned("light Key area pos=4,0,0").contains("rot=90,0,90"));
+/// assert!(turned("light Key area pos=-4,0,0 parent=Rig").contains("rot=90,0,-90")); // Rz90 * Rz-90 Rx90 = Rx90
+/// ```
+pub fn turn(s: &mut Scene, world: &HashMap<Id, Mat4>, name: &str, to: &str, mid: Option<[f64; 3]>) -> Result<(), String> {
+    let at = |m: &Mat4| [m[0][3], m[1][3], m[2][3]];
+    let find = |n: &str| s.objects.iter().find(|o| o.name == n);
+    let target = mid
+        .or_else(|| v3(to))
+        .or_else(|| find(&text::unquote(to)).and_then(|o| world.get(&o.id)).map(at))
+        .ok_or_else(|| format!("aim={to}: no object or x,y,z by that name"))?;
+    let o = find(name).ok_or_else(|| format!("aim=: there is no {name}"))?;
+    let from = world.get(&o.id).map(at).unwrap_or_default();
     let mut r = rot_to(from, target);
-    if let Some(m) = &parent {
-        use kiln_ir::math::*;
+    // rot= is local: undo what the parent turns
+    if let Some(m) = o.parent.and_then(|p| world.get(&p)) {
         let rw = quat_to_mat3(euler_to_quat(r.map(f64::to_radians)));
         let rp = quat_to_mat3(mat4_decompose(m).1);
-        // local = Rp^T * Rw
         let mut rl = [[0.0; 3]; 3];
         for (i, row) in rl.iter_mut().enumerate() {
             for (j, v) in row.iter_mut().enumerate() {
                 *v = (0..3).map(|k| rp[k][i] * rw[k][j]).sum();
             }
         }
-        r = mat3_to_euler(&rl).map(|x| (x.to_degrees() * 1000.0).round() / 1000.0 + 0.0);
+        r = mat3_to_euler(&rl).map(f64::to_degrees);
     }
-    let n = |x: f64| kiln_oracle::report::num(x, 2);
-    let rot = format!("rot={},{},{}", n(r[0]), n(r[1]), n(r[2]));
-    Ok(toks
-        .iter()
-        .enumerate()
-        .filter(|(i, t)| {
-            *i == ai
-                || !crate::text::kv(&t.text).is_some_and(|(k, _)| matches!(k, "rot" | "rotation"))
-        })
-        .map(|(i, t)| if i == ai { rot.clone() } else { t.text.clone() })
-        .collect::<Vec<_>>()
-        .join(" "))
+    let id = o.id;
+    if let Some(o) = s.object_mut(id) {
+        o.xf.rot = r.map(|d| kiln_lang::num::deg_to_rad((d * 100.0).round() / 100.0 + 0.0));
+    }
+    Ok(())
 }

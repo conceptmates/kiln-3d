@@ -4,8 +4,8 @@
 //! - a sun outside the first window, shining in at 35° down and 25° to the side the room lies;
 //! - an area light the size of each window just inside it, facing in (the sky's soft light);
 //! - a warm point light in each floor_lamp / table_lamp part and each `lamps=` object;
-//! - refractive window glass becomes a thin clear pane: path tracers send no direct sunlight
-//!   through refractive glass;
+//! - window glass lets the light straight through (`shadow=clear`): else path tracers send no direct
+//!   sunlight through it;
 //! - a plain sky colour when the world has no HDRI.
 //!
 //! It writes ordinary `light` / `mat` / `world` lines, so every value can be edited afterwards, and
@@ -171,14 +171,10 @@ pub fn lines(
             .iter()
             .filter(|m| mats.contains(&m.id) && m.transmission > 0.5)
         {
-            out.push(format!(
-                "mat {} transmission=0 base={},{},{},0.04 alpha=blend",
-                q(&m.name),
-                n(m.base[0]),
-                n(m.base[1]),
-                n(m.base[2])
-            ));
-            did.push(format!("{} = thin pane", m.name));
+            if !m.clear_shadow {
+                out.push(format!("mat {} shadow=clear", q(&m.name)));
+            }
+            did.push(format!("{} lets the light in", m.name));
         }
     }
     for l in &lamps {
@@ -198,7 +194,7 @@ pub fn lines(
         ));
         did.push(format!("{l}_light"));
     }
-    if s.world.hdri.is_none() {
+    if !s.world.pictured() {
         out.push("world color=0.55,0.72,1 strength=1".into());
     }
     let mine: Vec<String> = out
@@ -214,12 +210,14 @@ pub fn lines(
         .objects
         .iter()
         .filter(|o| matches!(o.kind, ObjKind::Light(_)) && !mine.contains(&o.name))
+        // it leaves with the sun
+        .filter(|o| !(out.iter().any(|l| l.starts_with("light Sun ")) && crate::odd::is_start(o)))
         .map(|o| o.name.as_str())
         .collect();
     let mut note = format!("lights: {}", did.join(", "));
     if !rest.is_empty() {
         note += &format!(
-            "; also lit by {} (rm it if it was the start light)",
+            "; also lit by {}",
             rest.join(" ")
         );
     }

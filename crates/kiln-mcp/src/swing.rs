@@ -62,7 +62,7 @@ fn seen(g: &Geo, cam: &CamView, i: usize) -> Option<(f64, Option<usize>)> {
         let d = [v[0] - c[0], v[1] - c[1], v[2] - c[2]];
         let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         let dn = d.map(|x| x / dist.max(1e-6));
-        match g.ray(c, dn, dist - 0.01, RayOpts::default()) {
+        match g.ray(c, dn, dist - 0.01, RayOpts::SEEN) {
             Some((j, _)) if j != i => *by.entry(j).or_default() += 1,
             _ => vis += 1,
         }

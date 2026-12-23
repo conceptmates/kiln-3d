@@ -1,0 +1,52 @@
+kiln 1
+# A camp fire: burning logs in a ring of stones, with smoke and sparks. About 1.2 m wide.
+scene campfire
+timeline fps=24 frames=0..95
+mat Stone base=0.17,0.16,0.15 rough=0.95
+mat Bark base=0.05,0.032,0.02 rough=0.95
+mat Wood base=0.24,0.14,0.07 rough=0.9
+mat Coal { n = noise(obj, 34, detail=5, rough=0.6); base = #0a0706; rough = 0.95; emit = ramp(n, 0.46:#000000, 0.54:#3a0500, 0.62:#ff3206, 0.74:#ffa23a)*1.6 }
+mesh Stone ico r=0.1 subdiv=2
+mesh Log cylinder r=0.05 depth=0.62 verts=20
+mesh End cylinder r=0.043 depth=0.626 verts=20
+mesh Coal ico r=0.035 subdiv=1
+obj Stone1 mesh=Stone mat=Stone pos=0.483,-0.027,0.050 rot=202,10,-3 scale=1.00,1.13,0.82
+obj Stone2 mesh=Stone mat=Stone pos=0.405,0.313,0.050 rot=30,-6,37 scale=1.13,1.24,0.93
+obj Stone3 mesh=Stone mat=Stone pos=0.173,0.459,0.050 rot=13,-4,69 scale=1.23,1.18,0.79
+obj Stone4 mesh=Stone mat=Stone pos=-0.086,0.502,0.050 rot=190,-15,99 scale=1.25,1.23,0.82
+obj Stone5 mesh=Stone mat=Stone pos=-0.301,0.387,0.050 rot=143,-15,127 scale=1.28,1.43,0.98
+obj Stone6 mesh=Stone mat=Stone pos=-0.469,0.102,0.050 rot=149,16,167 scale=1.20,1.22,0.93
+obj Stone7 mesh=Stone mat=Stone pos=-0.485,-0.109,0.050 rot=147,7,192 scale=1.11,1.19,0.78
+obj Stone8 mesh=Stone mat=Stone pos=-0.293,-0.384,0.050 rot=236,20,232 scale=1.30,1.31,0.89
+obj Stone9 mesh=Stone mat=Stone pos=-0.049,-0.483,0.050 rot=344,-8,264 scale=0.97,1.47,0.89
+obj Stone10 mesh=Stone mat=Stone pos=0.197,-0.446,0.050 rot=223,17,293 scale=1.06,1.32,0.97
+obj Stone11 mesh=Stone mat=Stone pos=0.383,-0.294,0.050 rot=117,-3,322 scale=1.22,1.35,0.77
+obj Log1 mesh=Log mat=Bark pos=0.210,-0.011,0.215 rot=0,-57,-3
+obj End1 mesh=End mat=Wood pos=0.210,-0.011,0.215 rot=0,-57,-3
+obj Log2 mesh=Log mat=Bark pos=0.067,0.199,0.227 rot=0,-58,71
+obj End2 mesh=End mat=Wood pos=0.067,0.199,0.227 rot=0,-58,71
+obj Log3 mesh=Log mat=Bark pos=-0.177,0.113,0.239 rot=0,-51,148
+obj End3 mesh=End mat=Wood pos=-0.177,0.113,0.239 rot=0,-51,148
+obj Log4 mesh=Log mat=Bark pos=-0.151,-0.146,0.251 rot=0,-52,224
+obj End4 mesh=End mat=Wood pos=-0.151,-0.146,0.251 rot=0,-52,224
+obj Log5 mesh=Log mat=Bark pos=0.093,-0.188,0.263 rot=0,-58,296
+obj End5 mesh=End mat=Wood pos=0.093,-0.188,0.263 rot=0,-58,296
+obj Coal1 mesh=Coal mat=Coal pos=-0.064,0.257,0.020 rot=333,210,0 scale=1.39
+obj Coal2 mesh=Coal mat=Coal pos=0.152,-0.163,0.020 rot=39,150,0 scale=1.19
+obj Coal3 mesh=Coal mat=Coal pos=0.115,-0.090,0.020 rot=128,195,0 scale=1.18
+obj Coal4 mesh=Coal mat=Coal pos=0.111,0.172,0.020 rot=186,22,0 scale=1.06
+obj Coal5 mesh=Coal mat=Coal pos=-0.160,0.181,0.020 rot=148,292,0 scale=0.78
+obj Coal6 mesh=Coal mat=Coal pos=0.175,-0.020,0.020 rot=106,58,0 scale=0.75
+obj Coal7 mesh=Coal mat=Coal pos=0.104,0.038,0.020 rot=346,76,0 scale=1.19
+obj Coal8 mesh=Coal mat=Coal pos=-0.197,-0.059,0.020 rot=164,18,0 scale=0.80
+obj Coal9 mesh=Coal mat=Coal pos=-0.234,-0.043,0.020 rot=209,333,0 scale=1.49
+obj Coal10 mesh=Coal mat=Coal pos=-0.131,0.018,0.020 rot=210,251,0 scale=0.73
+obj Coal11 mesh=Coal mat=Coal pos=-0.118,0.064,0.020 rot=219,110,0 scale=1.10
+obj Coal12 mesh=Coal mat=Coal pos=0.133,0.027,0.020 rot=124,269,0 scale=0.87
+obj Coal13 mesh=Coal mat=Coal pos=0.029,0.250,0.020 rot=72,166,0 scale=0.74
+obj Coal14 mesh=Coal mat=Coal pos=0.183,-0.089,0.020 rot=291,206,0 scale=1.47
+obj Coal15 mesh=Coal mat=Coal pos=-0.144,-0.207,0.020 rot=20,253,0 scale=1.01
+obj Coal16 mesh=Coal mat=Coal pos=-0.236,0.111,0.020 rot=293,84,0 scale=0.97
+smoke Fire from=ball radius=0.3 fire=1 swirl=1.2 flicker=0.45 soot=0.4 density=4 color=0.4 lamp=10 detail=96 size=1.5,1.5,2.2 around=Log1,Log2,Log3,Log4,Log5
+particles Sparks pos=0,0,0.3 from=disc area=0.2 rate=14 warm=2 life=0.8..2.2 vel=0,0,1.6 spread=22 gravity=-0.05 drag=0.7 size=0.003..0.007 color=#ffa040 glow=20..45 fade=0,0.3 lights=0
+force Sparks turbulence strength=3 scale=0.5 speed=0.8

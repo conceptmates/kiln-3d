@@ -1,10 +1,165 @@
 //! The `kiln-mcp` / `kiln mcp` entry: `[--project scene.kiln|scene.glb]`, then the stdio MCP server
 //! (stdout is protocol, logs go to stderr). `KILN_MCP_BACKEND=stub` selects the test backends.
+use serde_json::Map;
+use std::io::{IsTerminal, Read};
+use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// Usage line.
 pub const USAGE: &str =
     "usage: kiln mcp | kiln-mcp [--project scene.kiln|scene.glb]   (stdio MCP server)";
+
+const EDIT: &str = "usage: kiln edit <scene.kiln> '<lines>' [check=fast|blender] [frames=1,48]
+  the MCP tool `edit` from a shell: same lines, same reply. Lines end with a new line or ;, several arguments are several
+  lines, - or nothing reads them from standard input. A new file name starts a scene. kiln edit a.kiln undo takes back the
+  last edit made here.
+  kiln edit a.kiln 'add part=table name=Desk at=2,2,0; light Key aim=Desk'";
+
+const INSPECT: &str = "usage: kiln inspect <scene.kiln> [what=]<topic>[,..] [sel=<names>] [frame=N] ...
+  the MCP tool `inspect` from a shell; changes nothing. kiln inspect what=help lists the topics and keys.
+  kiln inspect a.kiln what=frame,contacts sel=Hero frame=48";
+
+/// `kiln edit <scene.kiln> '<lines>'`: the `edit` tool for agents without MCP, and for people. The reply goes to stdout,
+/// an edit that is refused to stderr with exit code 1.
+///
+/// ```
+/// use std::process::ExitCode;
+/// assert_eq!(kiln_mcp::cli::edit(vec![]), ExitCode::from(2));
+/// ```
+pub fn edit(args: Vec<String>) -> ExitCode {
+    let mut args = args.into_iter();
+    let file = match args.next() {
+        Some(f) if !f.starts_with('-') => f,
+        f => return usage(EDIT, f),
+    };
+    let (mut lines, mut a) = (vec![], Map::new());
+    while let Some(x) = args.next() {
+        let word = x.strip_prefix("--").unwrap_or(&x);
+        let (k, v) = word
+            .split_once('=')
+            .map_or((word, None), |(k, v)| (k, Some(v)));
+        match k {
+            "check" | "frames" => match v.map(String::from).or_else(|| args.next()) {
+                // the picture is in a file either way
+                Some(v) if v == "image" => a.insert(k.into(), "fast".into()),
+                Some(v) => a.insert(k.into(), v.into()),
+                None => return usage(EDIT, None),
+            },
+            "help" | "h" | "-h" if lines.is_empty() => return usage(EDIT, Some("-h".into())),
+            _ if x.starts_with("--") => {
+                eprintln!("kiln edit: unknown option {x}\n{EDIT}");
+                return ExitCode::from(2);
+            }
+            _ => {
+                if x != "-" {
+                    lines.push(x.clone());
+                }
+                None
+            }
+        };
+    }
+    if lines.is_empty() {
+        let mut t = String::new();
+        let mut i = std::io::stdin();
+        if i.is_terminal() || i.read_to_string(&mut t).is_err() || t.trim().is_empty() {
+            return usage(EDIT, None);
+        }
+        lines.push(t);
+    }
+    a.insert("kiln".into(), lines.join("\n").into());
+    let new = !Path::new(&file).exists();
+    let mut srv = shell();
+    match srv.open(&file) {
+        Ok(note) if new => println!("{file}{note}"),
+        Ok(_) => {}
+        Err(e) => return refused(&crate::out::errors(&e)),
+    }
+    let r = srv.call("edit", &a.into());
+    srv.keep_tries();
+    answer(r)
+}
+
+/// `kiln inspect <scene.kiln> what=<topic>`: the `inspect` tool from a shell. Without a file only `what=help`.
+///
+/// ```
+/// use std::process::ExitCode;
+/// assert_eq!(kiln_mcp::cli::inspect(vec!["what=help".into(), "sel=light".into()]), ExitCode::SUCCESS);
+/// assert_eq!(kiln_mcp::cli::inspect(vec!["not-there.kiln".into(), "tree".into()]), ExitCode::FAILURE);
+/// ```
+pub fn inspect(args: Vec<String>) -> ExitCode {
+    let mut args = args.into_iter().peekable();
+    let is_file = |x: &String| {
+        Path::new(x).exists() || !(x.contains('=') || x.starts_with('-') || x == "help")
+    };
+    let file = args.next_if(is_file);
+    let mut a = Map::new();
+    while let Some(x) = args.next() {
+        let word = x.trim_start_matches("--");
+        match word.split_once('=') {
+            Some((k, v)) => a.insert(k.into(), v.into()),
+            None if matches!(x.as_str(), "--help" | "-h") => return usage(INSPECT, Some(x)),
+            None if x.starts_with("--") => match args.next() {
+                Some(v) => a.insert(word.into(), v.into()),
+                None => return usage(INSPECT, None),
+            },
+            // `kiln inspect a.kiln bbox Hero`
+            None if !a.contains_key("what") => a.insert("what".into(), x.into()),
+            None if !a.contains_key("sel") => a.insert("sel".into(), x.into()),
+            None => return usage(INSPECT, None),
+        };
+    }
+    let help = a.get("what").is_some_and(|w| w == "help");
+    let mut srv = shell();
+    match file {
+        // `open` would start a scene of that name
+        Some(f) if !Path::new(&f).exists() => {
+            return refused(&format!("E_OPEN {f}: there is no such file"))
+        }
+        Some(f) => {
+            if let Err(e) = srv.open(&f) {
+                return refused(&crate::out::errors(&e));
+            }
+        }
+        None if help => {}
+        None => return usage(INSPECT, None),
+    }
+    answer(srv.call("inspect", &a.into()))
+}
+
+fn shell() -> crate::Server {
+    #[cfg(feature = "plugins")]
+    kiln_plugin::particles::register();
+    crate::first::search_path();
+    let mut c = crate::Config::from_env();
+    c.shell = true;
+    // nobody asks a second time: the next call is a new process
+    c.sim_wait = Duration::from_secs(600);
+    crate::Server::new(c)
+}
+
+fn answer((text, wrong): (String, bool)) -> ExitCode {
+    if wrong {
+        return refused(&text);
+    }
+    println!("{text}");
+    ExitCode::SUCCESS
+}
+
+fn refused(text: &str) -> ExitCode {
+    eprintln!("{text}");
+    ExitCode::FAILURE
+}
+
+/// The usage: asked for with `-h` on stdout, else an error.
+fn usage(text: &str, asked: Option<String>) -> ExitCode {
+    if asked.is_some_and(|a| a == "-h" || a == "--help") {
+        println!("{text}");
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("{text}");
+    ExitCode::from(2)
+}
 
 /// Parse `args` (without the program name) and serve MCP on stdin/stdout until stdin closes.
 ///
@@ -36,6 +191,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     // `particles ... code=<plugin>` lines
     #[cfg(feature = "plugins")]
     kiln_plugin::particles::register();
+    crate::first::search_path();
     let mut srv = crate::Server::new(crate::Config::from_env());
     if let Some(p) = project {
         if let Err(e) = srv.open(&p) {
@@ -44,7 +200,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    match crate::rpc::serve(&mut srv, stdin.lock(), stdout.lock()) {
+    match crate::rpc::serve(&mut srv, stdin.lock(), stdout) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("kiln-mcp: {e}");

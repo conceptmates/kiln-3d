@@ -53,8 +53,12 @@ impl Schema {
 
 pub(crate) const MODES: &[&str] = &["fast", "pt", "blender"];
 pub(crate) const ENGINES: &[&str] = &["eevee", "cycles", "workbench"];
+/// `still=`: as [`kiln_ir::Render::still`].
+pub(crate) const STILL: &[&str] = &["off", "auto"];
 pub(crate) const DENOISERS: &[&str] = &["oidn", "kiln", "off"];
 pub(crate) const ALPHAS: &[&str] = &["opaque", "mask", "blend"];
+/// `mat shadow=`: the shadow of glass.
+pub(crate) const MAT_SHADOWS: &[&str] = &["full", "clear"];
 pub(crate) const SHAPES: &[&str] = &["square", "rectangle", "disk", "ellipse"];
 pub(crate) const EYES: &[&str] = &["offaxis", "parallel", "toe"];
 pub(crate) const PIVOTS: &[&str] = &["left", "center", "right"];
@@ -65,7 +69,8 @@ pub(crate) const LIGHTS: &[&str] = &["point", "sun", "spot", "area"];
 pub(crate) const RAMPS: &[&str] = &["constant", "linear", "ease", "cardinal", "bspline"];
 pub(crate) const INTERPS: &[&str] = &["step", "linear", "cubic"];
 pub(crate) const PROPS: &[&str] = &[
-    "pos", "rot", "quat", "scale", "morph", "focus", "fstop", "lens", "power", "color", "vis",
+    "pos", "rot", "quat", "scale", "morph", "focus", "fstop", "lens", "shift", "power", "strength", "color", "radius",
+    "angle", "cone", "size", "vis",
 ];
 
 /// Prim name -> parameter keys (canonical order).
@@ -141,6 +146,16 @@ const OBJ_ALIASES: &[(&str, &str)] = &[
     ("visible_shadow", "shadow"),
     ("visible_camera", "camera"),
     ("camera_visible", "camera"),
+    ("unwrap", "uv"),
+    ("uvs", "uv"),
+    ("is_shadow_catcher", "shadow_catcher"),
+    ("catcher", "shadow_catcher"),
+    ("is_holdout", "holdout"),
+    ("displace", "disp"),
+    ("displacement", "disp"),
+    ("subdivide", "subsurf"),
+    ("subdivision", "subsurf"),
+    ("catmull_clark", "subsurf"),
 ];
 
 fn ks(list: &[(&str, T)]) -> Vec<(String, T)> {
@@ -168,16 +183,26 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
         ("cull", T::Bool),
         ("unlit", T::Bool),
         ("normal_scale", T::Num),
+        ("relief", T::Num),
         ("ao", T::Num),
         ("vcol", T::Bool),
         ("toon", T::Name),
         ("rim", T::Num),
         ("bevel", T::Num),
+        ("vary", T::Num),
+        ("shadow", T::Enum(MAT_SHADOWS)),
         ("translucency", T::Num),
         ("translucency_color", T::V3),
         ("subsurface", T::Num),
         ("subsurface_radius", T::V3),
         ("subsurface_anisotropy", T::Num),
+        ("volume", T::Num),
+        ("volume_color", T::V3),
+        ("volume_aniso", T::Num),
+        ("volume_soft", T::Num),
+        ("volume_noise", T::Num),
+        ("volume_noise_size", T::Num),
+        ("volume_wind", T::V3),
     ]);
     for s in kiln_ir::TexSlot::ALL {
         mat.push((format!("{}_tex", s.key()), T::Str));
@@ -220,6 +245,14 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
         ("outline_baked", T::Bool),
         ("shadow", T::Bool),
         ("camera", T::Bool),
+        ("shadow_catcher", T::Bool),
+        ("holdout", T::Bool),
+        ("subsurf", T::Int),
+        ("crease", T::Nums),
+        ("uv", T::Text),
+        ("disp", T::Str),
+        ("height", T::Nums),
+        ("dice", T::Num),
         ("src", T::Str),
         ("pose_pos", T::V3),
         ("pose_rot", T::Ang3),
@@ -261,10 +294,16 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("spp", T::Int),
                 ("denoise", T::Enum(DENOISERS)),
                 ("shutter", T::Num),
+                ("still", T::Enum(STILL)),
+                ("lod", T::Num),
                 ("bounces", T::Nums),
                 ("transparent", T::Bool),
+                ("far", T::Text),
+                ("round", T::Text),
                 ("view", T::Text),
                 ("look", T::Text),
+                ("lut", T::Str),
+                ("lut_mix", T::Num),
                 ("exposure", T::Num),
                 ("gamma", T::Num),
                 ("x", T::Json),
@@ -300,13 +339,33 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("color", T::V3),
                 ("strength", T::Num),
                 ("hdri", T::Str),
+                ("pano", T::Str),
+                ("ground", T::Num),
+                ("dome", T::Num),
+                ("pano_at", T::V2),
                 ("rot", T::Ang3),
                 ("reflect", T::Num),
+                ("room_light", T::Bool),
+                ("sky", T::Bool),
+                ("sky_air", T::Num),
+                ("sky_dust", T::Num),
+                ("sky_ozone", T::Num),
+                ("clouds", T::Text),
+                ("clouds_height", T::Num),
+                ("clouds_wind", T::V2),
+                ("clouds_seed", T::Int),
                 ("fog", T::Num),
                 ("fog_color", T::V3),
                 ("fog_aniso", T::Num),
                 ("fog_min", T::V3),
                 ("fog_max", T::V3),
+                ("fog_height", T::Num),
+                ("fog_base", T::Num),
+                ("fog_over", T::Names),
+                ("fog_noise", T::Num),
+                ("fog_noise_size", T::Num),
+                ("fog_wind", T::V3),
+                ("fog_bounces", T::Int),
                 ("x", T::Json),
             ]),
             aliases: &[
@@ -323,6 +382,11 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
         },
         Schema {
             kw: "ramp",
+            keys: vec![],
+            aliases: &[],
+        },
+        Schema {
+            kw: "shader",
             keys: vec![],
             aliases: &[],
         },
@@ -375,7 +439,10 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("shape", T::Enum(SHAPES)),
                 ("size", T::V2),
                 ("spread", T::Ang),
+                ("soft", T::Num),
                 ("shadow", T::Bool),
+                ("only", T::Names),
+                ("sky", T::Bool),
                 ("range", T::Num),
                 ("soft_falloff", T::Bool),
                 ("temp", T::Num),
@@ -392,6 +459,10 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("shadow_soft_size", "radius"),
                 ("spot_size", "cone"),
                 ("spot_blend", "blend"),
+                ("feather", "soft"),
+                ("softness", "soft"),
+                ("light_linking", "only"),
+                ("receivers", "only"),
                 ("hidden", "hide"),
             ],
         },
@@ -400,6 +471,16 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
             keys: with_xf(&[
                 ("ortho", T::Num),
                 ("ray", T::Str),
+                ("shot", T::Text),
+                ("of", T::Text),
+                ("over", T::Name),
+                ("angle", T::Text),
+                ("side", T::Text),
+                ("dutch", T::Num),
+                ("place", T::Enum(&kiln_ir::shot::Place::NAMES)),
+                ("when", T::Int),
+                ("blur", T::Enum(&kiln_ir::shot::Blur::NAMES)),
+                ("sharp", T::Text),
                 ("pano", T::Enum(&kiln_ir::camera::Pano::NAMES)),
                 ("lat", T::NRange),
                 ("lon", T::NRange),
@@ -550,6 +631,78 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
             aliases: &[("steps", "substeps"), ("turbulence", "gust")],
         },
         Schema {
+            kw: "strands",
+            keys: ks(&[
+                ("count", T::Int),
+                ("length", T::Num),
+                ("width", T::Num),
+                ("mat", T::Name),
+                ("blade", T::Bool),
+                ("map", T::Str),
+                ("lean", T::V3),
+                ("segs", T::Int),
+                ("random", T::Num),
+                ("up", T::Num),
+                ("spread", T::Num),
+                ("droop", T::Num),
+                ("frizz", T::Num),
+                ("curl", T::Num),
+                ("turns", T::Num),
+                ("clump", T::Num),
+                ("clump_size", T::Num),
+                ("guard", T::Num),
+                ("root", T::Num),
+                ("tip", T::Num),
+                ("vary", T::Num),
+                ("ground", T::Num),
+                ("near", T::Nums),
+                ("seed", T::Int),
+            ]),
+            aliases: &[
+                ("material", "mat"),
+                ("thickness", "width"),
+                ("comb", "lean"),
+                ("gravity", "droop"),
+                ("noise", "frizz"),
+                ("length_random", "random"),
+                ("points", "segs"),
+            ],
+        },
+        Schema {
+            kw: "paint",
+            keys: ks(&[
+                ("on", T::Name),
+                ("at", T::Nums),
+                ("r", T::Num),
+                ("amount", T::Num),
+                ("size", T::Num),
+                ("turn", T::Num),
+                ("tex", T::Str),
+                ("gaps", T::Num),
+                ("low", T::Num),
+                ("drops", T::Int),
+                ("drip", T::Num),
+                ("alpha", T::Num),
+                ("rough", T::Num),
+                ("metal", T::Num),
+                ("soft", T::Num),
+                ("ragged", T::Num),
+                ("color", T::Col),
+                ("seed", T::Int),
+            ]),
+            aliases: &[
+                ("colour", "color"),
+                ("base", "color"),
+                ("radius", "r"),
+                ("pts", "at"),
+                ("points", "at"),
+                ("pos", "at"),
+                ("opacity", "alpha"),
+                ("roughness", "rough"),
+                ("obj", "on"),
+            ],
+        },
+        Schema {
             kw: "code",
             keys: vec![],
             aliases: &[],
@@ -612,6 +765,78 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("material", "mat"),
                 ("prewarm", "warm"),
                 ("instance", "inst"),
+            ],
+        },
+        Schema {
+            kw: "liquid",
+            keys: ks(&[
+                ("what", T::Enum(&kiln_ir::liquid::What::NAMES)),
+                ("pos", T::V3),
+                ("in", T::Name),
+                ("fill", T::Num),
+                ("pour", T::Num),
+                ("radius", T::Num),
+                ("drops", T::Int),
+                ("thick", T::Num),
+                ("time", T::V2),
+                ("dir", T::V3),
+                ("size", T::V3),
+                ("mat", T::Name),
+                ("around", T::Names),
+            ]),
+            aliases: &[
+                ("kind", "what"),
+                ("litres", "pour"),
+                ("liters", "pour"),
+                ("r", "radius"),
+                ("direction", "dir"),
+                ("from", "in"),
+                ("detail", "drops"),
+                ("viscosity", "thick"),
+                ("material", "mat"),
+            ],
+        },
+        Schema {
+            kw: "smoke",
+            keys: ks(&[
+                ("from", T::Text),
+                ("file", T::Str),
+                ("pos", T::V3),
+                ("size", T::V3),
+                ("detail", T::Int),
+                ("radius", T::Num),
+                ("fire", T::Num),
+                ("soot", T::Num),
+                ("density", T::Num),
+                ("glow", T::Num),
+                ("temp", T::Num),
+                ("lift", T::Num),
+                ("swirl", T::Num),
+                ("flicker", T::Num),
+                ("fade", T::Num),
+                ("wind", T::Num),
+                ("warm", T::Num),
+                ("color", T::Nums),
+                ("speed", T::V3),
+                ("around", T::Names),
+                ("lamp", T::Num),
+            ]),
+            aliases: &[
+                ("albedo", "color"),
+                ("colour", "color"),
+                ("resolution", "detail"),
+                ("res", "detail"),
+                ("r", "radius"),
+                ("vel", "speed"),
+                ("velocity", "speed"),
+                ("buoyancy", "lift"),
+                ("vorticity", "swirl"),
+                ("turbulence", "swirl"),
+                ("prewarm", "warm"),
+                ("collide", "around"),
+                ("light", "lamp"),
+                ("box", "size"),
+                ("domain", "size"),
             ],
         },
         Schema {
@@ -684,6 +909,8 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("vel", T::V3),
                 ("spin", T::Ang3),
                 ("start", T::Int),
+                ("stiffness", T::Num),
+                ("detail", T::Num),
             ]),
             aliases: &[
                 ("restitution", "bounce"),
@@ -739,6 +966,11 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
 
 /// Keyword aliases accepted by the parser.
 pub(crate) const KW_ALIASES: &[(&str, &str)] = &[
+    ("fur", "strands"),
+    ("fire", "smoke"),
+    ("fluid", "liquid"),
+    ("hair", "strands"),
+    ("grass", "strands"),
     ("object", "obj"),
     ("camera", "cam"),
     ("material", "mat"),
@@ -824,6 +1056,7 @@ pub fn generate() -> String {
                 let shapes: Vec<String> = SHAPE_KEYS.iter().map(|(n, _)| format!("\"{n}\"")).collect();
                 format!("\"tex \" name \" \" ({}){}", shapes.join(" | "), opt_keys(&s.keys))
             }
+            "paint" => format!("\"paint \" name \" \" {}{}", rule(T::Enum(&kiln_ir::paint::PaintKind::NAMES)), opt_keys(&s.keys)),
             "body" => format!("\"body \" name \" \" {}{}", rule(T::Enum(&kiln_ir::phys::BodyKind::NAMES)), opt_keys(&s.keys)),
             "cloth" => format!("\"cloth \" name \" \" {}{}", rule(T::Enum(&kiln_ir::phys::Fabric::NAMES)), opt_keys(&s.keys)),
             "joint" => format!("\"joint \" name \" \" {}{}", rule(T::Enum(&kiln_ir::phys::JointKind::NAMES)), opt_keys(&s.keys)),
@@ -838,6 +1071,8 @@ pub fn generate() -> String {
             "comp" => "\"comp \" ident \" \" ident (\" \" ident \"=\" cval)*".into(),
             // kiln-rig lines: <Arm>.<bone>, bare words (connect, track_to), key=value
             "bone" | "pose" | "ik" | "con" => format!("\"{} \" name (\" \" (ident \"=\" cval | ident))*", s.kw),
+            "shader" => "\"shader \" ident \"(\" gexpr* \") { \" gexpr* \" }\"".into(),
+            "mat" => format!("\"mat \" name (\" {{ \" gexpr* \" }}\")?{}", opt_keys(&s.keys)),
             "code" => format!(
                 "\"code \" name (\" \" {})? (\" on=\" names)? (\" \" ident \"=\" (cval | str))* \" \" block",
                 rule(T::Enum(&["frame", "verts", "sim"]))
@@ -865,6 +1100,8 @@ names ::= name ("," name)*
 vias ::= (vec3 | name) ("/" (vec3 | name))+
 gval ::= nums | nrange | name
 cval ::= [A-Za-z0-9_.:,-]+
+gexpr ::= [A-Za-z0-9_.:,;=()#+*/%^<>?!&| -] | str | gblock
+gblock ::= "{" gexpr* "}"
 block ::= "{" ([^{}"] | str | block)* "}"
 pairs ::= name ":" name ("," name ":" name)*
 json ::= jobj | jarr | jstr | jnum | "true" | "false" | "null"

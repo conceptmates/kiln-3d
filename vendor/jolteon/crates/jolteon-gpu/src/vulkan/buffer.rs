@@ -199,8 +199,11 @@ unsafe impl PixelData for crate::upload::GpuInstance {}
 unsafe impl PixelData for crate::upload::GpuVertex {} // kiln patch k90
 unsafe impl PixelData for vk::AccelerationStructureInstanceKHR {}
 unsafe impl PixelData for crate::upload::GpuLight {}
+unsafe impl PixelData for crate::upload::GpuEnvHeader {}
 unsafe impl PixelData for crate::upload::GpuMaterial {}
+unsafe impl PixelData for crate::upload::GpuTexDesc {} // kiln patch k134
 unsafe impl PixelData for crate::upload::KilnDeformParams {}
+unsafe impl PixelData for crate::upload::KilnStrandParams {}
 
 impl Buffer {
     fn ptr<T: PixelData>(&self, count: usize) -> *mut T {

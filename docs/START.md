@@ -15,7 +15,8 @@ git clone https://github.com/conceptmates/kiln-3d kiln && cd kiln
 cargo install --locked --path crates/kiln-cli
 ```
 
-Then, for clean `pt` pictures, unpack [Open Image Denoise 2.x](https://github.com/RenderKit/oidn/releases) and add its folder to your shell profile:
+For clean `pt` pictures Kiln uses Open Image Denoise. On a Mac it finds the copy in Blender.app or Homebrew's (`brew install open-image-denoise`)
+by itself. Elsewhere, unpack [Open Image Denoise 2.x](https://github.com/RenderKit/oidn/releases) and add its folder to your shell profile:
 
 ```sh
 export KILN_OIDN=/path/to/oidn-2.5.1.x86_64.linux
@@ -44,6 +45,8 @@ echo 'move Cam orbit of=Table by=40' >> demo.kiln
 kiln check demo.kiln
 ```
 
+`kiln import model.glb` turns a glTF, FBX, OBJ, STL, PLY, SPZ or BVH file into a `.kiln` scene instead.
+
 ## 3. Render it
 
 The very first render takes some minutes and prints nothing until it is done: the graphics driver compiles the renderer once
@@ -65,6 +68,11 @@ claude mcp add -s user kiln -- kiln mcp
 ```
 
 Then ask: "Open demo.kiln, put a plant next to the table, check that it stands on the floor, and render it."
+
+The `.kiln` file stays yours while an agent works on it. An edit changes the lines of the statements it changes and
+leaves all others, comments included, as they are. What you or a second server write to the file comes in before the
+agent's next call, and its reply says so. A file that does not parse is refused with its line and never overwritten,
+and a write-protected one is never written.
 
 For other agents, add `{"mcpServers": {"kiln": {"command": "kiln", "args": ["mcp"]}}}` to their MCP settings.
 Agents that only have a shell can use the [Kiln skill](../skills/kiln/SKILL.md): copy `skills/kiln` to `~/.claude/skills/`, or

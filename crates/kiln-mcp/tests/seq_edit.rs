@@ -328,7 +328,7 @@ sound music file=music.wav frames=1..{frames} vol=0.8 fade_out=15",
 }
 
 #[cfg(feature = "render")]
-fn run_edit(name: &str, frames: i32, w: u32, h: u32) -> (PathBuf, String) {
+fn run_edit(name: &str, frames: i32, w: u32, h: u32, how: Value) -> (PathBuf, String) {
     let d = dir(name);
     music(&d.join("music.wav"), frames as f64 / 30.0 + 0.5, 0.5);
     let mut s = Srv::start(&d, false);
@@ -343,7 +343,7 @@ fn run_edit(name: &str, frames: i32, w: u32, h: u32) -> (PathBuf, String) {
         sheet.contains("done edit sheet") && sheet.contains("+jpeg"),
         "{sheet}"
     );
-    let r = s.ok("render", json!({"wait": true}));
+    let r = s.ok("render", how);
     eprintln!("{name}: {r}");
     (d, r)
 }
@@ -355,7 +355,7 @@ fn run_edit(name: &str, frames: i32, w: u32, h: u32) -> (PathBuf, String) {
 #[cfg(feature = "render")]
 fn seq_e2e_mp4() {
     let (w, h, n) = (1280u32, 720u32, 90i32);
-    let (d, r) = run_edit("seq_e2e", n, w, h);
+    let (d, r) = run_edit("seq_e2e", n, w, h, json!({"spp": 8, "wait": true}));
     assert!(
         r.contains(" done ") && r.contains("h264") && r.contains("aac 48kHz stereo"),
         "{r}"
@@ -402,20 +402,80 @@ fn seq_e2e_mp4() {
     assert!(d.join(rel.replace(".mp4", "_sheet.png")).exists());
 }
 
+/// The reply that gives the time of film `id`: the first one, or, when a busy card had no frame ready by then, the
+/// `wait` it asks for.
+#[cfg(feature = "render")]
+fn time_of(s: &mut Srv, first: &str, id: u32) -> String {
+    let mut r = first.to_string();
+    for _ in 0..8 {
+        if !r.contains("not started yet") && (r.contains(" frames, about ") || r.contains(" done ")) {
+            break;
+        }
+        assert!(first.contains(&format!("`wait jobs={id} timeout=60` tells how long")), "{first}");
+        r = s.call("wait", json!({"jobs": id.to_string(), "timeout": 60})).0;
+        println!("WAIT {r}");
+    }
+    r
+}
+
+/// A pt edit says how long it takes before the time is spent, a fast render of the same frames takes its place, and a
+/// contact sheet of it stays quick.
+#[test]
+#[ignore = "GPU + NVENC/VideoToolbox: cargo test -- --include-ignored (through the GPU lock)"]
+#[cfg(feature = "render")]
+fn seq_pt_says_its_time_and_fast_replaces_it() {
+    let d = dir("seq_pt");
+    let shot = "kiln 1\nscene shot\ntimeline fps=24 frames=0..47\nrender mode=pt spp=400 res=640x360\n\
+        mat m base=0.8,0.2,0.1\nmesh c cube size=1 mat=m\nobj Box mesh=c\ncam Cam lens=35 pos=0,-4,1.2 rot=75,0,0\n\
+        light Key area power=300 size=1 pos=-1,-1,3\n";
+    std::fs::write(d.join("shot.kiln"), shot).unwrap();
+    let edit = "kiln 1\nseq fps=24 res=640x360\nstrip a scene=shot.kiln frames=0..47\n";
+    std::fs::write(d.join("edit.kiln"), edit).unwrap();
+    let mut s = Srv::start(&d, false);
+    s.ok("scene", json!({"open": "edit.kiln"}));
+    let r = s.ok("render", json!({"mode": "fast"}));
+    assert!(r.contains("done edit sheet"), "{r}");
+    let r = s.ok("render", json!({}));
+    println!("PT {r}");
+    assert!(r.contains(" edit kiln-seq pt ") && r.contains("\npt, 48 frames, ") && r.contains("mode=fast out="), "{r}");
+    let t = time_of(&mut s, &r, 1);
+    assert!(t.contains("pt, ") && t.contains(" frames, about ") && t.contains("; fast about "), "{t}");
+    let r = s.ok("render", json!({"mode": "fast", "out": "renders/f.mp4"}));
+    println!("FAST {r}");
+    assert!(r.contains("\nstopped job 1, which rendered these frames"), "{r}");
+    assert!(r.contains("\nfast, 48 frames, ") && r.contains("spp=8 is about 4 times quicker"), "{r}");
+    let t = time_of(&mut s, &r, 2);
+    assert!(t.contains(" done ") || t.contains("fast, ") && t.contains(" frames, about "), "{t}");
+    let r = s.ok("wait", json!({"jobs": "2"}));
+    assert!(r.contains(" done ") && r.contains("scene strips fast spp=32"), "{r}");
+    let (r, _) = s.call("wait", json!({"jobs": "1"}));
+    assert!(r.contains("job 1 failed ") && r.contains("E_STOPPED"), "{r}");
+    assert!(!d.join("renders/r0_edit.mp4").exists());
+    // the mode on the call wins, and so do its samples
+    let r = s.ok("render", json!({"mode": "pt", "spp": 4, "frames": "0..9", "wait": true}));
+    assert!(r.contains("scene strips pt spp=4; denoise "), "{r}");
+}
+
 /// 10 s 1080p with 2 live scene shots: wall time and fps (prints the reply).
 #[test]
 #[ignore = "GPU timing: cargo test -- --include-ignored seq_timing (through the GPU lock)"]
 #[cfg(feature = "render")]
 fn seq_timing_10s_1080p() {
-    let (d, r) = run_edit("seq_timing", 300, 1920, 1080);
+    let (d, r) = run_edit(
+        "seq_timing",
+        300,
+        1920,
+        1080,
+        json!({"mode": "fast", "out": "renders/fast.mp4", "wait": true}),
+    );
     assert!(r.contains("300f") && r.contains("1920x1080"), "{r}");
     println!("TIMING final {r}");
-    // the draft: scene strips at 1 sample (mode=fast with an .mp4 out)
+    // a draft: scene strips at 1 sample
     let mut s = Srv::start(&d, false);
     s.ok("scene", json!({"open": "edit.kiln"}));
     let r = s.ok(
         "render",
-        json!({"mode": "fast", "out": "renders/draft.mp4", "wait": true}),
+        json!({"mode": "fast", "spp": 1, "out": "renders/draft.mp4", "wait": true}),
     );
     assert!(r.contains("300f") && r.contains("spp=1"), "{r}");
     println!("TIMING draft {r}");

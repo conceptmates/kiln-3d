@@ -159,7 +159,7 @@ pub fn read(path: &Path, set: &Setup) -> Option<(Motion, Report)> {
     }
     let nf = set.frames();
     let ok = m.bodies.len() == set.actives().count()
-        && m.cloths.len() == set.cloths.len()
+        && m.cloths.len() == set.cloths.len() + set.softs.len()
         && m.bodies.iter().all(|b| b.len() == nf)
         && m.cloths.iter().all(|c| c.len() == nf);
     ok.then_some((m, rep))

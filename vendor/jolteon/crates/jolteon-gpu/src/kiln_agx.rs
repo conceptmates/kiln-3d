@@ -18,7 +18,8 @@ use jolteon_cpu::agx_exact::TO_E_GAMUT;
 ///
 /// ```
 /// let t = jolteon_gpu::kiln_agx::tonemap_table(&[0u16; jolteon_gpu::kiln_agx::KILN_AGX_OFFSET]);
-/// assert_eq!(t.len(), 1602 + 9 + 57 * 57 * 57 * 3);
+/// assert_eq!(t.len(), 1602 + 9 + 57 * 57 * 57 * 3 + 1);
+/// assert_eq!(t.last(), Some(&0)); // no colour table (kiln patch s02)
 /// ```
 pub fn tonemap_table(filmic: &[u16]) -> Vec<u32> {
     tonemap_table_look(filmic, None).expect("base AgX cube")
@@ -41,6 +42,23 @@ pub fn tonemap_table_look(filmic: &[u16], look: Option<u8>) -> Result<Vec<u32>, 
     t.extend(filmic.iter().map(|&v| u32::from(v)));
     t.extend(TO_E_GAMUT.iter().map(|v| v.to_bits()));
     t.extend(cube.chunks_exact(2).map(|b| (f32::from(u16::from_le_bytes([b[0], b[1]])) / 65535.0).to_bits()));
+    t.push(0); // kiln patch s02: no colour table
+    Ok(t)
+}
+
+/// kiln patch s02: [`tonemap_table_look`] with a colour table behind it, which `kiln_lut` in `shaders.metal` puts on the
+/// display colours.
+///
+/// ```
+/// let lut = jolteon_ir::KilnLut { size: 2, rgb: vec![[0.5; 3]; 8] };
+/// let t = jolteon_gpu::kiln_agx::tonemap_table_lut(&[0u16; jolteon_gpu::kiln_agx::KILN_AGX_OFFSET], None, &lut).unwrap();
+/// assert_eq!((t[557_190], f32::from_bits(t[557_191]), t.len()), (2, 0.5, 557_191 + 24));
+/// ```
+pub fn tonemap_table_lut(filmic: &[u16], look: Option<u8>, lut: &jolteon_ir::KilnLut) -> Result<Vec<u32>, String> {
+    let mut t = tonemap_table_look(filmic, look)?;
+    t.pop();
+    t.push(lut.size as u32);
+    t.extend(lut.rgb.iter().flatten().map(|v| v.to_bits()));
     Ok(t)
 }
 

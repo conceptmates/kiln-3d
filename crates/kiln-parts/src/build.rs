@@ -33,9 +33,17 @@ pub struct Slot {
     pub rough: f32,
     pub metal: f32,
     pub transmission: f32,
+    /// Window glass: light goes straight through (`shadow=clear`).
+    pub clear: bool,
+    /// Part of the light that shines through, as in a leaf.
+    pub thin: f32,
+    /// How much the surface mirrors: 1 as plastic, less for earth, bark and dry leaves.
+    pub shine: f32,
     /// Emission strength (colour = `color`); 0 = none.
     pub emit: f32,
     pub uv: Uv,
+    /// The faces carry their own colours (`vcol=true` on the material).
+    pub vcol: bool,
 }
 
 impl Slot {
@@ -52,9 +60,40 @@ impl Slot {
             rough,
             metal: 0.0,
             transmission: 0.0,
+            clear: false,
+            thin: 0.0,
+            shine: 1.0,
             emit: 0.0,
             uv: Uv::Box,
+            vcol: false,
         }
+    }
+
+    /// Coloured by its vertices: `color` multiplies them.
+    ///
+    /// ```
+    /// assert!(kiln_parts::Slot::new("vane", [1.0; 3], 0.6).vcol().vcol);
+    /// ```
+    pub const fn vcol(self) -> Slot {
+        Slot { vcol: true, ..self }
+    }
+
+    /// A sheet that lets this part of the light through (leaf, paper).
+    ///
+    /// ```
+    /// assert_eq!(kiln_parts::Slot::new("leaf", [0.2, 0.5, 0.1], 0.6).thin(0.4).thin, 0.4);
+    /// ```
+    pub const fn thin(self, part: f32) -> Slot {
+        Slot { thin: part, ..self }
+    }
+
+    /// Mirrors only this part of the light a smooth plastic does. Dark things in the sun look grey without it.
+    ///
+    /// ```
+    /// assert_eq!(kiln_parts::Slot::new("bark", [0.2; 3], 0.9).dull(0.2).shine, 0.2);
+    /// ```
+    pub const fn dull(self, shine: f32) -> Slot {
+        Slot { shine, ..self }
     }
 
     /// Metallic.
@@ -75,6 +114,20 @@ impl Slot {
         Slot {
             transmission: 1.0,
             ..self
+        }
+    }
+
+    /// The glass of a window: as [`Slot::glass`], and light goes straight through it, without a shadow.
+    ///
+    /// ```
+    /// let p = kiln_parts::Slot::new("glass", [1.0; 3], 0.03).pane();
+    /// assert_eq!((p.transmission, p.clear), (1.0, true));
+    /// assert!(!kiln_parts::Slot::new("glass", [1.0; 3], 0.03).glass().clear);
+    /// ```
+    pub const fn pane(self) -> Slot {
+        Slot {
+            clear: true,
+            ..self.glass()
         }
     }
 
@@ -129,6 +182,25 @@ pub struct B {
     solid: Vec<PolyMesh>,
     sep: Vec<PolyMesh>,
     top_slot: Option<usize>,
+    sheet: Option<PolyMesh>,
+    sway: Vec<Sway>,
+}
+
+/// How a vertex of a plant hangs on it, so that wind can bend the plant and nothing tears. Written to the file as the
+/// vertex attributes `_PIVOT` (three floats) and `_SWAY` (four bytes).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sway {
+    /// Where this piece (branch, twig, leaf, needles of a twig, blade) is held.
+    pub pivot: [f32; 3],
+    /// 0 trunk, 1 limb, stem or blade of grass, 2 twig, 3 leaf.
+    pub level: u8,
+    /// The piece's own random number.
+    pub phase: u8,
+    /// The number of the limb that carries it: the same on all that hangs on one limb.
+    pub limb: u8,
+    /// Way along the wood from the trunk to here, 255 = the farthest tip; 0 on the trunk. Equal on both sides of
+    /// every joint, and all over one leaf.
+    pub give: u8,
 }
 
 /// Result of [`B::finish`].
@@ -137,6 +209,8 @@ pub struct Finished {
     /// Slot names in GLB primitive order (slots without faces are dropped).
     pub slots: Vec<&'static str>,
     pub warnings: Vec<String>,
+    /// One per vertex of a plant, else empty.
+    pub sway: Vec<Sway>,
 }
 
 impl B {
@@ -151,12 +225,44 @@ impl B {
     /// assert_eq!(f.slots, vec!["body"]);
     /// ```
     pub fn new(slots: &[Slot]) -> B {
+        LOST.with(|l| l.take());
         B {
             palette: slots.iter().map(Slot::material).collect(),
             solid: Vec::new(),
             sep: Vec::new(),
             top_slot: None,
+            sheet: None,
+            sway: vec![],
         }
+    }
+
+    /// [`B::sheet`] of a plant: with one [`Sway`] per vertex.
+    ///
+    /// ```
+    /// use kiln_parts::build::*;
+    /// let slots = [kiln_parts::Slot::new("body", [0.8; 3], 0.5)];
+    /// let mut b = B::new(&slots);
+    /// b.plant(cuboid(1.0, 1.0, 1.0, 0.0, 0.0, 0.0), vec![Sway::default(); 8]);
+    /// assert_eq!(b.finish(&slots, 35.0).unwrap().sway.len(), 8);
+    /// ```
+    pub fn plant(&mut self, m: PolyMesh, sway: Vec<Sway>) {
+        debug_assert_eq!(m.verts.len(), sway.len());
+        self.sheet = Some(m);
+        self.sway = sway;
+    }
+
+    /// The whole part as it is: own place, UVs, colours and slot numbers (`mat_id`), nothing
+    /// joined or moved.
+    ///
+    /// ```
+    /// use kiln_parts::build::*;
+    /// let slots = [kiln_parts::Slot::new("body", [0.8; 3], 0.5)];
+    /// let mut b = B::new(&slots);
+    /// b.sheet(cuboid(1.0, 1.0, 1.0, 0.0, 0.0, -3.0));
+    /// assert_eq!(b.finish(&slots, 35.0).unwrap().mesh.aabb().min.z, -3.0);
+    /// ```
+    pub fn sheet(&mut self, m: PolyMesh) {
+        self.sheet = Some(m);
     }
 
     /// After the union, faces that face straight up at the part's top height go to `slot`
@@ -230,7 +336,17 @@ impl B {
     /// assert!(f.mesh.faces.iter().all(|f| f.uvs.len() == f.verts.len()));
     /// ```
     pub fn finish(self, slots: &[Slot], smooth_deg: f64) -> Result<Finished, String> {
-        let mut warnings = Vec::new();
+        if let Some(mut mesh) = self.sheet {
+            let names = compact_slots(&mut mesh, slots);
+            mesh.smooth_angle_deg = Some(smooth_deg);
+            return Ok(Finished {
+                mesh,
+                slots: names,
+                warnings: vec![],
+                sway: self.sway,
+            });
+        }
+        let mut warnings = LOST.with(|l| l.take());
         let mut solid = self.solid;
         let mut mesh = match solid.len() {
             0 => PolyMesh::new(),
@@ -292,6 +408,7 @@ impl B {
             mesh,
             slots: names,
             warnings,
+            sway: vec![],
         })
     }
 }
@@ -577,7 +694,13 @@ pub fn rbox(sx: f64, sy: f64, sz: f64, r: f64, seg: usize) -> Result<PolyMesh, S
     sculta_core::ops::bevel_edges(&b, &EdgeSelector::Vertical, r, seg.max(1), 1)
 }
 
-/// Bevel every edge of `m` (width `w`, `seg` segments); returns `m` unchanged if the bevel is not possible.
+thread_local! {
+    /// What went wrong while a part was made; [`B::finish`] puts it in the warnings.
+    static LOST: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// Bevel every edge of `m` (width `w`, `seg` segments); `m` unchanged, and a warning on the part, if the bevel is not
+/// possible.
 ///
 /// ```
 /// let m = kiln_parts::build::bevel_all(sculta_core::primitives::make_box(1.0, 1.0, 1.0, 1), 0.05, 2);
@@ -587,7 +710,10 @@ pub fn bevel_all(m: PolyMesh, w: f64, seg: usize) -> PolyMesh {
     if w <= 1e-6 {
         return m;
     }
-    sculta_core::ops::bevel_edges(&m, &EdgeSelector::All, w, seg.max(1), 1).unwrap_or(m)
+    sculta_core::ops::bevel_edges(&m, &EdgeSelector::All, w, seg.max(1), 1).unwrap_or_else(|e| {
+        LOST.with(|l| l.borrow_mut().push(format!("edges stay sharp: {e}")));
+        m
+    })
 }
 
 /// `a − b` (Sculta CSG).
@@ -612,4 +738,101 @@ pub fn srgb_to_linear(c: f32) -> f32 {
     } else {
         ((c + 0.055) / 1.055).powf(2.4)
     }
+}
+/// `glb` with `_PIVOT` and `_SWAY` on its one mesh; `from`: for each primitive the source vertex of each vertex.
+pub(crate) fn add_sway(glb: &[u8], from: &[Vec<u32>], sway: &[Sway]) -> Result<Vec<u8>, String> {
+    use serde_json::{json, Value};
+    let (json, bin) = kiln_io::glb::split(glb).map_err(|e| e.to_string())?;
+    let mut doc: Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    let mut bin = bin.unwrap_or_default().to_vec();
+    fn list<'a>(d: &'a mut Value, k: &str) -> Result<&'a mut Vec<Value>, String> {
+        d[k].as_array_mut().ok_or_else(|| format!("no {k}"))
+    }
+    for (i, from) in from.iter().enumerate() {
+        let of = || from.iter().map(|v| sway[*v as usize]);
+        let pivots: Vec<u8> = of()
+            .flat_map(|s| [s.pivot[0], s.pivot[2], -s.pivot[1]])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let rest: Vec<u8> = of()
+            .flat_map(|s| [s.level, s.phase, s.limb, s.give])
+            .collect();
+        for (name, bytes, kind, ty) in [
+            ("_PIVOT", pivots, 5126, "VEC3"),
+            ("_SWAY", rest, 5121, "VEC4"),
+        ] {
+            bin.resize(bin.len().next_multiple_of(4), 0);
+            let at = bin.len();
+            let views = list(&mut doc, "bufferViews")?;
+            views.push(
+                json!({"buffer": 0, "byteOffset": at, "byteLength": bytes.len(), "target": 34962}),
+            );
+            let view = views.len() - 1;
+            bin.extend(bytes);
+            let acc = list(&mut doc, "accessors")?;
+            acc.push(
+                json!({"bufferView": view, "componentType": kind, "count": from.len(), "type": ty}),
+            );
+            let acc = acc.len() - 1;
+            doc["meshes"][0]["primitives"][i]["attributes"][name] = json!(acc);
+        }
+    }
+    pack(doc, bin)
+}
+
+/// Put pictures into a GLB: of each primitive in `of` its colours and its slopes, `true` when the colours cut it out.
+pub(crate) fn add_pictures(
+    glb: &[u8],
+    of: &[(usize, [Vec<u8>; 2], bool)],
+) -> Result<Vec<u8>, String> {
+    use serde_json::{json, Value};
+    let (json, bin) = kiln_io::glb::split(glb).map_err(|e| e.to_string())?;
+    let mut doc: Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    let mut bin = bin.unwrap_or_default().to_vec();
+    doc["samplers"] = json!([{"wrapS": 10497, "wrapT": 10497}]);
+    let (mut images, mut textures) = (vec![], vec![]);
+    for (prim, files, cut) in of {
+        let first = textures.len();
+        for f in files {
+            bin.resize(bin.len().next_multiple_of(4), 0);
+            let views = doc["bufferViews"].as_array_mut().ok_or("no bufferViews")?;
+            views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": f.len()}));
+            images.push(json!({"bufferView": views.len() - 1, "mimeType": "image/png"}));
+            textures.push(json!({"source": images.len() - 1, "sampler": 0}));
+            bin.extend(f);
+        }
+        let mat = doc["meshes"][0]["primitives"][*prim]["material"]
+            .as_u64()
+            .ok_or("no material")?;
+        let m = &mut doc["materials"][mat as usize];
+        m["pbrMetallicRoughness"]["baseColorFactor"] = json!([1, 1, 1, 1]);
+        m["pbrMetallicRoughness"]["baseColorTexture"] = json!({"index": first});
+        m["normalTexture"] = json!({"index": first + 1});
+        if *cut {
+            m["alphaMode"] = json!("MASK");
+            m["doubleSided"] = json!(true);
+        }
+    }
+    doc["images"] = json!(images);
+    doc["textures"] = json!(textures);
+    pack(doc, bin)
+}
+
+/// The bytes of a GLB.
+fn pack(mut doc: serde_json::Value, mut bin: Vec<u8>) -> Result<Vec<u8>, String> {
+    use serde_json::json;
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    doc["buffers"][0]["byteLength"] = json!(bin.len());
+    let mut json = doc.to_string().into_bytes();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut o = b"glTF".to_vec();
+    for x in [2, 28 + json.len() + bin.len(), json.len()] {
+        o.extend((x as u32).to_le_bytes());
+    }
+    o.extend(b"JSON");
+    o.extend(json);
+    o.extend((bin.len() as u32).to_le_bytes());
+    o.extend(b"BIN\0");
+    o.extend(bin);
+    Ok(o)
 }

@@ -67,7 +67,7 @@ fn uniform(m: &Mat4) -> bool {
 }
 
 /// Put baked tracks into a clip of their own (all clips play at once).
-pub(crate) fn add_tracks(out: &mut Scene, tracks: Vec<Track>) {
+pub fn add_tracks(out: &mut Scene, tracks: Vec<Track>) {
     if !tracks.is_empty() {
         let id = out.alloc_id();
         let mut name = CLIP.to_string();
@@ -177,7 +177,8 @@ pub fn apply(s: &Scene, host: &Host, set: &Setup, m: &Motion, rep: &mut Report) 
         .flat_map(|i| [(*i, Prop::Pos), (*i, Prop::Rot)])
         .collect();
     drop.extend(free.iter().map(|i| (*i, Prop::Scale)));
-    for (c, fr) in set.cloths.iter().zip(&m.cloths) {
+    let soft = set.softs.iter().map(|s| &s.base);
+    for (c, fr) in set.cloths.iter().chain(soft).zip(&m.cloths) {
         let Some(o) = s.object(c.id) else { continue };
         let ObjKind::Mesh(mi) = &o.kind else { continue };
         let Some(src) = s.mesh(mi.mesh) else { continue };

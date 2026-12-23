@@ -64,6 +64,10 @@ const SOUND_KEYS: &[&str] = &[
     "vol_from",
     "pitch_from",
     "lowpass_from",
+    "at",
+    "hits",
+    "kind",
+    "near",
     "vol",
     "pan",
     "fade",
@@ -96,9 +100,11 @@ pub fn parse_doc(src: &str) -> Result<Doc, Vec<Error>> {
     let mut seq_src = String::new();
     let mut has_scene = false;
     // a line of code may start with any word
-    let inside = crate::code::inside(src);
+    let code = crate::code::inside(src);
+    let block = crate::matgraph::inside(src, &code);
+    let inside = |i: usize| code[i] || block[i];
     for (i, line) in src.lines().enumerate() {
-        if !inside[i] && is_seq_line(line) {
+        if !inside(i) && is_seq_line(line) {
             seq_src.push_str(line);
             seq_src.push('\n');
             rest.push('\n');
@@ -684,7 +690,7 @@ fn keyed_within(t: &Tok, no: usize, lo: f32, hi: f32, hint: &str) -> Result<Keye
 
 /// `"Car.speed 0:0.2,20:1"`: a setting read off an object's motion.
 fn drive(t: &Tok, no: usize, lo: f32, hi: f32) -> Result<Drive, Error> {
-    let eg = "e.g. vol_from=\"Car.speed 0:0.2,20:1\" (object.speed|height|dist, then value:setting pairs)";
+    let eg = "e.g. vol_from=\"Car.speed 0:0.2,20:1\" (object.speed|height|dist|side, then value:setting pairs)";
     let bad = |msg: String| Error::new(no, t.col, msg, eg);
     let s = unquote(t, no)?;
     let (from, keys) = s
@@ -1104,14 +1110,19 @@ fn sound_line(ln: &Line, name: &Tok, clips: &Clips) -> Result<Sound, Error> {
             ));
         }
     }
-    let file = get("file").ok_or_else(|| {
-        Error::new(
-            no,
-            name.col,
-            format!("sound {} needs file=", name.text),
-            "e.g. file=music.wav (wav flac mp3 ogg)",
-        )
-    })?;
+    let hits = get("hits").map(|v| unquote(v, no)).transpose()?;
+    let file =
+        match get("file") {
+            Some(v) => unquote(v, no)?,
+            // built from what is hit
+            None if hits.is_some() => String::new(),
+            None => return Err(Error::new(
+                no,
+                name.col,
+                format!("sound {} needs file=", name.text),
+                "e.g. file=music.wav (wav flac mp3 ogg), or hits=Ball for the sound of its impacts",
+            )),
+        };
     let follow = match get("follow") {
         None => None,
         Some(v) => {
@@ -1155,7 +1166,7 @@ fn sound_line(ln: &Line, name: &Tok, clips: &Clips) -> Result<Sound, Error> {
             ))
         }
     };
-    let mut s = Sound::new(&name.text, &unquote(file, no)?, frames);
+    let mut s = Sound::new(&name.text, &file, frames);
     if let Some(v) = get("trim") {
         s.trim = int(v, no)?;
         if s.trim < 0 {
@@ -1199,6 +1210,71 @@ fn sound_line(ln: &Line, name: &Tok, clips: &Clips) -> Result<Sound, Error> {
     s.vol_from = from("vol_from", 0.0, 100.0)?;
     s.pitch_from = from("pitch_from", p.0, p.1)?;
     s.lowpass_from = from("lowpass_from", l.0, l.1)?;
+    if let Some(v) = get("at") {
+        let t = unquote(v, no)?;
+        let place = if t.contains(',') {
+            kiln_ir::seq::point(&t).is_some()
+        } else {
+            !t.trim().is_empty()
+        };
+        if !place {
+            return Err(Error::new(
+                no,
+                v.col,
+                format!("bad place '{t}'"),
+                "at=Car (an object) or at=3,0,1 (metres)",
+            ));
+        }
+        s.at = Some(t);
+    }
+    if let Some(list) = hits {
+        let clock = [
+            "trim",
+            "speed",
+            "time",
+            "reverse",
+            "follow",
+            "loop",
+            "keep_pitch",
+            "pitch",
+            "pitch_from",
+            "at",
+        ];
+        if let Some((k, _)) = ln.kv.iter().find(|(k, _)| clock.contains(&k.text.as_str())) {
+            let m = format!("'hits' and '{}' both set", k.text);
+            return Err(Error::new(
+                no,
+                k.col,
+                m,
+                "the hits give the time and the place",
+            ));
+        }
+        s.hits = Some(list);
+    }
+    if let Some(v) = get("kind") {
+        let k = unquote(v, no)?;
+        let kinds = kiln_ir::seq::HIT_KINDS;
+        if s.hits.is_none() || !s.file.is_empty() || !kinds.contains(&k.as_str()) {
+            let e = format!(
+                "sound x hits=Ball kind=wood, without file= ({})",
+                kinds.join(" ")
+            );
+            return Err(Error::new(no, v.col, format!("kind={k}"), e));
+        }
+        s.kind = Some(k).filter(|k| k != "auto");
+    }
+    if let Some(v) = get("near") {
+        s.near = float(v, no)?;
+        if (s.at.is_none() && s.hits.is_none()) || !(0.01..=10_000.0).contains(&s.near) {
+            let e = "metres of full level around the place, e.g. at=Car near=2";
+            return Err(Error::new(
+                no,
+                v.col,
+                "near= needs at= or hits=, and 0.01..10000 m",
+                e,
+            ));
+        }
+    }
     if let Some(v) = get("pan") {
         s.pan = keyed(v, no)?;
     }
@@ -1381,13 +1457,17 @@ pub fn print_seq(q: &Sequence) -> String {
         o.push('\n');
     }
     for s in &q.sounds {
-        o.push_str(&format!(
-            "sound {} file={} frames={}..{}",
-            text(&s.name),
-            text(&s.file),
-            s.frames[0],
-            s.frames[1]
-        ));
+        o.push_str(&format!("sound {}", text(&s.name)));
+        if let Some(h) = &s.hits {
+            o.push_str(&format!(" hits={}", text(h)));
+        }
+        if !s.file.is_empty() {
+            o.push_str(&format!(" file={}", text(&s.file)));
+        }
+        if let Some(k) = &s.kind {
+            o.push_str(&format!(" kind={k}"));
+        }
+        o.push_str(&format!(" frames={}..{}", s.frames[0], s.frames[1]));
         if let Some(f) = &s.follow {
             o.push_str(&format!(" follow={}", text(f)));
         }
@@ -1411,6 +1491,12 @@ pub fn print_seq(q: &Sequence) -> String {
             if let Some(v) = v {
                 o.push_str(&format!(" {k}={}", fmt_drive(v)));
             }
+        }
+        if let Some(at) = &s.at {
+            o.push_str(&format!(" at={}", text(at)));
+        }
+        if s.near != 2.0 {
+            o.push_str(&format!(" near={}", fmt_f32(s.near)));
         }
         if !s.vol.is(1.0) {
             o.push_str(&format!(" vol={}", fmt_keyed(&s.vol)));
@@ -1454,14 +1540,16 @@ sound m1x file=music.wav frames=0..95 vol=0.8 fade_out=24
 sound v1 file=\"vo take 2.flac\" frames=20..80 trim=3 speed=1.5 vol=20:0,30:1 pan=-0.3 fade=4
 sound r4 file=a.mp4 frames=200..260 follow=r1 keep_pitch=1
 sound r5 file=a.wav frames=200..260 trim=4 speed=0.5 reverse=1
-sound r6 file=a.wav frames=200..260 pitch=200:1,260:1.5 lowpass=900 loop=1 vol_from=\"Car.speed 0:0.2,20:1\" pitch_from=\"Big Car.001.height 0:0.5,3:2\" lowpass_from=\"Car.dist 2:12000,40:600\"
+sound r6 file=a.wav frames=200..260 pitch=200:1,260:1.5 lowpass=900 loop=1 vol_from=\"Car.speed 0:0.2,20:1\" pitch_from=\"Big Car.001.height 0:0.5,3:2\" lowpass_from=\"Car.dist 2:12000,40:600\" at=\"Big Car\" near=3.5
+sound r7 hits=\"Ball,Box*\" kind=wood frames=200..260 near=4 vol=0.5
+sound r8 hits=\"*\" file=a.wav frames=200..260
 ";
 
     #[test]
     fn round_trip_is_lossless() {
         let d = parse_doc(FULL).unwrap();
         assert_eq!(d.seq.strips.len(), 11);
-        assert_eq!(d.seq.sounds.len(), 5);
+        assert_eq!(d.seq.sounds.len(), 7);
         let p = print_doc(&d);
         assert_eq!(p, FULL);
         assert_eq!(parse_doc(&p).unwrap(), d);
@@ -1592,6 +1680,11 @@ sound r6 file=a.wav frames=200..260 pitch=200:1,260:1.5 lowpass=900 loop=1 vol_f
                 "sound a file=a.wav frames=1..9 pitch=1:1,5:0",
                 "leaves 0.05..16",
             ),
+            ("sound a file=a.wav frames=1..9 at=1,2", "bad place"),
+            ("sound a file=a.wav frames=1..9 near=3", "needs at="),
+            ("sound a hits=Ball frames=1..9 loop=1", "'hits' and 'loop'"),
+            ("sound a hits=Ball frames=1..9 kind=jelly", "kind=jelly"),
+            ("sound a file=a.wav frames=1..9 kind=wood", "kind=wood"),
             ("seq loudness=14", "outside -40..-5"),
             (
                 "sound a file=a.mp4 follow=c speed=2",

@@ -25,6 +25,9 @@ pub struct Texture2D {
     pub width: u32,
     pub height: u32,
     pub is_srgb: bool,
+    /// kiln patch m18: how the picture is read, as bits 1..5 of `GpuTexDesc.is_srgb`: 2 = nearest texel, 4 / 8 = clamp / mirror
+    /// along u, 16 / 32 along v; 0 = linear and repeat.
+    pub sampler: u32,
     /// Interleaved RGBA8 (`width * height * 4`), shared via `Arc` for O(1) scene snapshots & dedup.
     pub rgba8: Arc<Vec<u8>>,
     /// Optional HDR linear f32 RGBA (`width * height * 4`). When non-empty, overrides `rgba8`.
@@ -38,6 +41,7 @@ impl Texture2D {
             width,
             height,
             is_srgb,
+            sampler: 0,
             rgba8: Arc::new(rgba8),
             rgba32f: Arc::new(Vec::new()),
         }
@@ -55,6 +59,7 @@ impl Texture2D {
             width,
             height,
             is_srgb,
+            sampler: 0,
             rgba8,
             rgba32f: Arc::new(Vec::new()),
         }
@@ -66,6 +71,7 @@ impl Texture2D {
             width,
             height,
             is_srgb: false,
+            sampler: 0,
             rgba8: Arc::new(Vec::new()),
             rgba32f: Arc::new(rgba32f),
         }

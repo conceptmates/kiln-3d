@@ -1,0 +1,17 @@
+[package]
+name = "kiln-curves"
+description = "Kiln curves: Bezier and NURBS paths; tubes, ribbons, lathes and lofts along them; text in 3D; SVG files as shapes with depth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kiln-ir = { path = "../kiln-ir" }
+# clean outlines: overlapping letters and SVG shapes united, insets for bevels, strokes as shapes
+i_overlay = "9.4"
+# their triangles
+i_triangle = "0.53"
+# outlines of the letters
+ttf-parser = "0.25"
+quick-xml = "0.41"

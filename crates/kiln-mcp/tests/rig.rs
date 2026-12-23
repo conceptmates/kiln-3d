@@ -371,3 +371,19 @@ fn agent_rig_flow() {
         );
     }
 }
+
+/// A `move` line of a bone goes with the bone, or the file would not open again.
+#[test]
+fn a_bone_takes_its_move_line_along() {
+    let d = dir("rigmove");
+    std::fs::write(d.join("scene.kiln"), SCENE).unwrap();
+    let mut s = Srv::start(&d);
+    s.ok("scene", json!({"open": "scene.kiln"}));
+    s.ok("edit", json!({"kiln": "bone Rig.tail head=0,0,2 tail=0,0,1.5 parent=upper\nmove Rig.tail spring\nmove Rig.lower spring"}));
+    s.ok("edit", json!({"kiln": "rm bone Rig.tail"}));
+    let t = s.ok("scene", json!({}));
+    assert!(!t.contains("Rig.tail") && t.contains("\nmove Rig.lower spring"), "{t}");
+    s.ok("edit", json!({"kiln": "rm obj Rig"}));
+    let t = s.ok("scene", json!({}));
+    assert!(!t.contains("move Rig"), "{t}");
+}

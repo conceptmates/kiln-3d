@@ -11,7 +11,9 @@ const USAGE: &str = "usage:
   kiln-parts describe <part>            params (JSON Schema), slots, conventions
   kiln-parts make <part> [k=v..] -o x.glb [--check]
   kiln-parts add <scene.kiln> <part> [k=v..] [--name N] [--at x,y,z] [--rot rx,ry,rz] [--scale s|x,y,z]
-                 [--mat slot=material,..] [--parent P]   (creates the scene file if missing)
+                 [--mat slot=material,..] [--parent P] [--rewrite]
+                 creates the scene file if missing; changes only its own lines in one that is there
+                 cover=<object> [density=..]: covers it with three seeds of the part (keys of `geo place`)
   kiln-parts bench [--reps 10] [--out DIR] [--json PATH]
   kiln-parts rig <scene.kiln> <Rig> [--bind <MeshObj> --weights w.json]
                  bone/ik lines from the rig landmarks; --bind: automatic weights (JSON)";
@@ -87,7 +89,7 @@ fn describe(name: &str) -> Result<String, PartError> {
             "conventions": "metres, Z-up, front faces -Y; landmarks are child empties <Rig>.<landmark>",
             "landmarks": lms, "bones": bones,
             "controls": t.controls.iter().map(|c| c.0).collect::<Vec<_>>(),
-            "params": t.optional.map(|p| json!({p: "on|off (default off)"})),
+            "params": (!t.switches().is_empty()).then(|| t.switches().into_iter().map(|p| (p.to_string(), json!("on|off (default off)"))).collect::<serde_json::Map<_, _>>()),
             "next": "move landmarks onto the mesh, then `kiln-parts rig <scene> <Rig> --bind <Mesh>`",
         });
         return Ok(serde_json::to_string(&v).unwrap_or_default());
@@ -189,7 +191,22 @@ fn cmd_make(rest: &[String]) -> Result<(), PartError> {
         .ok_or_else(|| usage_err("make needs -o out.glb"))?;
     let t0 = Instant::now();
     let made = crate::make(name, &split_kv(&a.kv)?)?;
-    let glb = made.glb()?;
+    let mut glb = made.glb()?;
+    // a plant on its own has its bark and leaves with it
+    let bark = crate::bark::Kind::of(name, &made.params);
+    let leaf = crate::sprig::of(name, &made.params);
+    let mut pics = vec![];
+    for (i, s) in made.slots.iter().enumerate() {
+        match (*s, bark, leaf) {
+            ("bark", Some(b), _) => pics.push((i, b.files()?, false)),
+            ("leaf", _, Some(l)) => pics.push((i, crate::sprig::files(l)?, true)),
+            _ => {}
+        }
+    }
+    if !pics.is_empty() {
+        glb =
+            crate::build::add_pictures(&glb, &pics).map_err(|e| PartError::new("export", e, ""))?;
+    }
     crate::write_atomic(Path::new(out), &glb)?;
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     let bb = made.mesh.aabb();
@@ -224,7 +241,7 @@ fn cmd_add(rest: &[String]) -> Result<(), PartError> {
     let a = parse(
         rest,
         &["--name", "--at", "--rot", "--scale", "--mat", "--parent"],
-        &[],
+        &["--rewrite"],
     )?;
     let (Some(scene_path), Some(part)) = (a.pos.first(), a.pos.get(1)) else {
         return Err(usage_err("add needs <scene.kiln> <part>"));
@@ -252,8 +269,9 @@ fn cmd_add(rest: &[String]) -> Result<(), PartError> {
             opts.mats.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
+    let mut src = String::new();
     let mut scene = if scene_path.exists() {
-        let src = std::fs::read_to_string(&scene_path)
+        src = std::fs::read_to_string(&scene_path)
             .map_err(|e| PartError::new("io", format!("{}: {e}", scene_path.display()), ""))?;
         kiln_lang::seq::parse_scene(&src).map_err(|errs| {
             PartError::new(
@@ -278,14 +296,31 @@ fn cmd_add(rest: &[String]) -> Result<(), PartError> {
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let added = crate::add_part(&mut scene, &project, part, &split_kv(&a.kv)?, &opts)?;
-    // keep a video edit the file holds (strip/sound lines)
-    let text = match std::fs::read_to_string(&scene_path) {
-        Ok(old) => kiln_lang::seq::with_scene(&old, &scene),
-        Err(_) => kiln_lang::print(&scene),
-    };
-    crate::write_atomic(&scene_path, text.as_bytes())?;
-    println!("{}", added.summary(scene.rev));
+    let kv = split_kv(&a.kv)?;
+    let cover = kv.iter().any(|(k, _)| k == "cover");
+    let mut said = String::new();
+    let mut geo = String::new();
+    if cover {
+        geo = format!(
+            "geo {} ",
+            crate::cover(&mut scene, &project, part, &kv, &opts)?
+        );
+    } else {
+        said = crate::add_part(&mut scene, &project, part, &kv, &opts)?.summary(scene.rev);
+    }
+    let anew = a.flags.iter().any(|f| f.0 == "--rewrite");
+    let note = kiln_lang::filetext::update(&scene_path, &src, &scene, &scene_path, anew)
+        .map_err(|(code, msg, hint)| PartError::new(code, msg, hint))?;
+    if cover {
+        let text = kiln_lang::print(&scene);
+        said = text
+            .lines()
+            .find(|l| l.starts_with(&geo))
+            .unwrap_or(&geo)
+            .to_string();
+    }
+    println!("{said}");
+    note.iter().for_each(|n| println!("! {n}"));
     Ok(())
 }
 

@@ -8,7 +8,7 @@
 //! A node input takes numbers (`1`, `1,2,3`; rotations in degrees), a name (enum value, object)
 //! or a link: another node's name, `node.socket` for a second output.
 use crate::lex::{unquote, Tok};
-use crate::print::name;
+use crate::print::{name, quote};
 use crate::Error;
 use kiln_geo::nodes::{spec, Ty, SPECS};
 use kiln_geo::recipe;
@@ -57,7 +57,7 @@ pub(crate) fn line(
     errs: &mut Vec<Error>,
 ) {
     let hint =
-        "geo <obj> scatter|array|grid|tube key=value..., or geo <obj> <node>=<kind> key=value...";
+        "geo <obj> scatter|place|terrain|array|grid|tube|curve|lathe|loft|text|svg key=value..., or geo <obj> <node>=<kind> key=value...";
     if acc.first == 0 {
         acc.first = no;
     }
@@ -87,6 +87,21 @@ pub(crate) fn line(
             .collect();
         match recipe::expand(&r, &args) {
             Ok(g) => {
+                for n in &g.nodes {
+                    let names = match n.kind.as_str() {
+                        "place" => kiln_geo::place::names(n),
+                        k if kiln_geo::curves::is(k) => kiln_geo::kiln_curves::names(n),
+                        _ => vec![],
+                    };
+                    for o in names {
+                        let used = |v: &Tok| unquote(v, no).is_ok_and(|t| t.contains(&o));
+                        let col = kv
+                            .iter()
+                            .find(|(_, v)| used(v))
+                            .map_or(rt.col, |(k, _)| k.col);
+                        acc.objs.push((no, col, o));
+                    }
+                }
                 for n in &g.nodes {
                     if let Some(GeoArg::Text(o)) = n.arg("obj") {
                         let col = kv
@@ -209,6 +224,7 @@ pub(crate) fn line(
                 acc.objs.push((no, v.col, raw.clone()));
                 Some(GeoArg::Text(raw.clone()))
             }
+            Ty::Name => Some(GeoArg::Text(raw.clone())),
             Ty::Enum(opts) => {
                 let l = raw.to_lowercase();
                 if opts.contains(&l.as_str()) {
@@ -282,7 +298,13 @@ pub fn print(obj: &str, g: &GeoGraph) -> String {
     if let Some((r, args)) = recipe::compact(g) {
         out += &format!("geo {} {r}", name(obj));
         for (k, v) in args {
-            let v = if matches!(k.as_str(), "on" | "inst") {
+            let plain = |c: char| c.is_ascii_alphanumeric() || "_:,.-".contains(c);
+            let whole = matches!(r.as_str(), "place" | "terrain") || kiln_geo::curves::is(&r);
+            let v = if whole && !v.is_empty() && v.chars().all(plain) {
+                v
+            } else if whole {
+                quote(&v)
+            } else if matches!(k.as_str(), "on" | "inst") {
                 name(&v)
             } else {
                 v
@@ -322,9 +344,18 @@ pub fn help() -> String {
     format!(
         "geo <obj> <recipe> ...: Geometry Nodes on obj (result replaces its mesh; Blender's hashes, so seeds match)\n\
          \x20 scatter on=Ground inst=Pine density=4 seed=3 scale=0.8..1.2 rot_z=rand|deg align=z|normal\n\
+         \x20 place on=Ground inst=Oak:3,Birch density=0.2 min=2 size=0.7..1.3 slope=0..30 avoid=Road:1.5 near=Rock:0.8 fade=30,200 (also count tilt align sink height mask patch tint seed)\n\
+         \x20 terrain size=4000 seed=7 form=ridge|peaks|hills|valley|island|plain rock=cliff snow=0.6 (also height from erode grass sun wind detail cells); place mask=grass|snow|scree|rock grows on it\n\
          \x20 array inst=Post count=10 step=1,0,0 start=x,y,z scale= rot_z= seed=\n\
          \x20 grid inst=Tile nx=5 ny=5 size=10,10 scale= rot_z= seed=\n\
          \x20 tube path=circle r=2 res=64 | path=line from=x,y,z to=x,y,z; thick=0.1 sides=8 caps=0|1\n\
+         geo <obj> <shape> ...: a solid from curves, no other object needed (points \"x,y,z x,y,z\", objects \"A,B,C\" or SVG path data)\n\
+         \x20 curve path=\"0,0,1 1,0,0.6 2,0,1\" as=smooth|poly|bezier|nurbs shape=round:0.02|ribbon:3|box:0.2,0.1|\"x,y ..\" size=1,0.2 twist=360 closed=1 (also sides res caps)\n\
+         \x20 lathe path=\"0,0 0.12,0 0.2,0.2 0.08,0.35 0.1,0.4\" (radius,height) as=poly|smooth sides=64 angle=360\n\
+         \x20 loft shapes=\"box:1,1 round:0.4 round:0.1\" path=\"0,0,0 0,0,2\" at=0,0.3,1 twist=\n\
+         \x20 text text=\"OPEN\" font= size=0.4 depth=0.05 bevel=0.005 align=left|center|right path=.. offset= (also spacing line)\n\
+         \x20 svg file=\"logo.svg\" size=1 depth=0.1 bevel=0.01 (its colours, unless the object has mat=)\n\
+         \x20 text and svg stand upright and look to -y; a point given twice is a corner\n\
          geo <obj> <node>=<kind> in=value ...: one node per line, last = output; value = numbers, name or node[.output]\n{}",
         kiln_geo::nodes::help()
     )

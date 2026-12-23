@@ -47,7 +47,7 @@ subject Bottle,Glass,PlasticBlock: c=53,42 off=+3,-8% fill=12% cut=- pitch=-6° 
 light AreaKey lands: 84% of view lit; on WallBack 100% c=42,38 at -0.944,2.9,1.068, TableTop 95% c=52,60 at 0.119,0.273,0.884, Floor 42% c=25,85 at -1.346,1.934,0; shaded by TableTop 14%, Bottle 1%, facing away 1%
 light Sun lands: 3% of view lit; on Floor 11% c=70,97 at 0.597,1.251,0, TableTop 4% c=83,54 at 1.023,1.116,0.9; shaded by WallBack 28%, facing away 68%
 Bottle bb=-0.47,0.43,0.9..-0.23,0.67,1.41 size=0.24,0.24,0.51 | on TableTop | frame=1.9% c=39,44 vis=100% dist=4.34
-Floor bb=-4,-4,0..4,4,0 size=8,8,0 | nothing below | frame=20.6% c=48,85 vis=68% occ=WallBack cut=99%LRB partly behind cam dist=3.98
+Floor bb=-4,-4,0..4,4,0 size=8,8,0 | frame=20.6% c=48,85 vis=68% occ=WallBack cut=99%LRB partly behind cam dist=3.98
 Glass bb=0.059,0.359,0.894..0.241,0.541,1.1 size=0.182,0.182,0.206 | sunk 0.006 into TableTop | frame=0.7% c=54,51 vis=99% occ=TableTop dist=4.14
 PlasticBlock bb=0.44,0.59,0.9..0.66,0.81,1.08 size=0.219,0.219,0.18 | on TableTop | frame=0.8% c=68,51 vis=100% dist=4.34
 TableLeg0 bb=-1.135,0.065,0..-1.065,0.135,0.82 size=0.07,0.07,0.82 | on Floor | frame=0.9% c=10,81 vis=97% occ=TableTop cut=23%B dist=4.33
@@ -74,6 +74,8 @@ ok rev 2: xf Bottle
 >>> edit {"kiln":"import \"scene.glb\" at=0,0,3"}
 ok rev 3: +mat brushed_metal.001, +mat wood_floor.001, +mat glass.001, +mat red_plastic.001, +mat table_paint.001, +mat wall_plaster.001, +mesh Bottle.001, +mesh Plane.001, +24 more
 ! Floor.001 floats 3 above Floor
-! 11 new objects cut or outside the frame: Bottle.001 Floor.001 Glass.001 PlasticBlock.001 TableLeg0.001 TableLeg1.001 +5 (fine if meant; inspect what=frame)
+! 10 new objects cut or outside the frame: Bottle.001 Glass.001 PlasticBlock.001 TableLeg0.001 TableLeg1.001 TableLeg2.001 +4 (fine if meant; inspect what=frame)
+Camera.001: TableTop 18% high 87% wide, 100% seen from its front; 50mm 4.33m
+Camera.001 f24..28: TableTop is cut left
 >>> scene {"since":3}
 unchanged @rev 3

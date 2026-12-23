@@ -3,10 +3,13 @@
 use crate::check::{near, Env, Shape, Site, Want};
 use crate::mesh;
 use crate::run::{num_text, Made, Val};
+use crate::shape::{self, Body, Brush, Op, Solid, Warp};
 use kiln_ir::code::CodeError;
+use kiln_ir::math::{mat4_affine_inverse, mat4_mul, Mat4};
 use kiln_ir::*;
 use kiln_lang::code::{keys, prim_keys, statement, takes, Takes};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 type R<T> = Result<T, CodeError>;
 
@@ -67,10 +70,48 @@ pub(crate) fn shape_of(kw: &str) -> Option<&'static Preset> {
 }
 
 /// Calls that are not `.kiln` statements.
-const OWN: &[&str] = &["copies", "key", "kiln", "image"];
+const OWN: &[&str] = &["copies", "key", "kiln", "image", "blob"];
+
+/// Calls that change a shape made before: name, keys (all numbers, but `side`), an example.
+const BRUSH: &[&str] = &["at", "r", "by", "dir"];
+const SHAPING: &[(&str, &[&str], &str)] = &[
+    ("cut", &["keep"], "cut(Wall, Door)"),
+    ("fuse", &["keep"], "fuse(Body, Arm)"),
+    ("common", &["keep"], "common(A, B)"),
+    ("bevel", &["r", "seg", "angle"], "bevel(Box, 0.03, seg=3)"),
+    ("shell", &["wall", "open"], "shell(Cup, 0.01, open=true)"),
+    (
+        "inset",
+        &["by", "depth", "side"],
+        "inset(Box, 0.08, depth=-0.04, side=top)",
+    ),
+    ("remesh", &["size"], "remesh(Clay, 0.02)"),
+    ("push", BRUSH, "push(Clay, at=[0, 0, 1], r=0.3, by=0.1)"),
+    ("inflate", BRUSH, "inflate(Clay, at=[0, 0, 1], r=0.3, by=0.05)"),
+    ("smooth", BRUSH, "smooth(Clay, at=[0, 0, 1], r=0.3)"),
+    (
+        "crease",
+        BRUSH,
+        "crease(Clay, at=[[0, 0, 1], [0.3, 0, 1]], r=0.1, by=0.03)",
+    ),
+    ("flatten", BRUSH, "flatten(Clay, at=[0, 0, 1], r=0.3)"),
+    ("bend", &["angle", "axis"], "bend(Pipe, 90, axis=z)"),
+    ("twist", &["angle", "axis"], "twist(Bar, 180, axis=z)"),
+    ("taper", &["to", "axis"], "taper(Leg, 0.5, axis=z)"),
+    (
+        "lattice",
+        &["by", "n"],
+        "lattice(Box, offsets, n=[2, 2, 2]) with an [x, y, z] in metres for each point, x first, then y, then z",
+    ),
+];
+
+/// Names a block may still use for its own functions: files from before these calls keep working.
+pub(crate) fn is_shaping(kw: &str) -> bool {
+    SHAPING.iter().any(|s| s.0 == kw)
+}
 
 pub(crate) fn is_statement(kw: &str) -> bool {
-    shape_of(kw).is_some() || OWN.contains(&kw) || statement(kw).is_some()
+    shape_of(kw).is_some() || OWN.contains(&kw) || is_shaping(kw) || statement(kw).is_some()
 }
 
 pub(crate) fn statement_names() -> Vec<String> {
@@ -81,6 +122,7 @@ pub(crate) fn statement_names() -> Vec<String> {
         .iter()
         .map(|s| s.0)
         .chain(OWN.iter().copied())
+        .chain(SHAPING.iter().map(|s| s.0))
         .chain(own)
         .map(str::to_string)
         .collect()
@@ -162,6 +204,37 @@ pub(crate) fn key(kw: &str, k: &str) -> Result<(String, Want), (String, String)>
             .map(|a| a.0)
             .chain(["frame", "time", "ease"])
             .collect();
+    } else if let Some((_, keys, how)) = SHAPING.iter().find(|s| s.0 == kw) {
+        let c = match k {
+            "width" | "radius" if kw == "bevel" => "r",
+            "segments" => "seg",
+            "t" | "thickness" => "wall",
+            "faces" | "face" => "side",
+            _ => k,
+        };
+        if keys.contains(&c) {
+            let w = match c {
+                "side" | "axis" => Want::Text,
+                "at" => Want::Any,
+                "dir" | "n" => Want::Vec,
+                "by" if kw == "lattice" => Want::Any,
+                _ => Want::Num,
+            };
+            return Ok((c.into(), w));
+        }
+        return Err((
+            format!("no key '{k}' on {kw}"),
+            format!("{how}; keys: {}", keys.join(" ")),
+        ));
+    } else if kw == "blob" {
+        return match k {
+            "r" | "radius" => Ok(("r".into(), Want::Any)),
+            "cell" => Ok((k.into(), Want::Num)),
+            _ => Err((
+                format!("no key '{k}' on blob"),
+                "obj(mesh=blob(points, r=0.3), pos=.., mat=..); keys: r cell".into(),
+            )),
+        };
     } else if kw == "image" {
         return Err((
             "image takes a name, a width and the pixels".into(),
@@ -367,7 +440,18 @@ enum Fix {
     MeshMats(usize, Vec<String>, usize),
     /// Objects from..to show this mesh (or the mesh of this object).
     Mesh(usize, usize, String, usize),
+    /// This object changes shape; the others are used up unless they are kept.
+    Shape {
+        who: String,
+        op: Op,
+        tools: Vec<String>,
+        keep: bool,
+        at: usize,
+    },
 }
+
+/// Gives the triangles of any mesh of the scene.
+pub(crate) type Load<'a> = &'a mut dyn FnMut(&Mesh) -> Result<MeshData, String>;
 
 /// What the numbers of a picture mean.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -844,6 +928,8 @@ impl<'a> Maker<'a> {
                 Ok(Thing { name: n.clone() })
             }
             "copies" => self.copies(&c, things),
+            "blob" => self.blob(&c),
+            _ if is_shaping(kw) => self.reshape(kw, &c, things),
             _ if shape_of(kw).is_some() => self.shape(kw, i, &c, things, first),
             _ => {
                 let kw = statement(kw).expect("checked");
@@ -1065,6 +1151,7 @@ impl<'a> Maker<'a> {
                     key: Some(k.into()),
                     at: c.site.at,
                     shape: Shape::Void,
+                    pair: false,
                 });
                 vals.push(v);
             };
@@ -1173,7 +1260,23 @@ impl<'a> Maker<'a> {
                 ),
             }
         };
-        let (rot, scale) = (each("rot", [0.0; 3])?, each("scale", [1.0; 3])?);
+        let mut scale = each("scale", [1.0; 3])?;
+        if let Some((Val::Vec(v), at)) = c.get("scale") {
+            // `[1, 0.5]` is a vector to the language; here it is two sizes
+            if c.site.args.iter().any(|a| a.key.as_deref() == Some("scale") && a.pair) {
+                if n != 2 {
+                    return bad(at, format!("scale= has 2 items for {n} points"), "one number each, one for all, or x,y,z");
+                }
+                scale = Box::new(move |i| [v[i]; 3]);
+            } else if v.contains(&0.0) {
+                return bad(
+                    at,
+                    format!("scale= is [{}, {}, {}]: flat copies", v[0], v[1], v[2]),
+                    "a size per axis has three numbers above 0; one number per point is scale=list(1, 0.5)",
+                );
+            }
+        }
+        let rot = each("rot", [0.0; 3])?;
         let from = self.out.objects.len();
         for (i, p) in ps.iter().enumerate() {
             let name = self.auto();
@@ -1202,6 +1305,281 @@ impl<'a> Maker<'a> {
         Ok(Thing {
             name: format!("{}.{}", self.block, self.n),
         })
+    }
+
+    /// `obj(mesh=blob(points, r=0.3))`: a mesh around balls that melt together.
+    fn blob(&mut self, c: &Call) -> R<Thing> {
+        let at = c.site.at;
+        let usage = "obj(mesh=blob(points, r=0.3), mat=Red); r= one radius, or a list of them";
+        let mut p = c.plain().peekable();
+        let name = match p.peek() {
+            Some((Val::Str(s), _)) => {
+                let s = s.clone();
+                p.next();
+                Some(s)
+            }
+            _ => None,
+        };
+        let ps: Vec<[f64; 3]> = mesh::points(p.next(), "points")?
+            .iter()
+            .map(|p| p.map(f64::from))
+            .collect();
+        if ps.is_empty() || ps.len() > 100_000 {
+            return bad(at, "blob needs 1 to 100000 points", usage);
+        }
+        let r = match c.get("r") {
+            Some((Val::Num(v), _)) => vec![*v; ps.len()],
+            Some((Val::Nums(v), _)) if v.len() == ps.len() => v.clone(),
+            Some((Val::Vec(v), _)) if ps.len() == 3 => v.to_vec(),
+            // two numbers read as a place on the floor
+            Some((Val::Vec(v), _)) if ps.len() == 2 && v[2] == 0.0 => v[..2].to_vec(),
+            None => return bad(at, "blob needs r=", usage),
+            Some((_, at)) => {
+                return bad(
+                    at,
+                    format!("r= is a radius, or {} of them", ps.len()),
+                    usage,
+                )
+            }
+        };
+        let least = r.iter().copied().fold(f64::MAX, f64::min);
+        if least <= 0.0 {
+            return bad(at, "r= must be above 0", usage);
+        }
+        let cell = c.num("cell")?.unwrap_or(least / 6.0);
+        if cell <= 0.0 {
+            return bad(
+                at,
+                "cell= must be above 0",
+                "cell=0.02: the size of its faces",
+            );
+        }
+        let (v, n, t) = shape::blob(&ps, &r, cell).map_err(|(m, h)| CodeError::new(at, m, h))?;
+        let name = match name {
+            Some(n) if !self.meshes.insert(n.clone()) => {
+                return bad(at, format!("second mesh '{n}'"), "names are unique")
+            }
+            Some(n) => n,
+            None => unique(&mut self.meshes, format!("{}.blob", self.block)),
+        };
+        let id = self.out.alloc_id();
+        self.out.meshes.push(Mesh {
+            id,
+            name: name.clone(),
+            src: MeshSrc::Inline(Box::new(MeshData {
+                prims: vec![PrimData {
+                    positions: v,
+                    normals: n,
+                    indices: t,
+                    ..PrimData::default()
+                }],
+            })),
+            mats: vec![],
+            targets: vec![],
+            extras: Extras::new(),
+        });
+        Ok(Thing { name })
+    }
+
+    /// `cut(Wall, Door)`, `bevel(Box, 0.03)`: a step that runs once everything is made.
+    fn reshape(&mut self, kw: &str, c: &Call, things: &[Thing]) -> R<Thing> {
+        let at = c.site.at;
+        let (_, keys, usage) = SHAPING.iter().find(|s| s.0 == kw).expect("checked");
+        let mut p = c.plain();
+        let Some((v, vat)) = p.next() else {
+            return bad(at, format!("{kw} needs a shape"), *usage);
+        };
+        let who = self.names_of(v, vat, things)?;
+        let [who] = &who[..] else {
+            return bad(
+                vat,
+                format!("{kw} changes one shape"),
+                format!("{usage}; for several: for x in list {{ {kw}(x, ..) }}"),
+            );
+        };
+        let on = |k: &str, d: bool| c.num(k).map(|v| v.map_or(d, |v| v != 0.0));
+        let solid = match kw {
+            "cut" => Some(Solid::Cut),
+            "fuse" => Some(Solid::Fuse),
+            "common" => Some(Solid::Common),
+            _ => None,
+        };
+        if let Some(s) = solid {
+            let mut tools = vec![];
+            for (v, at) in p {
+                tools.extend(self.names_of(v, at, things)?);
+            }
+            if tools.is_empty() {
+                return bad(at, format!("{kw} needs a second shape"), *usage);
+            }
+            if tools.contains(who) {
+                return bad(at, format!("'{who}' with itself"), *usage);
+            }
+            self.fix.push(Fix::Shape {
+                who: who.clone(),
+                op: Op::Solid(s),
+                tools,
+                keep: on("keep", false)?,
+                at,
+            });
+            return Ok(Thing { name: who.clone() });
+        }
+        if let "push" | "inflate" | "smooth" | "crease" | "flatten" = kw {
+            if let Some((_, at)) = p.next() {
+                return bad(at, "say where with at=, r= and by=", *usage);
+            }
+            let path = match c.get("at") {
+                Some((v, at)) => mesh::points(Some((v, at)), "at")?
+                    .iter()
+                    .map(|p| p.map(f64::from))
+                    .collect(),
+                None => vec![],
+            };
+            let r = c.num("r")?.unwrap_or(0.0);
+            if path.is_empty() || r <= 0.0 {
+                return bad(
+                    at,
+                    format!("{kw} needs a place at= and a radius r="),
+                    *usage,
+                );
+            }
+            let (kind, by) = match kw {
+                "push" => (Brush::Push, None),
+                "inflate" => (Brush::Inflate, None),
+                "crease" => (Brush::Crease, None),
+                "smooth" => (Brush::Smooth, Some(1.0)),
+                _ => (Brush::Flatten, Some(1.0)),
+            };
+            let Some(by) = c.num("by")?.or(by) else {
+                return bad(at, format!("{kw} needs by= in metres"), *usage);
+            };
+            self.fix.push(Fix::Shape {
+                who: who.clone(),
+                op: Op::Brush {
+                    kind,
+                    at: path,
+                    r,
+                    by,
+                    dir: c.vec("dir")?,
+                },
+                tools: vec![],
+                keep: true,
+                at,
+            });
+            return Ok(Thing { name: who.clone() });
+        }
+        if kw == "lattice" {
+            let n = c.vec("n")?.unwrap_or([2.0; 3]).map(|x| x.round() as usize);
+            let by: Vec<[f64; 3]> = mesh::points(c.get("by").or(p.next()), "by")?
+                .iter()
+                .map(|p| p.map(f64::from))
+                .collect();
+            if n.iter().any(|n| !(1..=8).contains(n)) || by.len() != n.iter().product::<usize>() {
+                return bad(
+                    at,
+                    format!(
+                        "lattice has {} offsets for {} x {} x {} points",
+                        by.len(),
+                        n[0],
+                        n[1],
+                        n[2]
+                    ),
+                    *usage,
+                );
+            }
+            self.fix.push(Fix::Shape {
+                who: who.clone(),
+                op: Op::Warp(Warp::Lattice(n, by), 0),
+                tools: vec![],
+                keep: true,
+                at,
+            });
+            return Ok(Thing { name: who.clone() });
+        }
+        // the number after the shape is the first key
+        let first = match p.next() {
+            None => c.num(keys[0])?,
+            Some((Val::Num(v), _)) => Some(*v),
+            Some((_, at)) => return bad(at, format!("{}= must be a number", keys[0]), *usage),
+        };
+        if let Some((_, at)) = p.next() {
+            return bad(at, "one value too many", *usage);
+        }
+        let size = |least: f64| match first {
+            Some(v) if v > least => Ok(v),
+            Some(v) => bad(
+                at,
+                format!("{kw} by {} m", num_text(v)),
+                "a size in metres above 0",
+            ),
+            None => bad(at, format!("{kw} needs a size in metres"), *usage),
+        };
+        if let "bend" | "twist" | "taper" = kw {
+            let Some(v) = first else {
+                return bad(at, format!("{kw} needs {}=", keys[0]), *usage);
+            };
+            let axis = match c.get("axis") {
+                None => 2,
+                Some((Val::Str(s), at)) => match s.as_str() {
+                    "x" => 0,
+                    "y" => 1,
+                    "z" => 2,
+                    _ => return bad(at, format!("unknown axis '{s}'"), "valid: x y z"),
+                },
+                Some((_, at)) => return bad(at, "axis= is a word", *usage),
+            };
+            let w = match kw {
+                "bend" => Warp::Bend(v.clamp(-720.0, 720.0)),
+                "twist" => Warp::Twist(v.clamp(-7200.0, 7200.0)),
+                _ => Warp::Taper(v),
+            };
+            self.fix.push(Fix::Shape {
+                who: who.clone(),
+                op: Op::Warp(w, axis),
+                tools: vec![],
+                keep: true,
+                at,
+            });
+            return Ok(Thing { name: who.clone() });
+        }
+        let op = match kw {
+            "bevel" => Op::Bevel {
+                width: size(0.0)?,
+                seg: c.num("seg")?.unwrap_or(3.0).clamp(1.0, 8.0) as usize,
+                angle: c.num("angle")?.unwrap_or(30.0).clamp(1.0, 179.0),
+            },
+            "shell" => Op::Shell {
+                wall: size(0.0)?,
+                open: on("open", false)?,
+            },
+            "inset" => Op::Inset {
+                by: size(0.0)?,
+                depth: c.num("depth")?.unwrap_or(0.0),
+                side: match c.get("side") {
+                    None => "all",
+                    Some((Val::Str(s), at)) => {
+                        let Some(s) = shape::SIDES.iter().find(|x| *x == s) else {
+                            return bad(
+                                at,
+                                format!("unknown side '{s}'"),
+                                format!("valid: {}", shape::SIDES.join(" ")),
+                            );
+                        };
+                        s
+                    }
+                    Some((_, at)) => return bad(at, "side= is a word", *usage),
+                },
+            },
+            _ => Op::Remesh { size: size(0.0)? },
+        };
+        self.fix.push(Fix::Shape {
+            who: who.clone(),
+            op,
+            tools: vec![],
+            keep: true,
+            at,
+        });
+        Ok(Thing { name: who.clone() })
     }
 
     /// `key(Ball, 10, pos=[0, 0, 1], ease=smooth)`.
@@ -1257,7 +1635,12 @@ impl<'a> Maker<'a> {
     }
 
     /// Read everything the block did.
-    pub fn run(mut self, sites: &'a [Site], made: &'a [Made]) -> R<(Scene, Vec<String>)> {
+    pub fn run(
+        mut self,
+        sites: &'a [Site],
+        made: &'a [Made],
+        load: Load,
+    ) -> R<(Scene, Vec<String>)> {
         let base = self.out.objects.len();
         let mut things: Vec<Thing> = Vec::with_capacity(made.len());
         for (i, m) in made.iter().enumerate() {
@@ -1318,8 +1701,36 @@ impl<'a> Maker<'a> {
                 })
                 .collect()
         };
+        let mut work = Work::default();
         for f in &self.fix {
             match f {
+                Fix::Shape {
+                    who,
+                    op,
+                    tools,
+                    keep,
+                    at,
+                } => {
+                    let get = |n: &String| match objs.get(n) {
+                        Some(i) => Ok(*i),
+                        None => miss(
+                            "object",
+                            n,
+                            *at,
+                            objs.keys().collect(),
+                            "name a shape made before",
+                        ),
+                    };
+                    let a = get(who)?;
+                    let bs = tools.iter().map(get).collect::<R<Vec<_>>>()?;
+                    let up = ride.map(|r| (base, r));
+                    let note = work.step(&mut s, up, a, op, &bs, *keep, &mut *load);
+                    if let Some(l) = note.map_err(|(m, h)| CodeError::new(*at, m, h))? {
+                        if self.log.len() < 200 {
+                            self.log.push(format!("{who}: {l}"));
+                        }
+                    }
+                }
                 Fix::Parent(k, n, at) => {
                     let Some(p) = objs.get(n) else {
                         return miss(
@@ -1344,6 +1755,8 @@ impl<'a> Maker<'a> {
                 Fix::Mesh(a, b, n, at) => match (meshes.get(n), objs.get(n)) {
                     (Some(m), _) => (*a..*b).for_each(|k| s.objects[k].kind = inst(*m)),
                     (None, Some(o)) => {
+                        work.write(&mut s, self.block, Some(*o))
+                            .map_err(|(m, h)| CodeError::new(*at, m, h))?;
                         let src = s.objects[*o].clone();
                         let ObjKind::Mesh(m) = &src.kind else {
                             return bad(
@@ -1352,10 +1765,17 @@ impl<'a> Maker<'a> {
                                 "copies takes a mesh or a shape",
                             );
                         };
+                        let mut fur = kiln_ir::strands::Copies::of(&s);
                         for o in &mut s.objects[*a..*b] {
                             o.kind = ObjKind::Mesh(m.clone());
                             o.mats = src.mats.clone();
+                            o.paint = src.paint.clone();
+                            // before the original's own scale comes on top
+                            o.strands = fur.take(&src.strands, o.xf.scale.iter().product::<f32>().abs().cbrt());
                             (0..3).for_each(|i| o.xf.scale[i] *= src.xf.scale[i]);
+                        }
+                        if let Some(e) = fur.full(n) {
+                            return bad(*at, e, "a smaller count= on its strands line");
                         }
                     }
                     _ => {
@@ -1370,6 +1790,8 @@ impl<'a> Maker<'a> {
                 },
             }
         }
+        work.write(&mut s, self.block, None)
+            .map_err(|(m, h)| CodeError::new(0, m, h))?;
         // slots without a material
         for m in &mut s.meshes {
             if let MeshSrc::Inline(d) = &m.src {
@@ -1402,7 +1824,196 @@ impl<'a> Maker<'a> {
             tracks.push(track(o.id, p, v.v));
         }
         add_tracks(&mut s, self.block, tracks);
+        work.clear(&mut s, self.block)?;
         Ok((s, self.log))
+    }
+}
+
+/// Shapes while the steps of a block run.
+#[derive(Default)]
+struct Work {
+    /// Object -> its shape and the way from its mesh into work space.
+    now: HashMap<usize, (Arc<Body>, Mat4, bool)>,
+    /// Objects that were used up, and where.
+    gone: BTreeMap<usize, usize>,
+    /// The meshes they had.
+    old: HashSet<Id>,
+}
+
+impl Work {
+    fn world(s: &Scene, up: Option<(usize, Id)>, mut i: usize) -> Mat4 {
+        let mut m = s.objects[i].xf.matrix();
+        for _ in 0..s.objects.len() {
+            let o = &s.objects[i];
+            let Some(p) = o.parent.or(up.filter(|u| i >= u.0).map(|u| u.1)) else {
+                break;
+            };
+            let Some(k) = s.objects.iter().position(|x| x.id == p) else {
+                break;
+            };
+            m = mat4_mul(&s.objects[k].xf.matrix(), &m);
+            i = k;
+        }
+        m
+    }
+    /// The shape of an object, and the frame it is in.
+    fn body(
+        &mut self,
+        s: &Scene,
+        up: Option<(usize, Id)>,
+        i: usize,
+        load: &mut dyn FnMut(&Mesh) -> Result<MeshData, String>,
+    ) -> Result<(Arc<Body>, Mat4, Mat4), (String, String)> {
+        let o = &s.objects[i];
+        let named = |(m, h): (String, String)| (format!("'{}': {m}", o.name), h);
+        let Some((f, l)) = shape::frame(&Self::world(s, up, i)) else {
+            return Err(named(("its scale is 0".into(), "give it a size".into())));
+        };
+        if let Some((b, was, _)) = self.now.get(&i) {
+            if *was == l {
+                return Ok((b.clone(), f, l));
+            }
+        }
+        let ObjKind::Mesh(inst) = &o.kind else {
+            return Err(named((
+                "it has no mesh".into(),
+                "this takes a shape: box(...), obj(mesh=...)".into(),
+            )));
+        };
+        self.old.insert(inst.mesh);
+        let m = s.meshes.iter().find(|m| m.id == inst.mesh).expect("a mesh");
+        let made;
+        let d = match &m.src {
+            MeshSrc::Inline(d) => &**d,
+            _ => {
+                made = load(m).map_err(|e| named((e, "its mesh could not be read".into())))?;
+                &made
+            }
+        };
+        let mats = if o.mats.is_empty() { &m.mats } else { &o.mats };
+        let mats: Vec<Option<Id>> = if mats.is_empty() {
+            vec![None]
+        } else {
+            mats.iter().map(|m| Some(*m)).collect()
+        };
+        let b = Arc::new(Body::new(d, &mats, &l).map_err(named)?);
+        self.now.insert(i, (b.clone(), l, false));
+        Ok((b, f, l))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        s: &mut Scene,
+        up: Option<(usize, Id)>,
+        a: usize,
+        op: &Op,
+        tools: &[usize],
+        keep: bool,
+        load: &mut dyn FnMut(&Mesh) -> Result<MeshData, String>,
+    ) -> Result<Option<String>, (String, String)> {
+        for i in std::iter::once(&a).chain(tools) {
+            if self.gone.contains_key(i) {
+                return Err((
+                    format!("'{}' was used up before", s.objects[*i].name),
+                    "keep=true on that call leaves it in the scene".into(),
+                ));
+            }
+        }
+        let (b, f, l) = self.body(s, up, a, load)?;
+        let back = mat4_affine_inverse(&f).expect("turned and moved only");
+        let mut ts = vec![];
+        for t in tools {
+            let (b, f, _) = self.body(s, up, *t, load)?;
+            ts.push(Arc::new(b.moved(&mat4_mul(&back, &f))));
+        }
+        let (b, note) = shape::run(&b, &op.within(&back), &ts).map_err(|(m, h)| {
+            let n = &s.objects[a].name;
+            (format!("'{n}': {m}"), h)
+        })?;
+        self.now.insert(a, (b, l, true));
+        if !keep {
+            self.gone.extend(tools.iter().map(|t| (*t, a)));
+        }
+        Ok(note)
+    }
+    /// Gives changed objects (or this one) a mesh of their own.
+    fn write(
+        &mut self,
+        s: &mut Scene,
+        block: &str,
+        only: Option<usize>,
+    ) -> Result<(), (String, String)> {
+        let mut todo: Vec<usize> = self
+            .now
+            .iter()
+            .filter(|x| x.1 .2 && only.is_none_or(|o| o == *x.0))
+            .map(|x| *x.0)
+            .collect();
+        todo.sort_unstable();
+        for i in todo {
+            let (b, l, new) = self.now.get_mut(&i).expect("there");
+            *new = false;
+            if self.gone.contains_key(&i) {
+                continue;
+            }
+            let (d, mats) = b
+                .data(l)
+                .map_err(|(m, h)| (format!("'{}': {m}", s.objects[i].name), h))?;
+            let mut name = format!("{block}.{}", s.objects[i].name);
+            while s.meshes.iter().any(|m| m.name == name) {
+                name.push('_');
+            }
+            let id = s.alloc_id();
+            s.meshes.push(Mesh {
+                id,
+                name,
+                src: MeshSrc::Inline(Box::new(d)),
+                mats,
+                targets: vec![],
+                extras: Default::default(),
+            });
+            let o = &mut s.objects[i];
+            o.kind = inst(id);
+            o.mats = vec![];
+        }
+        Ok(())
+    }
+    /// Takes the used up objects away.
+    fn clear(&self, s: &mut Scene, block: &str) -> R<()> {
+        let ids: HashSet<Id> = self.gone.keys().map(|i| s.objects[*i].id).collect();
+        let kid = s.objects.iter().enumerate().find(|(i, o)| {
+            !self.gone.contains_key(i) && o.parent.is_some_and(|p| ids.contains(&p))
+        });
+        if let Some((_, o)) = kid {
+            let t = s
+                .objects
+                .iter()
+                .find(|t| Some(t.id) == o.parent)
+                .expect("a parent");
+            return bad(
+                0,
+                format!("'{}' was used up, but '{}' hangs on it", t.name, o.name),
+                "keep=true on the cut leaves it in the scene",
+            );
+        }
+        s.objects.retain(|o| !ids.contains(&o.id));
+        for c in &mut s.clips {
+            c.tracks.retain(|t| !ids.contains(&t.target));
+        }
+        // meshes without a name of their own that nothing shows any more
+        let used: HashSet<Id> = s
+            .objects
+            .iter()
+            .filter_map(|o| match &o.kind {
+                ObjKind::Mesh(m) => Some(m.mesh),
+                _ => None,
+            })
+            .collect();
+        let own = format!("{block}.");
+        s.meshes.retain(|m| {
+            !self.old.contains(&m.id) || used.contains(&m.id) || !m.name.starts_with(&own)
+        });
+        Ok(())
     }
 }
 

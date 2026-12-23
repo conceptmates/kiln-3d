@@ -13,10 +13,11 @@ fn bad<X>(at: usize, m: impl Into<String>, h: impl Into<String>) -> R<X> {
 /// Faces whose normals differ by more than this keep a hard edge, unless `smooth=` says otherwise.
 const SMOOTH: f64 = 40.0;
 
-fn points(v: Option<(&Val, usize)>, what: &str) -> R<Vec<[f32; 3]>> {
+pub(crate) fn points(v: Option<(&Val, usize)>, what: &str) -> R<Vec<[f32; 3]>> {
     Ok(match v {
         None => vec![],
         Some((Val::Vecs(v), _)) => v.clone(),
+        Some((Val::Vec(v), _)) => vec![v.map(|x| x as f32)],
         Some((Val::List(v), _)) if v.is_empty() => vec![],
         Some((Val::Nums(v), _)) if v.len() % 3 == 0 => v
             .as_chunks::<3>()
@@ -175,6 +176,18 @@ pub(crate) fn build<'a>(get: &dyn Fn(&str) -> Option<(&'a Val, usize)>, at: usiz
         }
         Some((_, at)) => return bad(at, "slots= needs a number per face", "slots=[0, 0, 1]"),
     };
+    let runs = |of: &mut dyn Iterator<Item = u32>| -> Vec<u32> {
+        let (mut o, mut last): (Vec<u32>, _) = (vec![], None);
+        for f in of {
+            if last == Some(f) {
+                *o.last_mut().expect("a face") += 1;
+            } else {
+                o.push(1);
+                last = Some(f);
+            }
+        }
+        o
+    };
     let pick = |ix: Vec<u32>, all: bool| -> PrimData {
         // only the vertices these faces use
         let (mut map, mut used) = (vec![], vec![]);
@@ -211,7 +224,7 @@ pub(crate) fn build<'a>(get: &dyn Fn(&str) -> Option<(&'a Val, usize)>, at: usiz
                 vec![]
             } else {
                 src.iter()
-                    .map(|i| [uv[*i as usize][0], uv[*i as usize][1]])
+                    .map(|i| [uv[*i as usize][0], 1.0 - uv[*i as usize][1]])
                     .collect()
             },
             colors: if col.is_empty() {
@@ -234,7 +247,9 @@ pub(crate) fn build<'a>(get: &dyn Fn(&str) -> Option<(&'a Val, usize)>, at: usiz
     };
     let top = slots.iter().max().copied().unwrap_or(0);
     let prims = if top == 0 {
-        vec![pick(tri, true)]
+        let mut p = pick(tri, true);
+        p.faces = runs(&mut of.iter().copied());
+        vec![p]
     } else {
         (0..=top)
             .map(|s| {
@@ -246,7 +261,9 @@ pub(crate) fn build<'a>(get: &dyn Fn(&str) -> Option<(&'a Val, usize)>, at: usiz
                     .filter(|x| slots[*x.1 as usize] == s)
                     .flat_map(|x| x.0.iter().copied())
                     .collect();
-                pick(t, false)
+                let mut p = pick(t, false);
+                p.faces = runs(&mut of.iter().copied().filter(|f| slots[*f as usize] == s));
+                p
             })
             .collect()
     };

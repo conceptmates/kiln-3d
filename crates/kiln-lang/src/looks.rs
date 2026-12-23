@@ -27,7 +27,7 @@ pub const CINE: &str = "cine_";
 pub fn cinematic(s: &Scene) -> Vec<String> {
     let mut out = vec![];
     // Volumetric haze joins here once the renderer has it.
-    if s.render.shutter == 0.0 && !s.clips.is_empty() {
+    if s.shutter() == 0.0 && !s.render.shutter_set && !s.clips.is_empty() {
         out.push("render shutter=0.5".into());
     }
     if !s.render.comp.is_empty() {

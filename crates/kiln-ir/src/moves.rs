@@ -1,6 +1,7 @@
-//! Camera moves: lines that say how a camera travels (`move Cam orbit of=Rabbit by=90 frames=0..60`). They stay in the
-//! scene as text and are turned into plain keys when it is drawn (`kiln_io::moves`). Moves of one camera are applied in
-//! order, each on top of the ones before, so an orbit with a handheld line after it is a handheld orbit.
+//! Moves: lines that say how a camera or a thing travels (`move Cam orbit of=Rabbit by=90 frames=0..60`, `move Car path
+//! via=0,0,0/4,-2,0`) and how a figure walks (`move Hero walk via=2,-3,0`). They stay in the scene as text and are turned into plain keys when it is drawn (`kiln_io::moves`).
+//! Moves of one object are applied in order, each on top of the ones before, so an orbit with a handheld line after it is
+//! a handheld orbit. The front of a thing is its -y.
 use crate::Id;
 use serde::{Deserialize, Serialize};
 
@@ -50,14 +51,22 @@ pub enum MoveKind {
     Handheld,
     /// Hits that die away: at the frames `hits`, or `bpm` times a minute.
     Shake,
-    /// Everything before it answers late, like on a spring.
+    /// Everything before it answers late, like on a spring. Of a bone: it hangs, and swings with what carries it.
     Spring,
     /// Rolls into the turns of everything before it.
     Bank,
+    /// A figure walks through the points `via`, or `by` m ahead, or as something else takes it: feet stay where they land.
+    Walk,
+    /// [`MoveKind::Walk`], both feet in the air between steps.
+    Run,
+    /// A figure stands, breathes and shifts its weight.
+    Idle,
+    /// The wings of a rig beat (`upper_arm`, `forearm`, `hand`); the way comes from `path` or `drone`.
+    Flap,
 }
 
 impl MoveKind {
-    pub const ALL: [MoveKind; 23] = [
+    pub const ALL: [MoveKind; 27] = [
         MoveKind::Orbit,
         MoveKind::Dolly,
         MoveKind::Truck,
@@ -81,11 +90,16 @@ impl MoveKind {
         MoveKind::Shake,
         MoveKind::Spring,
         MoveKind::Bank,
+        MoveKind::Walk,
+        MoveKind::Run,
+        MoveKind::Idle,
+        MoveKind::Flap,
     ];
     /// `.kiln` names, in the order of [`MoveKind::ALL`].
-    pub const NAMES: [&'static str; 23] = [
+    pub const NAMES: [&'static str; 27] = [
         "orbit", "dolly", "truck", "crane", "push", "pull", "pan", "tilt", "roll", "zoom", "dollyzoom", "focus", "whip", "look",
-        "follow", "chase", "pov", "path", "drone", "handheld", "shake", "spring", "bank",
+        "follow", "chase", "pov", "path", "drone", "handheld", "shake", "spring", "bank", "walk", "run", "idle",
+        "flap",
     ];
 
     pub fn name(self) -> &'static str {
@@ -102,8 +116,13 @@ impl MoveKind {
             Path | Drone => &["via"],
             Dolly | Truck | Crane | Pan | Tilt | Roll => &["by"],
             Shake => &["hits", "bpm"],
-            Handheld | Spring | Bank => &[],
+            Handheld | Spring | Bank | Walk | Run | Idle | Flap => &[],
         }
+    }
+
+    /// Done with the legs of a rig.
+    pub fn legs(self) -> bool {
+        matches!(self, MoveKind::Walk | MoveKind::Run | MoveKind::Idle)
     }
 }
 
@@ -160,6 +179,9 @@ pub enum Via {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Move {
     pub kind: MoveKind,
+    /// The bone of the armature that swings, with those that hang on it; `None`: the object itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bone: Option<String>,
     /// First and last frame; `None` = the whole timeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames: Option<[i32; 2]>,
@@ -187,7 +209,7 @@ pub struct Move {
     /// Strength of shakes and of the roll into turns, 1 = natural.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<f32>,
-    /// Shakes per second, 1 = natural.
+    /// Shakes per second, 1 = natural; of a walk, m/s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -205,6 +227,7 @@ impl Move {
     pub fn new(kind: MoveKind) -> Move {
         Move {
             kind,
+            bone: None,
             frames: None,
             ease: None,
             of: None,
@@ -224,6 +247,14 @@ impl Move {
         }
     }
 
+    /// The objects it looks at: `of` and those in `via`.
+    pub fn names(&self) -> impl Iterator<Item = Id> + '_ {
+        self.of.into_iter().chain(self.via.iter().filter_map(|v| match v {
+            Via::Obj(i) => Some(*i),
+            Via::At(_) => None,
+        }))
+    }
+
     /// The names of [`MoveKind::needs`] this move has.
     pub fn complete(&self) -> bool {
         let n = self.kind.needs();
@@ -241,9 +272,34 @@ impl Move {
 }
 
 impl crate::Scene {
-    /// A camera has moves, so its keys have to be made before the scene is drawn.
+    /// Frames the shutter is open: `render shutter=`, else half a frame when anything in a film has moves.
+    ///
+    /// ```
+    /// use kiln_ir::*;
+    /// let mut s = Scene::new("t");
+    /// s.timeline.end = 24;
+    /// let moves = vec![moves::Move::new(moves::MoveKind::Dolly)];
+    /// s.add_object(Object { kind: ObjKind::Camera(Camera::default()), moves, ..Object::new(Id(0), "C") });
+    /// assert_eq!(s.shutter(), 0.5);
+    /// s.render.shutter_set = true;
+    /// assert_eq!(s.shutter(), 0.0);
+    /// ```
+    pub fn shutter(&self) -> f32 {
+        let r = &self.render;
+        if !r.shutter_set && r.shutter == 0.0 && self.timeline.end > self.timeline.start && self.has_moves() {
+            return 0.5;
+        }
+        r.shutter
+    }
+
+    /// Something has moves, so its keys have to be made before the scene is drawn.
     pub fn has_moves(&self) -> bool {
-        self.objects.iter().any(|o| matches!(&o.kind, crate::ObjKind::Camera(c) if !c.moves.is_empty()))
+        self.objects.iter().any(|o| !o.moves.is_empty())
+    }
+
+    /// Something that is not a camera has moves: its keys are made before the physics, those of cameras after.
+    pub fn things_move(&self) -> bool {
+        self.objects.iter().any(|o| !o.moves.is_empty() && !matches!(o.kind, crate::ObjKind::Camera(_)))
     }
 }
 

@@ -17,13 +17,16 @@ Not for: 3D that runs live in a web page, flat charts, or changing real photos.
 3. If `kiln --help` lists `guide`, run `kiln guide`: one page, "you want this, use that". Otherwise read the files in
    `docs/` named below.
 
-If the `kiln` MCP tools are connected, use those instead of the shell: they check more and answer in fewer words.
+If the `kiln` MCP tools are connected, use those instead of the shell: they stay open between calls and show pictures in the
+reply. `kiln edit` and `kiln inspect` are the same two tools for the shell.
 
 ## The loop
 
 ```sh
 kiln parts list                                   # ready objects: table, chair, bottle, mug, ...
-kiln parts add shot.kiln mug --name Mug --at 0,0,0.75
+kiln edit shot.kiln 'add part=mug name=Mug at=0,0,0.75; light Key aim=Mug'   # change lines; a new name starts a scene
+kiln inspect shot.kiln what=frame,contacts sel=Mug   # measured: size in the picture, what floats, what is cut
+kiln edit shot.kiln undo                          # takes back the last edit
 kiln check shot.kiln                              # errors with line, column and a hint; must say ok
 kiln render shot.kiln --mode fast --stills 0,24,47   # quick look at three frames, PNGs in renders/
 kiln render shot.kiln -o final.png                # final still, in the scene's own mode

@@ -1,10 +1,13 @@
 //! The window: winit events, softbuffer present (CPU blit of the renderer's readback), HUD and scrub bar.
 
 use crate::cli::Args;
+use crate::edit::Tool;
 use crate::hud;
+use crate::over::Over;
 use crate::run::{opened_line, save_png, screen_capture, Log};
 use crate::runner::{Runner, Tick};
 use crate::script::{self, Step};
+use crate::sliders::Panel;
 use crate::stats::{FrameTimes, Rolling, Summary};
 use crate::viewer::{ViewError, Viewer};
 use kiln_render::{Frame, Mode};
@@ -22,6 +25,9 @@ use winit::window::{Window, WindowId};
 /// Radians of orbit per pixel of drag.
 const ROT_PER_PX: f64 = 0.005;
 
+/// A press that moves less than this many pixels is a click.
+const CLICK_PX: f64 = 4.0;
+
 /// Wakes the event loop from the file watcher thread.
 #[derive(Clone, Copy, Debug)]
 struct Wake;
@@ -32,6 +38,10 @@ enum Drag {
     Orbit,
     Pan,
     Scrub,
+    /// The selected object, with the tool.
+    Object,
+    /// A slider of the panel, by row.
+    Slider(usize),
 }
 
 type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
@@ -47,6 +57,8 @@ struct App {
     mods: ModifiersState,
     cursor: Option<(f64, f64)>,
     drag: Drag,
+    /// Where the left button went down, until the cursor leaves [`CLICK_PX`].
+    press: Option<(f64, f64)>,
     playing: Option<(Instant, i64)>,
     hud_on: bool,
     runner: Option<Runner>,
@@ -111,6 +123,7 @@ pub fn run(args: &Args) -> Result<Summary, ViewError> {
         mods: ModifiersState::empty(),
         cursor: None,
         drag: Drag::None,
+        press: None,
         playing: None,
         hud_on: true,
         runner,
@@ -188,10 +201,39 @@ impl App {
             self.shots,
             self.v.frame()
         ));
-        match save_png(f, &p, &[]) {
+        match save_png(f, &p, &Over::default()) {
             Ok(()) => println!("saved {}", p.display()),
             Err(e) => eprintln!("{e}"),
         }
+    }
+
+    /// The slider under pixel `p`, by row, and the place on it.
+    fn slider(&self, p: [f64; 2]) -> Option<(usize, f64)> {
+        let (w, h) = self.v.size();
+        let rows = self.v.sliders().len();
+        Panel::new(w as usize, h as usize)
+            .hit(p, rows)
+            .filter(|_| self.hud_on && self.playing.is_none())
+    }
+
+    fn slide(&mut self, row: usize, f: f64) {
+        let Some(r) = self.v.sliders().into_iter().nth(row) else {
+            return;
+        };
+        if let Err(e) = self.v.slide(r.label, r.at(f)) {
+            self.told(Err(e));
+        }
+        self.dirty = true;
+    }
+
+    /// Print what an edit wrote, or why it did not; the HUD shows it too.
+    fn told(&mut self, r: Result<Option<String>, ViewError>) {
+        match r {
+            Ok(Some(l)) => println!("wrote: {l}"),
+            Ok(None) => {}
+            Err(e) => eprintln!("{e}"),
+        }
+        self.dirty = true;
     }
 
     fn key(&mut self, el: &ActiveEventLoop, key: Key) {
@@ -209,7 +251,19 @@ impl App {
             }
             Key::Named(NamedKey::Home) => self.v.set_frame(self.v.timeline().start),
             Key::Named(NamedKey::End) => self.v.set_frame(self.v.timeline().end),
-            Key::Named(NamedKey::Escape) => el.exit(),
+            Key::Named(NamedKey::Escape) => {
+                if matches!(self.drag, Drag::Slider(_)) {
+                    self.drag = Drag::None;
+                    let r = self.v.slid(false);
+                    self.told(r);
+                } else if self.v.dragging() {
+                    self.drag = Drag::None;
+                    let r = self.v.release(false);
+                    self.told(r);
+                } else if !self.v.deselect() {
+                    el.exit();
+                }
+            }
             Key::Character(c) => match c.to_ascii_lowercase().as_str() {
                 "c" => self.v.set_viewer_cam(!self.v.viewer_cam()),
                 "f" => self.v.home(),
@@ -232,6 +286,18 @@ impl App {
                     Err(e) => self.fail(el, e),
                 },
                 "s" => self.screenshot(),
+                "w" => self.v.set_tool(Tool::Move),
+                "e" => self.v.set_tool(Tool::Turn),
+                "t" => self.v.set_tool(Tool::Size),
+                "z" => {
+                    self.drag = Drag::None;
+                    let r = self.v.undo(shift);
+                    self.told(r);
+                }
+                "k" => {
+                    let r = self.v.key();
+                    self.told(r);
+                }
                 "q" => el.exit(),
                 _ => {}
             },
@@ -276,6 +342,32 @@ impl App {
             t.readback = f.timing.readback_ms;
             self.last = Some(f);
         }
+        let fps = match self.interval_ms.is_empty() {
+            true => 0.0,
+            false => 1e3 / self.interval_ms.median().max(1e-3),
+        };
+        let lines = self
+            .v
+            .hud(self.frame_ms.median(), fps, self.playing.is_some());
+        let mut over = match self.playing {
+            // no selection while playing: reading the scene for every frame would slow it down
+            Some(_) => {
+                let tl = self.v.timeline();
+                let at = (self.v.frame() - tl.start) as f64 / (tl.end - tl.start).max(1) as f64;
+                Over {
+                    lines,
+                    bar: Some((at, vec![])),
+                    ..Over::default()
+                }
+            }
+            None => self.v.over(Some(lines)),
+        };
+        if !self.hud_on {
+            over = Over {
+                marks: over.marks,
+                ..Over::default()
+            };
+        }
         let (Some(win), Some(surface), Some(f)) = (&self.window, self.surface.as_mut(), &self.last)
         else {
             return Ok(());
@@ -296,27 +388,7 @@ impl App {
             sw,
             sh,
         );
-        let scale = hud::scale_for(sh);
-        if self.hud_on {
-            let fps = if self.interval_ms.is_empty() {
-                0.0
-            } else {
-                1e3 / self.interval_ms.median().max(1e-3)
-            };
-            let lines = self
-                .v
-                .hud(self.frame_ms.median(), fps, self.playing.is_some());
-            hud::panel(&mut buf, sw, sh, scale, &lines);
-            let tl = self.v.timeline();
-            let span = (tl.end - tl.start).max(1) as f64;
-            hud::scrub_bar(
-                &mut buf,
-                sw,
-                sh,
-                scale,
-                (self.v.frame() - tl.start) as f64 / span,
-            );
-        }
+        over.draw(&mut buf, sw, sh);
         t.blit = tb.elapsed().as_secs_f64() * 1e3;
         // Keep what goes on screen when a capture follows (fallback if the OS grab is refused).
         let presented = capture.as_ref().map(|_| (buf.to_vec(), sw, sh));
@@ -352,12 +424,13 @@ impl App {
         }
         if let (Some(name), Some(dir), Some(f)) = (dump, &self.out, &self.last) {
             let p = dir.join(format!("{name}.png"));
-            let lines = if self.hud_in_png {
-                self.v.hud(self.frame_ms.median(), 0.0, false)
-            } else {
-                vec![]
-            };
-            save_png(f, &p, &lines)?;
+            if !self.hud_in_png {
+                over = Over {
+                    marks: over.marks,
+                    ..Over::default()
+                };
+            }
+            save_png(f, &p, &over)?;
             println!("{} frame={} {:.1} ms", p.display(), self.v.frame(), t.total);
         }
         if let Some(file) = capture {
@@ -455,12 +528,29 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x, position.y);
+                let click = |p: (f64, f64)| (x - p.0).hypot(y - p.1) < CLICK_PX;
+                if self.press.is_some_and(click) {
+                    // still a click; the drag starts from where the button went down
+                    return;
+                }
+                self.press = None;
                 if let Some((lx, ly)) = self.cursor {
                     let (dx, dy) = (x - lx, y - ly);
                     match self.drag {
                         Drag::Orbit => self.v.rotate(-dx * ROT_PER_PX, dy * ROT_PER_PX),
                         Drag::Pan => self.v.pan(dx, dy),
                         Drag::Scrub => self.scrub(x),
+                        Drag::Slider(i) => {
+                            let (w, h) = self.v.size();
+                            self.slide(i, Panel::new(w as usize, h as usize).along(x));
+                        }
+                        Drag::Object => {
+                            let up = self.mods.control_key() || self.mods.alt_key();
+                            if let Err(e) = self.v.drag_to([x, y], up) {
+                                return self.fail(el, e);
+                            }
+                            self.dirty = true;
+                        }
                         Drag::None => {}
                     }
                 }
@@ -468,15 +558,46 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Released {
-                    self.drag = Drag::None;
+                    let drag = std::mem::replace(&mut self.drag, Drag::None);
+                    let press = self.press.take();
+                    if let Drag::Slider(_) = drag {
+                        let r = self.v.slid(true);
+                        self.told(r);
+                    } else if drag == Drag::Object {
+                        let r = self.v.release(press.is_none());
+                        self.told(r);
+                    } else if let (Drag::Orbit, Some((x, y))) = (drag, press) {
+                        let r = self.v.click([x, y]);
+                        self.told(r.map(|_| None));
+                    }
+                    return;
+                }
+                if self.drag != Drag::None {
                     return;
                 }
                 let (x, y) = self.cursor.unwrap_or((0.0, 0.0));
                 let h = f64::from(self.v.size().1);
+                let slider = self.slider([x, y]).filter(|_| button == MouseButton::Left);
+                if let Some((i, f)) = slider {
+                    self.drag = Drag::Slider(i);
+                    self.slide(i, f);
+                    return;
+                }
                 let in_bar = self.hud_on && y >= h - hud::bar_height(self.scale()) as f64;
                 self.drag = match button {
                     MouseButton::Left if in_bar => Drag::Scrub,
-                    MouseButton::Left if !self.mods.shift_key() => Drag::Orbit,
+                    MouseButton::Left if !self.mods.shift_key() => {
+                        self.playing = None;
+                        self.press = Some((x, y));
+                        match self.v.grab([x, y]) {
+                            Ok(true) => Drag::Object,
+                            Ok(false) => Drag::Orbit,
+                            Err(e) => {
+                                self.told(Err(e));
+                                Drag::Orbit
+                            }
+                        }
+                    }
                     MouseButton::Left | MouseButton::Right | MouseButton::Middle => Drag::Pan,
                     _ => Drag::None,
                 };

@@ -17,6 +17,8 @@ pub enum Ty {
     Enum(&'static [&'static str]),
     /// An object name.
     Obj,
+    /// Any other name.
+    Name,
 }
 
 /// Default of an input.
@@ -29,6 +31,8 @@ pub enum Def {
     E(&'static str),
     /// The Position field.
     Pos,
+    /// The Normal field.
+    Normal,
     /// The ID field (`id` attribute, else index).
     Id,
 }
@@ -230,6 +234,20 @@ pub const SPECS: &[Spec] = &[
         help: "random points on faces (points per m2)",
     },
     Spec {
+        kind: "place",
+        blender: "",
+        ins: &[],
+        outs: &[("geo", Geo)],
+        help: "kiln's own scatter; written as the `place` recipe line",
+    },
+    Spec {
+        kind: "terrain",
+        blender: "",
+        ins: &[],
+        outs: &[("geo", Geo)],
+        help: "land shaped by water; written as the `terrain` recipe line",
+    },
+    Spec {
         kind: "instance",
         blender: "GeometryNodeInstanceOnPoints",
         ins: &[
@@ -377,6 +395,468 @@ pub const SPECS: &[Spec] = &[
         outs: &[("x", Float), ("y", Float), ("z", Float)],
         help: "vector to x,y,z",
     },
+    Spec {
+        kind: "map",
+        blender: "ShaderNodeMapRange",
+        ins: &[
+            i("v", Float, F(1.0), "Value"),
+            i("from_min", Float, F(0.0), "From Min"),
+            i("from_max", Float, F(1.0), "From Max"),
+            i("to_min", Float, F(0.0), "To Min"),
+            i("to_max", Float, F(1.0), "To Max"),
+            i("steps", Float, F(4.0), "Steps"),
+            i(
+                "mode",
+                Enum(crate::more::MAP_MODE),
+                E("linear"),
+                "interpolation_type",
+            ),
+            i("clamp", Enum(crate::more::ON), E("1"), "clamp"),
+        ],
+        outs: &[("value", Float)],
+        help: "v from one range to another",
+    },
+    Spec {
+        kind: "mix",
+        blender: "ShaderNodeMix",
+        ins: &[
+            i("a", Num, F(0.0), "A"),
+            i("b", Num, F(0.0), "B"),
+            i("t", Float, F(0.5), "Factor"),
+        ],
+        outs: &[("value", Num)],
+        help: "a to b by t (numbers or vectors)",
+    },
+    Spec {
+        kind: "switch",
+        blender: "GeometryNodeSwitch",
+        ins: &[
+            i("on", Bool, B(false), "Switch"),
+            i("a", Num, F(0.0), "False"),
+            i("b", Num, F(0.0), "True"),
+        ],
+        outs: &[("out", Num)],
+        help: "b where on, else a (values or geometry)",
+    },
+    Spec {
+        kind: "compare",
+        blender: "FunctionNodeCompare",
+        ins: &[
+            i("op", Enum(crate::more::COMPARE_OPS), E("gt"), "operation"),
+            i("a", Float, F(0.0), "A"),
+            i("b", Float, F(0.0), "B"),
+            i("eps", Float, F(0.001), "Epsilon"),
+        ],
+        outs: &[("yes", Bool)],
+        help: "a > b and the like, for sel=",
+    },
+    Spec {
+        kind: "bool",
+        blender: "FunctionNodeBooleanMath",
+        ins: &[
+            i("op", Enum(crate::more::BOOL_OPS), E("and"), "operation"),
+            i("a", Bool, B(false), "0"),
+            i("b", Bool, B(false), "1"),
+        ],
+        outs: &[("yes", Bool)],
+        help: "join two sel=",
+    },
+    Spec {
+        kind: "clamp",
+        blender: "ShaderNodeClamp",
+        ins: &[
+            i("v", Float, F(1.0), "Value"),
+            i("min", Float, F(0.0), "Min"),
+            i("max", Float, F(1.0), "Max"),
+        ],
+        outs: &[("value", Float)],
+        help: "v held between min and max",
+    },
+    Spec {
+        kind: "noise",
+        blender: "ShaderNodeTexNoise",
+        ins: &[
+            i("at", Vec3, Pos, "Vector"),
+            i("scale", Float, F(5.0), "Scale"),
+            i("detail", Float, F(2.0), "Detail"),
+            i("rough", Float, F(0.5), "Roughness"),
+            i("lac", Float, F(2.0), "Lacunarity"),
+            i("distort", Float, F(0.0), "Distortion"),
+        ],
+        outs: &[("fac", Float), ("color", Vec3)],
+        help: "Blender's Perlin noise, 0 to 1 (about 0.5); color = three of them",
+    },
+    Spec {
+        kind: "near",
+        blender: "GeometryNodeProximity",
+        ins: &[
+            i("geo", Geo, None, "Geometry"),
+            i("at", Vec3, Pos, "Sample Position"),
+            i(
+                "to",
+                Enum(crate::more::NEAR_TO),
+                E("faces"),
+                "target_element",
+            ),
+        ],
+        outs: &[("pos", Vec3), ("dist", Float)],
+        help: "nearest place on geo, and how far",
+    },
+    Spec {
+        kind: "voronoi",
+        blender: "ShaderNodeTexVoronoi",
+        ins: &[
+            i("at", Vec3, Pos, "Vector"),
+            i("scale", Float, F(5.0), "Scale"),
+            i("detail", Float, F(0.0), "Detail"),
+            i("rough", Float, F(0.5), "Roughness"),
+            i("lac", Float, F(2.0), "Lacunarity"),
+            i("smooth", Float, F(1.0), "Smoothness"),
+            i("exp", Float, F(0.5), "Exponent"),
+            i("random", Float, F(1.0), "Randomness"),
+            i("feature", Enum(crate::more::FEATURE), E("f1"), "feature"),
+            i("metric", Enum(crate::more::METRIC), E("euclid"), "distance"),
+        ],
+        outs: &[("dist", Float), ("color", Vec3), ("pos", Vec3)],
+        help: "cells: distance to the nearest point (or edge), a colour per cell, the point",
+    },
+    Spec {
+        kind: "raycast",
+        blender: "GeometryNodeRaycast",
+        ins: &[
+            i("geo", Geo, None, "Target Geometry"),
+            i("value", Num, F(0.0), "Attribute"),
+            i("at", Vec3, Pos, "Source Position"),
+            i("dir", Vec3, V([0.0, 0.0, -1.0]), "Ray Direction"),
+            i("length", Float, F(100.0), "Ray Length"),
+        ],
+        outs: &[
+            ("hit", Bool),
+            ("pos", Vec3),
+            ("normal", Vec3),
+            ("dist", Float),
+            ("value", Num),
+        ],
+        help: "where a ray from each point first meets geo; value = geo's own there",
+    },
+    Spec {
+        kind: "sample_index",
+        blender: "GeometryNodeSampleIndex",
+        ins: &[
+            i("geo", Geo, None, "Geometry"),
+            i("value", Num, F(0.0), "Value"),
+            i("index", Int, F(0.0), "Index"),
+            i("domain", Enum(crate::more::DOMAIN), E("points"), "domain"),
+            i("clamp", Bool, B(false), "clamp"),
+        ],
+        outs: &[("value", Num)],
+        help: "the value geo has at that number",
+    },
+    Spec {
+        kind: "sample_nearest",
+        blender: "GeometryNodeSampleNearest",
+        ins: &[
+            i("geo", Geo, None, "Geometry"),
+            i("at", Vec3, Pos, "Sample Position"),
+            i("domain", Enum(&["points", "faces"]), E("points"), "domain"),
+        ],
+        outs: &[("index", Int)],
+        help: "number of geo's nearest point or face",
+    },
+    Spec {
+        kind: "sample_surface",
+        blender: "GeometryNodeSampleNearestSurface",
+        ins: &[
+            i("geo", Geo, None, "Mesh"),
+            i("value", Num, F(0.0), "Value"),
+            i("at", Vec3, Pos, "Sample Position"),
+        ],
+        outs: &[("value", Num), ("valid", Bool)],
+        help: "the value geo has at its nearest place",
+    },
+    Spec {
+        kind: "align",
+        blender: "FunctionNodeAlignRotationToVector",
+        ins: &[
+            i("rot", Rot, V([0.0, 0.0, 0.0]), "Rotation"),
+            i("t", Float, F(1.0), "Factor"),
+            i("to", Vec3, V([0.0, 0.0, 1.0]), "Vector"),
+            i("axis", Enum(crate::more::AXIS), E("z"), "axis"),
+            i("pivot", Enum(crate::more::PIVOT), E("auto"), "pivot_axis"),
+        ],
+        outs: &[("rot", Rot)],
+        help: "rotation whose axis points along to",
+    },
+    Spec {
+        kind: "attr",
+        blender: "GeometryNodeInputNamedAttribute",
+        ins: &[i("name", Name, None, "Name")],
+        outs: &[("value", Num)],
+        help: "values kept by store",
+    },
+    Spec {
+        kind: "store",
+        blender: "GeometryNodeStoreNamedAttribute",
+        ins: &[
+            i("geo", Geo, None, "Geometry"),
+            i("name", Name, None, "Name"),
+            i("value", Num, F(0.0), "Value"),
+            i("sel", Bool, B(true), "Selection"),
+            i("domain", Enum(crate::more::DOMAIN), E("points"), "domain"),
+        ],
+        outs: &[("geo", Geo)],
+        help: "keep values by name; name=color shows with mat vcol=true, name=uv is the UVs",
+    },
+    Spec {
+        kind: "extrude",
+        blender: "GeometryNodeExtrudeMesh",
+        ins: &[
+            i("mesh", Geo, None, "Mesh"),
+            i("sel", Bool, B(true), "Selection"),
+            i("offset", Vec3, Normal, "Offset"),
+            i("scale", Float, F(1.0), "Offset Scale"),
+            i("each", Bool, B(true), "Individual"),
+        ],
+        outs: &[("mesh", Geo), ("top", Bool), ("side", Bool)],
+        help: "pull faces out along their normal; each=0 moves them as one piece",
+    },
+    Spec {
+        kind: "scale_faces",
+        blender: "GeometryNodeScaleElements",
+        ins: &[
+            i("geo", Geo, None, "Geometry"),
+            i("sel", Bool, B(true), "Selection"),
+            i("scale", Float, F(1.0), "Scale"),
+            i("center", Vec3, Pos, "Center"),
+        ],
+        outs: &[("geo", Geo)],
+        help: "scale faces about their middle; touching ones as one",
+    },
+    Spec {
+        kind: "subdivide",
+        blender: "GeometryNodeSubdivideMesh",
+        ins: &[
+            i("mesh", Geo, None, "Mesh"),
+            i("level", Int, F(1.0), "Level"),
+        ],
+        outs: &[("mesh", Geo)],
+        help: "every face into quads, same shape",
+    },
+    Spec {
+        kind: "delete",
+        blender: "GeometryNodeDeleteGeometry",
+        ins: &[
+            i("geo", Geo, None, "Geometry"),
+            i("sel", Bool, B(true), "Selection"),
+            i("domain", Enum(crate::more::DOMAIN), E("points"), "domain"),
+        ],
+        outs: &[("geo", Geo)],
+        help: "without the points, faces or instances sel picks",
+    },
+    Spec {
+        kind: "split",
+        blender: "GeometryNodeSeparateGeometry",
+        ins: &[
+            i("geo", Geo, None, "Geometry"),
+            i("sel", Bool, B(true), "Selection"),
+            i("domain", Enum(crate::more::DOMAIN), E("points"), "domain"),
+        ],
+        outs: &[("yes", Geo), ("no", Geo)],
+        help: "what sel picks, and the rest",
+    },
+    Spec {
+        kind: "weld",
+        blender: "GeometryNodeMergeByDistance",
+        ins: &[
+            i("geo", Geo, None, "Geometry"),
+            i("sel", Bool, B(true), "Selection"),
+            i("dist", Float, F(0.001), "Distance"),
+        ],
+        outs: &[("geo", Geo)],
+        help: "join points nearer than dist",
+    },
+    Spec {
+        kind: "shade",
+        blender: "GeometryNodeSetShadeSmooth",
+        ins: &[
+            i("mesh", Geo, None, "Mesh"),
+            i("sel", Bool, B(true), "Selection"),
+            i("smooth", Bool, B(true), "Shade Smooth"),
+            i("angle", Float, F(180.0), ""),
+        ],
+        outs: &[("mesh", Geo)],
+        help: "smooth or flat faces; angle=40 keeps folds over 40 degrees sharp",
+    },
+    Spec {
+        kind: "flip",
+        blender: "GeometryNodeFlipFaces",
+        ins: &[
+            i("mesh", Geo, None, "Mesh"),
+            i("sel", Bool, B(true), "Selection"),
+        ],
+        outs: &[("mesh", Geo)],
+        help: "turn faces over",
+    },
+    Spec {
+        kind: "bounds",
+        blender: "GeometryNodeBoundBox",
+        ins: &[i("geo", Geo, None, "Geometry")],
+        outs: &[("mesh", Geo), ("min", Vec3), ("max", Vec3)],
+        help: "box around geo and its corners",
+    },
+    Spec {
+        kind: "move_inst",
+        blender: "GeometryNodeTranslateInstances",
+        ins: &[
+            i("inst", Geo, None, "Instances"),
+            i("sel", Bool, B(true), "Selection"),
+            i("by", Vec3, V([0.0, 0.0, 0.0]), "Translation"),
+            i("own", Bool, B(true), "Local Space"),
+        ],
+        outs: &[("instances", Geo)],
+        help: "move instances (own=1: along their own axes)",
+    },
+    Spec {
+        kind: "turn_inst",
+        blender: "GeometryNodeRotateInstances",
+        ins: &[
+            i("inst", Geo, None, "Instances"),
+            i("sel", Bool, B(true), "Selection"),
+            i("by", Rot, V([0.0, 0.0, 0.0]), "Rotation"),
+            i("pivot", Vec3, V([0.0, 0.0, 0.0]), "Pivot Point"),
+            i("own", Bool, B(true), "Local Space"),
+        ],
+        outs: &[("instances", Geo)],
+        help: "turn instances",
+    },
+    Spec {
+        kind: "scale_inst",
+        blender: "GeometryNodeScaleInstances",
+        ins: &[
+            i("inst", Geo, None, "Instances"),
+            i("sel", Bool, B(true), "Selection"),
+            i("by", Vec3, V([1.0, 1.0, 1.0]), "Scale"),
+            i("pivot", Vec3, V([0.0, 0.0, 0.0]), "Center"),
+            i("own", Bool, B(true), "Local Space"),
+        ],
+        outs: &[("instances", Geo)],
+        help: "scale instances",
+    },
+    Spec {
+        kind: "points",
+        blender: "GeometryNodePoints",
+        ins: &[
+            i("count", Int, F(1.0), "Count"),
+            i("pos", Vec3, V([0.0, 0.0, 0.0]), "Position"),
+            i("radius", Float, F(0.1), "Radius"),
+        ],
+        outs: &[("points", Geo)],
+        help: "count points; pos may use index",
+    },
+    Spec {
+        kind: "ico",
+        blender: "GeometryNodeMeshIcoSphere",
+        ins: &[
+            i("r", Float, F(1.0), "Radius"),
+            i("sub", Int, F(1.0), "Subdivisions"),
+        ],
+        outs: &[("mesh", Geo)],
+        help: "ball of even triangles",
+    },
+    Spec {
+        kind: "spiral",
+        blender: "GeometryNodeCurveSpiral",
+        ins: &[
+            i("res", Int, F(32.0), "Resolution"),
+            i("turns", Float, F(2.0), "Rotations"),
+            i("r1", Float, F(1.0), "Start Radius"),
+            i("r2", Float, F(2.0), "End Radius"),
+            i("height", Float, F(2.0), "Height"),
+            i("reverse", Bool, B(false), "Reverse"),
+        ],
+        outs: &[("curve", Geo)],
+        help: "spiral or spring curve; res points a turn",
+    },
+    Spec {
+        kind: "star",
+        blender: "GeometryNodeCurveStar",
+        ins: &[
+            i("points", Int, F(8.0), "Points"),
+            i("r1", Float, F(1.0), "Inner Radius"),
+            i("r2", Float, F(2.0), "Outer Radius"),
+            i("twist", Rot, F(0.0), "Twist"),
+        ],
+        outs: &[("curve", Geo)],
+        help: "closed star curve",
+    },
+    Spec {
+        kind: "rect",
+        blender: "GeometryNodeCurvePrimitiveQuadrilateral",
+        ins: &[
+            i("x", Float, F(2.0), "Width"),
+            i("y", Float, F(2.0), "Height"),
+        ],
+        outs: &[("curve", Geo)],
+        help: "closed rectangle curve",
+    },
+    Spec {
+        kind: "arc",
+        blender: "GeometryNodeCurveArc",
+        ins: &[
+            i("res", Int, F(16.0), "Resolution"),
+            i("r", Float, F(1.0), "Radius"),
+            i("start", Rot, F(0.0), "Start Angle"),
+            i("sweep", Rot, F(5.497787143782138), "Sweep Angle"),
+        ],
+        outs: &[("curve", Geo)],
+        help: "part of a circle",
+    },
+    Spec {
+        kind: "bezier",
+        blender: "GeometryNodeCurvePrimitiveBezierSegment",
+        ins: &[
+            i("res", Int, F(16.0), "Resolution"),
+            i("start", Vec3, V([-1.0, 0.0, 0.0]), "Start"),
+            i("h1", Vec3, V([-0.5, 0.5, 0.0]), "Start Handle"),
+            i("h2", Vec3, V([0.0, 0.0, 0.0]), "End Handle"),
+            i("end", Vec3, V([1.0, 0.0, 0.0]), "End"),
+        ],
+        outs: &[("curve", Geo)],
+        help: "curve from start to end, pulled by h1 and h2",
+    },
+    Spec {
+        kind: "trim",
+        blender: "GeometryNodeTrimCurve",
+        ins: &[
+            i("curve", Geo, None, "Curve"),
+            i("start", Float, F(0.0), "Start"),
+            i("end", Float, F(1.0), "End"),
+        ],
+        outs: &[("curve", Geo)],
+        help: "the part between two shares of the length",
+    },
+    Spec {
+        kind: "to_points",
+        blender: "GeometryNodeCurveToPoints",
+        ins: &[
+            i("curve", Geo, None, "Curve"),
+            i("count", Int, F(10.0), "Count"),
+        ],
+        outs: &[
+            ("points", Geo),
+            ("tangent", Vec3),
+            ("normal", Vec3),
+            ("rot", Rot),
+        ],
+        help: "points along a curve; rot turns z along it",
+    },
+    Spec {
+        kind: "fill",
+        blender: "GeometryNodeFillCurve",
+        ins: &[i("curve", Geo, None, "Curve")],
+        outs: &[("mesh", Geo)],
+        help: "flat face inside each closed curve",
+    },
 ];
 
 /// Spec of a kind.
@@ -415,6 +895,7 @@ pub fn help() -> String {
             .iter()
             .map(|i| match (i.ty, i.def) {
                 (Ty::Geo, _) => i.key.to_string(),
+                (Ty::Rot, Def::F(v)) => format!("{}={:.0}", i.key, v.to_degrees()),
                 (_, Def::F(v)) => format!("{}={}", i.key, v),
                 (_, Def::V(v)) if i.ty == Ty::Rot => format!(
                     "{}={},{},{}",
@@ -430,6 +911,7 @@ pub fn help() -> String {
                 }
                 (_, Def::E(e)) => format!("{}={e}", i.key),
                 (_, Def::Pos) => format!("{}=pos", i.key),
+                (_, Def::Normal) => format!("{}=normal", i.key),
                 (_, Def::Id) => format!("{}=id", i.key),
                 (_, Def::None) => i.key.to_string(),
             })
@@ -459,6 +941,50 @@ pub fn bl_enum(kind: &str, key: &str) -> &'static [(&'static str, &'static str)]
         ],
         ("line", "mode") => &[("offset", "OFFSET"), ("end", "END_POINTS")],
         ("mesh_to_points", "mode") => &[("verts", "VERTICES"), ("faces", "FACES")],
+        ("map", "mode") => &[
+            ("linear", "LINEAR"),
+            ("stepped", "STEPPED"),
+            ("smooth", "SMOOTHSTEP"),
+            ("smoother", "SMOOTHERSTEP"),
+        ],
+        ("map", "clamp") => &[("1", "true"), ("0", "false")],
+        ("compare", "op") => &[
+            ("lt", "LESS_THAN"),
+            ("le", "LESS_EQUAL"),
+            ("gt", "GREATER_THAN"),
+            ("ge", "GREATER_EQUAL"),
+            ("eq", "EQUAL"),
+            ("ne", "NOT_EQUAL"),
+        ],
+        ("bool", "op") => &[
+            ("and", "AND"),
+            ("or", "OR"),
+            ("not", "NOT"),
+            ("nand", "NAND"),
+            ("nor", "NOR"),
+            ("xnor", "XNOR"),
+            ("xor", "XOR"),
+        ],
+        ("near", "to") => &[("faces", "FACES"), ("points", "POINTS")],
+        ("voronoi", "feature") => &[
+            ("f1", "F1"),
+            ("f2", "F2"),
+            ("smooth", "SMOOTH_F1"),
+            ("edge", "DISTANCE_TO_EDGE"),
+        ],
+        ("voronoi", "metric") => &[
+            ("euclid", "EUCLIDEAN"),
+            ("manhattan", "MANHATTAN"),
+            ("chebychev", "CHEBYCHEV"),
+            ("minkowski", "MINKOWSKI"),
+        ],
+        ("align", "axis") => &[("x", "X"), ("y", "Y"), ("z", "Z")],
+        ("align", "pivot") => &[("auto", "AUTO"), ("x", "X"), ("y", "Y"), ("z", "Z")],
+        (_, "domain") => &[
+            ("points", "POINT"),
+            ("faces", "FACE"),
+            ("instances", "INSTANCE"),
+        ],
         ("math", "op") => &[
             ("add", "ADD"),
             ("sub", "SUBTRACT"),
@@ -517,7 +1043,33 @@ pub fn bl_out(kind: &str, key: &str) -> &'static str {
         | ("transform", _)
         | ("join", _)
         | ("realize", _)
-        | ("set_pos", _) => "Geometry",
+        | ("set_pos", _)
+        | ("store", _)
+        | ("scale_faces", _)
+        | ("delete", _)
+        | ("weld", _) => "Geometry",
+        ("map", _) | ("mix", _) | ("clamp", _) | ("compare", _) => "Result",
+        ("switch", _) => "Output",
+        ("bool", _) => "Boolean",
+        ("attr", _) => "Attribute",
+        ("split", "yes") => "Selection",
+        ("split", _) => "Inverted",
+        ("bounds", "mesh") => "Bounding Box",
+        ("bounds", "min") => "Min",
+        ("bounds", "max") => "Max",
+        ("raycast", "hit") => "Is Hit",
+        ("raycast", "pos") => "Hit Position",
+        ("raycast", "normal") => "Hit Normal",
+        ("raycast", "dist") => "Hit Distance",
+        ("raycast", "value") => "Attribute",
+        ("sample_surface", "valid") => "Is Valid",
+        (_, "top") => "Top",
+        (_, "side") => "Side",
+        (_, "fac") => "Factor",
+        (_, "color") => "Color",
+        (_, "dist") => "Distance",
+        (_, "tangent") => "Tangent",
+        (_, "rot") => "Rotation",
         (_, "mesh") => "Mesh",
         (_, "curve") => "Curve",
         (_, "points") => "Points",
@@ -555,6 +1107,7 @@ pub fn catalog_json() -> String {
                     Ty::Num => "num",
                     Ty::Enum(_) => "enum",
                     Ty::Obj => "obj",
+                    Ty::Name => "name",
                 };
                 let en: Vec<String> = bl_enum(sp.kind, i.key)
                     .iter()

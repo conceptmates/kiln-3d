@@ -67,6 +67,9 @@ pub mod col {
 }
 use col::*;
 
+/// What a particle plugin has to know, said with every mistake in one.
+const CODE_HINT: &str = "code=<plugin>[.<op>] args={..}; its arrays of f32, value c of particle i at c*cap+i: 0-2 pos, 3-5 vel, 6 age, 7 life (0 = gone), 8 spin, 9 turn, 10 size, 11-13 color, 14 glow, 15 opacity, 16-19 yours, 20 id";
+
 /// Flags: low 2 bits = state, the rest = body index.
 const FREE: u32 = 0;
 const STUCK: u32 = 1;
@@ -1735,7 +1738,7 @@ pub fn simulate(
                             sys.name,
                             p.code.as_ref().map_or("", |c| &c.op)
                         ),
-                        "docs/PARTICLES.md, Your own particle code",
+                        CODE_HINT,
                     )
                 })?;
                 let room = (p.max as usize).saturating_sub(run.soa[i].len());
@@ -2160,7 +2163,7 @@ fn looks(sys: &System, s: &Soa, time: f32, fps: f32, driven: bool) -> (FrameOut,
 }
 
 /// Part of the key: bump it when results change.
-const VERSION: u64 = 4;
+const VERSION: u64 = 5;
 
 /// Simulate or read the bakes of all systems, and put an object for each into `out`.
 pub(crate) fn lower(
@@ -2214,7 +2217,7 @@ pub(crate) fn lower(
                 let bad = |e: String| {
                     PhysError::new(
                         format!("particles '{}': code={}: {e}", s.name, c.op),
-                        "docs/PARTICLES.md",
+                        CODE_HINT,
                     )
                 };
                 let load = LOADER
@@ -2253,7 +2256,7 @@ pub(crate) fn lower(
         Some(d) => d,
         None => {
             let t = std::time::Instant::now();
-            let rigid = rigid.unwrap_or_else(|| crate::rigid::simulate(set));
+            let rigid = rigid.unwrap_or_else(|| crate::rigid::simulate(set).0);
             let io = |e: std::io::Error| {
                 PhysError::new(
                     format!("cannot write the particle bake: {e}"),

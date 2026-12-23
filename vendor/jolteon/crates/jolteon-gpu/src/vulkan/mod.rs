@@ -6,6 +6,7 @@ mod compute;
 pub use acceleration::AccelerationStructure;
 
 pub use buffer::Buffer;
+pub(crate) use compute::compile_all;
 pub(super) use compute::{Arg, CommandQueue, ComputePipeline, Library};
 
 use ash::{khr, vk};
@@ -43,6 +44,19 @@ struct Shared {
     /// kiln patch k33: Vulkan requires external synchronization of a `VkQueue`; sessions on several threads
     /// submit one command buffer and wait for it under this lock.
     queue_lock: Mutex<()>,
+    /// kiln patch m21: the driver took the device away, and in which kernels. Nothing works on it any more.
+    lost: std::sync::OnceLock<String>,
+    /// kiln patch m05: where compiled kernels are kept, and what stands for this device and driver in their names.
+    kernel_cache: Option<(std::path::PathBuf, u64)>,
+}
+
+fn kernel_cache(props: &vk::PhysicalDeviceProperties) -> Option<(std::path::PathBuf, u64)> {
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let dir = set("JOLTEON_SHADER_CACHE_DIR")
+        .or_else(|| set("XDG_CACHE_HOME").map(|d| d.join("jolteon")))
+        .or_else(|| set("HOME").map(|d| d.join(".cache/jolteon")))?;
+    let ids = [props.vendor_id, props.device_id, props.driver_version].map(u32::to_le_bytes).concat();
+    Some((dir, jolteon_ir::fnv1a_64(&[&ids[..], &props.pipeline_cache_uuid].concat())))
 }
 
 /// kiln patch k33: the process-wide device, created by the first [`Device::system_default`] that succeeds.
@@ -77,6 +91,9 @@ impl Device {
                 s
             }
         };
+        if let Some(why) = shared.lost.get() {
+            return Err(why.clone());
+        }
         Ok(Self(Rc::new(Context {
             shared,
             allocated: std::cell::Cell::new(0),
@@ -158,6 +175,8 @@ impl Shared {
                         family,
                         name,
                         queue_lock: Mutex::new(()),
+                        lost: Default::default(),
+                        kernel_cache: kernel_cache(&props),
                     });
                 }
                 Err(e) => reasons.push(format!("{name}: {e}")),
@@ -193,6 +212,24 @@ pub struct KilnVulkan {
 }
 
 impl Device {
+    /// kiln patch k96: free MB of the largest device-local heap (`VK_EXT_memory_budget`: the driver's budget for this
+    /// process, which leaves out what others hold, less what it uses).
+    pub(super) fn free_memory_mb(&self) -> Option<u64> {
+        let s = self.0.shared;
+        let instance = &s._instance.raw;
+        // SAFETY: plain queries on the live physical device; the budget struct is read only when the device knows it.
+        let known = unsafe { instance.enumerate_device_extension_properties(s.gpu) }.ok()?;
+        if !known.iter().any(|p| p.extension_name_as_c_str().is_ok_and(|n| n == vk::EXT_MEMORY_BUDGET_NAME)) {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { instance.get_physical_device_memory_properties2(s.gpu, &mut props) };
+        let heaps = &s.memory.memory_heaps[..s.memory.memory_heap_count as usize];
+        let (i, _) = heaps.iter().enumerate().filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|(_, h)| h.size)?;
+        Some(budget.heap_budget[i].saturating_sub(budget.heap_usage[i]) >> 20)
+    }
+
     /// kiln patch e02: `None` when the queue family has one queue only.
     pub(super) fn kiln_vulkan(&self) -> Option<KilnVulkan> {
         let s = self.0.shared;

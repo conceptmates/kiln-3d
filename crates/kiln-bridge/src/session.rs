@@ -181,6 +181,8 @@ pub struct BlenderSession {
     cur: Option<(Scene, Plan)>,
     /// Baked particle systems of the loaded scene, with the lowered scene that names their objects.
     clouds: Option<(Scene, Vec<kiln_io::cloud::Cloud>)>,
+    /// Picture layers to write as an EXR beside every PNG of the next renders (names as `render layers=`).
+    pub layers: Vec<String>,
 }
 
 impl BlenderSession {
@@ -265,6 +267,7 @@ impl BlenderSession {
             sock,
             cur: None,
             clouds: None,
+            layers: vec![],
         })
     }
 
@@ -462,7 +465,7 @@ impl BlenderSession {
         if old.needs_bake() || new.needs_bake() {
             return self.load_why(new, &base, Some("physics and code are baked again".into()));
         }
-        if old.has_moves() || new.has_moves() {
+        if old.has_moves() || new.has_moves() || old.has_shots() || new.has_shots() {
             return self.load_why(new, &base, Some("camera moves are keyed again".into()));
         }
         match compile::delta(&old, new, cs, &plan) {
@@ -494,7 +497,7 @@ impl BlenderSession {
         let t = Instant::now();
         let rep = self.call(
             "render",
-            json!({"engine": engine, "spp": spp, "frames": frames, "out": out}),
+            json!({"engine": engine, "spp": spp, "frames": frames, "out": out, "layers": self.layers}),
         )?;
         let frame_ms: Vec<f64> = rep["frame_ms"]
             .as_array()

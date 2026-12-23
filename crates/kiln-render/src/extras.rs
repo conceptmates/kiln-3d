@@ -174,6 +174,8 @@ pub fn area_light_record(a: &Value, animated_pos: Option<[f32; 3]>) -> Option<Va
         "color": color,
         "power": f(a.get("power_w").unwrap_or(&Value::Null), 100.0),
         "shape": if matches!(shape, "DISK" | "ELLIPSE") { "DISK" } else { "RECTANGLE" },
+        "spread": f(a.get("spread").unwrap_or(&Value::Null), std::f64::consts::PI),
+        "soft": f(a.get("soft").unwrap_or(&Value::Null), 0.0),
         "smooth": 0.0,
     }))
 }
@@ -309,6 +311,14 @@ pub fn inject(
         "jolteon_exposure_ev".into(),
         json!(f(cm.get("exposure").unwrap_or(&Value::Null), 0.0)),
     );
+    // `render transparent=true` (k116)
+    if ex.get("render").and_then(|r| r.get("film_transparent")).and_then(Value::as_bool) == Some(true) {
+        e.insert("jolteon_transparent".into(), json!(true));
+    }
+    // `render round=` (k119)
+    if let Some(r) = ex.get("render").and_then(|r| r.get("round")).and_then(Value::as_f64) {
+        e.insert("jolteon_round".into(), json!(r));
+    }
     // Blender look ("AgX - Punchy", ...): jolteon k47 bakes Blender's AgX looks.
     if let Some(look) = cm.get("look").and_then(Value::as_str) {
         if !(look.is_empty() || look == "None") {
@@ -337,12 +347,20 @@ pub fn inject(
     }
     let w = ex.get("world").cloned().unwrap_or(Value::Null);
     // Kiln `world fog=` (kiln-io `extras.world.fog`): Blender's world Principled Volume = jolteon's uniform world
-    // medium (sigma_s = color x density, sigma_a = (1 - color) x density, HG g), fast and pt (k71).
+    // medium (sigma_s = color x density, sigma_a = (1 - color) x density, HG g), fast and pt (k71). `fog_height=`: the
+    // density falls to 1/e per `height` metres above `base`; `fog_noise=`: `jolteon_ir::KilnFog` (k86).
+    if let Some(n) = w.get("fog_bounces") {
+        e.insert("jolteon_fog_bounces".into(), n.clone());
+    }
     if let Some(fog) = w.get("fog").filter(|v| f(&v["density"], 0.0) > 0.0) {
+        let height = f(&fog["height"], 0.0);
         e.insert(
             "jolteon_world_volume".into(),
             json!({"density": f(&fog["density"], 0.0), "color": arr3(&fog["color"]).unwrap_or([1.0; 3]),
-                   "anisotropy": f(&fog["anisotropy"], 0.0), "bounds": fog["bounds"]}),
+                   "anisotropy": f(&fog["anisotropy"], 0.0), "bounds": fog["bounds"],
+                   "height_falloff": if height > 0.0 { 1.0 / height } else { 0.0 }, "height_base": f(&fog["base"], 0.0),
+                   // height fog thins out by itself: no distance limit is needed
+                   "max_distance": if height > 0.0 && w.get("fog_over").is_some() { 1e5 } else if height > 0.0 { 5000.0 } else { 0.0 }, "noise": fog_noise(&fog["noise"])}),
         );
     }
     match w.get("type").and_then(Value::as_str) {
@@ -392,6 +410,36 @@ pub fn inject(
         .unwrap_or_default();
     if !lights.is_empty() {
         e.insert("jolteon_area_lights".into(), Value::Array(lights));
+    }
+    // Lights without shadows (`light X shadow=off`, jolteon k100).
+    let off: Vec<&str> = ["area_lights", "punctual_lights_blender_units"]
+        .iter()
+        .filter_map(|k| ex.get(k).and_then(Value::as_array))
+        .flatten()
+        .filter(|l| l.get("use_shadow") == Some(&json!(false)))
+        .filter_map(|l| l.get("name").and_then(Value::as_str))
+        .collect();
+    if !off.is_empty() {
+        e.insert("jolteon_no_shadow_lights".into(), json!(off));
+    }
+    // Lights for some objects alone (`light X only=A,B`, jolteon k104): a number for every different set of objects.
+    let mut sets: Vec<&Value> = vec![];
+    let mut only: Vec<Value> = vec![];
+    for l in ex.get("light_only").and_then(Value::as_array).into_iter().flatten() {
+        let at = sets.iter().position(|s| *s == &l["objects"]).unwrap_or_else(|| {
+            sets.push(&l["objects"]);
+            sets.len() - 1
+        });
+        only.push(json!([l["light"], at + 1]));
+    }
+    if !only.is_empty() {
+        e.insert("jolteon_only_lights".into(), Value::Array(only));
+    }
+    let mut member: std::collections::BTreeMap<&str, u32> = Default::default();
+    for (i, s) in sets.iter().enumerate() {
+        for n in s.as_array().into_iter().flatten().filter_map(Value::as_str) {
+            *member.entry(n).or_default() |= 1 << i;
+        }
     }
     if let Some(scene) = json
         .get_mut("scenes")
@@ -468,6 +516,13 @@ pub fn inject(
             }
         }
     }
+    for (name, bits) in member {
+        if let Some(&(ni, _)) = names.iter().find(|(_, n)| n == name) {
+            if let Some(node) = json["nodes"].get_mut(ni).and_then(Value::as_object_mut) {
+                node.entry("extras").or_insert_with(|| json!({}))["jolteon_light_sets"] = json!(bits);
+            }
+        }
+    }
     // Objects that cast no shadow or are hidden from the camera (`kiln_rays`, from kiln-render's IR source; Blender
     // `visible_shadow` / `visible_camera`): Jolteon's node visibility.
     for r in ex
@@ -487,6 +542,11 @@ pub fn inject(
                 }
                 if r.get("camera").and_then(Value::as_bool) == Some(false) {
                     extras["jolteon_visible_camera"] = json!(false);
+                }
+                for (k, to) in [("catcher", "jolteon_shadow_catcher"), ("holdout", "jolteon_holdout")] {
+                    if r.get(k).and_then(Value::as_bool) == Some(true) {
+                        extras[to] = json!(true);
+                    }
                 }
             }
         }
@@ -617,6 +677,24 @@ fn npr_materials(json: &mut Value, ex: &Value) {
             let extras = o.entry("extras").or_insert_with(|| json!({}));
             extras["jolteon_bevel"] = json!(r);
         }
+        // Kiln `mat shadow=clear` (k118).
+        if ir_mat("clear_shadow").and_then(Value::as_bool) == Some(true) {
+            let extras = o.entry("extras").or_insert_with(|| json!({}));
+            extras["jolteon_clear_shadow"] = json!(true);
+        }
+        // Kiln `mat vary=` (m19); `vary.rs` gives every object its number.
+        if let Some(v) = ir_mat("vary").and_then(Value::as_f64).filter(|v| *v > 0.0) {
+            let extras = o.entry("extras").or_insert_with(|| json!({}));
+            extras["jolteon_vary"] = json!(v);
+        }
+        // Kiln `mat volume=` (k86): a body of fog, `jolteon_ir::KilnFogBody::volume`.
+        if let Some(v) = ex.pointer("/kiln/ir/mat").and_then(|m| m.get(&name)).and_then(|m| m.get("volume")) {
+            let c = arr3(&v["color"]).unwrap_or([1.0; 3]);
+            let n = fog_noise(&v["noise"]);
+            let extras = o.entry("extras").or_insert_with(|| json!({}));
+            extras["jolteon_volume"] = json!([f(&v["density"], 0.0), c[0], c[1], c[2], f(&v["anisotropy"], 0.0),
+                f(&v["soft"], 0.0), n[0], n[1], n[2], n[3], n[4]]);
+        }
         // Kiln `mat subsurface=` (k83): Blender's Principled Subsurface.
         let mat_ir = ex
             .get("kiln")
@@ -655,6 +733,40 @@ fn npr_materials(json: &mut Value, ex: &Value) {
     }
 }
 
+/// Coloured glass (jolteon m20): mark the materials whose base colour tints the light that goes through. Returns what is
+/// left out: with a glTF volume the light takes the volume's colour only.
+pub(crate) fn tint_glass(json: &mut Value) -> Vec<String> {
+    let mut notes = vec![];
+    for m in json.get_mut("materials").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+        if !tints_glass(m) {
+            continue;
+        }
+        if m.get("extensions").is_some_and(|e| e.get("KHR_materials_volume").is_some()) {
+            let name = m.get("name").and_then(Value::as_str).unwrap_or("?");
+            notes.push(format!("mat {name}: glass with a volume takes the volume's colour, its base colour is left out"));
+            continue;
+        }
+        let extras = m.entry("extras").or_insert_with(|| json!({}));
+        extras["jolteon_glass_tint"] = json!(true);
+    }
+    notes
+}
+
+/// A material that lets light through and has a colour, a texture or vertex colours. A `jolteon_transmission_color`
+/// written by hand wins.
+fn tints_glass(m: &Map<String, Value>) -> bool {
+    let ext = |n: &str| m.get("extensions").and_then(|e| e.get(n));
+    let clear = ext("KHR_materials_transmission").and_then(|t| t.get("transmissionFactor")).and_then(Value::as_f64);
+    let own = |n: &str| m.get("extras").and_then(|e| e.get(n)).is_some();
+    clear.is_some_and(|w| w > 0.0) && !own("jolteon_transmission_color") && (coloured(m) || own("jolteon_vertex_color"))
+}
+
+fn coloured(m: &Map<String, Value>) -> bool {
+    let Some(p) = m.get("pbrMetallicRoughness") else { return false };
+    let white = |c: &Vec<Value>| c.iter().take(3).all(|v| v.as_f64().is_some_and(|v| v >= 1.0));
+    p.get("baseColorTexture").is_some() || p.get("baseColorFactor").and_then(Value::as_array).is_some_and(|c| !white(c))
+}
+
 /// Camera focus distance at `frame` (per-frame focus pulls in `dof.focus_distance_per_frame`).
 pub fn focus_at(dof: &Value, ex: &Value, frame: i64) -> f64 {
     let base = f(dof.get("focus_distance").unwrap_or(&Value::Null), 10.0);
@@ -679,6 +791,12 @@ pub fn focus_at(dof: &Value, ex: &Value, frame: i64) -> f64 {
 /// Z-up world position (Blender frame) of a glTF world matrix's translation.
 pub fn zup_translation(world_cols: &[[f32; 4]; 4]) -> [f32; 3] {
     g2b([world_cols[3][0], world_cols[3][1], world_cols[3][2]])
+}
+
+/// `kiln_ir::FogNoise` as amount, size, wind x, y, z.
+fn fog_noise(v: &Value) -> [f64; 5] {
+    let n: kiln_ir::FogNoise = serde_json::from_value(v.clone()).unwrap_or_default();
+    [n.amount, n.size, n.wind[0], n.wind[1], n.wind[2]].map(f64::from)
 }
 
 #[cfg(test)]
@@ -709,6 +827,7 @@ mod tests {
         assert_eq!(r["width"], json!(2.0));
         assert_eq!(r["height"], json!(0.5));
         assert_eq!(r["shape"], json!("RECTANGLE"));
+        assert_eq!(r["spread"], json!(std::f64::consts::PI));
         let moved = area_light_record(&a, Some([5.0, 6.0, 7.0])).unwrap();
         assert_eq!(moved["pos"], json!([5.0, 6.0, 7.0]));
     }
@@ -757,6 +876,31 @@ mod tests {
             j["cameras"][0]["extras"]["jolteon_camera"]["focus"],
             json!(3.0)
         );
+    }
+
+    #[test]
+    fn only_coloured_glass_is_marked() {
+        let glass = |base: Value, more: Value| {
+            let mut m = json!({"name": "g", "pbrMetallicRoughness": base, "extensions": {"KHR_materials_transmission": {"transmissionFactor": 1.0}}});
+            for (k, v) in more.as_object().unwrap() {
+                m[k] = v.clone();
+            }
+            let mut j = json!({"materials": [m.clone()]});
+            let notes = tint_glass(&mut j);
+            let marked = j["materials"][0]["extras"]["jolteon_glass_tint"] == json!(true);
+            assert!(marked || j["materials"][0] == m, "changed without a mark: {j}");
+            (marked, notes.len())
+        };
+        let green = json!({"baseColorFactor": [0.1, 0.3, 0.1, 1.0]});
+        let clear = json!({"extensions": {"KHR_materials_transmission": {"transmissionFactor": 0.0}}});
+        let volume = json!({"extensions": {"KHR_materials_transmission": {"transmissionFactor": 1.0}, "KHR_materials_volume": {"attenuationColor": [1.0, 0.0, 0.0]}}});
+        assert_eq!(glass(green.clone(), json!({})), (true, 0));
+        assert_eq!(glass(json!({"baseColorTexture": {"index": 0}}), json!({})), (true, 0));
+        assert_eq!(glass(json!({"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}), json!({})), (false, 0));
+        assert_eq!(glass(json!({}), json!({})), (false, 0));
+        assert_eq!(glass(green.clone(), clear), (false, 0));
+        assert_eq!(glass(green.clone(), json!({"extras": {"jolteon_transmission_color": [0.2, 0.5, 0.2]}})), (false, 0));
+        assert_eq!(glass(green, volume), (false, 1), "a volume's colour wins and is named");
     }
 
     #[test]

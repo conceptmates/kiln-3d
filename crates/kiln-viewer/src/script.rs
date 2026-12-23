@@ -11,11 +11,22 @@
 //! cam scene|viewer|home   which camera ("home" resets the viewer camera)
 //! mode fast | mode pt 64  render mode (pt spp)
 //! edit "old" "new"        replace text in the .kiln on disk like an agent save; waits for the live reload
+//! click 640 360           select what is at this pixel (nothing there: nothing is selected)
+//! select Table            select by name
+//! move 0.5 0 0            move the selection by metres in the world; written to the .kiln as one line
+//! turn 15 | grow 1.2      turn it by degrees around the vertical axis | size it by a factor
+//! tool move|turn|size     what a drag does
+//! drag 640 360 700 380 [up]  drag the selection from pixel to pixel (up: up and down)
+//! set power 300           set a slider of the selection (its label in the panel)
+//! key                     set a key at this frame for what the tool changes (place, turn or size)
+//! undo | redo             take back the viewer's last change | make it again
 //! wait 500                milliseconds
 //! shot [name]             dump a PNG
 //! capture file.png         grab the screen after the frame is presented (window: screencapture on macOS,
 //!                         `import -window root` on X11; headless: the rendered frame)
 //! ```
+
+use crate::edit::Tool;
 
 /// Camera choice of a `cam` step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +63,20 @@ pub enum Step {
         old: String,
         new: String,
     },
+    Click([f64; 2]),
+    Select(String),
+    Tool(Tool),
+    /// Move by metres, turn by degrees or size by a factor.
+    Nudge(Tool, [f64; 3]),
+    Drag {
+        from: [f64; 2],
+        to: [f64; 2],
+        up: bool,
+    },
+    Set(String, f64),
+    Key,
+    /// `true` = redo.
+    Undo(bool),
     Wait(u64),
     Shot(Option<String>),
     Capture(String),
@@ -76,20 +101,34 @@ impl Step {
             Step::Cam(_) => "cam",
             Step::Mode(_) => "mode",
             Step::Edit { .. } => "edit",
+            Step::Click(_) => "click",
+            Step::Select(_) => "select",
+            Step::Tool(_) => "tool",
+            Step::Nudge(Tool::Move, _) => "move",
+            Step::Nudge(Tool::Turn, _) => "turn",
+            Step::Nudge(Tool::Size, _) => "grow",
+            Step::Drag { .. } => "drag",
+            Step::Set(..) => "set",
+            Step::Key => "key",
+            Step::Undo(false) => "undo",
+            Step::Undo(true) => "redo",
             Step::Wait(_) => "wait",
             Step::Shot(_) => "shot",
             Step::Capture(_) => "capture",
         }
     }
 
-    /// Whether the step ends with a dumped PNG (`size` and `wait` do not).
+    /// Whether the step ends with a dumped PNG (`size`, `tool` and `wait` do not).
     ///
     /// ```
     /// use kiln_viewer::script::Step;
     /// assert!(Step::Frame(3).dumps() && !Step::Wait(10).dumps());
     /// ```
     pub fn dumps(&self) -> bool {
-        !matches!(self, Step::Size(..) | Step::Wait(_) | Step::Capture(_))
+        !matches!(
+            self,
+            Step::Size(..) | Step::Tool(_) | Step::Wait(_) | Step::Capture(_)
+        )
     }
 }
 
@@ -210,6 +249,42 @@ fn step(t: &[String]) -> Result<Step, String> {
             },
             _ => return Err("edit needs \"old text\" \"new text\"".into()),
         },
+        "click" => Step::Click([num(a, "x")?, num(b, "y")?]),
+        "select" => Step::Select(a.cloned().ok_or("select needs a name")?),
+        "tool" => Step::Tool(match a.map(|s| s.as_str()) {
+            Some("move") => Tool::Move,
+            Some("turn") => Tool::Turn,
+            Some("size") => Tool::Size,
+            _ => return Err("tool needs move, turn or size".into()),
+        }),
+        "move" => Step::Nudge(
+            Tool::Move,
+            [num(a, "x")?, num(b, "y")?, num(t.get(3), "z")?],
+        ),
+        "turn" => Step::Nudge(Tool::Turn, [num(a, "degrees")?, 0.0, 0.0]),
+        "grow" => {
+            let f: f64 = num(a, "factor")?;
+            if !(f > 0.0 && f.is_finite()) {
+                return Err("grow factor must be > 0".into());
+            }
+            Step::Nudge(Tool::Size, [f, 0.0, 0.0])
+        }
+        "drag" => Step::Drag {
+            from: [num(a, "x")?, num(b, "y")?],
+            to: [num(t.get(3), "x")?, num(t.get(4), "y")?],
+            up: match t.get(5).map(|s| s.as_str()) {
+                None => false,
+                Some("up") => true,
+                Some(w) => return Err(format!("drag ends with up or nothing, not '{w}'")),
+            },
+        },
+        "set" => Step::Set(
+            a.cloned().ok_or("set needs a slider and a value")?,
+            num(b, "value")?,
+        ),
+        "key" => Step::Key,
+        "undo" => Step::Undo(false),
+        "redo" => Step::Undo(true),
         "wait" => Step::Wait(num(a, "milliseconds")?),
         "shot" => Step::Shot(a.cloned()),
         "capture" => Step::Capture(a.cloned().ok_or("capture needs a file name")?),
@@ -270,6 +345,31 @@ mod tests {
                 new: "a=2".into()
             }
         );
+    }
+
+    #[test]
+    fn parses_the_edit_steps() {
+        let src = "click 3 4\nselect \"My Lamp\"\ntool turn\nmove 1 0 -0.5\nturn 15\ngrow 1.2\ndrag 1 2 3 4 up\nset power 300\nkey\nundo\nredo\n";
+        let s = parse(src).unwrap();
+        let names: Vec<_> = s.iter().map(|l| l.step.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "click", "select", "tool", "move", "turn", "grow", "drag", "set", "key", "undo",
+                "redo"
+            ]
+        );
+        assert_eq!(s[1].step, Step::Select("My Lamp".into()));
+        assert_eq!(s[3].step, Step::Nudge(Tool::Move, [1.0, 0.0, -0.5]));
+        assert_eq!(
+            s[6].step,
+            Step::Drag {
+                from: [1.0, 2.0],
+                to: [3.0, 4.0],
+                up: true
+            }
+        );
+        assert_eq!(parse("move 1 2").unwrap_err(), "line 1: missing z");
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! `.kiln` lines for edits: tokenising, line keys and merging an edit line into an existing one
 //! (keys given replace, others stay; `key+=v` adds). The lexer, key schema and merge come from
-//! `kiln_lang::edit`; this module adds the server's line keys (`Key`) and statement splitting.
+//! `kiln_lang::edit`, line keys (`Key`) from `kiln_lang::keys`; this module adds statement splitting.
 
 pub use kiln_lang::edit::Tok;
+pub use kiln_lang::keys::{key, keyword, namespace, quote, rm_line, Key};
 
 /// Split a line into tokens (`kiln_lang::edit::tokens`, lenient).
 ///
@@ -35,169 +36,6 @@ pub fn kv(t: &str) -> Option<(&str, &str)> {
     kiln_lang::edit::split_kv(t)
 }
 
-/// Canonical statement keyword (lowercase, aliases resolved).
-///
-/// ```
-/// assert_eq!(kiln_mcp::text::keyword("Camera"), "cam");
-/// ```
-pub fn keyword(w: &str) -> String {
-    kiln_lang::edit::keyword(w)
-        .map(str::to_string)
-        .unwrap_or_else(|| w.to_lowercase())
-}
-
-/// Name space of an entity keyword (objects, lights and cameras share one).
-///
-/// ```
-/// assert_eq!(kiln_mcp::text::namespace("light"), Some("obj"));
-/// assert_eq!(kiln_mcp::text::namespace("world"), None);
-/// ```
-pub fn namespace(kw: &str) -> Option<&'static str> {
-    Some(match kw {
-        "obj" | "light" | "cam" => "obj",
-        "ramp" => "ramp",
-        "mat" => "mat",
-        "mesh" => "mesh",
-        "skin" => "skin",
-        "clip" => "clip",
-        "shot" => "shot",
-        "lineart" => "lineart",
-        "code" => "code",
-        // sequencer strips and sounds share one name space (kiln_lang::seq)
-        "strip" | "sound" => "strip",
-        _ => return None,
-    })
-}
-
-/// Singleton statements (at most one line each).
-pub const SINGLES: [&str; 7] = [
-    "kiln", "scene", "timeline", "render", "bloom", "world", "seq",
-];
-
-/// What a line is about: edits replace the line with the same key.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Key {
-    Single(String),
-    Ent(&'static str, String),
-    Extra(String),
-    Track(String, String),
-    /// `geo <obj> <node>=<kind>` (node) or `geo <obj> <recipe>` (node `*`).
-    Geo(String, String),
-    /// `comp <node> <op> ...`: one compositor node.
-    Comp(String),
-    /// `bone|pose|ik|con <target> ...`: a rig line; the third part is the frame of a bone key
-    /// (`pose ... frame=N`) or the kind of a `con` (one per kind and owner), else empty.
-    Rig(String, String, String),
-}
-
-/// Key of a tokenised line.
-///
-/// ```
-/// use kiln_mcp::text::*;
-/// assert_eq!(key(&tokens("cam Main lens=35")), Some(Key::Ent("obj", "Main".into())));
-/// assert_eq!(key(&tokens("track focus Camera.focus linear 0:4")), Some(Key::Track("focus".into(), "Camera.focus".into())));
-/// assert_eq!(key(&tokens("render mode=fast")), Some(Key::Single("render".into())));
-/// assert_eq!(key(&tokens("pose Rig.arm frame=10.0 rot=0,0,9")), Some(Key::Rig("pose".into(), "Rig.arm".into(), "10".into())));
-/// assert_eq!(key(&tokens("con Cam track_to target=Rig")), Some(Key::Rig("con".into(), "Cam".into(), "track_to".into())));
-/// ```
-pub fn key(t: &[Tok]) -> Option<Key> {
-    let kw = keyword(&t.first()?.text);
-    let arg = |i: usize| {
-        t.get(i)
-            .filter(|x| kv(&x.text).is_none())
-            .map(|x| unquote(&x.text))
-    };
-    if SINGLES.contains(&kw.as_str()) {
-        return Some(Key::Single(kw));
-    }
-    if kw == "extra" {
-        return Some(Key::Extra(arg(1)?));
-    }
-    if kw == "track" {
-        return Some(Key::Track(arg(1)?, arg(2)?));
-    }
-    if kw == "geo" {
-        let node = match t.get(2).map(|x| kv(&x.text)) {
-            Some(Some((n, _))) => n.to_string(),
-            _ => "*".to_string(),
-        };
-        return Some(Key::Geo(arg(1)?, node));
-    }
-    if kw == "comp" {
-        return Some(Key::Comp(arg(1)?));
-    }
-    if matches!(kw.as_str(), "bone" | "pose" | "ik" | "con") {
-        let sub = match kw.as_str() {
-            "pose" => t
-                .iter()
-                .skip(2)
-                .find_map(|x| match kv(&x.text) {
-                    Some(("frame", v)) => Some(
-                        v.parse::<f64>()
-                            .map(short)
-                            .unwrap_or_else(|_| v.to_string()),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            "con" => arg(2).unwrap_or_default(),
-            _ => String::new(),
-        };
-        return Some(Key::Rig(kw, arg(1)?, sub));
-    }
-    Some(Key::Ent(namespace(&kw)?, arg(1)?))
-}
-
-/// The `.kiln` spelling of a key, for `rm` lines.
-///
-/// ```
-/// use kiln_mcp::text::*;
-/// assert_eq!(rm_line(&Key::Ent("obj", "A B".into())), "rm obj \"A B\"");
-/// ```
-pub fn rm_line(k: &Key) -> String {
-    match k {
-        Key::Single(s) => format!("rm {s}"),
-        Key::Ent(ns, n) => format!("rm {ns} {}", quote(n)),
-        Key::Extra(n) => format!("rm extra {}", quote(n)),
-        Key::Track(c, t) => format!("rm track {} {}", quote(c), quote(t)),
-        Key::Geo(o, _) => format!("rm geo {}", quote(o)),
-        Key::Comp(n) => format!("rm comp {}", quote(n)),
-        Key::Rig(kw, t, sub) if kw == "pose" && !sub.is_empty() => {
-            format!("rm pose {} frame={sub}", quote(t))
-        }
-        Key::Rig(kw, t, sub) if kw == "con" && !sub.is_empty() => {
-            format!("rm con {} {sub}", quote(t))
-        }
-        Key::Rig(kw, t, _) => format!("rm {kw} {}", quote(t)),
-    }
-}
-
-/// Quote a name when it is not a plain word.
-///
-/// ```
-/// assert_eq!(kiln_mcp::text::quote("Cube.001"), "Cube.001");
-/// assert_eq!(kiln_mcp::text::quote("a b"), "\"a b\"");
-/// ```
-pub fn quote(s: &str) -> String {
-    let plain = !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | ':' | '/'));
-    if plain {
-        return s.to_string();
-    }
-    let mut o = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
-
 /// Shortest decimal for an edit result (6 places max, no `-0`).
 ///
 /// ```
@@ -211,7 +49,7 @@ pub fn short(x: f64) -> String {
 /// Merge an edit line into the existing line with the same key (`kiln_lang::edit::patch_line`):
 /// positional words are replaced when the edit gives any beyond the name; keys the edit names
 /// replace the existing ones (aliases resolved); `key+=v` adds (pos/rot default 0, scale 1).
-/// A different keyword (`light X` over `obj X`) replaces the whole line.
+/// Another kind under the same name (`light X` over `obj X`) is an error.
 ///
 /// ```
 /// use kiln_mcp::text::merge;
@@ -219,6 +57,11 @@ pub fn short(x: f64) -> String {
 /// assert_eq!(merge(old, "obj Bottle pos+=-0.1,0,0").unwrap(), "obj Bottle mesh=Bottle rot=0,0,25 pos=-0.45,0.55,0.9");
 /// assert_eq!(merge(old, "obj Bottle location=0,0,1").unwrap(), "obj Bottle mesh=Bottle rot=0,0,25 pos=0,0,1");
 /// assert!(merge(old, "obj Bottle lens+=1").is_err());
+/// // a shot brings its own lens and place
+/// assert_eq!(merge("cam C lens=50 pos=0,-5,1", "cam C shot=portrait of=Fox").unwrap(), "cam C shot=portrait of=Fox");
+/// assert_eq!(merge("cam C shot=full of=Fox lens=50", "cam C shot=portrait").unwrap(), "cam C of=Fox lens=50 shot=portrait");
+/// // a place of its own ends the shot
+/// assert_eq!(merge("cam C shot=full of=Fox side=20 lens=50", "cam C pos=0,-5,1").unwrap(), "cam C lens=50 pos=0,-5,1");
 /// ```
 pub fn merge(old: &str, edit: &str) -> Result<String, String> {
     let (o, e) = (tokens(old), tokens(edit));
@@ -226,6 +69,19 @@ pub fn merge(old: &str, edit: &str) -> Result<String, String> {
     let kw = |t: &[Tok]| t.first().map(|t| keyword(&t.text));
     if kw(&o) == kw(&e) && matches!(kw(&o).as_deref(), Some("geo" | "comp")) {
         return Ok(merge_geo(&o, &e));
+    }
+    let has = |t: &[Tok], k: &[&str]| t.iter().any(|t| kv(&t.text).is_some_and(|(n, _)| k.contains(&n)));
+    let lens = ["lens", "focal", "focal_length", "lens_mm", "fov"];
+    if kw(&e).as_deref() == Some("cam") && has(&e, &["shot"]) && !has(&o, &["shot"]) {
+        // it brings a lens and a place of its own
+        let mine = !has(&e, &lens);
+        let old = ["lens", "pos", "rot"].iter().filter(|k| mine || **k != "lens").fold(old.to_string(), |l, k| drop_key(&l, k, 1));
+        return kiln_lang::edit::patch_line(&old, edit);
+    }
+    // placed by hand: the shot no longer has a say (crate::views::by_hand wrote out what it did)
+    if kw(&e).as_deref() == Some("cam") && has(&e, &["pos"]) && !has(&e, &["shot"]) && has(&o, &["shot"]) {
+        let old = crate::views::SHOT.iter().fold(old.to_string(), |l, k| drop_key(&l, k, 1));
+        return kiln_lang::edit::patch_line(&old, edit);
     }
     kiln_lang::edit::patch_line(old, edit)
 }
@@ -238,6 +94,7 @@ pub fn merge(old: &str, edit: &str) -> Result<String, String> {
 /// use kiln_mcp::text::cleared_tex;
 /// assert_eq!(cleared_tex("mat W base_tex= base=1,0,0"), Some(("mat W base=1,0,0".into(), vec!["base".into()])));
 /// assert_eq!(cleared_tex("mat W normal_tex=\"\" mr_tex=none").unwrap().1, vec!["normal", "mr"]);
+/// assert_eq!(cleared_tex("mat W base_tex= mr_tex=").unwrap().1, vec!["base", "mr"]);
 /// assert_eq!(cleared_tex("mat W base_tex = a.png"), None);
 /// assert_eq!(cleared_tex("mat W base_tex=a.png"), None);
 /// ```
@@ -286,6 +143,9 @@ pub fn drop_key(line: &str, k: &str, nth: usize) -> String {
     out.join(" ")
 }
 
+/// A statement of an edit and its line there.
+pub type Stmt = (usize, String);
+
 /// Is this a `code` statement?
 pub fn is_code(line: &str) -> bool {
     line.split_whitespace()
@@ -293,14 +153,35 @@ pub fn is_code(line: &str) -> bool {
         .is_some_and(|w| w.eq_ignore_ascii_case("code"))
 }
 
+fn is_rule(st: &str) -> bool {
+    let w = st.split_whitespace().next();
+    w.is_some_and(|w| w.eq_ignore_ascii_case("rule"))
+}
+
+/// `glow = ..`, `vel += ..`: one more formula of a rule, not a statement.
+fn is_formula(rest: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.');
+    let after = rest.trim_start().trim_start_matches(word);
+    let set = after.trim_start();
+    ["=", "+=", "-=", "*=", "/="]
+        .iter()
+        .any(|o| set.starts_with(o))
+}
+
 /// Split edit text into statements: lines, and `;` outside quotes and brackets. A `code` block is one statement,
-/// folded to one line ([`kiln_lang::code::fold`]).
+/// folded to one line ([`kiln_lang::code::fold`]), and a `rule` keeps its formulas (`rule Embers size=..; glow=..`).
 ///
 /// ```
+/// let s = kiln_mcp::text::statements("rule E size=1; glow = glow*(1-age); rm B");
+/// assert_eq!(s, vec![(1, "rule E size=1; glow = glow*(1-age)".to_string()), (1, "rm B".to_string())]);
+/// for set in ["=", "+=", "-=", "*=", "/="] {
+///     let l = format!("rule E k = 1-age; vel {set} curl(pos*2)*k");
+///     assert_eq!(kiln_mcp::text::statements(&l), vec![(1, l.clone())]);
+/// }
 /// let s = kiln_mcp::text::statements("obj A pos=0,0,1; mat red base=\"#f00;\"\n\nrm B");
 /// assert_eq!(s, vec![(1, "obj A pos=0,0,1".to_string()), (1, "mat red base=\"#f00;\"".to_string()), (3, "rm B".to_string())]);
 /// ```
-pub fn statements(src: &str) -> Vec<(usize, String)> {
+pub fn statements(src: &str) -> Vec<Stmt> {
     let mut out = vec![];
     let src = kiln_lang::code::fold(src);
     let mut folded = 0;
@@ -313,12 +194,12 @@ pub fn statements(src: &str) -> Vec<(usize, String)> {
         }
         let mut cur = String::new();
         let (mut q, mut depth) = (false, 0i32);
-        for c in line.chars() {
+        for (at, c) in line.char_indices() {
             match c {
                 '"' => q = !q,
                 '{' | '[' | '(' if !q => depth += 1,
                 '}' | ']' | ')' if !q => depth -= 1,
-                ';' if !q && depth == 0 => {
+                ';' if !q && depth == 0 && !(is_rule(&cur) && is_formula(&line[at + 1..])) => {
                     if !cur.trim().is_empty() {
                         out.push((i + 1, cur.trim().to_string()));
                     }

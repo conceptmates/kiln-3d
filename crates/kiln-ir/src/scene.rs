@@ -172,6 +172,22 @@ pub struct Object {
     /// reflections. Default true.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub camera: bool,
+    /// Stands for something in the footage: the camera sees only the shadows on it (Blender `is_shadow_catcher`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shadow_catcher: bool,
+    /// Cuts a hole into the picture: transparent, and what is behind it is hidden (Blender `is_holdout`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub holdout: bool,
+    /// Subdivision Surface modifier (`subsurf=` and `crease=`), evaluated by `kiln-geo` after the
+    /// `geo` graph. `None` = no modifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsurf: Option<Subsurf>,
+    /// New UVs (`uv=`), after `geo` and `subsurf=` and before `disp=`. `None` = the mesh's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv: Option<UvMap>,
+    /// Real relief from a height picture (`disp=`), after `geo` and `subsurf=`. `None` = none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disp: Option<Box<Disp>>,
     /// Geometry Nodes modifier (`geo` lines): a node graph evaluated by `kiln-geo` whose result
     /// replaces this object's mesh (an empty gets the result alone). `None` = no modifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,6 +199,9 @@ pub struct Object {
     /// Object constraints (`con <obj> track_to|damped_track target=...`): the words after the name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cons: Vec<String>,
+    /// How it travels (`move` lines), applied in order ([`crate::moves`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<crate::moves::Move>,
     /// Armature deforming this mesh (Blender's Armature modifier); the mesh's skin joints bind to
     /// its bones by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,9 +213,31 @@ pub struct Object {
     /// Physics (`body` / `cloth` / `joint` lines), simulated by kiln-phys. `None` = not simulated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phys: Option<Box<crate::phys::Phys>>,
+    /// Fur, hair or grass grown on this mesh (`strands` lines, one entry per line).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strands: Vec<crate::strands::Strands>,
+    /// Strokes, splats and dirt on this mesh (`paint` lines), the first one lowest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paint: Vec<crate::paint::Paint>,
 }
 
 impl Object {
+    /// A photo of what is far away behind the scene, not a thing of it: it stands on nothing, and no camera frames it.
+    pub fn backdrop(&self) -> bool {
+        self.extras.contains_key("kiln_far")
+    }
+
+    /// Is it drawn at a frame at which its `vis` keys say `vis`? The keys decide; without them [`Object::visible`] does.
+    ///
+    /// ```
+    /// let mut o = kiln_ir::Object::new(kiln_ir::Id(1), "Late");
+    /// o.visible = false;
+    /// assert!(!o.shown(None) && o.shown(Some(1.0)) && !o.shown(Some(0.0)));
+    /// ```
+    pub fn shown(&self, vis: Option<f32>) -> bool {
+        vis.map_or(self.visible, |v| v >= 0.5)
+    }
+
     /// A visible empty with an identity transform.
     ///
     /// ```
@@ -218,12 +259,20 @@ impl Object {
             mats: vec![],
             shadow: true,
             camera: true,
+            shadow_catcher: false,
+            holdout: false,
+            subsurf: None,
+            uv: None,
+            disp: None,
             geo: None,
             rig: vec![],
             cons: vec![],
+            moves: vec![],
             armature: None,
             parent_bone: None,
             phys: None,
+            strands: vec![],
+            paint: vec![],
         }
     }
 }
@@ -362,7 +411,20 @@ pub struct Light {
     pub size: [f32; 2],
     /// Area light spread, rad.
     pub spread: f32,
+    /// Area light: how far the brightness fades towards the edge, 0 (even) to 1 (from the middle), at the same power.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub soft: f32,
     pub shadow: bool,
+    /// The light shines on these objects alone, each with everything below it (Blender's light linking); empty = on all.
+    /// Others neither get its light nor are they lit by it over a bounce, but they shadow it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<Id>,
+    /// More of [`Light::only`], by name: a thing that `code` makes, or a block and all it makes. Running the code puts them there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only_made: Vec<String>,
+    /// A sun that shines as the world's [`Sky`] lets it: `power` is then a factor and `color` is the sky's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sky: bool,
     pub range: Option<f32>,
     /// Blender `use_soft_falloff` (point/spot/area; Cycles `is_sphere`-style soft falloff near the
     /// light). Blender default on.
@@ -416,6 +478,10 @@ pub fn kelvin_rgb(k: f32) -> [f32; 3] {
     [(c[0] / m) as f32, (c[1] / m) as f32, (c[2] / m) as f32]
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 fn is_true(b: &bool) -> bool {
     *b
 }
@@ -450,7 +516,11 @@ impl Light {
             shape: AreaShape::Square,
             size: [0.25, 0.25],
             spread: std::f32::consts::PI,
+            soft: 0.0,
             shadow: true,
+            only: vec![],
+            only_made: vec![],
+            sky: false,
             range: None,
             soft_falloff: true,
             temp: None,
@@ -472,6 +542,27 @@ impl Light {
             self.color[1] * k[1],
             self.color[2] * k[2],
         ]
+    }
+
+    /// Give it the value a key has at some moment. False when `prop` is none of a light's.
+    ///
+    /// ```
+    /// use kiln_ir::*;
+    /// let mut l = Light::new(LightKind::Spot);
+    /// assert!(l.set(Prop::Cone, &[0.5]) && l.cone == 0.5);
+    /// assert!(!l.set(Prop::Lens, &[0.5]));
+    /// ```
+    pub fn set(&mut self, prop: Prop, v: &[f32]) -> bool {
+        match (prop, v) {
+            (Prop::Power, [x, ..]) => self.power = *x,
+            (Prop::Color, [r, g, b, ..]) => self.color = [*r, *g, *b],
+            (Prop::Radius, [x, ..]) => self.radius = *x,
+            (Prop::Angle, [x, ..]) => self.angle = *x,
+            (Prop::Cone, [x, ..]) => self.cone = *x,
+            (Prop::Size, [x, y, ..]) => self.size = [*x, *y],
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -509,8 +600,11 @@ pub struct Camera {
     pub sensor_height: f32,
     pub fit: SensorFit,
     pub ortho_scale: f32,
-    /// Near / far clip, m.
+    /// Near / far clip, m. What Kiln's own renderers cut near by is [`Camera::near`].
     pub clip: [f32; 2],
+    /// `clip=` was written: its near value cuts in every renderer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clip_set: bool,
     pub dof: Option<Dof>,
     /// Frame moved without turning the camera, in parts of the longer fitted side (Blender's shift).
     #[serde(default, skip_serializing_if = "is_zero2")]
@@ -523,9 +617,14 @@ pub struct Camera {
     /// The ray of each pixel ([`crate::camera::RayCode`]), set exactly when `proj` is [`Proj::Custom`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ray: Option<String>,
-    /// How it travels, applied in order ([`crate::moves`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub moves: Vec<crate::moves::Move>,
+    /// What it shows, instead of a place ([`crate::shot`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<crate::shot::Shot>,
+    /// How much its background blurs; [`Dof::fstop`] is worked out when it is 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur: Option<crate::shot::Blur>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharp: Option<crate::shot::Sharp>,
 }
 
 fn is_zero2(v: &[f32; 2]) -> bool {
@@ -542,21 +641,43 @@ impl Default for Camera {
             fit: SensorFit::Auto,
             ortho_scale: 6.0,
             clip: [0.1, 1000.0],
+            clip_set: false,
             dof: None,
             shift: [0.0; 2],
             pano: None,
             stereo: None,
             ray: None,
-            moves: vec![],
+            shot: None,
+            blur: None,
+            sharp: None,
         }
+    }
+}
+
+impl Camera {
+    /// Where Kiln's own renderers start to see when no `clip=` is written, m: they trace rays and need no near plane.
+    pub const FREE: f32 = 1e-4;
+
+    /// The distance from which on a renderer draws, m: Blender always cuts at `clip[0]`, Kiln's own only when it was written.
+    ///
+    /// ```
+    /// use kiln_ir::{Camera, Mode};
+    /// let mut c = Camera::default();
+    /// assert_eq!((c.near(Mode::Pt), c.near(Mode::Blender)), (Camera::FREE, 0.1));
+    /// c.clip_set = true;
+    /// assert_eq!(c.near(Mode::Pt), 0.1);
+    /// ```
+    pub fn near(&self, by: Mode) -> f32 {
+        if by == Mode::Blender || self.clip_set { self.clip[0].max(Self::FREE) } else { Self::FREE }
     }
 }
 
 /// Depth of field.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Dof {
+    /// 0: worked out from [`Camera::blur`] or the shot.
     pub fstop: f32,
-    /// Focus distance, m (ignored when `focus_obj` is set).
+    /// Focus distance, m (ignored when `focus_obj` is set); 0: worked out, for a camera with a shot or a blur.
     pub focus: f32,
     pub focus_obj: Option<Id>,
     pub blades: u32,
@@ -734,6 +855,76 @@ impl Prim {
     }
 }
 
+/// Catmull-Clark subdivision of an object's mesh, Blender's Subdivision Surface modifier.
+///
+/// ```
+/// let s = kiln_ir::Subsurf::new(2);
+/// assert_eq!((s.levels, s.angle, s.crease), (2, 180.0, 1.0)); // every edge smooth
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Subsurf {
+    /// Times every face is split in four.
+    pub levels: u8,
+    /// Edges folded more than this many degrees are creased (180 = none).
+    pub angle: f32,
+    /// How much (Blender's edge crease): 1 stays sharp, 0.5 is a tight round edge.
+    pub crease: f32,
+}
+
+impl Subsurf {
+    /// Most levels an object may ask for.
+    pub const MAX: u8 = 6;
+    /// `levels` times, every edge smooth.
+    pub fn new(levels: u8) -> Subsurf {
+        Subsurf {
+            levels,
+            angle: 180.0,
+            crease: 1.0,
+        }
+    }
+}
+
+/// Other UVs for an object's mesh (`uv=`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UvMap {
+    /// Every face seen along the axis it faces most; a picture covers so many metres.
+    Box(f32),
+    /// Every face has its own place in one picture.
+    Auto,
+}
+
+/// Displacement of an object's surface, as fine as the camera needs.
+///
+/// ```
+/// let d = kiln_ir::Disp::new("assets/rock.png");
+/// assert_eq!((d.height, d.mid, d.dice), (0.05, 0.0, 4.0));
+/// ```
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Disp {
+    /// A picture file, its grey is the height (`uv0`, repeating). `bump`: the `bump` of the object's materials.
+    pub src: String,
+    /// Metres from black to white. With `bump`, which is in metres already, a factor (1).
+    pub height: f32,
+    /// The grey that stays where it is.
+    pub mid: f32,
+    /// Longest triangle edge in pixels.
+    pub dice: f32,
+}
+
+impl Disp {
+    /// Defaults for a source.
+    pub fn new(src: impl Into<String>) -> Disp {
+        let src = src.into();
+        Disp {
+            height: if src == "bump" { 1.0 } else { 0.05 },
+            src,
+            mid: 0.0,
+            dice: 4.0,
+        }
+    }
+}
+
 /// Inline mesh arrays (Z-up). One entry per primitive / material slot.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshData {
@@ -754,10 +945,20 @@ pub struct PrimData {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uv_extra: Vec<Vec<[f32; 2]>>,
     pub colors: Vec<[f32; 4]>,
+    /// Plants: where the vertex's piece (branch, twig, leaf, blade) is held (`_PIVOT`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pivot: Vec<[f32; 3]>,
+    /// Plants: branch level, own phase, phase of the limb, way from the trunk (`_SWAY`, see docs/PARTS.md).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sway: Vec<[u8; 4]>,
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
     pub targets: Vec<MorphData>,
+    /// Triangles of each polygon, a fan from its first corner, where the source knows its polygons.
+    /// Only `subsurf=` reads it; empty = unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faces: Vec<u32>,
 }
 
 impl Default for PrimData {
@@ -771,10 +972,13 @@ impl Default for PrimData {
             uv1: vec![],
             uv_extra: vec![],
             colors: vec![],
+            pivot: vec![],
+            sway: vec![],
             joints: vec![],
             weights: vec![],
             indices: vec![],
             targets: vec![],
+            faces: vec![],
         }
     }
 }
@@ -819,11 +1023,13 @@ pub enum TexSlot {
     Translucency,
     /// Translucency colour (glTF `diffuseTransmissionColorTexture`).
     TranslucencyColor,
+    /// Height, white is high: real relief where the camera is near ([`Material::relief`]).
+    Height,
 }
 
 impl TexSlot {
     /// All slots in canonical order.
-    pub const ALL: [TexSlot; 14] = [
+    pub const ALL: [TexSlot; 15] = [
         TexSlot::Base,
         TexSlot::Mr,
         TexSlot::Normal,
@@ -838,6 +1044,7 @@ impl TexSlot {
         TexSlot::Aniso,
         TexSlot::Translucency,
         TexSlot::TranslucencyColor,
+        TexSlot::Height,
     ];
 
     /// `.kiln` key stem (`base` -> `base_tex`).
@@ -861,6 +1068,7 @@ impl TexSlot {
             TexSlot::Aniso => "aniso",
             TexSlot::Translucency => "translucency",
             TexSlot::TranslucencyColor => "translucency_color",
+            TexSlot::Height => "height",
         }
     }
 }
@@ -965,6 +1173,9 @@ pub struct Material {
     pub cull: bool,
     pub unlit: bool,
     pub normal_scale: f32,
+    /// Black to white of the height picture ([`TexSlot::Height`]) as a share of the picture's width; 0 = no relief.
+    #[serde(default)]
+    pub relief: f32,
     /// Occlusion strength.
     pub ao: f32,
     /// Toon bands (NPR): ramp driven by diffuse light, multiplied by `base`.
@@ -985,6 +1196,17 @@ pub struct Material {
     /// the shading of hard edges, EEVEE and Kiln `fast` ignore it). 0 = off.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub bevel: f32,
+    /// 0..1: uneven gloss that sticks to the object and fits its size, and small differences between three or more equal
+    /// copies (Kiln `fast` and `pt`; Blender has no such switch and leaves it out). 0 = off.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vary: f32,
+    /// Glass that light goes straight through, tinted, without a shadow (window panes): Blender's Mix Shader of the glass
+    /// for the camera and sharp reflections and a Transparent BSDF for all other rays. Needs `transmission`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_shadow: bool,
+    /// Procedural graph (`mat X { ... }`): the channels it sets replace the values above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<Box<crate::MatGraph>>,
     /// Light through a thin surface (leaf, paper, curtain, ear), 0..1: the factor of a Blender Mix Shader of this
     /// material and a Translucent BSDF; glTF `KHR_materials_diffuse_transmission`. 0 = off.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1002,6 +1224,60 @@ pub struct Material {
     /// -1..1, > 0 scatters forward (Blender's Subsurface Anisotropy; skin about 0.8 with a shorter radius).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subsurface_anisotropy: f32,
+    /// Turns the object into a body of fog, smoke or dust (Blender: a mesh with a Volume shader): only the space
+    /// inside its box, ellipsoid or cylinder counts, the surface is not drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<Volume>,
+}
+
+/// A body of fog ([`Material::volume`]), Blender's Principled Volume on a mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Volume {
+    /// Extinction per metre (Principled Volume `Density`).
+    pub density: f32,
+    /// Scattering colour (single-scattering albedo).
+    pub color: [f32; 3],
+    /// Henyey-Greenstein `g`, -0.95..0.95.
+    pub anisotropy: f32,
+    /// 0..1: how far the density fades towards the faces (0 = hard edge, 1 = up to the centre).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub soft: f32,
+    #[serde(default)]
+    pub noise: FogNoise,
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Volume {
+            density: 1.0,
+            color: [1.0; 3],
+            anisotropy: 0.0,
+            soft: 0.0,
+            noise: FogNoise::default(),
+        }
+    }
+}
+
+/// Uneven, drifting density: Blender's Noise Texture (detail 2, roughness 0.5) on world positions through a smooth
+/// Map Range (0.35..0.65 to 0..2), so the mean density stays about the same.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FogNoise {
+    /// 0 = even, 1 = clear gaps between the wisps.
+    pub amount: f32,
+    /// Size of the wisps in metres (1 / Noise Texture `Scale`).
+    pub size: f32,
+    /// Drift of the pattern in metres per second.
+    pub wind: [f32; 3],
+}
+
+impl Default for FogNoise {
+    fn default() -> Self {
+        FogNoise {
+            amount: 0.0,
+            size: 1.0,
+            wind: [0.0; 3],
+        }
+    }
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -1051,6 +1327,7 @@ impl Material {
             cull: false,
             unlit: false,
             normal_scale: 1.0,
+            relief: 0.02,
             ao: 1.0,
             toon: None,
             tex: vec![],
@@ -1059,11 +1336,15 @@ impl Material {
             rim: 0.0,
             clearcoat_normal_scale: 1.0,
             bevel: 0.0,
+            vary: 0.0,
+            clear_shadow: false,
+            graph: None,
             translucency: 0.0,
             translucency_color: None,
             subsurface: 0.0,
             subsurface_radius: SKIN_RADIUS,
             subsurface_anisotropy: 0.0,
+            volume: None,
         }
     }
 
@@ -1077,6 +1358,15 @@ impl Material {
         self.tex.iter().find(|t| t.slot == slot)
     }
 }
+
+/// Polished metals by name, for `mat X base=gold`: (name, linear base colour, roughness when the line gives none). The
+/// colours are the metals' measured reflectance seen straight on; `metal` becomes 1.
+pub const METALS: [(&str, [f32; 3], f32); 4] = [
+    ("gold", [1.0, 0.766, 0.336], 0.2),
+    ("brass", [0.91, 0.778, 0.423], 0.25),
+    ("copper", [0.955, 0.638, 0.538], 0.25),
+    ("chrome", [0.55, 0.556, 0.554], 0.05),
+];
 
 /// Colour ramp interpolation (Blender ColorRamp).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1159,13 +1449,21 @@ pub enum Prop {
     Power,
     /// Light colour.
     Color,
+    /// Radius of a point or spot light, m.
+    Radius,
+    /// Angular diameter of a sun, rad.
+    Angle,
+    /// Full angle of a spot's cone, rad.
+    Cone,
+    /// Sides of an area light, m.
+    Size,
     /// Visibility: 1 shown, 0 hidden (always stepped).
     Vis,
 }
 
 impl Prop {
     /// All properties.
-    pub const ALL: [Prop; 12] = [
+    pub const ALL: [Prop; 16] = [
         Prop::Pos,
         Prop::Rot,
         Prop::Quat,
@@ -1177,8 +1475,22 @@ impl Prop {
         Prop::Shift,
         Prop::Power,
         Prop::Color,
+        Prop::Radius,
+        Prop::Angle,
+        Prop::Cone,
+        Prop::Size,
         Prop::Vis,
     ];
+
+    /// Written in degrees, kept in radians.
+    pub fn is_angle(self) -> bool {
+        matches!(self, Prop::Rot | Prop::Angle | Prop::Cone)
+    }
+
+    /// Belongs to a light (see [`Light::set`]).
+    pub fn is_light(self) -> bool {
+        matches!(self, Prop::Power | Prop::Color | Prop::Radius | Prop::Angle | Prop::Cone | Prop::Size)
+    }
 
     /// `.kiln` name.
     ///
@@ -1198,6 +1510,10 @@ impl Prop {
             Prop::Shift => "shift",
             Prop::Power => "power",
             Prop::Color => "color",
+            Prop::Radius => "radius",
+            Prop::Angle => "angle",
+            Prop::Cone => "cone",
+            Prop::Size => "size",
             Prop::Vis => "vis",
         }
     }
@@ -1226,7 +1542,7 @@ impl Prop {
         match self {
             Prop::Pos | Prop::Rot | Prop::Scale | Prop::Color => Some(3),
             Prop::Quat => Some(4),
-            Prop::Shift => Some(2),
+            Prop::Shift | Prop::Size => Some(2),
             Prop::Morph => None,
             _ => Some(1),
         }
@@ -1392,11 +1708,38 @@ pub struct Render {
     /// 180 degree shutter; 0 = off).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub shutter: f32,
+    /// `shutter` was written, also when it is 0 ([`Scene::shutter`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shutter_set: bool,
+    /// A `pt` film from a standing camera traces its still parts once, then only what changes (`render still=auto`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub still: bool,
+    /// Detail levels: how many pixels a lighter mesh may err in the shot; 0 = every mesh as it is, `None` = half a
+    /// pixel once a scene draws millions of triangles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lod: Option<f32>,
     pub transparent: bool,
+    /// What is deeper than this (m) is one picture for the whole shot, in Kiln's own modes; 0 = as near as nobody sees it,
+    /// `None` = everything is drawn in every frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far: Option<f32>,
+    /// Sharp outer edges look rounded by this radius (m), as real things are, in Kiln's own modes; 0 = by the size of each
+    /// object, `None` = as sharp as the mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<f32>,
     /// View transform (`AgX`, `Standard`, `Filmic`, ...).
     pub view: String,
     pub look: String,
+    /// A `.cube` colour table on the picture after `view` and `look` (fast and pt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut: Option<String>,
+    /// How much of `lut`: 1 = all of it.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub lut_mix: f32,
     pub exposure: f32,
+    /// `exposure` was written, also when it is 0: a scene that sets none leaves it to the camera.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exposure_set: bool,
     pub gamma: f32,
     pub bloom: Option<Bloom>,
     /// Cycles light-path limits `[max, diffuse, glossy, transmission, transparent]`; `None` =
@@ -1408,6 +1751,10 @@ pub struct Render {
     /// validates and canonicalises them). The `bloom` line, when set, is node `bloom` ahead of these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comp: Vec<String>,
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
 }
 
 fn is_zero_f32(v: &f32) -> bool {
@@ -1429,10 +1776,18 @@ impl Default for Render {
             spp_set: false,
             denoise: Denoise::Oidn,
             shutter: 0.0,
+            shutter_set: false,
+            still: false,
+            lod: None,
+            far: None,
             transparent: false,
+            round: None,
             view: "AgX".into(),
             look: "None".into(),
+            lut: None,
+            lut_mix: 1.0,
             exposure: 0.0,
+            exposure_set: false,
             gamma: 1.0,
             bloom: None,
             bounces: None,
@@ -1477,16 +1832,81 @@ pub struct World {
     pub hdri: Option<String>,
     /// HDRI rotation, Euler XYZ rad.
     pub rot: [f32; 3],
+    /// A clear sky for the place of the sun lamp, instead of `hdri`; `strength` scales it. Renderers never see it:
+    /// `kiln_io::phys::lowered` puts a picture of the sky into `hdri`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky: Option<Sky>,
+    /// A picture of a whole place around the camera, instead of `hdri`; `strength` scales it and `rot` turns it. Renderers
+    /// never see it: `kiln_io::phys::lowered` makes a dome, the ground and an `hdri` of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pano: Option<Pano>,
     /// Strength of a soft studio gradient seen only by glossy rays (`None` = auto, see
     /// [`Scene::reflect`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflect: Option<f32>,
+    /// `fast` lights a closed room with the room's own light instead of the sky (one 360 picture from the path tracer).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub room_light: bool,
     /// Uniform fog (Blender Principled Volume): in a box when [`Fog::bounds`] is set (Blender: a volume cube; light
     /// from outside reaches it through clear air), else filling the world (Blender: the world's Volume output, which
     /// also absorbs all sun and sky light in Cycles). `None` = clear air.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fog: Option<Fog>,
+    /// How often light may scatter in fog before it is dropped, beyond the first time (Blender's Cycles Light Paths >
+    /// Volume, default 0). `fast` approximates any value above 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub fog_bounces: u32,
+    /// The ground (each object with everything below it): [`Fog::base`] and [`Fog::height`] count from its surface, so
+    /// haze fills the valleys of a land and thins out over its ridges. Empty = from z = 0. `fast` and `pt` only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fog_over: Vec<Id>,
     pub extras: Extras,
+}
+
+/// The air of a clear sky, 1 = as over open land on a clear day.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sky {
+    /// Clean air: more = deeper blue high up, redder evenings.
+    pub air: f32,
+    /// Dust and haze: more = paler, with a wide glow around the sun.
+    pub dust: f32,
+    /// Ozone: more = bluer after sunset.
+    pub ozone: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clouds: Option<Clouds>,
+}
+
+/// A layer of clouds in the [`Sky`]: `fast` and `pt` give it depth, movement and shadows on the land; everything else
+/// (mirrors, soft light, Blender) sees it in the picture of the sky, as it is at the first frame.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Clouds {
+    /// The share of the sky they cover, 0 to 1.
+    pub cover: f32,
+    /// Of their underside above z = 0, in metres; they are half as thick.
+    pub height: f32,
+    /// Metres per second to +x and +y.
+    pub wind: [f32; 2],
+    /// Another number, other clouds.
+    pub seed: u32,
+}
+
+impl Clouds {
+    /// Words for `cover`.
+    pub const NAMES: [(&'static str, f32); 3] = [("few", 0.25), ("broken", 0.5), ("overcast", 1.0)];
+}
+
+impl Default for Clouds {
+    fn default() -> Self {
+        Self { cover: 0.5, height: 2000.0, wind: [8.0, 3.0], seed: 0 }
+    }
+}
+
+impl Default for Sky {
+    fn default() -> Self {
+        Self { air: 1.0, dust: 1.0, ozone: 1.0, clouds: None }
+    }
 }
 
 /// Uniform world fog, Blender's Principled Volume: scattering `color x density`, absorption `(1 - color) x
@@ -1502,6 +1922,18 @@ pub struct Fog {
     /// Fog box, world min and max corners (`None` = the whole world).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<[[f32; 3]; 2]>,
+    /// Metres above [`Fog::base`] in which the density falls to 37 % (1/e); 0 = the same at every height.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub height: f32,
+    /// Height (z) up to which the fog has its full density.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub base: f32,
+    #[serde(default)]
+    pub noise: FogNoise,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Default for Fog {
@@ -1511,7 +1943,38 @@ impl Default for Fog {
             color: [1.0; 3],
             anisotropy: 0.0,
             bounds: None,
+            height: 0.0,
+            base: 0.0,
+            noise: FogNoise::default(),
         }
+    }
+}
+
+/// A 360 degree picture (equirectangular, twice as wide as high) of a place: seen around the camera, and its light.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pano {
+    /// `.exr`, `.hdr`, `.jpg` or `.png`.
+    pub file: String,
+    /// How high the camera stood that took it, metres. The lower part of the picture is then flat ground at z = 0 that
+    /// things stand on; `None` = all of it is far away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground: Option<f32>,
+    /// Radius of the dome the rest is seen on, metres (`None` = by the size of the scene).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dome: Option<f32>,
+    /// Where on the ground it was taken (`None` = below the film's first camera).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f32; 2]>,
+}
+
+impl World {
+    /// Is it a picture that lights the scene: `hdri=`, `sky=` or `pano=`?
+    ///
+    /// ```
+    /// assert!(!kiln_ir::World::default().pictured());
+    /// ```
+    pub fn pictured(&self) -> bool {
+        self.hdri.is_some() || self.sky.is_some() || self.pano.is_some()
     }
 }
 
@@ -1521,9 +1984,14 @@ impl Default for World {
             color: [0.0508, 0.0508, 0.0508],
             strength: 1.0,
             hdri: None,
+            sky: None,
+            pano: None,
             rot: [0.0; 3],
             reflect: None,
+            room_light: true,
             fog: None,
+            fog_bounces: 0,
+            fog_over: vec![],
             extras: Extras::new(),
         }
     }
@@ -1721,6 +2189,9 @@ pub struct Scene {
     /// Generated images (`tex` lines).
     #[serde(default)]
     pub textures: Vec<Texture>,
+    /// Reusable materials (`shader` lines); the materials using them hold the expanded graph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mat_defs: Vec<crate::MatDef>,
     /// Physics world (`physics` line); `None` = the defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics: Option<crate::phys::Physics>,
@@ -1777,7 +2248,7 @@ impl Scene {
             let emissive = m.emit_strength > 0.0 && m.emit.iter().any(|&c| c > 0.0);
             m.metal >= 0.7 && m.rough < 0.35 && !emissive
         });
-        if self.world.hdri.is_none() && lum < 0.05 && polished {
+        if self.world.hdri.is_none() && self.world.pano.is_none() && lum < 0.05 && polished {
             1.0
         } else {
             0.0
@@ -1800,7 +2271,23 @@ impl Scene {
     /// assert_eq!(s.bounces(), [8, 2, 3, 8, 8]);
     /// ```
     pub fn bounces(&self) -> [u32; 5] {
-        let glass = self.materials.iter().any(|m| m.transmission > 0.0);
+        self.paths(self.has_glass())
+    }
+
+    /// [`Scene::bounces`] for Kiln's own renderers, which also draw the liquids (`liquid` lines) with their own clear look.
+    ///
+    /// ```
+    /// let mut s = kiln_ir::Scene::new("s");
+    /// let mut o = kiln_ir::Object::new(kiln_ir::Id(1), "W");
+    /// o.phys = Some(Box::new(kiln_ir::phys::Phys { liquid: Some(Default::default()), ..Default::default() }));
+    /// s.objects.push(o);
+    /// assert!(s.bounces()[0] == 12 && s.bounces_wet() == [16, 4, 16, 16, 8]);
+    /// ```
+    pub fn bounces_wet(&self) -> [u32; 5] {
+        self.paths(self.has_glass() || self.has_clear_liquid())
+    }
+
+    fn paths(&self, glass: bool) -> [u32; 5] {
         let mut b = self.render.bounces.unwrap_or(if glass {
             [16, 4, 16, 16, 8]
         } else {
@@ -1821,6 +2308,50 @@ impl Scene {
             }
         }
         b
+    }
+
+    /// Whether fast mode and EEVEE trace refracted rays although the scene does not say so: with glass they do, or it shows
+    /// the world and not what stands behind it. Fast mode traces those rays only; EEVEE has one switch for the whole scene,
+    /// so its opaque surfaces trace reflections as well. `render x={"eevee":{"use_raytracing":..}}` decides instead when it
+    /// is there: `true` traces both in both, `false` nothing.
+    ///
+    /// ```
+    /// let mut s = kiln_ir::Scene::new("s");
+    /// s.materials.push(kiln_ir::Material::new(kiln_ir::Id(1), "a"));
+    /// assert!(!s.traces_glass());
+    /// s.materials[0].transmission = 1.0;
+    /// assert!(s.traces_glass());
+    /// s.render.extras.insert("eevee".into(), serde_json::json!({"use_raytracing": false}));
+    /// assert!(!s.traces_glass());
+    /// ```
+    pub fn traces_glass(&self) -> bool {
+        let says = self.render.extras.get("eevee").is_some_and(|e| e.get("use_raytracing").is_some());
+        !says && self.has_glass()
+    }
+
+    /// [`Scene::traces_glass`] for Kiln's own `fast`, which also draws the liquids (`liquid` lines) with their own clear look.
+    ///
+    /// ```
+    /// let mut s = kiln_ir::Scene::new("s");
+    /// let mut o = kiln_ir::Object::new(kiln_ir::Id(1), "W");
+    /// o.phys = Some(Box::new(kiln_ir::phys::Phys { liquid: Some(Default::default()), ..Default::default() }));
+    /// s.objects.push(o);
+    /// assert!(s.traces_water() && !s.traces_glass());
+    /// ```
+    pub fn traces_water(&self) -> bool {
+        let says = self.render.extras.get("eevee").is_some_and(|e| e.get("use_raytracing").is_some());
+        !says && (self.has_glass() || self.has_clear_liquid())
+    }
+
+    fn has_clear_liquid(&self) -> bool {
+        let clear = |o: &Object| o.phys.as_ref().and_then(|p| p.liquid.as_ref()).is_some_and(|l| l.mat.is_none() && l.what != crate::liquid::What::Milk);
+        self.objects.iter().any(clear)
+    }
+
+    /// Whether a material lets light through, by its key or by its graph.
+    fn has_glass(&self) -> bool {
+        let by_graph = |m: &Material| m.graph.as_ref().is_some_and(|g| g.out("transmission").is_some());
+        self.materials.iter().any(|m| m.transmission > 0.0 || by_graph(m))
     }
 
     /// Empty scene with defaults.
@@ -1845,6 +2376,7 @@ impl Scene {
             clips: vec![],
             lineart: vec![],
             textures: vec![],
+            mat_defs: vec![],
             physics: None,
             code: vec![],
             extras: Extras::new(),
@@ -2054,6 +2586,39 @@ impl Scene {
         true
     }
 
+    /// The lights with `only=`, and the meshes each of them shines on: those it names and all below them.
+    ///
+    /// ```
+    /// use kiln_ir::*;
+    /// let mut s = Scene::new("s");
+    /// let inst = MeshInst { mesh: Id(9), skin: None, morph: vec![], outline: None };
+    /// let mesh = |n: &str| Object { kind: ObjKind::Mesh(inst.clone()), ..Object::new(Id(0), n) };
+    /// let cat = s.add_object(Object::new(Id(0), "Cat"));
+    /// let ear = s.add_object(Object { parent: Some(cat), ..mesh("Ear") });
+    /// s.add_object(mesh("Floor"));
+    /// let rim = Light { only: vec![cat], ..Light::new(LightKind::Area) };
+    /// let rim = s.add_object(Object { kind: ObjKind::Light(rim), ..Object::new(Id(0), "Rim") });
+    /// assert_eq!(s.lit_only(), [(rim, vec![ear])]);
+    /// ```
+    pub fn lit_only(&self) -> Vec<(Id, Vec<Id>)> {
+        let lights = self.objects.iter().filter_map(|o| match &o.kind {
+            ObjKind::Light(l) if !l.only.is_empty() => Some((o.id, self.below(&l.only))),
+            _ => None,
+        });
+        lights.collect()
+    }
+
+    /// The objects with a mesh among `of` and everything below them, in the order of the scene.
+    pub fn below(&self, of: &[Id]) -> Vec<Id> {
+        let up: HashMap<Id, Option<Id>> = self.objects.iter().map(|o| (o.id, o.parent)).collect();
+        let meshes = self.objects.iter().filter(|o| matches!(o.kind, ObjKind::Mesh(_)));
+        let below = |o: &Id| {
+            let chain = std::iter::successors(Some(*o), |i| up.get(i).copied().flatten());
+            chain.take(self.objects.len()).any(|i| of.contains(&i))
+        };
+        meshes.map(|o| o.id).filter(below).collect()
+    }
+
     /// World matrices of all objects (rest pose, no animation).
     ///
     /// ```
@@ -2110,6 +2675,7 @@ impl Scene {
                 *i = f(*i);
             }
         };
+        self.world.fog_over.iter_mut().for_each(|i| *i = f(*i));
         for r in &mut self.ramps {
             r.id = f(r.id);
         }
@@ -2128,7 +2694,16 @@ impl Scene {
             for i in o.phys.iter_mut().flat_map(|p| p.ids_mut()) {
                 *i = f(*i);
             }
+            o.strands.iter_mut().for_each(|s| opt(&mut s.mat, f));
             o.mats.iter_mut().for_each(|i| *i = f(*i));
+            for m in &mut o.moves {
+                opt(&mut m.of, f);
+                for v in &mut m.via {
+                    if let crate::moves::Via::Obj(i) = v {
+                        *i = f(*i);
+                    }
+                }
+            }
             match &mut o.kind {
                 ObjKind::Mesh(mi) => {
                     mi.mesh = f(mi.mesh);
@@ -2137,17 +2712,17 @@ impl Scene {
                         opt(&mut ol.ink, f);
                     }
                 }
+                ObjKind::Light(l) => l.only.iter_mut().for_each(|i| *i = f(*i)),
                 ObjKind::Camera(c) => {
                     if let Some(d) = &mut c.dof {
                         opt(&mut d.focus_obj, f);
                     }
-                    for m in &mut c.moves {
-                        opt(&mut m.of, f);
-                        for v in &mut m.via {
-                            if let crate::moves::Via::Obj(i) = v {
-                                *i = f(*i);
-                            }
-                        }
+                    if let Some(crate::shot::Sharp::On(i)) = &mut c.sharp {
+                        *i = f(*i);
+                    }
+                    if let Some(t) = &mut c.shot {
+                        t.of.iter_mut().for_each(|i| *i = f(*i));
+                        opt(&mut t.over, f);
                     }
                 }
                 _ => {}

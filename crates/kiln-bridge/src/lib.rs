@@ -352,8 +352,20 @@ pub(crate) fn baked<'a>(
     s: &'a Scene,
     base: &Path,
 ) -> Result<(std::borrow::Cow<'a, Scene>, Vec<kiln_io::cloud::Cloud>), BridgeError> {
-    kiln_io::phys::lowered_all(s, &mut kiln_io::glb::Assets::new(base))
-        .map_err(|e| BridgeError::Compile { msg: e.to_string() })
+    let mut assets = kiln_io::glb::Assets::new(base);
+    let bad = |e: kiln_io::Error| BridgeError::Compile { msg: e.to_string() };
+    // Blender gets no liquid, so none is simulated
+    let (mut s, clouds) = match kiln_io::liquid::without(s) {
+        std::borrow::Cow::Borrowed(s) => kiln_io::phys::lowered_all(s, &mut assets).map_err(bad)?,
+        std::borrow::Cow::Owned(dry) => {
+            let (s, clouds) = kiln_io::phys::lowered_all(&dry, &mut assets).map_err(bad)?;
+            (std::borrow::Cow::Owned(s.into_owned()), clouds)
+        }
+    };
+    if !assets.gas.is_empty() {
+        kiln_io::gas::hide(&assets.gas, s.to_mut());
+    }
+    Ok((s, clouds))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,7 +519,7 @@ pub fn encode_mp4(out: &Path, frames: &[i32], fps: f32) -> Result<PathBuf, Bridg
         .arg(frames[0].to_string())
         .arg("-i")
         .arg(out.join("frame_%04d.png"))
-        .args(["-c:v", h264_encoder(), "-b:v", "16M", "-pix_fmt", "yuv420p"])
+        .args(["-vf", kiln_io::film::TO_VIDEO, "-c:v", h264_encoder(), "-b:v", "16M"])
         .arg(&mp4)
         .stdin(std::process::Stdio::null())
         .status()

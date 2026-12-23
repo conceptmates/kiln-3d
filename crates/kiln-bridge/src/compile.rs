@@ -156,6 +156,9 @@ pub fn light_d(l: &Light) -> Value {
     if !l.soft_falloff {
         d["soft_falloff"] = json!(false);
     }
+    if l.soft > 0.0 && l.kind == LightKind::Area {
+        d["soft"] = f(l.soft.min(0.98));
+    }
     d
 }
 
@@ -268,6 +271,9 @@ fn sock(b: Bl) -> Value {
 }
 
 /// Context shared by full and delta compiles.
+#[path = "strands.rs"]
+mod strands;
+
 struct Cx<'a> {
     s: &'a Scene,
     plan: &'a Plan,
@@ -335,6 +341,18 @@ impl Cx<'_> {
                 GK::UvMap(i) | GK::NormalMap(i) => json!({"uv_map": uv_name(*i)}),
                 GK::Bevel => json!({"samples": graph::BEVEL_SAMPLES}),
                 GK::Math(op) => json!({"operation": op}),
+                GK::Raw(_, props) => {
+                    use kiln_cycles::matgraph::Prop;
+                    let one = |p: &Prop| match p {
+                        Prop::S(s) => json!(s),
+                        Prop::B(b) => json!(b),
+                        Prop::I(i) => json!(i),
+                        Prop::F(x) => f(*x),
+                        Prop::Curve(c) => json!(c.iter().map(|p| fs(p)).collect::<Vec<_>>()),
+                        Prop::Driver(d) => json!(d),
+                    };
+                    Value::Object(props.iter().map(|(k, p)| (k.to_string(), one(p))).collect())
+                }
                 GK::MixMul => json!({"data_type": "RGBA", "blend_type": "MULTIPLY"}),
                 GK::MixAdd => json!({"data_type": "RGBA", "blend_type": "ADD"}),
                 GK::Ramp(interp, stops) => {
@@ -364,7 +382,83 @@ impl Cx<'_> {
         )
     }
 
+    /// `mat volume=`: a volume shader on the object's mesh. A soft edge follows the shape of the mesh: one material for
+    /// every shape that wears it.
+    fn mat_volume(&mut self, m: &Material, v: &kiln_ir::Volume) -> String {
+        let c = |shape: &str| {
+            json!({"density": f(v.density), "color": fs(&v.color), "aniso": f(v.anisotropy), "soft": f(v.soft),
+                   "shape": shape, "noise": fog_noise(&v.noise)})
+        };
+        let shapes = self.fog_shapes(m);
+        if shapes.is_empty() {
+            return call("mat_volume", &[json!(m.name), c("BOX")]);
+        }
+        shapes.iter().enumerate().map(|(i, x)| call("mat_volume", &[json!(fog_name(m, i, x)), c(x)])).collect()
+    }
+
+    /// The shapes of the meshes that wear a fog with a soft edge, in the order of the meshes.
+    fn fog_shapes(&mut self, m: &Material) -> Vec<&'static str> {
+        let mut out = vec![];
+        if m.volume.is_some_and(|v| v.soft > 0.0) {
+            for me in self.s.meshes.iter().filter(|me| me.mats.contains(&m.id)) {
+                let x = self.fog_shape(me, m.id);
+                if !out.contains(&x) {
+                    out.push(x);
+                }
+            }
+        }
+        out
+    }
+
+    /// The shape the vertices of the parts with material `m` describe, as Kiln's renderer finds it.
+    fn fog_shape(&mut self, me: &kiln_ir::Mesh, m: Id) -> &'static str {
+        let md = match &me.src {
+            MeshSrc::Prim(p) => kiln_io::prim::build(p),
+            MeshSrc::Inline(d) => (**d).clone(),
+            MeshSrc::Ref(r) => {
+                let r = kiln_ir::AssetRef { file: abs_file(&self.plan.base, &r.file), ..r.clone() };
+                match kiln_io::load::mesh_data(&mut self.assets, &r) {
+                    Ok(d) => d,
+                    Err(_) => return "BOX", // mesh_calls says why
+                }
+            }
+        };
+        let pos: Vec<[f32; 3]> = md
+            .prims
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| strands::of_part(&me.mats, *i) == Some(m))
+            .flat_map(|(_, p)| p.positions.iter().copied())
+            .collect();
+        shape_of(&pos)
+    }
+
+    /// Names of the materials of a mesh in Blender.
+    fn worn(&mut self, me: &kiln_ir::Mesh) -> Vec<Option<String>> {
+        let one = |id: &Id| {
+            let m = self.s.material(*id)?;
+            let shapes = self.fog_shapes(m);
+            if shapes.len() < 2 {
+                return Some(m.name.clone());
+            }
+            let x = self.fog_shape(me, m.id);
+            Some(fog_name(m, shapes.iter().position(|y| *y == x).unwrap_or(0), x))
+        };
+        me.mats.iter().map(one).collect()
+    }
+
+    /// Built from the IR alone: a live edit makes an asset material native too.
+    fn mat_native(&mut self, m: &Material) -> String {
+        match &m.volume {
+            Some(v) => self.mat_volume(m, v),
+            None => self.mat_graph(m),
+        }
+    }
+
     fn material(&mut self, m: &Material) -> String {
+        if m.volume.is_some() {
+            return self.mat_native(m);
+        }
         match (self.plan.mats.get(&m.id), mat_src(self.s, self.plan, m.id)) {
             // the importer does not wire vertex colours into the shader
             (Some(MatMode::Asset), Some((file, g))) if !m.vertex_color => {
@@ -373,6 +467,44 @@ impl Cx<'_> {
             _ => self.mat_graph(m),
         }
     }
+}
+
+/// The material of fog `m` for the `i`th shape that wears it.
+fn fog_name(m: &Material, i: usize, shape: &str) -> String {
+    if i == 0 {
+        m.name.clone()
+    } else {
+        format!("{}~{shape}", m.name)
+    }
+}
+
+/// Sphere (any ellipsoid), cylinder along z (vertices on its rims and in the middle of its caps), or the box around it.
+fn shape_of(pos: &[[f32; 3]]) -> &'static str {
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for p in pos {
+        for a in 0..3 {
+            (lo[a], hi[a]) = (lo[a].min(p[a]), hi[a].max(p[a]));
+        }
+    }
+    let unit = |p: &[f32; 3], a: usize| (p[a] - 0.5 * (lo[a] + hi[a])) / (0.5 * (hi[a] - lo[a])).max(1e-6);
+    let ball = |p: &[f32; 3]| ((0..3).map(|a| unit(p, a).powi(2)).sum::<f32>().sqrt() - 1.0).abs() < 0.03;
+    let rim = |p: &[f32; 3]| {
+        let r = unit(p, 0).hypot(unit(p, 1));
+        (unit(p, 2).abs() - 1.0).abs() < 1e-3 && (r < 0.01 || (r - 1.0).abs() < 0.03)
+    };
+    match pos.len() > 8 {
+        true if pos.iter().all(ball) => "BALL",
+        true if pos.iter().all(rim) => "CYLINDER",
+        _ => "BOX",
+    }
+}
+
+/// [amount, size, wind x, y, z], null = even fog
+pub(crate) fn fog_noise(n: &kiln_ir::FogNoise) -> Value {
+    if n.amount <= 0.0 {
+        return Value::Null;
+    }
+    json!([f(n.amount), f(n.size), f(n.wind[0]), f(n.wind[1]), f(n.wind[2])])
 }
 
 /// The glTF material an IR material comes from: (file, glTF material index), via the meshes using it.
@@ -791,6 +923,10 @@ fn mesh_bin(
 
 fn track_call(cx: &Cx, t: &kiln_ir::Track) -> Option<String> {
     let o = cx.s.object(t.target)?;
+    // Blender has no such property on the object; the scene's notes name these keys
+    if !kiln_ir::keys::works(cx.s, t) && !matches!(t.prop, Prop::Pos | Prop::Rot | Prop::Quat | Prop::Scale | Prop::Vis) {
+        return None;
+    }
     let (prop, w) = match t.prop {
         Prop::Pos => ("pos", 3),
         Prop::Rot => ("rot", 3),
@@ -803,6 +939,10 @@ fn track_call(cx: &Cx, t: &kiln_ir::Track) -> Option<String> {
         Prop::Shift => ("shift", 2),
         Prop::Power => ("power", 1),
         Prop::Color => ("color", 3),
+        Prop::Radius => ("radius", 1),
+        Prop::Angle => ("angle", 1),
+        Prop::Cone => ("cone", 1),
+        Prop::Size => ("size", 2),
         Prop::Vis => ("vis", 1),
     };
     let interp = match t.interp {
@@ -831,6 +971,13 @@ fn track_call(cx: &Cx, t: &kiln_ir::Track) -> Option<String> {
             if l.kind == LightKind::Sun {
                 v.iter_mut().for_each(|x| *x = kiln_io::sun_w_m2(*x) as f32);
             }
+        }
+    }
+    if t.prop == Prop::Color {
+        if let ObjKind::Light(l) = &o.kind {
+            // Blender gets the lamp's temperature as a tint of its colour
+            let k = l.temp.map_or([1.0; 3], kiln_ir::kelvin_rgb);
+            v.iter_mut().enumerate().for_each(|(i, x)| *x *= k[i % 3]);
         }
     }
     let _ = w;
@@ -906,8 +1053,12 @@ fn render_d(s: &Scene, ex: &Value) -> Value {
     cyc.entry("use_adaptive_sampling").or_insert(json!(true));
     cyc.entry("adaptive_threshold")
         .or_insert(json!(CYCLES_NOISE));
+    let mut eevee = rr["eevee"].clone();
+    if s.traces_glass() {
+        eevee["use_raytracing"] = json!(true); // one switch for the whole scene: opaque surfaces trace reflections as well
+    }
     json!({"res": [r.res[0], r.res[1]], "pct": r.pct, "transparent": r.transparent, "view": r.view, "look": r.look,
-        "exposure": f(r.exposure), "gamma": f(r.gamma), "spp": r.spp, "shutter": f(r.shutter), "eevee": rr["eevee"], "cycles": cyc,
+        "exposure": f(r.exposure), "gamma": f(r.gamma), "spp": r.spp, "shutter": f(r.shutter), "eevee": eevee, "cycles": cyc,
         "view_extra": cm, "render_extra": other})
 }
 
@@ -939,6 +1090,9 @@ fn world_call(s: &Scene, base: &Path) -> String {
                 }
                 None => Value::Null,
             },
+            json!({"bounces": w.fog_bounces, "height": w.fog.map_or(0.0, |g| f64::from(g.height)),
+                   "base": w.fog.map_or(0.0, |g| f64::from(g.base)),
+                   "noise": w.fog.map_or(Value::Null, |g| fog_noise(&g.noise))}),
         ],
     )
 }
@@ -961,12 +1115,21 @@ fn bpy_extras(target: &str, ex: &kiln_ir::Extras, out: &mut String) {
     }
 }
 
-/// `rays` call when an object hides from shadow or camera rays (nothing when both are on).
+/// `rays` call when an object hides from shadow or camera rays, catches shadows or is a holdout (nothing otherwise).
 fn rays_call(o: &Object) -> String {
-    if o.shadow && o.camera {
+    if o.shadow && o.camera && !o.shadow_catcher && !o.holdout {
         return String::new();
     }
-    call("rays", &[json!(o.name), json!(o.shadow), json!(o.camera)])
+    rays_line(o)
+}
+
+/// What rays see of `o`: all four switches, whatever they were before.
+fn rays_line(o: &Object) -> String {
+    let mut a = vec![json!(o.name), json!(o.shadow), json!(o.camera)];
+    if o.shadow_catcher || o.holdout {
+        a.extend([json!(o.shadow_catcher), json!(o.holdout)]);
+    }
+    call("rays", &a)
 }
 
 fn obj_call(cx: &mut Cx, o: &Object, out: &mut String, stats: &mut Stats) {
@@ -1121,11 +1284,7 @@ fn obj_call(cx: &mut Cx, o: &Object, out: &mut String, stats: &mut Stats) {
 
 fn mesh_calls(cx: &mut Cx, out: &mut String, stats: &mut Stats) {
     for me in &cx.s.meshes {
-        let mats: Vec<Option<String>> = me
-            .mats
-            .iter()
-            .map(|i| cx.s.material(*i).map(|m| m.name.clone()))
-            .collect();
+        let mats = cx.worn(me);
         match &me.src {
             MeshSrc::Ref(r) => {
                 let file = abs_file(&cx.plan.base, &r.file);
@@ -1267,6 +1426,7 @@ pub fn compile(s: &Scene, plan: &Plan) -> Result<Compiled, BridgeError> {
     for id in hier_order(s) {
         let o = s.object(id).unwrap();
         obj_call(&mut cx, o, &mut out, &mut st);
+        strands::calls(&mut cx, o, &mut out)?;
     }
     for c in &s.clips {
         if c.src.is_none() {
@@ -1280,7 +1440,29 @@ pub fn compile(s: &Scene, plan: &Plan) -> Result<Compiled, BridgeError> {
     // rigs: armature poses, keys and constraints, skin modifiers, bone parents, object
     // constraints (after every object exists)
     rig_calls(&mut cx, &mut out);
-    cx.notes.extend(kiln_ir::camera::idle_keys(s));
+    cx.notes.extend(kiln_ir::keys::idle(s));
+    cx.notes.extend(kiln_ir::matgraph::idle_channels(s));
+    let uneven: Vec<&str> = s.materials.iter().filter(|m| m.vary > 0.0).map(|m| m.name.as_str()).collect();
+    if let Some(first) = uneven.first() {
+        let more = if uneven.len() > 1 { format!(" and {} more", uneven.len() - 1) } else { String::new() };
+        cx.notes.push(format!("mat {first}{more}: vary= is drawn by fast and pt only, Blender gets the even material"));
+    }
+    for m in &s.meshes {
+        let MeshSrc::Ref(r) = &m.src else { continue };
+        if kiln_io::load::splat_info(&mut cx.assets, r).is_ok_and(|i| i.is_some()) {
+            cx.notes.push(format!("mesh {}: Gaussian splats are drawn by fast and pt only, Blender leaves them out", m.name));
+        }
+    }
+    if s.world.pano.as_ref().is_some_and(|p| kiln_io::pano::film(&p.file)) {
+        cx.notes.push("world pano= is a film: Blender shows its first picture all the time; fast and pt play it".into());
+    }
+    if s.render.far.is_some() {
+        cx.notes.push("render far=: Blender draws the far things themselves in every frame; fast and pt make one picture of them".into());
+    }
+    if s.render.round.is_some() {
+        cx.notes.push("render round=: Blender does not draw the rounded edges, it shows them sharp; fast and pt round them (or give a material bevel=, which Cycles draws)".into());
+    }
+    out.push_str(&only_calls(s, None));
     // focus objects may be created after their camera
     for o in &s.objects {
         if let ObjKind::Camera(c) = &o.kind {
@@ -1297,6 +1479,7 @@ pub fn compile(s: &Scene, plan: &Plan) -> Result<Compiled, BridgeError> {
     }
     out.push_str(&markers_call(s));
     let ex = kiln_io::extras::build(s, &plan.base);
+    cx.notes.extend(endless_fog(s));
     out.push_str(&world_call(s, &plan.base));
     out.push_str(&call("render", &[render_d(s, &ex)]));
     // `render x={"bpy":{"cycles":{...}}}`: paths from the scene, after render() (agent test v3
@@ -1384,6 +1567,46 @@ fn markers_call(s: &Scene) -> String {
     }
 }
 
+fn endless_fog(s: &Scene) -> Option<String> {
+    if s.world.sky.is_some_and(|y| y.clouds.is_some()) {
+        return Some("world clouds= in Blender are a picture of the first frame: they do not move and throw no shadows on the land (fast and pt do both)".into());
+    }
+    if !s.world.fog_over.is_empty() {
+        return Some("world fog_over= is for Kiln's own renderers (fast, pt): Blender counts fog_base= and fog_height= from z = 0".into());
+    }
+    s.world.fog.is_some_and(|g| g.bounds.is_none() && g.height <= 0.0).then(|| {
+        "world fog without fog_min= / fog_max= or fog_height=: Blender's fog has no end and swallows sun and sky \
+         (a black picture); Kiln's own renderers stop it at the horizon"
+            .into()
+    })
+}
+
+/// The calls for lights with `only=`; `old`: the scene Blender has now.
+fn only_calls(s: &Scene, old: Option<&Scene>) -> String {
+    let by_name = |s: &Scene| -> Vec<(String, Vec<String>)> {
+        let name = |i: Id| s.object(i).map(|o| o.name.clone()).unwrap_or_default();
+        s.lit_only().into_iter().map(|(l, on)| (name(l), on.into_iter().map(name).collect())).collect()
+    };
+    let (new, old) = (by_name(s), old.map(by_name).unwrap_or_default());
+    let gone = old.iter().filter(|(l, _)| new.iter().all(|(n, _)| n != l)).map(|(l, _)| call("light_only", &[json!(l), Value::Null]));
+    let now = new.iter().filter(|x| !old.contains(x)).map(|(l, on)| call("light_only", &[json!(l), json!(on)]));
+    gone.chain(now).collect()
+}
+
+/// An object with strands whose size in the scene differs (its own scale or a parent's).
+fn fur_resized(old: &Scene, new: &Scene) -> Option<String> {
+    if new.objects.iter().all(|o| o.strands.is_empty()) {
+        return None;
+    }
+    let (a, b) = (old.world_matrices(), new.world_matrices());
+    let size = |m: &kiln_ir::math::Mat4| kiln_ir::strands::stretch(m);
+    let grown = new.objects.iter().filter(|o| !o.strands.is_empty()).find(|o| match (a.get(&o.id), b.get(&o.id)) {
+        (Some(x), Some(y)) => size(x).iter().zip(size(y)).any(|(x, y)| (x - y).abs() > 1e-4 * y.abs().max(1e-6)),
+        _ => false,
+    });
+    grown.map(|o| o.name.clone())
+}
+
 /// Incremental script for `cs` (old -> new). `Err(NeedsReload)` when a change needs a full load.
 pub fn delta(
     old: &Scene,
@@ -1402,6 +1625,14 @@ pub fn delta(
     let mut st = Stats::default();
     let mut out = String::new();
     let mut done_mats: HashSet<Id> = HashSet::new();
+    // Fur is grown once, at the size the body has in the scene, with a copy of its material.
+    if let Some(name) = fur_resized(old, new) {
+        return reload(format!("the strands of {name} grow again at its new size"));
+    }
+    let furs = |m: Id| match strands::wearer(new, m) {
+        Some(o) => reload(format!("the strands of {o} have a copy of the material")).map(|_: Compiled| ()),
+        None => Ok(()),
+    };
     for ch in &cs.changes {
         match *ch {
             Change::Transform(id) => {
@@ -1417,16 +1648,18 @@ pub fn delta(
                 let Some(m) = new.material(id) else {
                     return reload(format!("{ch}: no material"));
                 };
+                furs(id)?;
                 if done_mats.insert(id) {
                     // an edited asset material becomes native; the runtime swaps it into every slot
-                    let c = cx.mat_graph(m);
+                    let c = cx.mat_native(m);
                     out.push_str(&c);
                 }
             }
             Change::Ramp(rid) => {
                 for m in new.materials.iter().filter(|m| m.toon == Some(rid)) {
+                    furs(m.id)?;
                     if done_mats.insert(m.id) {
-                        let c = cx.mat_graph(m);
+                        let c = cx.mat_native(m);
                         out.push_str(&c);
                     }
                 }
@@ -1467,6 +1700,9 @@ pub fn delta(
                 if a.name != b.name || !same_kind || a.extras != b.extras {
                     return reload(format!("object {} rebuilt", b.name));
                 }
+                if a.strands != b.strands {
+                    return reload(format!("the strands of {} changed", b.name));
+                }
                 if a.rig != b.rig
                     || a.cons != b.cons
                     || a.armature != b.armature
@@ -1477,11 +1713,10 @@ pub fn delta(
                 if a.visible != b.visible {
                     out.push_str(&call("vis", &[json!(b.name), json!(b.visible)]));
                 }
-                if a.shadow != b.shadow || a.camera != b.camera {
-                    out.push_str(&call(
-                        "rays",
-                        &[json!(b.name), json!(b.shadow), json!(b.camera)],
-                    ));
+                if (a.shadow, a.camera, a.shadow_catcher, a.holdout)
+                    != (b.shadow, b.camera, b.shadow_catcher, b.holdout)
+                {
+                    out.push_str(&rays_line(b));
                 }
                 if a.parent != b.parent {
                     if matches!(plan.objs.get(&id), Some(ObjSrc::Joint(..))) {
@@ -1506,6 +1741,7 @@ pub fn delta(
                     }
                 }
                 obj_call(&mut cx, o, &mut out, &mut st);
+                strands::calls(&mut cx, o, &mut out)?;
             }
             Change::Remove(Kind::Object, id) => {
                 let Some(o) = old.object(id) else { continue };
@@ -1517,13 +1753,16 @@ pub fn delta(
             Change::Add(Kind::Material, id) => {
                 if let Some(m) = new.material(id) {
                     if done_mats.insert(id) {
-                        let c = cx.mat_graph(m);
+                        let c = cx.mat_native(m);
                         out.push_str(&c);
                     }
                 }
             }
             Change::Remove(Kind::Material, _) => {}
-            Change::World => out.push_str(&world_call(new, &plan.base)),
+            Change::World => {
+                cx.notes.extend(endless_fog(new));
+                out.push_str(&world_call(new, &plan.base));
+            }
             Change::Render => {
                 if old.render.bloom != new.render.bloom
                     || old.render.comp != new.render.comp
@@ -1539,12 +1778,48 @@ pub fn delta(
             }
             Change::Timeline => {
                 let t = &new.timeline;
+                // the wind of fog and smoke is written in metres per frame
+                let blown = |n: &kiln_ir::FogNoise| n.amount > 0.0 && n.wind != [0.0; 3];
+                if t.fps != old.timeline.fps
+                    && (new.world.fog.is_some_and(|g| blown(&g.noise))
+                        || new.materials.iter().any(|m| m.volume.is_some_and(|v| blown(&v.noise))))
+                {
+                    return reload("fps changed under a wind".into());
+                }
                 out.push_str(&call("timeline", &[f(t.fps), json!(t.start), json!(t.end)]));
                 out.push_str(&markers_call(new));
             }
             other => return reload(format!("{other} needs a full load")),
         }
     }
+    if old.timeline.fps != new.timeline.fps {
+        // the driver of `time` in a material graph holds the frame rate
+        let timed = |m: &&Material| m.graph.as_ref().is_some_and(|g| g.nodes.iter().any(|n| n.kind == "time"));
+        for m in new.materials.iter().filter(timed) {
+            let c = cx.mat_graph(m);
+            out.push_str(&c);
+        }
+    }
+    if old.traces_glass() != new.traces_glass() && !cs.changes.contains(&Change::Render) {
+        out.push_str(&call("render", &[render_d(new, &kiln_io::extras::build(new, &plan.base))]));
+    }
+    // keys whose numbers depend on the lamp or camera they are for (tint, blur, kind of lens)
+    let was = Cx {
+        s: old,
+        plan,
+        assets: Assets::new(plan.base.clone()),
+        images: ImageCache::new(plan.opts.cache.join("img")),
+        notes: Vec::new(),
+    };
+    let edited: HashSet<Id> = cs.changes.iter().filter(|c| matches!(c, Change::Light(_) | Change::Camera(_))).filter_map(Change::id).collect();
+    for t in new.clips.iter().flat_map(|c| &c.tracks).filter(|t| edited.contains(&t.target)) {
+        match (track_call(&was, t), track_call(&cx, t)) {
+            (a, b) if a == b => {}
+            (_, Some(l)) => out.push_str(&l),
+            _ => return reload(format!("{} has keys that no longer do anything", new.object(t.target).map_or("?", |o| o.name.as_str()))),
+        }
+    }
+    out.push_str(&only_calls(new, Some(old)));
     st.script_bytes = out.len();
     Ok(Compiled {
         script: out,

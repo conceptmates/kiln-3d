@@ -199,6 +199,68 @@ fn tube(path, r=0.05, n=16, size=_one, closed=false) {
     return sweep(circle(r, n), path, size, closed)
 }
 
+// a line drawn by hand along points: round ends, thinner over the first and last `taper` of its length, off its way by up
+// to `wobble` with a pressure that varies. uvs are [part of the way, radius] and normals point away from the middle:
+// drawn() needs both.
+fn stroke(path, width=0.03, wobble=0, taper=0.2, seed=0, n=8) {
+    far = []
+    long = 0
+    for i, p in path {
+        if i > 0 { long += length(p - path[i - 1]) }
+        far.push(long)
+    }
+    r = max(width, 0.00001)/2
+    m = clamp(ceil(long/r), 8, 600)
+    mid = []; size = []; part = []
+    k = 0
+    for j in 0..=m {
+        a = j/m
+        s = long*a
+        while k < count(path) - 2 && far[k + 1] < s { k += 1 }
+        p = path[min(k, count(path) - 1)]
+        if count(path) > 1 {
+            step_ = far[k + 1] - far[k]
+            p = mix(path[k], path[k + 1], step_ > 0 ? clamp((s - far[k])/step_, 0, 1) : 0)
+        }
+        at = s/(r*12) + seed*31.7
+        off = [noise([at, 0.5, 1.5]), noise([at, 7.5, 3.5]), noise([at, 13.5, 5.5])] - vec3(0.5)
+        end = min(s, long - s)
+        thin = taper > 0 ? mix(0.25, 1, smoothstep(0, 1, end/max(taper*long, 0.00001))) : 1
+        round_ = sqrt(max(1 - clamp(1 - end/r, 0, 1)**2, 0))
+        press = wobble > 0 ? 1 + 0.7*(noise([at*0.6, 21.5, 9.5]) - 0.5) : 1
+        mid.push(p + off*2*wobble)
+        size.push(r*thin*round_*press)
+        part.push(a)
+    }
+    verts = []; normals = []; faces = []; uvs = []
+    t = _along(mid, 0, false)
+    side = normalize(cross(abs(t.z) > 0.9 ? [0, 1, 0] : [0, 0, 1], t))
+    for j, p in mid {
+        t = _along(mid, j, false)
+        side = normalize(side - t*dot(side, t))
+        top = cross(t, side)
+        for i in 0..n {
+            out = side*cos(tau*i/n) + top*sin(tau*i/n)
+            verts.push(p + out*size[j])
+            normals.push(out)
+            uvs.push([part[j], size[j]])
+        }
+    }
+    _rows(faces, n, m + 1, true, false)
+    return {verts=verts, normals=normals, faces=faces, uvs=uvs}
+}
+
+// for a verts block on strokes: the line as far as `part` (0 to 1) of its way, and each `beat` drawn a little differently
+fn drawn(pos, normal, uv, part=1, boil=0, beat=0) {
+    mid = pos - normal*uv.y
+    tip = 0.04
+    grown = clamp((part*(1 + tip) - uv.x)/tip, 0, 1)
+    b = floor(beat)*17.3
+    q = mid*5
+    off = [noise(q + [b, 0, 0]), noise(q + [0, b, 40]), noise(q + [90, 0, b])] - vec3(0.5)
+    return mid + off*2*boil + normal*uv.y*sqrt(grown)
+}
+
 fn circle(r=1, n=64) {
     p = []
     for i in 0..n { p.push([r*cos(tau*i/n), r*sin(tau*i/n), 0]) }

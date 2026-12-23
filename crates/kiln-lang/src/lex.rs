@@ -22,6 +22,16 @@ pub(crate) fn tokenize(line: &str, no: usize) -> Result<Vec<Tok>, Error> {
 
 /// Tokenize; `lenient` lets an unterminated quote or bracket run to the end of the line.
 pub(crate) fn scan(line: &str, no: usize, lenient: bool) -> Result<Vec<Tok>, Error> {
+    split_line(line, no, lenient).map(|x| x.0)
+}
+
+/// The character a comment begins at.
+pub(crate) fn comment(line: &str) -> Option<usize> {
+    split_line(line, 1, true).ok()?.1
+}
+
+fn split_line(line: &str, no: usize, lenient: bool) -> Result<(Vec<Tok>, Option<usize>), Error> {
+    let mut note = None;
     let cs: Vec<char> = line.chars().collect();
     let mut out: Vec<Tok> = vec![];
     let mut i = 0;
@@ -31,6 +41,7 @@ pub(crate) fn scan(line: &str, no: usize, lenient: bool) -> Result<Vec<Tok>, Err
             continue;
         }
         if cs[i] == '#' {
+            note = Some(i);
             break;
         }
         let start = i;
@@ -63,11 +74,13 @@ pub(crate) fn scan(line: &str, no: usize, lenient: bool) -> Result<Vec<Tok>, Err
         }
         let i = i.min(cs.len());
         if depth > 0 && !lenient {
+            // a graph block over lines: the bracket itself, not the block
+            let block = cs[start..].contains(&'\n');
             return Err(Error::new(
                 no,
-                start + 1,
+                start + 1 + if block { unclosed(&cs[start..]) } else { 0 },
                 "unclosed bracket",
-                "close every { [ ( on the same line",
+                if block { "close every { [ (" } else { "close every { [ ( on the same line" },
             ));
         }
         out.push(Tok {
@@ -87,7 +100,29 @@ pub(crate) fn scan(line: &str, no: usize, lenient: bool) -> Result<Vec<Tok>, Err
             j += 1;
         }
     }
-    Ok(out)
+    Ok((out, note))
+}
+
+/// The bracket that is not closed: the innermost one open where a wrong one closes, or at the end.
+fn unclosed(cs: &[char]) -> usize {
+    let (mut open, mut quoted, mut i) = (vec![], false, 0);
+    while i < cs.len() {
+        match cs[i] {
+            '\\' if quoted => i += 1,
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            c @ ('{' | '[' | '(') => open.push((i, c)),
+            c @ ('}' | ']' | ')') => match open.last() {
+                Some((_, o)) if ["{}", "[]", "()"].contains(&format!("{o}{c}").as_str()) => {
+                    open.pop();
+                }
+                _ => break,
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    open.last().map_or(0, |o| o.0)
 }
 
 /// Index of the first `=` outside quotes and brackets.

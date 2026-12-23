@@ -1,0 +1,38 @@
+# look toon: two flat tones per colour, a coloured shadow and an ink line
+# find: toon cel anime cartoon comic manga outline ink flat shading 2d game character
+# keep: two tones only; shadows in violet, never grey; lines thicker outside than inside; one sun
+# change: the figure, base colours, where the shadow edge falls (the 0.42 stop)
+# check: f1: each colour shows exactly two tones and a dark line runs round every part
+# risk: grey mush: another lamp or a bright world adds more tones; path tracing drops the ramp, use mode=fast
+# without: ramp LookTwoTone linear 0:0.5,0.4,0.72 1:1,1,1; obj Body outline=0; obj Dome outline=0; obj Beak outline=0; obj WingL outline=0; obj WingR outline=0; obj Comb outline=0; obj Tail outline=0
+# on all: mat @ toon=LookTwoTone rough=1 metal=0
+# on solid: obj @ outline={s:0.012} ink=LookInk
+kiln 1
+scene look_toon
+timeline fps=24 frames=1..1
+extra style "toon"
+mat red base=0.8,0.1,0.06 rough=1 toon=LookTwoTone
+mat cream base=0.88,0.8,0.62 rough=1 toon=LookTwoTone
+mat ground base=0.35,0.62,0.6 rough=1 toon=LookTwoTone
+mat dark base=0.1,0.07,0.12 rough=1 toon=LookTwoTone
+mesh floor plane size=14
+mesh ball sphere r=0.5 seg=128 rings=64
+mesh beak cone r1=0.13 r2=0.01 depth=0.3 verts=96
+obj Floor mesh=floor mat=ground
+obj Wall mesh=floor mat=ground pos=0,4,0 rot=90,0,0
+obj Body mesh=ball mat=cream pos=0,0,0.52 scale=1.05,1.15,1 outline=0.012 ink=LookInk
+obj Dome mesh=ball mat=cream pos=0,-0.28,1.12 scale=0.66,0.64,0.7 outline=0.012 ink=LookInk
+obj Beak mesh=beak mat=red pos=0,-0.7,1.08 rot=97,0,0 outline=0.009 ink=LookInk
+obj EyeL mesh=ball mat=dark pos=-0.14,-0.56,1.2 scale=0.07,0.05,0.1
+obj EyeR mesh=ball mat=dark pos=0.14,-0.56,1.2 scale=0.07,0.05,0.1
+obj Comb mesh=ball mat=red pos=0,-0.24,1.5 scale=0.12,0.4,0.24 outline=0.009 ink=LookInk
+obj WingL mesh=ball mat=red pos=-0.5,0.05,0.6 scale=0.2,0.62,0.46 rot=20,0,0 outline=0.009 ink=LookInk
+obj WingR mesh=ball mat=red pos=0.5,0.05,0.6 scale=0.2,0.62,0.46 rot=20,0,0 outline=0.009 ink=LookInk
+obj Tail mesh=ball mat=red pos=0,0.58,0.86 scale=0.18,0.4,0.6 rot=-32,0,0 outline=0.009 ink=LookInk
+cam Cam lens=55 pos=2.1,-4.1,1.6 rot=80,0,27
+# technique
+render mode=fast view=Standard
+world color=0,0,0 strength=1
+light LookSun sun strength=3.14159 angle=0.5 rot=48,0,-38
+ramp LookTwoTone constant 0:0.5,0.4,0.72 0.42:1,1,1
+mat LookInk base=0.03,0.015,0.05 unlit=on cull=on

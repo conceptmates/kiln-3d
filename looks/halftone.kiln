@@ -1,0 +1,28 @@
+# look halftone: comic print, the shade is made of dots that grow
+# find: halftone print dots comic pop art newspaper risograph screenprint retro poster grain
+# keep: two inks on one paper colour; dots on a 45 degree grid that faces the camera; no other shading
+# change: inks, dot size (12 to 40 across the subject), the side the light comes from
+# check: f1: dots grow from nothing on the light side to a closed tone on the dark side
+# risk: moire: dots under 8 pixels, or the camera moves and the dots stay: re-apply the look after a camera move
+# without: mat orange x={"jolteon_shader":"base=rgb(0,0,0);emission=rgb(0.93,0.36,0.12)"}; mat teal x={"jolteon_shader":"base=rgb(0,0,0);emission=rgb(0.1,0.45,0.48)"}
+# on subject: mat @ base=0,0,0 rough=1 x={"jolteon_shader":"a=dot(pos,{rise:62});b=dot(pos,{fall:62});s=0.5+0.25*(sin(a)+sin(b));d=0.5-0.5*dot(normal,{light});t=min(max((d*1.35-0.2-s)*12+0.5,0),1);c={colour};base=rgb(0,0,0);emission=mix(c,rgb(0.06,0.04,0.12),t)"}
+kiln 1
+scene look_halftone
+timeline fps=24 frames=1..1
+extra style "halftone"
+mat paper base=0,0,0 rough=1 emit=0.9,0.82,0.66 emit_strength=1
+mat orange base=0,0,0 rough=1 x={"jolteon_shader":"a=(x(pos)+z(pos))*62;b=(x(pos)-z(pos))*62;s=0.5+0.25*(sin(a)+sin(b));d=0.5-0.5*dot(normal,rgb(-0.55,-0.6,0.58));t=min(max((d*1.35-0.2-s)*12+0.5,0),1);c=rgb(0.93,0.36,0.12);base=rgb(0,0,0);emission=mix(c,rgb(0.06,0.04,0.12),t)"}
+mat teal base=0,0,0 rough=1 x={"jolteon_shader":"a=(x(pos)+z(pos))*62;b=(x(pos)-z(pos))*62;s=0.5+0.25*(sin(a)+sin(b));d=0.5-0.5*dot(normal,rgb(-0.55,-0.6,0.58));t=min(max((d*1.35-0.2-s)*12+0.5,0),1);c=rgb(0.1,0.45,0.48);base=rgb(0,0,0);emission=mix(c,rgb(0.06,0.04,0.12),t)"}
+mesh sheet plane size=12
+mesh ball sphere r=0.5 seg=192 rings=96
+mesh ring torus r=0.82 minor=0.05 seg=192 rings=32
+mesh cone cone r1=0.4 r2=0.01 depth=1 verts=128
+obj Paper mesh=sheet mat=paper pos=0,3,0 rot=90,0,0
+obj Planet mesh=ball mat=orange pos=0,0,1
+obj Belt mesh=ring mat=teal pos=0,0,1 rot=68,14,0
+obj Rocket mesh=cone mat=teal pos=1.05,-0.2,1.62 rot=0,38,0 scale=0.36,0.36,0.75
+obj Moon mesh=ball mat=teal pos=-1.05,0,1.55 scale=0.3,0.3,0.3
+cam Cam ortho=3.4 pos=0,-6,1.05 rot=90,0,0
+# technique
+render mode=fast view=Standard
+world color=0,0,0 strength=1

@@ -21,14 +21,14 @@ code World n=128 seed=2 {
   verts = []; faces = []; uvs = []
   fn quad(c, u, v, top) {
     k = verts.count
-    for s in [[-1, -1], [1, -1], [1, 1], [-1, 1]] { verts.push(c + (u*s.x + v*s.y + cross(u, v))*0.5); uvs.push([s.x/2 + 0.5, top - s.y*0.25]) }
+    for s in [[-1, -1], [1, -1], [1, 1], [-1, 1]] { verts.push(c + (u*s.x + v*s.y + cross(u, v))*0.5); uvs.push([s.x/2 + 0.5, top + s.y*0.25]) }
     faces.push([k, k + 1, k + 2, k + 3])
   }
   for x in 0..n { for y in 0..n {
     h = high(x, y); p = [x - n/2, y - n/2, h]
-    quad(p, [1, 0, 0], [0, 1, 0], 0.25)
+    quad(p, [1, 0, 0], [0, 1, 0], 0.75)
     for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]] {
-      for z in high(x + d.x, y + d.y)..h { quad([p.x, p.y, z + 1], cross([0, 0, 1], d), [0, 0, 1], 0.75) }
+      for z in high(x + d.x, y + d.y)..h { quad([p.x, p.y, z + 1], cross([0, 0, 1], d), [0, 0, 1], 0.25) }
     }
   } }
   obj(Land, mesh={verts=verts, faces=faces, uvs=uvs, smooth=0}, mat=Block)

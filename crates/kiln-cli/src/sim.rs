@@ -47,7 +47,7 @@ fn go(rest: &[String]) -> Result<ExitCode, String> {
     // geo graphs first, as every renderer does: they can make the colliders
     let s = kiln_mcp::geolower::lowered(&s, &dir).0.into_owned();
     if !s.has_phys() {
-        println!("no physics: the scene has no body, cloth or particles line (docs/PHYSICS.md)");
+        println!("no physics: the scene has no body, cloth or particles line (kiln guide physics)");
         return Ok(ExitCode::SUCCESS);
     }
     let t0 = Instant::now();
@@ -106,11 +106,20 @@ fn summary(r: &Report, cached: bool, secs: f64, ms: [f64; 2], particles: f64) ->
             deep * 1e3
         );
     }
+    if !r.softs.is_empty() {
+        let least = r.softs.iter().map(|s| s.volume[0]).fold(1.0, f64::min);
+        t += &format!(
+            "{} {} soft, volume at least {:.1}%",
+            if active.is_empty() && r.cloths.is_empty() { "" } else { ";" },
+            r.softs.len(),
+            least * 100.0
+        );
+    }
     if !r.particles.is_empty() {
         let sum = |f: fn(&ParticleReport) -> usize| r.particles.iter().map(f).sum::<usize>();
         t += &format!(
             "{} {} particle systems, {} born, {} alive at the end",
-            if active.is_empty() && r.cloths.is_empty() {
+            if active.is_empty() && r.cloths.is_empty() && r.softs.is_empty() {
                 ""
             } else {
                 ";"
@@ -154,6 +163,13 @@ fn lines(r: &Report, cap: usize) {
         println!(
             "  cloth {}: {} points, {} substeps, {} pinned, stretch mean {:.2}% max {:.2}%, {} touching, {} self crossings, {:.3} m/s",
             c.name, c.verts, c.substeps, c.pinned, c.stretch[0] * 100.0, c.stretch[1] * 100.0, c.touching, c.crossings, c.speed
+        );
+    }
+    for s in r.softs.iter().take(cap) {
+        println!(
+            "  soft {}: {:.3} kg, {} cells, {} substeps, first contact {}, volume at least {:.1}%, {:.1}% at the end, worst overlap {:.2} mm, {:.3} m/s",
+            s.name, s.mass, s.boxes, s.substeps, s.contact.map_or("never".into(), |f| f.to_string()),
+            s.volume[0] * 100.0, s.volume[1] * 100.0, s.depth * 1e3, s.speed
         );
     }
     for p in r.particles.iter().take(cap) {

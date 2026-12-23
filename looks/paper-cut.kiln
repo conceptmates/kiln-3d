@@ -1,0 +1,41 @@
+# look paper-cut: flat coloured sheets in layers, every layer throws a soft shadow on the next
+# find: paper cutout collage layers craft diorama children book pop-up origami card storybook flat
+# keep: each layer 4 to 8 cm in front of the next; one large lamp above at the side; matte paper; no outlines
+# change: the shapes, five or six colours from one family, how far apart the layers are
+# check: f1: a soft shadow under the edge of every sheet, wider where the gap is wider
+# risk: it reads as flat vector art: the layers are too close or the lamp is behind the camera
+# without: world color=0.9,0.85,0.8 strength=1; light LookLamp power=0
+# on all: mat @ rough=0.95 metal=0 clearcoat=0 transmission=0 x={"jolteon_shader":"base=base*(0.92+0.16*noise(pos*{f:90}))"}
+kiln 1
+scene look_paper_cut
+timeline fps=24 frames=1..1
+extra style "paper"
+mat sky base=0.78,0.5,0.32 rough=0.95 x={"jolteon_shader":"base=base*(0.92+0.16*noise(pos*90))"}
+mat sun base=0.92,0.78,0.5 rough=0.95 x={"jolteon_shader":"base=base*(0.92+0.16*noise(pos*90))"}
+mat far base=0.55,0.25,0.22 rough=0.95 x={"jolteon_shader":"base=base*(0.92+0.16*noise(pos*90))"}
+mat mid base=0.3,0.13,0.18 rough=0.95 x={"jolteon_shader":"base=base*(0.92+0.16*noise(pos*90))"}
+mat near base=0.12,0.07,0.13 rough=0.95 x={"jolteon_shader":"base=base*(0.92+0.16*noise(pos*90))"}
+mat sail base=0.88,0.83,0.74 rough=0.95 x={"jolteon_shader":"base=base*(0.92+0.16*noise(pos*90))"}
+mesh sheet plane size=1
+mesh disc poly r=0.5 sides=96
+mesh tri poly r=0.5 sides=3
+mesh card rrect w=1 h=1 round=0.2
+obj Sky mesh=sheet mat=sky pos=0,0.5,0.6 rot=90,0,0 scale=3,2,1
+obj Sun mesh=disc mat=sun pos=0.35,0.44,0.82 rot=90,0,0 scale=0.55,0.55,1
+obj HillA mesh=disc mat=far pos=-0.55,0.36,0.02 rot=90,0,0 scale=1.5,0.95,1
+obj HillB mesh=disc mat=far pos=0.6,0.33,-0.06 rot=90,0,0 scale=1.7,0.95,1
+obj CloudA mesh=card mat=sail pos=-0.5,0.3,1.0 rot=90,0,0 scale=0.5,0.11,1
+obj CloudB mesh=card mat=sail pos=-0.36,0.27,0.94 rot=90,0,0 scale=0.36,0.09,1
+obj WaveA mesh=disc mat=mid pos=-0.75,0.22,-0.22 rot=90,0,0 scale=1.5,0.95,1
+obj WaveB mesh=disc mat=mid pos=0.35,0.2,-0.28 rot=90,0,0 scale=1.8,0.95,1
+obj Mast mesh=card mat=near pos=0.05,0.135,0.42 rot=90,0,0 scale=0.018,0.5,1
+obj SailA mesh=tri mat=sail pos=0.14,0.12,0.45 rot=90,0,0 scale=0.36,0.46,1
+obj SailB mesh=tri mat=sun pos=-0.04,0.115,0.42 rot=90,0,0 scale=0.22,0.34,1
+obj Hull mesh=card mat=near pos=0.06,0.1,0.2 rot=90,0,0 scale=0.42,0.09,1
+obj FrontA mesh=disc mat=near pos=-0.55,0.02,-0.36 rot=90,0,0 scale=1.7,0.95,1
+obj FrontB mesh=disc mat=near pos=0.85,-0.02,-0.4 rot=90,0,0 scale=1.5,1,1
+cam Cam lens=60 pos=0,-2.7,0.55 rot=90,0,0
+# technique
+render mode=pt view=Standard
+world color=0.3,0.27,0.26 strength=1
+light LookLamp area power=48 size=0.5 temp=4600 pos=-1.4,-1.6,2.1 rot=52,0,-42

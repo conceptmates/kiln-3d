@@ -200,6 +200,50 @@ pub fn panel(dst: &mut [u32], dw: usize, dh: usize, scale: usize, lines: &[Strin
     }
 }
 
+/// Draw lines given in parts of the picture (0..1 from the top left), `scale` pixels wide.
+///
+/// ```
+/// let mut px = vec![0u32; 100];
+/// kiln_viewer::hud::lines(&mut px, 10, 10, 1, &[[[-3.0, 0.5], [4.0, 0.5]]], 7);
+/// assert_eq!(px.iter().filter(|p| **p == 7).count(), 10);
+/// ```
+pub fn lines(dst: &mut [u32], dw: usize, dh: usize, scale: usize, l: &[[[f64; 2]; 2]], color: u32) {
+    let size = [dw as f64, dh as f64];
+    for [a, b] in l {
+        let d = [b[0] - a[0], b[1] - a[1]];
+        // the part inside the picture (Liang-Barsky)
+        let (mut t0, mut t1) = (0f64, 1f64);
+        for k in 0..2 {
+            if d[k] == 0.0 {
+                t1 = if (0.0..=1.0).contains(&a[k]) {
+                    t1
+                } else {
+                    -1.0
+                };
+                continue;
+            }
+            let (p, q) = (-a[k] / d[k], (1.0 - a[k]) / d[k]);
+            t0 = t0.max(p.min(q));
+            t1 = t1.min(p.max(q));
+        }
+        if t0.is_nan() || t1.is_nan() || t0 > t1 {
+            continue;
+        }
+        let n = ((t1 - t0) * (d[0] * size[0]).abs().max((d[1] * size[1]).abs()))
+            .ceil()
+            .max(1.0);
+        for i in 0..n as usize {
+            // the middle of each step: rounding then leaves no gaps
+            let t = t0 + (t1 - t0) * (i as f64 + 0.5) / n;
+            let at = |k: usize| ((a[k] + d[k] * t) * size[k]) as usize;
+            fill(dst, dw, dh, at(0), at(1), scale, scale, color);
+        }
+    }
+}
+
+/// Colour of the selection.
+pub const PICKED: u32 = 0xffb000;
+
 /// Height of the scrub bar at `scale`.
 ///
 /// ```

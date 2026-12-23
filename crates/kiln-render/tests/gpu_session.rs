@@ -1396,6 +1396,7 @@ fn fog_scene(fog: u8) -> kiln_ir::Scene {
             color: [1.0; 3],
             anisotropy: 0.0,
             bounds: (fog == 1).then_some([[-6.0, 2.0, -3.0], [-0.3, 8.0, 3.0]]),
+            ..Fog::default()
         });
     }
     // a small cube behind the camera (the GPU needs some geometry)
@@ -1470,4 +1471,29 @@ fn fog_box_is_lit_by_a_sun_outside_it_and_world_fog_is_dark() {
         assert!((box_r - clear_r).abs() < 4.0, "{name}: fog outside its box ({box_r:.1} vs {clear_r:.1})");
         assert!(world_l < box_l - 20.0, "{name}: world fog is lit like the box ({world_l:.1} vs {box_l:.1})");
     }
+}
+
+/// In a scene too big for every object to stay movable, a still thing that keys hide and show stays one of its own.
+#[test]
+fn vis_keys_work_in_a_scene_of_many_objects() {
+    let text = "kiln 1\nscene k\ntimeline fps=10 frames=0..10\nrender res=64x36 view=Standard\nworld color=0.8,0.8,0.8\n\
+        mat red base=0.7,0.12,0.08\nmesh a cube size=0.8\nmesh b cube size=0.5\nmesh c cube size=0.4\nmesh d cube size=0.3\nmesh e cube size=0.2\n\
+        obj A mesh=a mat=red\nobj B mesh=b pos=2,0,0\nobj C mesh=c pos=-2,0,0\nobj D mesh=d pos=2,0,1\nobj E mesh=e pos=-2,0,1\n\
+        cam Cam pos=0,-5,0 rot=90,0,0 lens=32\nclip c\ntrack c A.vis step 0:1 10:0\n";
+    let scene = kiln_lang::parse(text).unwrap();
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("{e}"),
+        Err(e) => return kiln_skip::skip(e),
+    };
+    let opts = kiln_render::IrOptions { max_editable_objects: 0, ..Default::default() };
+    s.load_ir_with(&scene, &mut kiln_render::Assets::new("."), &opts).unwrap();
+    let [a, b] = [0, 10].map(|f| {
+        s.set_frame(f).unwrap();
+        let p = s.render(&RenderRequest::fast(64, 36)).unwrap().rgba;
+        let i = (18 * 64 + 32) * 4;
+        [p[i], p[i + 1]]
+    });
+    assert!(a[0] > a[1] + 30, "the red box is there: {a:?}");
+    assert!(b[0].abs_diff(b[1]) < 5, "it is gone: {b:?}");
 }

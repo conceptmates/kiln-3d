@@ -108,9 +108,14 @@ const KEPT_NODES: [&str; 5] = [
 /// assert_eq!(kiln_mcp::look::default_engine(&s), Engine::Cycles);
 /// let s = kiln_lang::parse("kiln 1\nscene s\nramp t constant 0:0,0,0 0.5:1,1,1\nmat m base=1,0,0 toon=t\n").unwrap();
 /// assert_eq!(kiln_mcp::look::default_engine(&s), Engine::Eevee);
+/// // what both drop is no reason to change
+/// let s = kiln_lang::parse("kiln 1\nscene s\nsmoke F fire=1\nrender lut=a.cube\n").unwrap();
+/// assert_eq!(kiln_mcp::look::default_engine(&s), Engine::Cycles);
 /// ```
 pub fn default_engine(s: &Scene) -> kiln_ir::Engine {
-    if drops(s, Path::new("."), "cycles").is_empty() {
+    let of = |m| drops(s, Path::new("."), m);
+    let eevee = of("eevee");
+    if of("cycles").iter().all(|d| eevee.contains(d)) {
         kiln_ir::Engine::Cycles
     } else {
         kiln_ir::Engine::Eevee
@@ -133,6 +138,21 @@ pub fn default_engine(s: &Scene) -> kiln_ir::Engine {
 pub fn drops(s: &Scene, dir: &Path, mode: &str) -> Vec<String> {
     let mut d = vec![];
     let toon = s.materials.iter().filter(|m| m.toon.is_some()).count();
+    if let (Some(l), "cycles" | "eevee") = (&s.render.lut, mode) {
+        d.push(format!("lut={l} (fast and pt use it)"));
+    }
+    if matches!(mode, "cycles" | "eevee") {
+        let gas = s.objects.iter().filter(|o| o.phys.as_ref().is_some_and(|p| p.smoke.is_some()));
+        let gas: Vec<&str> = gas.map(|o| o.name.as_str()).collect();
+        if !gas.is_empty() {
+            d.push(format!("smoke of {} (fast and pt draw it)", gas.join(", ")));
+        }
+        let wet = s.objects.iter().filter(|o| o.phys.as_ref().is_some_and(|p| p.liquid.is_some()));
+        let wet: Vec<&str> = wet.map(|o| o.name.as_str()).collect();
+        if !wet.is_empty() {
+            d.push(format!("liquid of {} (fast and pt draw it)", wet.join(", ")));
+        }
+    }
     match mode {
         "fast" | "pt" => {
             if let Some(h) = &s.world.hdri {
@@ -175,10 +195,27 @@ pub fn drops(s: &Scene, dir: &Path, mode: &str) -> Vec<String> {
         "cycles" if toon > 0 => {
             d.push(format!("Shader to RGB toon on {} (EEVEE only)", mats(toon)));
         }
+        "eevee" => {
+            let of = |f: fn(&kiln_ir::Light) -> bool| -> Vec<&str> {
+                let on = |o: &&kiln_ir::Object| matches!(&o.kind, ObjKind::Light(l) if l.kind == LightKind::Area && f(l));
+                s.objects.iter().filter(on).map(|o| o.name.as_str()).collect()
+            };
+            for (k, names, why) in [
+                ("soft", of(|l| l.soft > 0.0), "the lamp is even"),
+                ("spread", of(|l| l.spread < 179f32.to_radians()), "its light goes everywhere"),
+            ] {
+                if !names.is_empty() {
+                    d.push(format!("{k}= of {} ({why})", names.join(", ")));
+                }
+            }
+        }
         _ => {}
     }
     d
 }
+
+/// What Blender leaves out of a material: its `jolteon_shader`.
+const PROGRAMS: &str = "colour and gloss patterns";
 
 /// `1 mat` / `3 mats`.
 fn mats(n: usize) -> String {
@@ -223,18 +260,60 @@ fn compositor_drops(s: &Scene) -> Vec<String> {
 /// assert_eq!(kiln_mcp::look::drops_line(&s, d, "pt", true), None);
 /// s.render.look = "Punchy".into();
 /// assert_eq!(kiln_mcp::look::drops_line(&s, d, "pt", true).unwrap(), "! pt drops: look Punchy; mode=blender keeps it");
+/// let mut m = kiln_ir::Material::new(kiln_ir::Id(1), "m");
+/// m.extras.insert("jolteon_shader".into(), "rough=rough*noise(pos)".into());
+/// s.materials.push(m);
+/// assert_eq!(kiln_mcp::look::drops_line(&s, d, "cycles", true).unwrap(), "! cycles drops: colour and gloss patterns on 1 mat; mode=pt keeps them");
+/// let s = kiln_lang::parse("kiln 1\nscene s\nlight Panel area power=9 spread=30\n").unwrap();
+/// assert_eq!(kiln_mcp::look::drops_line(&s, d, "eevee", true).unwrap(), "! eevee drops: spread= of Panel (its light goes everywhere); engine=cycles, or mode=pt, keeps it");
+/// let s = kiln_lang::parse("kiln 1\nscene s\nrender lut=a.cube\n").unwrap();
+/// assert_eq!(kiln_mcp::look::drops_line(&s, d, "cycles", true).unwrap(), "! cycles drops: lut=a.cube (fast and pt use it)");
 /// ```
 pub fn drops_line(s: &Scene, dir: &Path, mode: &str, blender: bool) -> Option<String> {
-    let d = drops(s, dir, mode);
+    let mut d = drops(s, dir, mode);
+    if matches!(mode, "cycles" | "eevee") {
+        // cover colours of copied books, uneven cloth, gloss that varies
+        let n = s
+            .materials
+            .iter()
+            .filter(|m| m.extras.contains_key("jolteon_shader"))
+            .count();
+        if n > 0 {
+            d.push(format!("{PROGRAMS} on {}", mats(n)));
+        }
+    }
     if d.is_empty() {
         return None;
     }
     let fix = match mode {
+        // no Blender engine has the patterns, Kiln's own modes do
+        "cycles" | "eevee" if d.iter().any(|x| x.starts_with(PROGRAMS)) => "; mode=pt keeps them",
+        // what the other engine drops too is no reason to change to it
+        "cycles" if default_engine(s) == kiln_ir::Engine::Cycles => "",
+        "eevee" if drops(s, dir, "cycles").iter().any(|c| d.contains(c)) => "",
+        // no Blender engine reads the table
+        "cycles" | "eevee" if s.render.lut.is_some() => "",
         "cycles" => "; engine=eevee keeps it",
+        "eevee" => "; engine=cycles, or mode=pt, keeps it",
         _ if blender => "; mode=blender keeps it",
         _ => "",
     };
     Some(format!("! {mode} drops: {}{fix}", d.join("; ")))
+}
+
+/// What patterns on materials cost a pt picture: its paths stop at every one of them. Measured 3 to 5 times on one card, 4 to 30
+/// on another; fast takes a quarter more at most.
+///
+/// ```
+/// let s = |t: &str| kiln_lang::parse(&format!("kiln 1\nscene s\n{t}\n")).unwrap();
+/// let l = kiln_mcp::look::slow_line(&s("mat Lawn { loose() }\nmat Red base=1,0,0"), "pt").unwrap();
+/// assert_eq!(l, "patterns on 1 mat: pt takes 3 times as long or more, fast hardly longer");
+/// assert_eq!(kiln_mcp::look::slow_line(&s("mat Lawn { loose() }"), "fast"), None);
+/// assert_eq!(kiln_mcp::look::slow_line(&s("mat Red base=1,0,0"), "pt"), None);
+/// ```
+pub fn slow_line(s: &Scene, mode: &str) -> Option<String> {
+    let n = s.materials.iter().filter(|m| m.graph.is_some()).count();
+    (n > 0 && mode == "pt").then(|| format!("patterns on {}: pt takes 3 times as long or more, fast hardly longer", mats(n)))
 }
 
 /// `scene open` lines: what Kiln pt/fast drop, and what Blender Cycles drops.
@@ -347,19 +426,31 @@ pub fn toon_line(s: &Scene) -> Option<String> {
 /// assert_eq!(focus_switch("cam C focus=2.5", l.clone()), "cam C lens=50 fstop=2 focus=4");
 /// assert_eq!(focus_switch("cam C fstop=4", l.clone()), l);
 /// assert_eq!(focus_switch("cam C focus=Glass", l.clone()), l);
+/// // the last word on the focus wins
+/// assert_eq!(focus_switch("cam C focus=2", "cam C sharp=Man fstop=5.6 focus=2".into()), "cam C fstop=5.6 focus=2");
+/// assert_eq!(focus_switch("cam C sharp=Man", "cam C fstop=5.6 focus=2 sharp=Man".into()), "cam C fstop=5.6 sharp=Man");
 /// ```
 pub fn focus_switch(st: &str, merged: String) -> String {
-    let toks: Vec<&str> = st.split_whitespace().collect();
-    let cam = matches!(toks.first(), Some(&"cam") | Some(&"camera"));
-    let num = toks
-        .iter()
-        .filter_map(|t| t.strip_prefix("focus="))
-        .any(|v| v.parse::<f32>().is_ok());
-    if cam && num && !toks.iter().any(|t| t.starts_with("focus_obj=")) {
-        crate::text::drop_key(&merged, "focus_obj", 1)
-    } else {
-        merged
+    let toks = crate::text::tokens(st);
+    if toks.first().is_none_or(|t| crate::text::keyword(&t.text) != "cam") {
+        return merged;
     }
+    let get = |k: &str| {
+        toks.iter().filter_map(|t| crate::text::kv(&t.text)).find(|(n, _)| {
+            kiln_lang::edit::canon_key("cam", n.trim_end_matches('+')).as_deref() == Some(k)
+        })
+    };
+    let (focus, on, sharp) = (get("focus"), get("focus_obj"), get("sharp"));
+    let mut gone: Vec<&str> = vec![];
+    if focus.is_some_and(|f| f.1.parse::<f32>().is_ok()) && on.is_none() {
+        gone.push("focus_obj");
+    }
+    match (focus.or(on), sharp) {
+        (Some(_), None) => gone.push("sharp"),
+        (None, Some((_, v))) if !v.eq_ignore_ascii_case("none") => gone.extend(["focus", "focus_obj"]),
+        _ => {}
+    }
+    gone.iter().fold(merged, |l, k| crate::text::drop_key(&l, k, 1))
 }
 
 /// Focus distance of every camera that focuses on an object (`focus=<obj>`): the object's
@@ -409,13 +500,17 @@ pub fn toon_lit(s: &Scene) -> (f32, f32) {
     use std::f32::consts::PI;
     let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     let w = &s.world;
-    let amb = 0.8 * w.strength * w.hdri.as_ref().map_or(luma(w.color), |_| 0.5);
+    let amb = 0.8 * w.strength * match kiln_io::daylight::ground(s) {
+        Some(e) => e as f32 / PI,
+        None if w.pictured() => 0.5,
+        None => luma(w.color),
+    };
     let world = kiln_oracle::Anim::default().pose(s, s.timeline.start as f32);
     let pos = |m: &Mat4| [m[0][3] as f32, m[1][3] as f32, m[2][3] as f32];
     let ps: Vec<[f32; 3]> = s
         .objects
         .iter()
-        .filter(|o| matches!(o.kind, ObjKind::Mesh(_)))
+        .filter(|o| o.camera && matches!(o.kind, ObjKind::Mesh(_)))
         .filter_map(|o| world.get(&o.id).map(pos))
         .collect();
     let n = ps.len().max(1) as f32;
@@ -427,6 +522,8 @@ pub fn toon_lit(s: &Scene) -> (f32, f32) {
         let (ObjKind::Light(l), Some(m)) = (&o.kind, world.get(&o.id)) else {
             continue;
         };
+        let real = kiln_io::daylight::shines(s, l, m);
+        let l = real.as_ref().unwrap_or(l);
         let e = match l.kind {
             LightKind::Sun => l.power / kiln_ir::LUX_PER_W_M2 / PI,
             k => {
@@ -582,7 +679,7 @@ pub fn toon_lines(s: &Scene) -> String {
 pub fn metal_line(s: &Scene) -> Option<String> {
     let w = s.world.color;
     let lum = (0.2126 * w[0] + 0.7152 * w[1] + 0.0722 * w[2]) * s.world.strength;
-    if s.world.hdri.is_some() || lum >= 0.05 {
+    if s.world.pictured() || lum >= 0.05 {
         return None;
     }
     let names: Vec<&str> = s
@@ -616,6 +713,8 @@ pub fn metal_line(s: &Scene) -> Option<String> {
 /// assert!(t.contains("pt denoise=oidn (oidn|kiln|off)"), "{t}");
 /// let s = kiln_ir::Scene::new("s");
 /// assert!(kiln_mcp::look::render_info(&s).contains("cycles=128 (unset: cycles uses 128) stops at noise 0.1"));
+/// let s = kiln_lang::parse("kiln 1\nscene s\nmat g transmission=1\n").unwrap();
+/// assert!(kiln_mcp::look::render_info(&s).contains("glass: fast and eevee trace the bent rays"));
 /// ```
 pub fn render_info(s: &Scene) -> String {
     let r = &s.render;
@@ -666,6 +765,9 @@ pub fn render_info(s: &Scene) -> String {
     if let Some(l) = view_line(s) {
         t += "\n";
         t += &l;
+    }
+    if s.traces_glass() {
+        t += "\nglass: fast and eevee trace the bent rays, eevee reflections too (render x={\"eevee\":{\"use_raytracing\":false}} turns it off, true traces reflections in fast as well)";
     }
     t + &glow_note(s)
 }
@@ -859,6 +961,8 @@ fn mat_base(mat: &kiln_ir::Material) -> ([f64; 3], &'static str) {
         " toon"
     } else if mat.emit_strength > 0.0 && mat.emit.iter().any(|e| *e > 0.0) {
         " emit"
+    } else if mat.graph.as_ref().is_some_and(|g| g.out("base").is_some()) {
+        " graph"
     } else if mat.tex(TexSlot::Base).is_some() {
         " tex"
     } else if mat.transmission > 0.5 {
@@ -877,6 +981,8 @@ fn mat_base(mat: &kiln_ir::Material) -> ([f64; 3], &'static str) {
 /// assert_eq!(l, "col base=#cc1a1a rendered=#998080 sat .88>.17 ! washed out");
 /// let l = kiln_mcp::look::color_part(Some(([0.9, 0.9, 0.9], " glass")), Some([0.03, 0.03, 0.04]));
 /// assert!(l.ends_with("! dark"));
+/// let l = kiln_mcp::look::color_part(Some(([0.9, 0.9, 0.9], " graph")), Some([0.03, 0.03, 0.04]));
+/// assert!(!l.contains('!'));
 /// ```
 pub fn color_part(base: Option<([f64; 3], &str)>, rendered: Option<[f64; 3]>) -> String {
     let Some(r) = rendered else {
@@ -889,9 +995,11 @@ pub fn color_part(base: Option<([f64; 3], &str)>, rendered: Option<[f64; 3]>) ->
         let (bs, bv) = sat_val(b);
         t += &format!(" base={}{note}", hex(b));
         t += &format!(" rendered={} sat {}>{}", hex(r), frac(bs), frac(rs));
-        if bs >= 0.25 && rs < 0.65 * bs {
+        // a graph has colours of its own
+        let told = note != " graph";
+        if told && bs >= 0.25 && rs < 0.65 * bs {
             flag = " ! washed out";
-        } else if rv < 0.12 && bv >= 0.3 {
+        } else if told && rv < 0.12 && bv >= 0.3 {
             flag = " ! dark";
         }
     } else {
@@ -1000,7 +1108,7 @@ fn light_levels(s: &Scene) -> Vec<(String, [f32; 3], f32, f32)> {
     let ps: Vec<[f32; 3]> = s
         .objects
         .iter()
-        .filter(|o| matches!(o.kind, ObjKind::Mesh(_)))
+        .filter(|o| o.camera && matches!(o.kind, ObjKind::Mesh(_)))
         .filter_map(|o| world.get(&o.id).map(pos))
         .collect();
     let n = ps.len().max(1) as f32;
@@ -1012,6 +1120,8 @@ fn light_levels(s: &Scene) -> Vec<(String, [f32; 3], f32, f32)> {
         let (ObjKind::Light(l), Some(m)) = (&o.kind, world.get(&o.id)) else {
             continue;
         };
+        let real = kiln_io::daylight::shines(s, l, m);
+        let l = real.as_ref().unwrap_or(l);
         let e = match l.kind {
             LightKind::Sun => l.power / kiln_ir::LUX_PER_W_M2 / PI,
             k => {
@@ -1044,70 +1154,6 @@ pub fn power_kv(s: &Scene, name: &str, p: f32) -> String {
     } else {
         format!("power={}", kiln_oracle::report::num(p as f64, 2))
     }
-}
-
-/// `power=.. color=.. at the subject: N% of the key (Name)`: one light against the brightest
-/// one, from [`light_levels`].
-///
-/// ```
-/// let s = kiln_lang::parse("kiln 1\nscene s\nmesh m cube\nobj o mesh=m\nlight K area power=400 pos=0,-2,2\nlight F area power=40 pos=0,2,2 color=0.5,0.7,1\n").unwrap();
-/// assert_eq!(kiln_mcp::look::light_level(&s, "F").unwrap(), "power=40 color=0.5,0.7,1 at the subject: 10% of the key (K)");
-/// assert_eq!(kiln_mcp::look::light_level(&s, "K").unwrap(), "power=400 color=1,1,1 at the subject: the key");
-/// ```
-pub fn light_level(s: &Scene, name: &str) -> Option<String> {
-    let v = light_levels(s);
-    let key = v.iter().max_by(|a, b| a.3.total_cmp(&b.3))?;
-    let me = v.iter().find(|x| x.0 == name)?;
-    let num = |x: f32| kiln_oracle::report::num(x as f64, 2);
-    let c: Vec<String> = me.1.iter().map(|x| num(*x)).collect();
-    let rel = if me.0 == key.0 {
-        "the key".to_string()
-    } else {
-        format!(
-            "{}% of the key ({})",
-            num(100.0 * me.3 / key.3.max(1e-9)),
-            key.0
-        )
-    };
-    Some(format!(
-        "{} color={} at the subject: {rel}",
-        power_kv(s, name, me.2),
-        c.join(",")
-    ))
-}
-
-/// `!` for a light too faint to show next to the key: under 12% of the key's level at the
-/// subject, a fill or rim adds nothing a viewer sees (lighting ratios: a fill sits at 25-50% of
-/// the key, 2:1 to 4:1). The mirror of the too-bright tint line in [`glow_lines`]; the fix is the
-/// power for 30% of the key. Agent test v6/v7 character: "warm/cool/rim lighting is hard to see".
-///
-/// ```
-/// let s = kiln_lang::parse("kiln 1\nscene s\nmesh m cube\nobj o mesh=m\nlight K area power=400 pos=0,-2,2\nlight F area power=20 pos=0,2,2\nlight R area power=150 pos=0,2,2\n").unwrap();
-/// let t = kiln_mcp::look::faint_lines(&s);
-/// assert!(t.starts_with("\n! light F reaches the subject at 5% of the key (K)"), "{t}");
-/// assert!(t.contains("⟨fix light F power=120⟩") && !t.contains("light R"), "{t}");
-/// ```
-pub fn faint_lines(s: &Scene) -> String {
-    let v = light_levels(s);
-    let Some(key) = v.iter().max_by(|a, b| a.3.total_cmp(&b.3)) else {
-        return String::new();
-    };
-    let num = |x: f32| kiln_oracle::report::num(x as f64, 0);
-    let mut t = String::new();
-    for (name, _, power, e) in &v {
-        let r = e / key.3.max(1e-9);
-        if name == &key.0 || r >= 0.12 || *power <= 0.0 {
-            continue;
-        }
-        let p = power_kv(s, name, power * 0.3 / r);
-        t += &format!(
-            "\n! light {name} reaches the subject at {}% of the key ({}): under ~12% a fill or rim does not show; {p} gives 30%{}",
-            num(100.0 * r),
-            key.0,
-            crate::review::fix(&format!("light {name} {p}"))
-        );
-    }
-    t
 }
 
 /// `inspect what=mat [sel=]`: each material's `.kiln` line (sel: material or object names,
@@ -1605,9 +1651,8 @@ pub const SUN_K: f32 = 5000.0;
 pub const SKY_K: f32 = 8000.0;
 /// Sun angular diameter, degrees: a soft penumbra (Blender's default 0.526° reads pin-sharp).
 pub const SUN_ANGLE: f32 = 2.0;
-/// Roughness driven by noise (Jolteon surface program, native fast + pt; Blender ignores it):
-/// 0.7x..1.3x of the material's roughness, never one flat value.
-pub const ROUGH_NOISE: &str = "rough=min(max(rough*(0.7+0.6*noise(pos*6)),0.02),1)";
+/// Gloss that is never one flat value and copies that are never quite the same (native fast + pt; Blender leaves it out).
+pub const VARY: &str = "vary=1";
 /// Water: IOR 1.3333, transmission 0.985, low roughness.
 pub const WATER: [(&str, &str); 3] = [
     ("ior", "1.333"),
@@ -1655,9 +1700,21 @@ pub fn look_of(s: &Scene) -> (&'static str, bool) {
     (if toon { "toon" } else { "realistic" }, false)
 }
 
-/// `scene open=<new name>`: the one question to the person at the start. New scenes are `render
-/// mode=pt` ([`crate::project::new_scene`]).
-pub const QUALITY: &str = "quality: best (pt, set) or fast (10-40x quicker, no bounced light)? Ask the user once, then edit `render mode=pt` or `render mode=fast`; nobody to ask: go on with best. Toon, ink and flat looks render fast by themselves; edit checks and small stills too";
+/// After the first finished picture of a new scene, once: new scenes are fast ([`crate::project::new_scene`]). `None`: pt
+/// has nothing to add to this look, or the scene has chosen.
+///
+/// ```
+/// use kiln_mcp::look::best_line;
+/// let s = |t: &str| kiln_lang::parse(&format!("kiln 1\nscene s\n{t}\n")).unwrap();
+/// let l = best_line(&s("render mode=fast"), "about 4 s a picture here").unwrap();
+/// assert_eq!(l, "best quality: render mode=pt, about 4 s a picture here");
+/// assert_eq!(best_line(&s("render mode=pt"), ""), None);
+/// assert_eq!(best_line(&s("render mode=fast\nextra look \"toon\""), ""), None);
+/// ```
+pub fn best_line(s: &Scene, takes: &str) -> Option<String> {
+    (s.render.mode == kiln_ir::Mode::Fast && fast_look(s).is_none())
+        .then(|| format!("best quality: render mode=pt, {takes}"))
+}
 
 /// Why the finals of a `render mode=pt` scene go to fast all the same: pt has no ink lines, and
 /// toon bands and unlit colours gain nothing from bounced light. `None` = pt draws it, also for
@@ -1757,7 +1814,7 @@ fn flat(scale: [f32; 3]) -> bool {
 /// ```
 pub fn look_hint(s: &Scene) -> String {
     let (l, set) = look_of(s);
-    // toon in a `mode=pt` scene (the default of new ones): say what the finals do
+    // toon in a `mode=pt` scene: say what the finals do
     let by = match fast_look(s) {
         Some(why) if s.render.mode == kiln_ir::Mode::Pt => {
             format!("; quality: finals render fast ({why}), mode=pt on the render call forces pt")
@@ -1811,7 +1868,11 @@ fn augment(
     planes: &[String],
     need: &mut (bool, bool),
 ) -> Vec<String> {
-    let look = if look == "cinematic" { "realistic" } else { look };
+    let look = if look == "cinematic" {
+        "realistic"
+    } else {
+        look
+    };
     let toks = crate::text::tokens(st);
     let Some(kw) = toks.first().map(|t| crate::text::keyword(&t.text)) else {
         return vec![];
@@ -1862,11 +1923,10 @@ fn augment(
                 {
                     add.push("alpha=mask".into());
                 }
-                if !lit && !has(&["x", "mr_tex"]) {
-                    add.push(format!(
-                        "x={}",
-                        serde_json::json!({ "jolteon_shader": ROUGH_NOISE })
-                    ));
+                // a graph describes the surface itself
+                let graph = toks.get(2).is_some_and(|t| t.text.starts_with('{') || (t.text.contains('(') && crate::text::kv(&t.text).is_none()));
+                if !lit && !graph && !has(&["x", "mr_tex", "vary"]) {
+                    add.push(VARY.into());
                 }
             }
         }
@@ -1908,13 +1968,13 @@ fn augment(
 
 /// Lines that apply preset `look` to what the scene already has (only values still at their
 /// defaults, so an agent's own choices stay).
-pub fn apply_all(s: &Scene, look: &str, planes: &[String]) -> Vec<String> {
+pub fn apply_all(s: &Scene, look: &str, planes: &[String], dir: &std::path::Path) -> Vec<String> {
     let mut out = vec![];
     let n = |x: f32| kiln_oracle::report::num(x as f64, 3);
     let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     match look {
         "cinematic" => {
-            out.extend(apply_all(s, "realistic", planes));
+            out.extend(apply_all(s, "realistic", planes, dir));
             out.extend(kiln_lang::looks::cinematic(s));
         }
         "realistic" => {
@@ -1939,6 +1999,7 @@ pub fn apply_all(s: &Scene, look: &str, planes: &[String]) -> Vec<String> {
             }
             let w = &s.world;
             if w.hdri.is_none()
+                && w.pano.is_none()
                 && w.color[0] == w.color[1]
                 && w.color[1] == w.color[2]
                 && w.color[0] > 0.0
@@ -1964,49 +2025,25 @@ pub fn apply_all(s: &Scene, look: &str, planes: &[String]) -> Vec<String> {
                     {
                         kv.push("alpha=mask".into());
                     }
-                    if !lit && m.extras.is_empty() && m.tex(TexSlot::Mr).is_none() {
-                        kv.push(format!(
-                            "x={}",
-                            serde_json::json!({ "jolteon_shader": ROUGH_NOISE })
-                        ));
+                    if !lit && m.vary == 0.0 && m.graph.is_none() && m.extras.is_empty() && m.tex(TexSlot::Mr).is_none() {
+                        kv.push(VARY.into());
                     }
                 }
                 if !kv.is_empty() {
                     out.push(format!("mat {} {}", m.name, kv.join(" ")));
                 }
             }
-            // f/5.6 focused on the middle of the meshes, for cameras with no depth of field
-            let world = kiln_oracle::Anim::default().pose(s, s.timeline.start as f32);
-            let pos = |m: &Mat4| [m[0][3], m[1][3], m[2][3]];
-            let ps: Vec<[f64; 3]> = s
-                .objects
-                .iter()
-                .filter(|o| o.visible && matches!(o.kind, ObjKind::Mesh(_)))
-                .filter_map(|o| world.get(&o.id).map(pos))
-                .collect();
-            if !ps.is_empty() {
-                let k = ps.len() as f64;
-                let c = ps.iter().fold([0.0; 3], |a, p| {
-                    [a[0] + p[0] / k, a[1] + p[1] / k, a[2] + p[2] / k]
-                });
-                for o in &s.objects {
-                    let ObjKind::Camera(cam) = &o.kind else {
-                        continue;
-                    };
-                    if cam.dof.is_some() {
-                        continue;
-                    }
-                    let Some(p) = world.get(&o.id).map(pos) else {
-                        continue;
-                    };
-                    let d = ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2))
-                        .sqrt();
-                    if d > 0.05 {
-                        out.push(format!(
-                            "cam {} fstop={FSTOP} focus={}",
-                            o.name,
-                            n(d as f32)
-                        ));
+            // f/5.6 and sharp on what the camera shows, for cameras with no depth of field: a distance, and only when
+            // something moves the thing itself
+            let on = kiln_io::views::sharp_on(s, FSTOP, &mut kiln_io::glb::Assets::quick(dir));
+            for (cam, o, at) in on.unwrap_or_default() {
+                let free = |c: &kiln_ir::Camera| c.dof.is_none() && c.works_out().is_none() && c.blur.is_none();
+                if let (Some((name, ObjKind::Camera(c))), Some(o)) =
+                    (s.object(cam).map(|o| (&o.name, &o.kind)), s.object(o))
+                {
+                    if free(c) {
+                        let at = at.map_or(format!("sharp={}", crate::text::quote(&o.name)), |v| format!("focus={}", n(v as f32)));
+                        out.push(format!("cam {} fstop={FSTOP} {at}", crate::text::quote(name)));
                     }
                 }
             }
@@ -2063,6 +2100,31 @@ pub fn apply_all(s: &Scene, look: &str, planes: &[String]) -> Vec<String> {
     out
 }
 
+/// `render look=` with a word that is no look, which would be written and do nothing.
+///
+/// ```
+/// let e = |l: &str| kiln_mcp::look::unknown(&[(1, l.to_string())]);
+/// assert!(e("render look=foo").unwrap().hint.contains("cinematic"));
+/// for ok in ["cinematic", "Punchy", "high_contrast", "\"AgX - Base Contrast\"", "None"] {
+///     assert!(e(&format!("render spp=8 look={ok}")).is_none(), "{ok}");
+/// }
+/// ```
+pub fn unknown(stmts: &[(usize, String)]) -> Option<crate::out::ToolError> {
+    stmts.iter().find_map(|(no, st)| {
+        let toks = crate::text::tokens(st);
+        if crate::text::keyword(&toks.first()?.text) != "render" {
+            return None;
+        }
+        let v = toks.iter().find_map(|t| crate::text::kv(&t.text).filter(|k| k.0 == "look"))?.1;
+        let v = crate::text::unquote(v);
+        let blender = kiln_lang::num::look_name("AgX", &v);
+        let known = LOOKS.iter().any(|l| l.eq_ignore_ascii_case(&v)) || blender == "None" || blender.contains(" - ");
+        (!known).then(|| {
+            crate::out::ToolError::new("E_PARSE", format!("no look '{v}'"), format!("{}; or of the colours alone: punchy contrast high_contrast low_contrast greyscale", LOOKS.join(" "))).at(*no, 1)
+        })
+    })
+}
+
 /// The look-preset pass over an edit's statements: `render look=realistic|cinematic|toon|none` is taken out,
 /// stored as `extra look "<name>"` and applied to what exists ([`apply_all`], first, so the
 /// edit's own lines win); every statement that makes a new mat, light, cam or obj gets the active
@@ -2071,12 +2133,12 @@ pub fn apply_all(s: &Scene, look: &str, planes: &[String]) -> Vec<String> {
 /// ```
 /// let s = kiln_lang::parse("kiln 1\nscene s\n").unwrap();
 /// let st = vec![(1, "light Sun sun strength=3".to_string()), (2, "mat Pool base=0.1,0.3,0.4".to_string())];
-/// let (out, set) = kiln_mcp::look::preset_stmts(&st, &s);
+/// let (out, set) = kiln_mcp::look::preset_stmts(&st, &s, std::path::Path::new("."));
 /// assert_eq!(set, None);
 /// assert_eq!(out[0].1, "light Sun sun strength=3 temp=5000 angle=2");
 /// assert_eq!(out[1].1, "mat Pool base=0.1,0.3,0.4 ior=1.333 transmission=0.985 rough=0.05");
 /// let st = vec![(1, "render look=toon res=640x360".to_string()), (2, "mat Skin base=1,0.5,0.4".to_string())];
-/// let (out, set) = kiln_mcp::look::preset_stmts(&st, &s);
+/// let (out, set) = kiln_mcp::look::preset_stmts(&st, &s, std::path::Path::new("."));
 /// assert_eq!(set, Some("toon"));
 /// let t: Vec<&str> = out.iter().map(|x| x.1.as_str()).collect();
 /// assert!(t.contains(&"extra look \"toon\"") && t.contains(&"render res=640x360"), "{t:?}");
@@ -2086,6 +2148,7 @@ pub fn apply_all(s: &Scene, look: &str, planes: &[String]) -> Vec<String> {
 pub fn preset_stmts(
     stmts: &[(usize, String)],
     s: &Scene,
+    dir: &std::path::Path,
 ) -> (Vec<(usize, String)>, Option<&'static str>) {
     let mut body = vec![];
     let mut chosen: Option<(&'static str, usize)> = None;
@@ -2151,7 +2214,7 @@ pub fn preset_stmts(
         if open && matches!(l, "realistic" | "cinematic") {
             out.push((no, "render mode=pt".into()));
         }
-        out.extend(apply_all(s, l, &planes).into_iter().map(|x| (no, x)));
+        out.extend(apply_all(s, l, &planes, dir).into_iter().map(|x| (no, x)));
     }
     let mut need = (false, false);
     let first = body.first().map(|b| b.0).unwrap_or(1);
@@ -2190,29 +2253,46 @@ mod probe_tests {
     fn cinematic_fills_in_only_what_is_unset() {
         use super::{look_hint, look_of, preset_stmts, Scene};
         let text = |s: &Scene, e: &str| -> Vec<String> {
-            let (out, set) = preset_stmts(&[(1, e.to_string())], s);
+            let (out, set) = preset_stmts(&[(1, e.to_string())], s, std::path::Path::new("."));
             assert_eq!(set, Some("cinematic"));
             out.into_iter().map(|x| x.1).collect()
         };
-        let head = "kiln 1\nscene s\nmesh c cube\nobj A mesh=c\nlight Sun sun strength=3 temp=6500\n";
+        let head =
+            "kiln 1\nscene s\nmesh c cube\nobj A mesh=c\nlight Sun sun strength=3 temp=6500\n";
         let s = kiln_lang::parse(head).unwrap();
         let t = text(&s, "render look=cinematic");
         assert!(t.contains(&"extra look \"cinematic\"".to_string()));
-        assert!(t.contains(&"light Sun angle=2".to_string()), "the light's own temp stays: {t:?}");
+        assert!(
+            t.contains(&"light Sun angle=2".to_string()),
+            "the light's own temp stays: {t:?}"
+        );
         assert_eq!(t.iter().filter(|l| l.starts_with("comp cine_")).count(), 4);
-        assert!(!t.iter().any(|l| l.contains("shutter")), "nothing moves: {t:?}");
+        assert!(
+            !t.iter().any(|l| l.contains("shutter")),
+            "nothing moves: {t:?}"
+        );
         // Applied, it parses, stays on for new things and has nothing left to add.
-        let new: Vec<_> = t.into_iter().filter(|l| !l.starts_with("light Sun")).collect();
+        let new: Vec<_> = t
+            .into_iter()
+            .filter(|l| !l.starts_with("light Sun"))
+            .collect();
         let s = kiln_lang::parse(&format!("{head}{}\n", new.join("\n"))).unwrap();
         assert_eq!(look_of(&s), ("cinematic", true));
         assert!(look_hint(&s).starts_with("look: cinematic"));
         assert!(!text(&s, "render look=cinematic").iter().any(|l| l.starts_with("comp") || l.starts_with("bloom")));
-        let (out, _) = preset_stmts(&[(1, "light Low sun strength=1".into())], &s);
+        let (out, _) = preset_stmts(&[(1, "light Low sun strength=1".into())], &s, std::path::Path::new("."));
         assert_eq!(out[0].1, "light Low sun strength=1 temp=5000 angle=2");
         // A scene's own grade is left alone.
-        let s = kiln_lang::parse(&format!("{head}comp mine exposure ev=0.5\nbloom strength=1\n")).unwrap();
+        let s = kiln_lang::parse(&format!(
+            "{head}comp mine exposure ev=0.5\nbloom strength=1\n"
+        ))
+        .unwrap();
         let t = text(&s, "render look=cinematic");
-        assert!(!t.iter().any(|l| l.starts_with("comp") || l.starts_with("bloom")), "{t:?}");
+        assert!(
+            !t.iter()
+                .any(|l| l.starts_with("comp") || l.starts_with("bloom")),
+            "{t:?}"
+        );
     }
 
     #[test]

@@ -186,10 +186,12 @@ fn batch_findings_and_compact_reply() {
 }
 
 /// Mean luma of the `inspect what=exposure` frame.
+#[cfg(feature = "render")]
 fn luma(s: &mut Srv) -> f32 {
     luma_at(s, 0)
 }
 
+#[cfg(feature = "render")]
 fn luma_at(s: &mut Srv, frame: i32) -> f32 {
     let t = s.ok("inspect", json!({"what": "exposure", "frame": frame}));
     let m = t
@@ -197,6 +199,23 @@ fn luma_at(s: &mut Srv, frame: i32) -> f32 {
         .nth(1)
         .unwrap_or_else(|| panic!("{t}"));
     m.split(' ').next().unwrap().parse().unwrap()
+}
+
+/// Nothing in the scene: said in words, not in the renderer's.
+#[test]
+#[ignore = "GPU: cargo test -- --include-ignored (through the GPU lock)"]
+#[cfg(feature = "render")]
+fn an_empty_scene_says_so() {
+    let d = dir("native_empty");
+    let mut s = Srv::start(&d, false);
+    s.ok("scene", json!({"open": "a.kiln"}));
+    s.edit("cam Cam pos=0,-4,1 rot=90,0,0");
+    let t = s.ok("inspect", json!({"what": "exposure"}));
+    assert!(
+        t.contains("nothing to show yet") && t.contains("add part=sphere"),
+        "{t}"
+    );
+    assert!(!t.contains("BVH"), "{t}");
 }
 
 /// Full reloads (material overrides load in full) must reach the frame: kiln-render keeps the
@@ -247,10 +266,48 @@ fn particles_from_a_plugin_reach_the_frame() {
     let dark = luma_at(&mut s, 24);
     s.edit("particles Title code=logo args={\"text\":\"KILN\",\"count\":3000,\"gather\":0.1,\"size\":0.05,\"glow\":20} gravity=0 lights=0");
     let t = s.ok("scene", json!({}));
-    assert!(t.contains("particles Title") && t.contains("code=logo"), "{t}");
+    assert!(
+        t.contains("particles Title") && t.contains("code=logo"),
+        "{t}"
+    );
     // the word stands from 0.1 s on
     let l = luma_at(&mut s, 24);
     assert!(l > dark + 0.02, "luma {l} with the word, {dark} without");
+}
+
+/// Rain brought in by its name is in the picture, and nothing else of the scene changed.
+#[test]
+#[ignore = "GPU: cargo test -- --include-ignored (through the GPU lock)"]
+#[cfg(feature = "render")]
+fn rain_by_name_reaches_the_frame() {
+    let d = dir("native_rain");
+    let mut s = Srv::start(&d, false);
+    s.ok("scene", json!({"open": "wet.kiln"}));
+    s.edit("world color=0.02,0.03,0.05 strength=1\nmesh ground plane size=12\nmat Tar base=0.05,0.05,0.05\nobj Ground mesh=ground mat=Tar\nlight Back area power=900 size=3 pos=0,5,4 aim=0,0,1");
+    let mut frame = |out: &str| {
+        s.ok(
+            "render",
+            json!({"mode": "fast", "frames": "20", "res": "640x360", "out": out, "wait": true}),
+        );
+        kiln_mcp::preview::decode_png(&std::fs::read(d.join(out)).unwrap()).unwrap()
+    };
+    let dry = frame("dry.png");
+    assert_eq!(dry.rgba, frame("dry2.png").rgba, "the same twice");
+    s.edit("add preset=rain");
+    let wet = s.ok(
+        "render",
+        json!({"mode": "fast", "frames": "20", "res": "640x360", "out": "wet.png", "wait": true}),
+    );
+    let img = kiln_mcp::preview::decode_png(&std::fs::read(d.join("wet.png")).unwrap()).unwrap();
+    let streaks = img.rgba.chunks(4).zip(dry.rgba.chunks(4));
+    let n = streaks
+        .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 8))
+        .count();
+    let share = n as f64 / (640.0 * 360.0);
+    assert!(
+        (0.005..0.6).contains(&share),
+        "{share} of the picture is rain: {wet}"
+    );
 }
 
 /// `scene open=<file.blend>` with an older .kiln next to it: the reply says the .blend changed.

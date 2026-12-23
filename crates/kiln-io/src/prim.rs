@@ -10,10 +10,11 @@ struct B {
 }
 
 impl B {
+    /// `uv` as in Blender, v up: a picture reads upright. The mesh keeps it as glTF, v from the top.
     fn v(&mut self, pos: [f32; 3], n: [f32; 3], uv: [f32; 2]) -> u32 {
         self.p.positions.push(pos);
         self.p.normals.push(n);
-        self.p.uv0.push(uv);
+        self.p.uv0.push([uv[0], 1.0 - uv[1]]);
         self.p.positions.len() as u32 - 1
     }
     fn t(&mut self, a: u32, b: u32, c: u32) {
@@ -216,7 +217,8 @@ fn cone(r1: f32, r2: f32, depth: f32, verts: u32) -> B {
             b.v(
                 [r * ph.cos(), r * ph.sin(), z],
                 [0.0, 0.0, nz],
-                [0.5 + ph.cos() / 2.0, 0.5 + ph.sin() / 2.0],
+                // not mirrored, seen from below either
+                [0.5 + nz * ph.cos() / 2.0, 0.5 + ph.sin() / 2.0],
             );
         }
         for j in 0..n {

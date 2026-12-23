@@ -1,6 +1,7 @@
 //! `cargo run --release -p kiln-seq --example seq_bench -- <work dir>`: 1080p timings.
 //! 1. composite only: 3 layers (scene-size texture, image, text) + yuv420p convert, waited per frame;
 //! 2. a 10 s 3-strip edit (colour/image/text), and 3. the same with a scene strip, both with 2 sounds.
+use kiln_mcp::gpu::EditScenes;
 use kiln_seq::gpu::{Gpu, Op, Src, TexKind};
 use std::path::Path;
 use std::process::Command;
@@ -135,13 +136,13 @@ fn main() {
     ] {
         let o = kiln_seq::Options {
             codec: Some(codec.into()),
-            spp: 1,
+            spp: Some(1),
             ..Default::default()
         };
         let r = kiln_seq::render_file(
             &d.join(format!("{name}.kiln")),
             &d.join(format!("{name}_{codec}.mp4")),
-            &o,
+            &o, &mut EditScenes::default()
         )
         .unwrap();
         println!("--- {name} {codec}\n{}", r.summary());

@@ -749,6 +749,17 @@ fn load_gltf_core<'a>(
         (w, h, rgba)
     }
 
+    // kiln patch k130: a material that says `extras.kiln_full` keeps its base picture at full size (a 360 picture around the
+    // camera has 1024 pixels for 45 degrees, not for all of them).
+    let full: std::collections::HashSet<usize> = root
+        .get("materials")
+        .and_then(|v| v.as_arr())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|m| m.get("extras").and_then(|e| e.get("kiln_full")).is_some())
+        .filter_map(|m| m.get("pbrMetallicRoughness")?.get("baseColorTexture")?.get("index")?.as_usize())
+        .filter_map(|t| textures_j.get(t)?.get("source")?.as_usize())
+        .collect();
     let mut decoded_images: Vec<Option<(u32, u32, std::sync::Arc<Vec<u8>>)>> = vec![None; images.len()];
     let dec_ptr = decoded_images.as_mut_ptr() as usize;
     let decode_one = |img_i: usize| {
@@ -762,7 +773,7 @@ fn load_gltf_core<'a>(
             ImgSource::None => None,
         };
         if let Some((w, h, rgba)) = dec {
-            let (cw, ch, crgba) = downscale_rgba_cap(w, h, rgba, 1024);
+            let (cw, ch, crgba) = downscale_rgba_cap(w, h, rgba, if full.contains(&img_i) { 16384 } else { 1024 });
             // SAFETY: each index `img_i` exclusively writes `decoded_images[img_i]`.
             unsafe {
                 *(dec_ptr as *mut Option<(u32, u32, std::sync::Arc<Vec<u8>>)>).add(img_i) =
@@ -802,29 +813,29 @@ fn load_gltf_core<'a>(
     // Drop raw owned image buffers immediately now that decode is complete.
     drop(img_sources);
 
-    // Deduplicate textures by `(src_image_idx, is_srgb)` and share `Arc<Vec<u8>>` with 0 copies!
-    let mut src_to_scene_lin: Vec<Option<u32>> = vec![None; images.len()];
-    let mut src_to_scene_srgb: Vec<Option<u32>> = vec![None; images.len()];
+    let samplers_j = root.get("samplers").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    // Deduplicate textures by `(src_image_idx, is_srgb, sampler)` and share `Arc<Vec<u8>>` with 0 copies!
+    let mut src_to_scene: std::collections::HashMap<(usize, bool, u32), u32> = std::collections::HashMap::new();
     let mut register_tex = |scene: &mut Scene, tex_idx: usize, is_srgb: bool| -> Option<u32> {
         // kiln patch k60: `EXT_texture_webp.source` when the texture has no plain (PNG/JPEG fallback) `source`.
         let tex_j = textures_j.get(tex_idx)?;
         let src_i = tex_j.get("source").and_then(|v| v.as_usize()).or_else(|| {
             tex_j.get("extensions")?.get("EXT_texture_webp")?.get("source")?.as_usize()
         })?;
-        let cache = if is_srgb { &mut src_to_scene_srgb } else { &mut src_to_scene_lin };
-        if let Some(existing) = cache.get(src_i).copied().flatten() {
+        let sampler = tex_j.get("sampler").and_then(|v| v.as_usize()).and_then(|i| samplers_j.get(i)).map_or(0, kiln_sampler);
+        if let Some(&existing) = src_to_scene.get(&(src_i, is_srgb, sampler)) {
             if tex_idx < gltf_tex_to_scene.len() {
                 gltf_tex_to_scene[tex_idx] = Some(existing);
             }
             return Some(existing);
         }
         let (tw, th, ref rgba_arc) = decoded_images.get(src_i)?.as_ref()?;
-        let id = scene.add_texture(Texture2D::from_shared_rgba8(
+        let mut tex = Texture2D::from_shared_rgba8(
             format!("{alias}_tex{tex_idx}"), *tw, *th, std::sync::Arc::clone(rgba_arc), is_srgb,
-        ));
-        if src_i < cache.len() {
-            cache[src_i] = Some(id);
-        }
+        );
+        tex.sampler = sampler;
+        let id = scene.add_texture(tex);
+        src_to_scene.insert((src_i, is_srgb, sampler), id);
         if tex_idx < gltf_tex_to_scene.len() {
             gltf_tex_to_scene[tex_idx] = Some(id);
         }
@@ -838,6 +849,7 @@ fn load_gltf_core<'a>(
         let mname = mj.get("extras").and_then(|e| e.get("jolteon_material_name"))
             .or_else(|| mj.get("name")).and_then(JVal::as_str).unwrap_or("gltf_mat").to_string();
         let mut pbr = OpenPbrParams::default();
+        pbr.coat_darkening = 0.0; // kiln patch m11: Blender's coat keeps back what it reflects, the base is not darker below it
         // glTF 2.0 spec §3.7.2.1 defaults: omitted baseColorFactor=[1,1,1,1], metallicFactor=1.0, roughnessFactor=1.0
         pbr.base_color = [1.0, 1.0, 1.0];
         pbr.base_metalness = 1.0;
@@ -1008,6 +1020,19 @@ fn load_gltf_core<'a>(
         if let Some(color) = extras.and_then(|e| e.get("jolteon_transmission_color")).and_then(JVal::as_vec3) {
             pbr.transmission_color = color;
         }
+        // kiln patch m20: coloured glass
+        if pbr.transmission_weight > 0.0 && extras.and_then(|e| e.get("jolteon_glass_tint")).and_then(|v| v.as_bool()).unwrap_or(false) {
+            pbr.flags |= jolteon_ir::LOBE_GLASS_TINT;
+            pbr.transmission_color = pbr.base_color.map(|c| c.clamp(0.0, 1.0).sqrt());
+        }
+        // kiln patch k118: window glass
+        if pbr.transmission_weight > 0.0 && extras.and_then(|e| e.get("jolteon_clear_shadow")).and_then(|v| v.as_bool()).unwrap_or(false) {
+            pbr.flags |= jolteon_ir::LOBE_CLEAR_SHADOW;
+        }
+        // kiln patch k133: a picture of the far world with its fog
+        if extras.and_then(|e| e.get("kiln_fog_in")).and_then(|v| v.as_bool()).unwrap_or(false) {
+            pbr.flags |= jolteon_ir::LOBE_FOG_IN;
+        }
         let mut mat = Material::from_pbr(if mname.is_empty() { format!("mat_{mi}") } else { mname }, pbr);
         // kiln patch k14: toon ramp, `jolteon_toon` = {"ramp": [[pos, r, g, b], ...], "interp": "CONSTANT" | "LINEAR"}
         // (k66: + optional "rim": width 0..1).
@@ -1035,6 +1060,10 @@ fn load_gltf_core<'a>(
         if let Some(r) = extras.and_then(|e| e.get("jolteon_bevel")).and_then(JVal::as_f32) {
             mat.detail.kiln_bevel_radius = r.max(0.0);
         }
+        // kiln patch m19: Kiln `mat vary=`.
+        if let Some(v) = extras.and_then(|e| e.get("jolteon_vary")).and_then(JVal::as_f32) {
+            mat.detail.kiln_vary = v.clamp(0.0, 1.0);
+        }
         // kiln patch c01: Kiln `mat vcol=true`.
         if extras.and_then(|e| e.get("jolteon_vertex_color")).and_then(|v| v.as_bool()).unwrap_or(false) {
             mat.pbr.flags |= jolteon_ir::LOBE_VERTEX_COLOR;
@@ -1043,6 +1072,10 @@ fn load_gltf_core<'a>(
         if let Some(a) = extras.and_then(|e| e.get("jolteon_sss")).and_then(JVal::as_arr) {
             let v = |i: usize| a.get(i).and_then(JVal::as_f32).unwrap_or(0.0);
             mtex.kiln_sss = [v(0).max(0.0), v(1).max(0.0), v(2).max(0.0), v(3).clamp(0.0, 1.0), v(4).clamp(-0.99, 0.99)];
+        }
+        // kiln patch k86: a body of fog, `KilnFogBody::volume`.
+        if let Some(a) = extras.and_then(|e| e.get("jolteon_volume")).and_then(JVal::as_arr) {
+            mtex.kiln_volume = std::array::from_fn(|i| a.get(i).and_then(JVal::as_f32).unwrap_or(0.0));
         }
         if let Some(src) = extras.and_then(|e| e.get("jolteon_shader")) {
             let src = src.as_str().ok_or_else(|| format!("material '{}': jolteon_shader must be text", mat.name))?;
@@ -1345,6 +1378,8 @@ fn load_gltf_core<'a>(
         }
         // kiln patch k47: Blender AgX look ("AgX - Punchy", ...), applied with the AgX view.
         scene.kiln_look = extras.get("jolteon_look").and_then(JVal::as_str).and_then(crate::agx_exact::look_index);
+        scene.kiln_transparent = extras.get("jolteon_transparent").and_then(JVal::as_bool).unwrap_or(false); // k116
+        scene.kiln_round = extras.get("jolteon_round").and_then(JVal::as_f32).map(|r| r.max(0.0)); // k119
         // kiln patch k48: the world's reflect sky (glossy rays only).
         scene.kiln_world_reflect = extras.get("jolteon_world_reflect").and_then(JVal::as_f32).unwrap_or(0.0).max(0.0);
         if let Some(g) = extras.get("jolteon_glare") {
@@ -1454,6 +1489,7 @@ fn load_gltf_core<'a>(
                 scene.env.bg_exposure_ev = 0.0;
             }
         }
+        scene.kiln_fog.bounces = extras.get("jolteon_fog_bounces").and_then(JVal::as_f32).unwrap_or(0.0).max(0.0) as u32;
         if let Some(world_vol) = extras.get("jolteon_world_volume") {
             let density = world_vol.get("density").and_then(JVal::as_f32).unwrap_or(0.0).max(0.0);
             if density > 1e-6 {
@@ -1466,6 +1502,14 @@ fn load_gltf_core<'a>(
                 }
                 if let Some(e) = world_vol.get("emission").and_then(JVal::as_vec3) {
                     scene.volume.emission = Vec3::from_array(e).max(Vec3::ZERO);
+                }
+                // kiln patch k86: height fog (Kiln `world fog_height= fog_base=`) and uneven density
+                let n = |k: &str| world_vol.get(k).and_then(JVal::as_f32).unwrap_or(0.0);
+                scene.volume.height_falloff = n("height_falloff").max(0.0);
+                scene.volume.height_base = n("height_base");
+                scene.volume.max_distance = n("max_distance").max(0.0);
+                if let Some(a) = world_vol.get("noise").and_then(JVal::as_arr) {
+                    scene.kiln_fog.noise = std::array::from_fn(|i| a.get(i).and_then(JVal::as_f32).unwrap_or(0.0));
                 }
                 // kiln patch k72: "bounds": [[min], [max]] (Z-up world; Kiln `world fog_min= fog_max=`)
                 let corner = |i: usize| world_vol.get("bounds").and_then(JVal::as_arr)?.get(i)?.as_vec3();
@@ -1490,6 +1534,13 @@ fn load_gltf_core<'a>(
             };
             light.mesh_emitter = area.get("shape").and_then(JVal::as_str) == Some("EMITTER");
             light.up = up;
+            // kiln patch k105: the angle of a soft box's grid, radians
+            if let (Some(s), jolteon_ir::LightKind::AreaRect { spread_rad, .. } | jolteon_ir::LightKind::AreaDisk { spread_rad, .. }) =
+                (area.get("spread").and_then(JVal::as_f32), &mut light.kind)
+            {
+                *spread_rad = s;
+            }
+            light.feather = area.get("soft").and_then(JVal::as_f32).unwrap_or(0.0).clamp(0.0, 1.0);
             light.falloff_smooth = area.get("smooth").and_then(JVal::as_f32).unwrap_or(0.0).max(0.0);
             if let Some(profile) = area.get("profile").and_then(JVal::as_arr) {
                 if profile.len() == 8 * 8 * 3 {
@@ -1569,6 +1620,11 @@ fn load_gltf_core<'a>(
                 obj.casts_shadow = node.get("extras").and_then(|e| e.get("jolteon_visible_shadow")).and_then(JVal::as_bool).unwrap_or(true);
                 // kiln patch k55: Blender `visible_camera` off (kiln `obj camera=false`).
                 obj.visible_camera = node.get("extras").and_then(|e| e.get("jolteon_visible_camera")).and_then(JVal::as_bool).unwrap_or(true);
+                // kiln patch k117
+                let on = |k: &str| node.get("extras").and_then(|e| e.get(k)).and_then(JVal::as_bool).unwrap_or(false);
+                (obj.is_shadow_catcher, obj.kiln_holdout) = (on("jolteon_shadow_catcher"), on("jolteon_holdout"));
+                // kiln patch k104
+                obj.light_sets = node.get("extras").and_then(|e| e.get("jolteon_light_sets")).and_then(JVal::as_f32).unwrap_or(0.0) as u32;
                 obj.is_collision_hull = is_collision_hull_name(&obj_name) || is_collision_hull_name(mname);
                 obj.lod_level = detect_lod_level(&obj_name).max(detect_lod_level(mname));
                 obj.is_hero = !obj.is_collision_hull && obj.lod_level == 0;
@@ -1686,6 +1742,21 @@ fn load_gltf_core<'a>(
             if !has_parent[ni] {
                 visit_node(ni, yup_to_zup, nodes, &mesh_scene_ids, cameras_j, khr_lights, alias, scene, &mut created_objs);
             }
+        }
+    }
+
+    // kiln patch k100: lights that cast no shadow.
+    let off = root.get("scenes").and_then(JVal::as_arr).and_then(|s| s.get(active_scene)).and_then(|s| s.get("extras"))
+        .and_then(|e| e.get("jolteon_no_shadow_lights")).and_then(JVal::as_arr).unwrap_or_default();
+    for l in &mut scene.lights {
+        l.no_shadow |= off.iter().any(|n| n.as_str() == Some(l.name.as_str()));
+    }
+    // kiln patch k104: lights for a set of objects, [name, number of the set].
+    let only = root.get("scenes").and_then(JVal::as_arr).and_then(|s| s.get(active_scene)).and_then(|s| s.get("extras"))
+        .and_then(|e| e.get("jolteon_only_lights")).and_then(JVal::as_arr).unwrap_or_default();
+    for l in &mut scene.lights {
+        for n in only.iter().filter_map(JVal::as_arr).filter(|n| n[0].as_str() == Some(l.name.as_str())) {
+            l.only = n[1].as_f32().unwrap_or(0.0) as u32;
         }
     }
 
@@ -2036,6 +2107,20 @@ fn kiln_toon_ramp_rgba8(stops: &[[f32; 4]], constant: bool) -> (u32, Vec<u8>) {
         px.extend_from_slice(&[q(c[0]), q(c[1]), q(c[2]), 255]);
     }
     (w, px)
+}
+
+/// kiln patch m18: a glTF sampler as `Texture2D::sampler` bits. Nearest as Blender's importer decides it (`set_filtering`): when
+/// both filters are nearest, mip levels aside, or the only one given is.
+fn kiln_sampler(s: &JVal) -> u32 {
+    let at = |k: &str| s.get(k).and_then(|v| v.as_usize());
+    let near = |f: Option<usize>| f.map(|f| matches!(f, 9728 | 9984 | 9986));
+    let nearest = matches!((near(at("minFilter")), near(at("magFilter"))), (Some(true), Some(true) | None) | (None, Some(true)));
+    let wrap = |k| match at(k) {
+        Some(33071) => 1,
+        Some(33648) => 2,
+        _ => 0,
+    };
+    u32::from(nearest) << 1 | wrap("wrapS") << 2 | wrap("wrapT") << 4
 }
 
 fn remap_blender_equirect(mut tex: Texture2D) -> Texture2D {

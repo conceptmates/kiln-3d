@@ -1,8 +1,11 @@
 //! Baked particle systems in Blender: for every frame Blender says where its camera is, `kiln-phys` turns the
 //! particles into quads (sorted back to front, as EEVEE draws them) or mesh copies, and `py/kiln_particles.py` shows
-//! them. A mesh per system and frame, never an object per particle.
+//! them. A mesh per system and frame, never an object per particle. `draw=fog` is a volume: the grid of densities the
+//! native renderers draw (`kiln_io::smoke`).
 use crate::BridgeError;
 use kiln_io::cloud::{unpack_look, unpack_rgb, Cloud, Vert, View};
+use kiln_io::smoke;
+use kiln_ir::particles::Draw;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,6 +20,7 @@ pub(crate) fn frame_bytes(clouds: &[Cloud]) -> u64 {
     clouds
         .iter()
         .map(|c| match c.protos.is_empty() {
+            _ if c.p.draw == Draw::Fog => 4 * smoke::SIDE.pow(3) as u64,
             true => 208 * (c.quads_each() * c.peak()) as u64,
             false => 84 * c.peak() as u64,
         })
@@ -68,7 +72,22 @@ pub(crate) fn write(
     let name = |id: kiln_ir::Id| s.object(id).map(|o| o.name.clone());
     for (i, c) in clouds.iter().enumerate() {
         let tag = format!("{}-{frame}-{i}", std::process::id());
-        if c.protos.is_empty() {
+        if c.p.draw == Draw::Fog {
+            let Some(host) = name(c.host) else { continue };
+            let volume = c.p.mat.and_then(|m| s.material(m)?.volume.clone());
+            let (density, color, aniso, noise) = match &volume {
+                Some(v) => (v.density, v.color, v.anisotropy, crate::compile::fog_noise(&v.noise)),
+                None => (smoke::PLAIN[0], [smoke::PLAIN[1]; 3], 0.0, Value::Null),
+            };
+            let g = smoke::grid(c, frame as f64).map_err(|e| bad(c, e))?;
+            let file = save(format!("{tag}.prt"), &[g.as_ref().map(|g| g.values.clone()).unwrap_or_default()]).map_err(|e| bad(c, e))?;
+            out.push(match g {
+                Some(g) => json!({"host": host, "smoke": true, "file": file, "lo": g.lo, "cell": g.cell, "dims": g.dims,
+                    "density": density * g.peak, "aniso": aniso, "noise": noise,
+                    "color": [color[0] * g.rgb[0], color[1] * g.rgb[1], color[2] * g.rgb[2]]}),
+                None => json!({"host": host, "smoke": true, "file": file, "dims": [0, 0, 0]}),
+            });
+        } else if c.protos.is_empty() {
             let Some(host) = name(c.host) else { continue };
             let mut q = vec![Vert::default(); 4 * c.quads_each() * c.peak()];
             let n = c

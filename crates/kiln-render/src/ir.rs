@@ -9,10 +9,11 @@
 use crate::anim::NodeLocal;
 use crate::error::{load_err, Result};
 use crate::gltf_scene::{GltfOptions, GltfScene};
+use crate::lamps::Lamps;
+use crate::lens::Lens;
 use crate::source::{FrameDeltas, MaterialParams, SceneSnapshot, SceneSource};
 use kiln_io::glb::Assets;
 use kiln_ir::{Change, ChangeSet, Id, ObjKind, Scene};
-use crate::lens::Lens;
 use std::collections::HashMap;
 
 /// How to load a kiln-ir scene.
@@ -21,8 +22,11 @@ pub struct IrOptions {
     /// glTF driver options (HDRI copies, glare, aspect). `dynamic_all` is set from `max_editable_objects`.
     pub gltf: GltfOptions,
     /// Scenes with at most this many objects keep every mesh object as its own TLAS instance, so any move is
-    /// applied in place; larger scenes coalesce static meshes and re-upload when one of them moves.
+    /// applied in place; larger scenes coalesce small meshes that are drawn once and re-upload when one of them moves.
     pub max_editable_objects: usize,
+    /// Follow `render lod=`: detail levels (`kiln_geo::lod`) for the shot. `false` = every object as it is (for a view
+    /// that leaves the scene's camera).
+    pub levels: bool,
 }
 
 impl Default for IrOptions {
@@ -30,6 +34,7 @@ impl Default for IrOptions {
         Self {
             gltf: GltfOptions::default(),
             max_editable_objects: 4096,
+            levels: true,
         }
     }
 }
@@ -49,16 +54,31 @@ pub struct ApplyReport {
 pub struct IrSource {
     gltf: GltfScene,
     prev: Scene,
+    /// `prev` as it is drawn: simulated, its code run, its cameras and sky worked out. Known after the first edit in place.
+    plain: Option<Scene>,
     opts: IrOptions,
     /// IR object id -> scene objects (Jolteon) it became.
     objects_of: HashMap<Id, Vec<u32>>,
     /// IR material id -> Jolteon material index (matched by name).
     material_of: HashMap<Id, u32>,
+    /// Detail levels in use; they fit the camera's path as loaded.
+    pub levels: Option<kiln_io::geo::Levels>,
     /// The compositor graph, when the scene has `comp` lines (a lone `bloom` line is jolteon's own glare).
     comp: Option<std::rc::Rc<kiln_comp::Graph>>,
+    /// The colour table of `render lut=`.
+    pub(crate) lut: Option<std::sync::Arc<jolteon_ir::KilnLut>>,
     /// Baked particle systems.
     pub(crate) clouds: Vec<crate::particles::Bound>,
+    /// Smoke and fire.
+    pub(crate) gas: Vec<crate::gas::Bound>,
+    /// Liquids.
+    pub(crate) liquid: Vec<crate::liquid::Bound>,
+    /// The film around the scene.
+    pub(crate) reel: Option<crate::reel::Bound>,
+    /// Objects that stand for Gaussian splats.
+    pub(crate) splats: Vec<crate::splats::Bound>,
     lens: Lens,
+    lamps: Lamps,
 }
 
 /// Edits a [`ChangeSet`] maps to without a re-upload.
@@ -67,6 +87,58 @@ pub(crate) struct IrEdit {
     pub(crate) locals: Vec<(usize, NodeLocal)>,
     pub(crate) deltas: FrameDeltas,
     pub(crate) count: usize,
+    /// The edited scene as it is drawn, for [`IrSource::set_ir`].
+    pub(crate) plain: Option<Scene>,
+}
+
+/// Does `o` hang on object `id` (or is it that object)?
+fn stands_on(s: &Scene, o: &kiln_ir::Object, id: Id) -> bool {
+    let mut at = Some(o);
+    for _ in 0..s.objects.len() {
+        match at {
+            Some(x) if x.id == id => return true,
+            Some(x) => at = x.parent.and_then(|p| s.object(p)),
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Objects the renderer never merges with others (a mesh drawn more than once, or a big one) have a place of their own
+/// on the card: they can move there, however many objects the scene has.
+fn own_place(snap: &mut crate::SceneSnapshot) {
+    const MERGED: usize = 50_000; // triangles, `plan_instanced_scene_dyn`
+    let mut of = vec![0u32; snap.scene.meshes.len()];
+    for o in snap.scene.objects.iter().filter(|o| o.visible) {
+        of[o.mesh_idx] += 1;
+    }
+    for (o, d) in snap.scene.objects.iter().zip(&mut snap.dynamic) {
+        *d |= o.visible && (of[o.mesh_idx] > 1 || snap.scene.meshes[o.mesh_idx].indices.len() > MERGED);
+    }
+}
+
+impl IrSource {
+    /// The scene's objects, and which of the renderer's objects each became (its strands too).
+    pub(crate) fn named(&self, scene: &jolteon_ir::Scene) -> crate::session::Named {
+        let all = &self.prev.objects;
+        let at: HashMap<Id, usize> = all.iter().enumerate().map(|(k, o)| (o.id, k)).collect();
+        let mut of: Vec<(usize, usize)> = vec![];
+        for (k, o) in all.iter().enumerate() {
+            of.extend(self.objects_of(o.id).iter().map(|i| (*i as usize, k)));
+        }
+        let own: HashMap<String, usize> =
+            all.iter().enumerate().filter(|(_, o)| !o.strands.is_empty()).map(|(k, o)| (format!("{}.strands", o.name), k)).collect();
+        if !own.is_empty() {
+            of.extend(scene.objects.iter().enumerate().filter_map(|(i, o)| Some((i, *own.get(&o.name)?))));
+        }
+        // a surface is its line's
+        of.extend(self.liquid.iter().filter_map(|b| Some((b.object, *at.get(&b.line())?))));
+        crate::session::Named {
+            names: all.iter().map(|o| o.name.clone()).collect(),
+            parent: all.iter().map(|o| at.get(&o.parent?).copied()).collect(),
+            of,
+        }
+    }
 }
 
 fn is_cl(o: &kiln_ir::Object) -> bool {
@@ -76,14 +148,47 @@ fn is_cl(o: &kiln_ir::Object) -> bool {
 impl IrSource {
     /// Export `scene` (meshes resolved through `assets`) and load it.
     pub fn new(scene: &Scene, assets: &mut Assets, opts: &IrOptions) -> Result<Self> {
+        let r = &scene.render;
+        if jolteon_ir::ToneMapper::from_str_opt(&r.view).is_none() {
+            let m = "is drawn by mode=blender only; fast and pt have AgX, Standard, Filmic, \"Khronos PBR Neutral\" and \"ACES 1.3\"";
+            return Err(load_err(format!("render view=\"{}\" {m}", r.view)));
+        }
+        let lut = match &r.lut {
+            Some(f) => {
+                let bad = |e: String| load_err(format!("render lut=\"{f}\": {e}"));
+                let t = std::fs::read(assets.path(f)).map_err(|e| bad(e.to_string()))?;
+                let c = kiln_io::convert::files::cube::read(&String::from_utf8_lossy(&t)).map_err(bad)?.mixed(r.lut_mix);
+                Some(std::sync::Arc::new(jolteon_ir::KilnLut { size: c.size, rgb: c.rgb }))
+            }
+            None => None,
+        };
         let comp = if scene.render.comp.is_empty() {
             None
         } else {
-            let g = kiln_lang::comp::graph(&scene.render).map_err(|e| load_err(format!("comp graph: {e}")))?;
+            let g = kiln_lang::comp::graph(&scene.render)
+                .map_err(|e| load_err(format!("comp graph: {e}")))?;
             Some(std::rc::Rc::new(g))
         };
-        let mut ex = kiln_io::export::export(scene, assets)
-            .map_err(|e| load_err(format!("kiln-io export: {e}")))?;
+        let mut sets: Vec<Vec<Id>> = scene.lit_only().into_iter().map(|x| x.1).collect();
+        sets.sort();
+        sets.dedup();
+        let most = jolteon_ir::Light::SETS;
+        if sets.len() > most {
+            return Err(load_err(format!("lights are for {} different sets of objects (only=), {most} is the most", sets.len())));
+        }
+        // only where `render lod=` asks: making them took longer than they saved (docs/GEO.md)
+        let px = scene.render.lod.filter(|px| opts.levels && *px > 0.0);
+        assets.levels = Some((px.unwrap_or(0.0), 0));
+        assets.leveled = None;
+        // files that are read further on: they count for [`Assets::unchanged`] too
+        for f in scene.world.hdri.as_deref().into_iter().chain(scene.world.pano.iter().map(|p| p.file.as_str())) {
+            assets.path(f);
+        }
+        let t = kiln_io::times::step("export");
+        let ex = kiln_io::export::export(scene, assets);
+        drop(t);
+        assets.levels = None;
+        let mut ex = ex.map_err(|e| load_err(format!("kiln-io export: {e}")))?;
         // `world reflect=` (explicit or the IR's automatic dark-world + polished-metal rule): kiln-bridge builds it
         // into the Blender world graph; the native renderers get it as `world.reflect` (jolteon k48).
         let reflect = scene.reflect();
@@ -94,24 +199,60 @@ impl IrSource {
         }
         // `obj shadow=false` / `camera=false`: kiln-bridge hands them to Blender (`rays`); the native renderers get
         // them as node extras (`extras::inject`).
-        let rays: Vec<serde_json::Value> = scene
-            .objects
-            .iter()
-            .filter(|o| !o.shadow || !o.camera)
-            .map(|o| serde_json::json!({"object": o.name, "shadow": o.shadow, "camera": o.camera}))
+        // A liquid's surface and films are not in the scene as it is written.
+        let own = scene.objects.iter().map(|o| (&o.name, [o.shadow, o.camera, o.shadow_catcher, o.holdout]));
+        let rays: Vec<serde_json::Value> = own
+            .chain(assets.liquid.iter().flat_map(|f| &f.flags).map(|(n, f)| (n, *f)))
+            .filter(|(_, f)| *f != [true, true, false, false])
+            .map(|(name, [shadow, camera, catcher, holdout])| {
+                serde_json::json!({"object": name, "shadow": shadow, "camera": camera, "catcher": catcher, "holdout": holdout})
+            })
             .collect();
         if !rays.is_empty() {
             if let Some(m) = ex.extras.as_object_mut() {
                 m.insert("kiln_rays".into(), serde_json::Value::Array(rays));
             }
         }
+        // `render bounces=` and the longer paths that glass needs, as kiln-bridge hands them to Cycles
+        if let Some(r) = ex.extras.get_mut("render").and_then(|r| r.as_object_mut()) {
+            let limits = r.entry("cycles").or_insert_with(|| serde_json::json!({}));
+            for (k, n) in ["max_bounces", "diffuse_bounces", "glossy_bounces", "transmission_bounces"].iter().zip(scene.bounces_wet()) {
+                limits[*k] = n.into();
+            }
+        }
+        // what a key shows must be there, even if it is hidden at first
+        if let Some(h) = ex.extras.get_mut("hidden_in_scene").and_then(|h| h.as_array_mut()) {
+            let shown = |id: Id| ex.shown.iter().any(|t| t.target == id);
+            let poured = |n: &str| assets.liquid.iter().any(|f| f.flags.first().is_some_and(|x| x.0 == n) && shown(f.object));
+            let keyed = |n: &str| scene.objects.iter().any(|o| o.name == n && shown(o.id)) || poured(n);
+            h.retain(|n| n.as_str().is_none_or(|n| !keyed(n)));
+        }
         let mut g = opts.gltf.clone();
         g.dynamic_all = scene.objects.len() <= opts.max_editable_objects;
+        if !g.dynamic_all {
+            let keyed: std::collections::HashSet<Id> = ex.shown.iter().map(|t| t.target).collect();
+            g.dynamic_nodes = (0..ex.nodes.len()).filter(|i| keyed.contains(&ex.nodes[*i])).collect();
+        }
         if g.aspect.is_none() && scene.render.res[1] > 0 {
             g.aspect = Some(scene.render.res[0] as f32 / scene.render.res[1] as f32);
         }
         let clouds = std::mem::take(&mut ex.clouds);
+        let gas = std::mem::take(&mut assets.gas);
+        let liquid = std::mem::take(&mut assets.liquid);
+        let reel = assets.reel.take();
+        let t = kiln_io::times::step("read glTF");
         let mut gltf = GltfScene::from_bytes(&scene.name, &ex.glb, &ex.extras, &g)?;
+        // the file's camera is the first one; [`Lens`] looks through any other
+        if let Some(c) = scene.objects.iter().find_map(|o| if let ObjKind::Camera(c) = &o.kind { Some(c) } else { None }) {
+            gltf.see_from(c.near(kiln_ir::Mode::Pt));
+        }
+        drop(t);
+        let t = kiln_io::times::step("share");
+        crate::share::share(gltf.snapshot_mut());
+        drop(t);
+        let t = kiln_io::times::step("strands and the rest");
+        gltf.attach_graphs(&ex.graphs, assets);
+        gltf.trace_glass(scene.traces_water());
         // objects that baking the physics adds come after the scene's own
         let clouds = if clouds.is_empty() {
             vec![]
@@ -134,7 +275,7 @@ impl IrSource {
             }
         }
         let jm = &gltf.snapshot().scene.materials;
-        let material_of = scene
+        let material_of: HashMap<Id, u32> = scene
             .materials
             .iter()
             .filter_map(|m| {
@@ -143,17 +284,88 @@ impl IrSource {
                     .map(|i| (m.id, i as u32))
             })
             .collect();
+        // `strands` lines: grown here, on the mesh the renderer loaded (k87).
+        for o in &scene.objects {
+            for s in &o.strands {
+                let of = objects_of.get(&o.id).cloned().unwrap_or_default();
+                let map = s.map.as_ref().map(|r| kiln_io::mask::Mask::load(assets, r)).transpose().map_err(|e| load_err(format!("strands on {}: {e}", o.name)))?;
+                let snap = gltf.snapshot();
+                let areas: Vec<f64> = of.iter().enumerate().map(|(k, &oi)| crate::strands::area(snap, oi as usize, k, s)).collect();
+                let all: f64 = areas.iter().sum::<f64>().max(1e-30);
+                for (k, (&oi, a)) in of.iter().zip(&areas).enumerate() {
+                    let part = kiln_ir::strands::Strands { count: (f64::from(s.count) * a / all).round() as u32, ..s.clone() };
+                    let mat = s.mat.and_then(|m| material_of.get(&m).copied());
+                    crate::strands::add(gltf.snapshot_mut(), oi as usize, k, &part, mat, map.as_ref(), &o.name);
+                }
+            }
+        }
+        if scene.world.fog.is_some_and(|g| g.height > 0.0) && !scene.world.fog_over.is_empty() {
+            let on: Vec<usize> = scene.below(&scene.world.fog_over).iter().filter_map(|i| objects_of.get(i)).flatten().map(|o| *o as usize).collect();
+            let land = crate::fog::land(&gltf.snapshot().scene, &on);
+            let snap = gltf.snapshot_mut();
+            if land.is_none() {
+                snap.warnings.push("world fog_over=: these objects have no ground to lie on, the fog lies above z = 0".into());
+            }
+            snap.scene.kiln_fog.land = land;
+        }
+        gltf.snapshot_mut().scene.kiln_fog.clouds = crate::fog::clouds(scene);
+        // the sun of a sky is seen in it
+        let of_sky = scene.world.sky.and_then(|_| scene.objects.iter().find(|o| matches!(&o.kind, ObjKind::Light(l) if l.sky)));
+        let snap = gltf.snapshot_mut();
+        snap.scene.kiln_fog.sun_disc = of_sky.and_then(|o| snap.scene.lights.iter().position(|l| l.name == o.name)).map(|i| i as u32);
+        let mut splats = vec![];
+        let mut read: HashMap<Id, Option<std::sync::Arc<_>>> = HashMap::new();
+        for o in &scene.objects {
+            let ObjKind::Mesh(mi) = &o.kind else { continue };
+            let Some(m) = scene.mesh(mi.mesh) else { continue };
+            let kiln_ir::MeshSrc::Ref(r) = &m.src else { continue };
+            if let std::collections::hash_map::Entry::Vacant(e) = read.entry(m.id) {
+                let s = kiln_io::load::splats(assets, r).map_err(|e| load_err(format!("mesh {}: {e}", m.name)))?;
+                e.insert(s.map(std::sync::Arc::new));
+            }
+            let Some(Some(data)) = read.get(&m.id) else { continue };
+            let tint = m.mats.first().and_then(|id| scene.materials.iter().find(|x| x.id == *id)).map_or([1.0; 3], |x| [x.base[0], x.base[1], x.base[2]]);
+            for &object in objects_of.get(&o.id).into_iter().flatten() {
+                splats.push(crate::splats::Bound { object: object as usize, data: data.clone(), tint });
+            }
+        }
+        // the films come after the scene's own objects
+        let films: Vec<(usize, usize)> = gltf.object_nodes().to_vec();
+        let liquid = crate::liquid::bind(gltf.snapshot_mut(), liquid, |id| films.iter().filter(|(_, ni)| ex.nodes.get(*ni) == Some(&id)).map(|(oi, _)| *oi).collect());
+        // keys of its line show and hide it
+        for b in &liquid {
+            objects_of.entry(b.surface()).or_default().push(b.object as u32);
+        }
+        let of = |id: Id| {
+            (scene.object(id).map(|o| o.name.clone()).unwrap_or_default(), objects_of.get(&id).cloned().unwrap_or_default())
+        };
+        let gas = gas.into_iter().map(|g| crate::gas::Bound { objects: objects_of.get(&g.object).map_or(vec![], |v| v.iter().map(|i| *i as usize).collect()), gas: g }).collect();
+        let lamps = Lamps::new(&gltf.snapshot().scene, std::mem::take(&mut ex.lights), std::mem::take(&mut ex.shown), of);
         let mut src = Self {
+            lut,
+            gas,
+            liquid,
+            reel: reel.map(|r| crate::reel::Bound::new(r, &gltf.snapshot().scene)),
             comp,
             gltf,
             prev: scene.clone(),
             opts: opts.clone(),
             objects_of,
             material_of,
+            levels: assets.leveled,
+            plain: None,
             clouds,
+            splats,
             lens: Lens::new(scene, std::mem::take(&mut ex.camera_tracks)),
+            lamps,
         };
-        src.gltf.snapshot_mut().warnings.extend(kiln_ir::camera::idle_keys(scene));
+        if !g.dynamic_all {
+            own_place(src.gltf.snapshot_mut());
+        }
+        let told = &mut src.gltf.snapshot_mut().warnings;
+        told.extend(kiln_ir::keys::idle(scene));
+        told.extend(kiln_ir::matgraph::idle_channels(scene));
+        drop(t);
         // what the shot starts with, also the size of a ray table on the GPU
         let mut d = FrameDeltas::default();
         let tl = src.gltf.snapshot().timeline;
@@ -174,8 +386,16 @@ impl IrSource {
         let r = s.render.res.map(|v| v.max(1) as f32);
         let aspect = self.opts.gltf.aspect.unwrap_or(r[0] / r[1]);
         let base = out.camera.unwrap_or(self.gltf.snapshot().scene.camera);
-        let node = |id: Id| s.objects.iter().position(|o| o.id == id).and_then(|ni| self.gltf.node_world(ni));
-        let Some((cam, rays)) = self.lens.camera(s, [centre, t].map(|t| (t * fps) as f32), aspect, base, node) else {
+        let node = |id: Id| {
+            s.objects
+                .iter()
+                .position(|o| o.id == id)
+                .and_then(|ni| self.gltf.node_world(ni))
+        };
+        let Some((cam, rays)) =
+            self.lens
+                .camera(s, [centre, t].map(|t| (t * fps) as f32), aspect, base, node)
+        else {
             return false;
         };
         out.camera = Some(cam);
@@ -183,9 +403,21 @@ impl IrSource {
         true
     }
 
+    fn lamps_at(&self, centre: f64, t: f64, out: &mut FrameDeltas) {
+        let snap = self.gltf.snapshot();
+        let fps = snap.timeline.fps;
+        self.lamps.sample(&snap.scene, [centre, t].map(|t| (t * fps) as f32), fps as f32, out);
+    }
+
     /// The camera that is on at `time`.
     pub(crate) fn camera_at(&self, time: f64) -> Option<Id> {
-        self.prev.active_camera((time * self.gltf.snapshot().timeline.fps).round() as i32)
+        self.prev
+            .active_camera((time * self.gltf.snapshot().timeline.fps).round() as i32)
+    }
+
+    /// `world room_light=` (k132).
+    pub(crate) fn room_light(&self) -> bool {
+        self.prev.world.room_light
     }
 
     /// The stereo pair of the camera at `time`.
@@ -219,6 +451,7 @@ impl IrSource {
         &self,
         scene: &Scene,
         cs: &ChangeSet,
+        assets: &mut Assets,
     ) -> std::result::Result<IrEdit, String> {
         if cs.from != self.prev.rev || cs.to != scene.rev {
             return Err(format!(
@@ -226,18 +459,48 @@ impl IrSource {
                 cs.from, cs.to, self.prev.rev
             ));
         }
-        // any edit can change the simulated motion and what code makes, which are baked at load
-        if scene.needs_bake() || self.prev.needs_bake() {
-            return Err("physics and code are baked again".into());
+        if scene.reflect() != self.prev.reflect() {
+            return Err("the world is reflected otherwise".into());
         }
-        if scene.has_moves() || self.prev.has_moves() {
-            return Err("camera moves are keyed again".into());
-        }
-        let same_objects = scene.objects.len() == self.prev.objects.len()
+        // where motion, things made by code, cameras, a sky or a panorama are worked out from the rest of the scene: what
+        // the edit changes in what is drawn, not only in what is written
+        let made = |s: &Scene| s.needs_bake() || s.has_moves() || s.has_shots() || s.world.sky.is_some() || s.world.pano.is_some();
+        let (first, is, drawn);
+        let mut plain_now = None;
+        let (prev, scene, changes) = if made(scene) || made(&self.prev) {
+            let mut plain = |s: &Scene| {
+                let all = kiln_io::phys::lowered_all(s, assets).map(|(s, c)| (s.into_owned(), c)).map_err(|e| e.to_string());
+                assets.reel = None; // the film that runs goes on
+                let gas = std::mem::take(&mut assets.gas);
+                all.map(|(s, c)| (s, c, gas))
+            };
+            let was = match &self.plain {
+                Some(s) => s,
+                None => {
+                    first = plain(&self.prev)?.0;
+                    &first
+                }
+            };
+            let (s, clouds, gas) = plain(scene)?;
+            // the bakes that travel beside the scene
+            if clouds.len() != self.clouds.len() || !clouds.iter().zip(&self.clouds).all(|(a, b)| a.same(&b.cloud)) {
+                return Err("the particles are others".into());
+            }
+            if gas.len() != self.gas.len() || !gas.iter().zip(&self.gas).all(|(a, b)| *a == b.gas) {
+                return Err("the smoke is another one".into());
+            }
+            is = s;
+            drawn = kiln_ir::diff(was, &is);
+            plain_now = Some(());
+            (was, &is, &drawn.changes)
+        } else {
+            (&self.prev, scene, &cs.changes)
+        };
+        let same_objects = scene.objects.len() == prev.objects.len()
             && scene
                 .objects
                 .iter()
-                .zip(&self.prev.objects)
+                .zip(&prev.objects)
                 .all(|(a, b)| a.id == b.id);
         if !same_objects {
             return Err("objects were added, removed or reordered".into());
@@ -248,20 +511,33 @@ impl IrSource {
             .enumerate()
             .map(|(i, o)| (o.id, i))
             .collect();
+        let moves = changes.iter().any(|c| matches!(c, Change::Transform(_)));
+        if moves && self.gltf.snapshot().scene.kiln_fog.land.is_some() {
+            return Err("the fog lies on the ground again".into());
+        }
+        if self.levels.is_some() && moves {
+            return Err("detail levels are chosen again".into());
+        }
         let mut e = IrEdit::default();
-        for ch in &cs.changes {
+        for ch in changes {
             match *ch {
                 Change::Transform(id) => {
                     let ni = *node_of
                         .get(&id)
                         .ok_or_else(|| format!("unknown object {id:?}"))?;
                     let o = &scene.objects[ni];
+                    if prev.object(id).is_some_and(|p| p.xf.scale != o.xf.scale) {
+                        if let Some(f) = scene.objects.iter().find(|f| !f.strands.is_empty() && stands_on(scene, f, id)) {
+                            // their lengths are metres in the scene, whatever the scale
+                            return Err(format!("strands of {} grow again at the new scale", f.name));
+                        }
+                    }
                     let pcl = o.parent.and_then(|p| scene.object(p)).is_some_and(is_cl);
                     let (t, r, s) = kiln_io::conv::ir_to_trs(&o.xf, is_cl(o), pcl);
                     e.locals.push((ni, NodeLocal::Trs { t, r, s }));
                 }
                 Change::Object(id) => {
-                    let (Some(a), Some(b)) = (self.prev.object(id), scene.object(id)) else {
+                    let (Some(a), Some(b)) = (prev.object(id), scene.object(id)) else {
                         return Err(format!("unknown object {id:?}"));
                     };
                     let mut a2 = a.clone();
@@ -302,14 +578,14 @@ impl IrSource {
                     }
                 }
                 Change::Material(id) => {
-                    let (Some(a), Some(b)) = (self.prev.material(id), scene.material(id)) else {
+                    let (Some(a), Some(b)) = (prev.material(id), scene.material(id)) else {
                         return Err(format!("unknown material {id:?}"));
                     };
                     let mut a2 = a.clone();
                     a2.base = b.base;
                     a2.metal = b.metal;
                     a2.rough = b.rough;
-                    if a2 != *b || b.toon.is_some() || a.base[3] != b.base[3] {
+                    if a2 != *b || b.toon.is_some() || b.graph.is_some() || b.unlit || !self.splats.is_empty() || a.base[3] != b.base[3] {
                         return Err(format!(
                             "material {} changed beyond base colour / metal / rough",
                             b.name
@@ -333,6 +609,7 @@ impl IrSource {
             }
             e.count += 1;
         }
+        e.plain = plain_now.map(|()| scene.clone());
         Ok(e)
     }
 
@@ -365,9 +642,11 @@ impl IrSource {
         self.comp.clone()
     }
 
-    pub(crate) fn set_ir(&mut self, scene: &Scene) {
+    pub(crate) fn set_ir(&mut self, scene: &Scene, plain: Option<Scene>) {
         self.prev = scene.clone();
-        self.lens = Lens::new(scene, vec![]);
+        self.plain = plain;
+        let keys = std::mem::take(&mut self.lens.keys);
+        self.lens = Lens::new(scene, keys);
     }
 }
 
@@ -378,13 +657,15 @@ impl SceneSource for IrSource {
     fn sample(&mut self, t: f64, out: &mut FrameDeltas) {
         self.gltf.sample(t, out);
         self.lens_at(t, t, out);
+        self.lamps_at(t, t, out);
     }
     fn sample_shutter(&mut self, centre: f64, t: f64, out: &mut FrameDeltas) {
         self.gltf.sample_shutter(centre, t, out);
         self.lens_at(centre, t, out);
+        self.lamps_at(centre, t, out);
     }
     fn shutter(&self) -> f64 {
-        f64::from(self.prev.render.shutter)
+        f64::from(self.prev.shutter())
     }
 }
 
@@ -420,6 +701,45 @@ mod tests {
         s
     }
 
+    /// A plain lens comes from the glTF, any other from [`Lens`]: neither cuts what is near unless `clip=` says so, moving or not.
+    #[test]
+    fn only_a_written_clip_cuts_what_is_near() {
+        for lens in ["", " shift=0.1,0"] {
+            for (clip, near) in [("", kiln_ir::Camera::FREE), (" clip=0.1..1000", 0.1), (" clip=0.02..50", 0.02)] {
+                for keys in ["", "clip go\ntrack go C.pos linear 0:0,-5,0 10:0,-4,0\n"] {
+                    let s = kiln_lang::parse(&format!("kiln 1\nscene s\nmesh m cube\nobj Box mesh=m\ncam C pos=0,-5,0 rot=90,0,0{lens}{clip}\n{keys}")).unwrap();
+                    let mut src = IrSource::new(&s, &mut Assets::new("."), &IrOptions::default()).unwrap();
+                    let mut d = FrameDeltas::default();
+                    src.sample(0.1, &mut d);
+                    let got = [src.snapshot().scene.camera.z_near, d.camera.map_or(near, |c| c.z_near)];
+                    assert_eq!(got, [near; 2], "{lens}{clip} {keys}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounce_limits_reach_the_path_tracer() {
+        let limits = |s: &Scene| {
+            let src = IrSource::new(s, &mut Assets::new("."), &IrOptions::default()).unwrap();
+            let c = src.snapshot().scene.cycles_sampling.unwrap();
+            assert_eq!(c.indirect_clamp, 10.0);
+            (c.max_bounces, c.bounce_limits.unwrap())
+        };
+        let mut s = scene();
+        assert_eq!(limits(&s), (12, [4, 4, 12]));
+        s.render.bounces = Some([5, 2, 2, 3, 8]);
+        assert_eq!(limits(&s), (5, [2, 2, 3]));
+        s.render.extras.insert("cycles".into(), serde_json::json!({"glossy_bounces": 9}));
+        assert_eq!(limits(&s), (5, [2, 9, 3]));
+        // glass wants longer paths, here as in Blender mode
+        let mut s = scene();
+        let id = s.alloc_id();
+        s.materials.push(kiln_ir::Material::new(id, "glass"));
+        s.materials[0].transmission = 1.0;
+        assert_eq!(limits(&s), (16, [4, 16, 16]));
+    }
+
     #[test]
     fn moves_map_in_place_and_others_reload() {
         let s0 = scene();
@@ -432,7 +752,7 @@ mod tests {
         xf.pos = [1.0, 2.0, 3.0];
         tx.set_xf(bx, xf).unwrap();
         let cs = tx.commit().unwrap();
-        let e = src.plan(&s1, &cs).unwrap();
+        let e = src.plan(&s1, &cs, &mut Assets::new(".")).unwrap();
         assert_eq!((e.locals.len(), e.count), (1, 1));
         // glTF space is Y-up: Blender (x, y, z) -> glTF (x, z, -y).
         if let NodeLocal::Trs { t, .. } = e.locals[0].1 {
@@ -448,7 +768,7 @@ mod tests {
             l.power = 500.0;
         }
         let cs2 = tx.commit().unwrap();
-        assert!(src.plan(&s2, &cs2).is_err());
+        assert!(src.plan(&s2, &cs2, &mut Assets::new(".")).is_err());
         assert!(src
             .plan(
                 &s1,
@@ -456,8 +776,36 @@ mod tests {
                     from: 7,
                     to: 8,
                     changes: vec![]
-                }
+                },
+                &mut Assets::new(".")
             )
             .is_err());
+    }
+
+    /// Strand lengths are metres in the scene: a new scale of the body or of what it hangs on needs new strands, a new
+    /// place does not.
+    #[test]
+    fn a_new_scale_grows_the_strands_again() {
+        let mut s0 = scene();
+        let bx = s0.find(kiln_ir::Kind::Object, "Box").unwrap();
+        let key = s0.find(kiln_ir::Kind::Object, "Key").unwrap();
+        let hub = s0.add_object(Object::new(Id(0), "Hub"));
+        let body = s0.objects.iter_mut().find(|o| o.id == bx).unwrap();
+        body.strands = vec![kiln_ir::strands::Strands { count: 10, ..Default::default() }];
+        body.parent = Some(hub);
+        let src = IrSource::new(&s0, &mut Assets::new("."), &IrOptions::default()).unwrap();
+        let plan = |id: Id, scale: f32| {
+            let mut s = s0.clone();
+            let mut tx = s.begin();
+            let mut xf = s0.object(id).unwrap().xf;
+            (xf.pos, xf.scale) = ([1.0, 2.0, 3.0], [scale; 3]);
+            tx.set_xf(id, xf).unwrap();
+            let cs = tx.commit().unwrap();
+            src.plan(&s, &cs, &mut Assets::new(".")).map(|_| ())
+        };
+        for (id, fur) in [(bx, true), (hub, true), (key, false)] {
+            assert!(plan(id, 1.0).is_ok(), "{id:?}");
+            assert_eq!(plan(id, 2.0).is_err_and(|e| e.contains("strands of Box")), fur, "{id:?}");
+        }
     }
 }

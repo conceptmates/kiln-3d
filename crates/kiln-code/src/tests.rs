@@ -765,6 +765,50 @@ fn closed_tubes_have_no_seam() {
     assert!(gap(119, 0) < most * 1.05, "{} {most}", gap(119, 0));
 }
 
+/// A drawn line: as wide as it says, thin at its ends, off its way by the wobble only, and it grows from its start.
+#[test]
+fn strokes_are_drawn_lines() {
+    let line = |more: &str| {
+        let s = ok(&format!(
+            "code A {{ obj(K, mesh=stroke([[0,0,0],[0,0,1],[0,0,2]], width=0.1, n=8{more})) }}"
+        ));
+        let MeshSrc::Inline(d) = &s.meshes[0].src else {
+            panic!()
+        };
+        let rings: Vec<([f32; 3], f32)> = d.prims[0]
+            .positions
+            .chunks(8)
+            .map(|r| {
+                let mid = [0, 1, 2].map(|k| r.iter().map(|p| p[k]).sum::<f32>() / 8.0);
+                let d2 = (0..3).map(|k| (r[0][k] - mid[k]).powi(2)).sum::<f32>();
+                (mid, d2.sqrt())
+            })
+            .collect();
+        rings
+    };
+    let even = line(", taper=0");
+    let (first, last) = (even[0], *even.last().unwrap());
+    assert!(first.1 < 1e-5 && last.1 < 1e-5, "round ends: {first:?} {last:?}");
+    assert!(first.0[2].abs() < 1e-5 && (last.0[2] - 2.0).abs() < 1e-5);
+    assert!((even[even.len() / 2].1 - 0.05).abs() < 1e-4);
+    let thin = line("");
+    assert!(thin[3].1 < 0.6 * even[3].1 && (thin[thin.len() / 2].1 - 0.05).abs() < 1e-4);
+    let (a, b) = (line(", wobble=0.03"), line(", wobble=0.03, seed=5"));
+    let off = a.iter().map(|r| r.0[0].abs().max(r.0[1].abs())).fold(0.0, f32::max);
+    assert!(off > 0.004 && off <= 0.031, "{off}");
+    assert!(a != b && a == line(", wobble=0.03"));
+
+    // a point 0.05 beside the middle of the line, at half its way
+    let (_, st) = low("code A {
+  fn d(k, boil, beat) { return drawn([0.05,0,1], [1,0,0], [0.5,0.05], part=k, boil=boil, beat=beat) }
+          still = length(d(1, 0.01, 2.9) - d(1, 0.01, 2))
+  moved = length(d(1, 0.01, 3) - d(1, 0.01, 2))
+          log(d(0, 0, 0), d(0.4, 0, 0), d(0.6, 0, 0), d(1, 0, 0), still, moved > 0.0001 && moved < 0.04)
+}")
+    .unwrap();
+    assert_eq!(st[0].log, ["0,0,1 0,0,1 0.05,0,1 0.05,0,1 0 1"]);
+}
+
 #[test]
 fn names_to_choose_from() {
     let s = ok("mat Red\nmat Blue\ncode A { for i in 0..3 { box(mat=i == 0 ? Red : i == 1 ? Blue : \"Red\") } }");
@@ -938,6 +982,22 @@ fn hostile_scenes_stop_with_an_error() {
     }
 }
 
+/// `light X only=` names what code makes: one thing, or all of a block.
+#[test]
+fn a_lamp_for_what_code_makes() {
+    let src = "mesh Cube cube\nobj Floor mesh=Cube\nlight A area only=Hero\nlight B area only=Row,Floor\n\
+        code Row { for i in 0..3 { obj(mesh=Cube, pos=[i*2, 0, 0]) } }\ncode One { obj(Hero, mesh=Cube) }";
+    let (s, _) = low(src).unwrap();
+    let id = |n: &str| s.objects.iter().find(|o| o.name == n).unwrap().id;
+    let lit = s.lit_only();
+    assert_eq!(lit[0], (id("A"), vec![id("Hero")]));
+    assert!(lit[1].1.len() == 4 && lit[1].1.contains(&id("Floor")) && !lit[1].1.contains(&id("Hero")), "{lit:?}");
+    // the text keeps the names, a wrong one is an error
+    let t = kiln_lang::print(&kiln_lang::parse(src).unwrap());
+    assert!(t.contains(" only=Hero") && t.contains(" only=Floor,Row"), "{t}");
+    assert!(kiln_lang::parse(&src.replace("only=Hero", "only=Hera")).is_err());
+}
+
 /// Rows of docs/THREEJS.md that say `native` or `code` hold text that runs.
 #[test]
 fn threejs_rows_run() {
@@ -1079,4 +1139,39 @@ fn colours_nobody_sees_are_said() {
     assert_eq!(logs(", mat=A"), "");
     assert!(logs(", mat=B").contains("add vcol=true to mat B"));
     assert!(logs("").contains("give it a material with vcol=true"));
+}
+
+#[test]
+fn copies_keep_the_strands_of_their_original() {
+    let src = |n: u32| {
+        format!("scene s\nmesh b sphere\nobj Tuft mesh=b scale=2\nstrands Tuft count={n} length=0.1\nobj Field\n\
+                 code Field {{\n  copies(Tuft, pos=[[1, 0, 0], [2, 0, 0]], scale=0.5)\n}}\n")
+    };
+    let s = ok(&src(500));
+    let len: Vec<f32> = s.objects.iter().filter(|o| o.name.starts_with("Field.")).map(|o| o.strands[0].length).collect();
+    assert_eq!(len, [0.05, 0.05]);
+    let e = no(&src(1_000_000));
+    assert!(e.contains("1 copies of 'Tuft' have no strands: all together need 3.6 GB"), "{e}");
+}
+
+#[test]
+fn copies_take_a_size_per_point_or_per_axis() {
+    let src = |pos: &str, scale: &str| {
+        format!("scene s\nmesh b sphere\nobj Ball mesh=b\nobj F\ncode F {{\n  two = [1, 0.5]\n  copies(Ball, pos=[{pos}], scale={scale})\n}}\n")
+    };
+    let sizes = |pos: &str, scale: &str| -> Vec<[f32; 3]> {
+        ok(&src(pos, scale)).objects.iter().filter(|o| o.name.starts_with("F.")).map(|o| o.xf.scale).collect()
+    };
+    let (p2, p3) = ("[1, 0, 0], [2, 0, 0]", "[1, 0, 0], [2, 0, 0], [3, 0, 0]");
+    assert_eq!(sizes(p2, "[1, 0.5]"), [[1.0; 3], [0.5; 3]]);
+    assert_eq!(sizes(p2, "list(1, 0.5)"), [[1.0; 3], [0.5; 3]]);
+    assert_eq!(sizes(p2, "[1, 0.5, 2]"), [[1.0, 0.5, 2.0]; 2]);
+    // three numbers for three points: per axis; list() says per point
+    assert_eq!(sizes(p3, "[1, 0.5, 2]"), [[1.0, 0.5, 2.0]; 3]);
+    assert_eq!(sizes(p3, "list(1, 0.5, 2)"), [[1.0; 3], [0.5; 3], [2.0; 3]]);
+    let e = no(&src(p3, "[1, 0.5]"));
+    assert!(e.contains("scale= has 2 items for 3 points"), "{e}");
+    // behind a name the two numbers are a vector without z: said, not flat
+    let e = no(&src(p2, "two"));
+    assert!(e.contains("scale= is [1, 0.5, 0]: flat copies") && e.contains("scale=list(1, 0.5)"), "{e}");
 }

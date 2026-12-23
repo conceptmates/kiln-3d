@@ -6,7 +6,7 @@
 //! source; a `kiln-ir` adapter (scene IR + `ChangeSet`s) is meant to be the second.
 
 use jolteon_gpu::{DeformInput, DeformMesh};
-use jolteon_ir::{Camera, Mat4, Scene, Vec3};
+use jolteon_ir::{Camera, Light, LightKind, Mat4, Scene, Vec3};
 
 /// Owned GPU deformation inputs of a snapshot (skinned and morphed meshes), concatenated per mesh.
 /// Layouts follow [`jolteon_gpu::DeformInput`].
@@ -122,6 +122,9 @@ impl SceneSnapshot {
                 *v = true;
             }
         }
+        for s in &self.scene.kiln_strands {
+            mask[s.object] = true;
+        }
         mask
     }
 
@@ -158,6 +161,15 @@ pub struct LightState {
     pub color: Vec3,
     /// Watts (point / spot / area) or W/m² (sun), as in the snapshot's lights.
     pub power: f32,
+    /// Its sizes: radius, cone, angle, sides.
+    pub kind: LightKind,
+}
+
+impl LightState {
+    /// The state `l` is in.
+    pub fn of(l: &Light) -> LightState {
+        LightState { pos: l.pos, dir: l.dir, up: l.up, color: l.color, power: l.power, kind: l.kind }
+    }
 }
 
 /// Animated material parameters; `None` keeps the snapshot value.

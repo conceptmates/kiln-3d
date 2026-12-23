@@ -28,6 +28,7 @@ class _S:
         self.clips = set()    # action names wanted
         self.rest = {}        # IR object name -> importer rest basis of its driver
         self.groups = {}      # IR mesh name -> (joint names, [(first vertex, joints)], [weights]) for vertex groups
+        self.fur = {}         # IR object name -> [(bpy object of its strands, their file)]
         self.flares = []      # lens flares of the compositor graph, keyed in end()
         self.log, self.warn = [], []
 
@@ -387,6 +388,8 @@ def vis(name, v):
     o = S.objs.get(name)
     if o is not None:
         _vis(o, v)
+        for h, _ in S.fur.get(name, ()):     # children do not take a parent's flags in Blender
+            _vis(h, v)
 
 
 def reparent(name, parent, L):
@@ -401,7 +404,7 @@ def reparent(name, parent, L):
 def remove(name):
     o = S.objs.pop(name, None)
     d = S.drv.pop(name, None)
-    for ob in {o, d[0] if d else None}:
+    for ob in {o, d[0] if d else None, *(h for h, _ in S.fur.pop(name, ()))}:
         if ob is not None and ob.name in bpy.data.objects:
             bpy.data.objects.remove(ob, do_unlink=True)
 
@@ -614,8 +617,17 @@ def _image(ref):
     if im is None:
         W('image %s#%s missing' % (file, idx))
         return None
-    if data:
-        im.colorspace_settings.is_data = True
+    if im.colorspace_settings.is_data != data:
+        # a file may be a picture in one place and numbers in another: a datablock for each
+        d = bpy.data.images.get(im.get('kiln_twin', ''))
+        if d is None:
+            d = im.copy()
+            if data:
+                d.colorspace_settings.is_data = True
+            else:
+                d.colorspace_settings.name = 'Linear Rec.709' if im.is_float else 'sRGB'
+            im['kiln_twin'] = d.name
+        im = d
     return im
 
 
@@ -642,11 +654,28 @@ def mat_graph(name, cfg, nodes, links):
                 for e, (pos, col) in zip(cr.elements, stops):
                     e.position = pos
                     e.color = col
+            elif p == 'curve':
+                c = n.mapping.curves[0]
+                n.mapping.use_clip = False
+                n.mapping.extend = 'HORIZONTAL'
+                while len(c.points) < len(v):
+                    c.points.new(0.5, 0.5)
+                for q, xy in zip(c.points, v):
+                    q.location = xy
+                n.mapping.update()
+            elif p == 'driver':
+                # material graph `time` / `frame`: a simple expression, so it runs with scripts disabled
+                fps = bpy.context.scene.render.fps / bpy.context.scene.render.fps_base
+                n.outputs[0].driver_add('default_value').driver.expression = v.replace('fps', repr(fps))
             else:
                 setattr(n, p, v)
         for s, v in inputs:
+            if key.startswith('mg') and isinstance(s, str) and s not in n.inputs:
+                continue  # material graph node: a socket Blender hides for this node's type or dimensions
             n.inputs[s].default_value = v
     for a, ao, b, bi in links:
+        if b.startswith('mg') and isinstance(bi, str) and bi not in nt.nodes[b].inputs:
+            continue
         nt.links.new(nt.nodes[a].outputs[ao], nt.nodes[b].inputs[bi])
     m.use_backface_culling = cfg['cull']
     m.surface_render_method = 'BLENDED' if cfg['blend'] else 'DITHERED'
@@ -676,6 +705,53 @@ def mat_graph(name, cfg, nodes, links):
 
 # ---------------------------------------------------------------- lights and cameras
 
+def _soft(L, f):
+    """Brightness of an area light that fades over the part f towards its edge, at the same power (Cycles; EEVEE has no light nodes)."""
+    if f <= 0.0:
+        if L.get('kiln_soft'):
+            # `use_nodes = False` changes nothing since 5.0: the nodes of a new lamp instead
+            t = L.node_tree
+            t.nodes.clear()
+            t.links.new(t.nodes.new('ShaderNodeEmission').outputs[0], t.nodes.new('ShaderNodeOutputLight').inputs[0])
+            del L['kiln_soft']
+        return
+    L['kiln_soft'] = f
+    L.use_nodes = True
+    t = L.node_tree
+    t.nodes.clear()
+
+    def math(op, a, b=None):
+        n = t.nodes.new('ShaderNodeMath')
+        n.operation = op
+        for i, v in enumerate((a, b)):
+            if isinstance(v, (int, float)):
+                n.inputs[i].default_value = v
+            elif v is not None:
+                t.links.new(v, n.inputs[i])
+        return n.outputs[0]
+
+    def fade(away):
+        # away from the middle: 0 there, 1 at the edge
+        n = t.nodes.new('ShaderNodeMapRange')
+        n.interpolation_type = 'SMOOTHSTEP'
+        t.links.new(away, n.inputs['Value'])
+        for k, v in (('From Min', 1.0 - f), ('From Max', 1.0), ('To Min', 1.0), ('To Max', 0.0)):
+            n.inputs[k].default_value = v
+        return n.outputs['Result']
+
+    sep = t.nodes.new('ShaderNodeSeparateXYZ')
+    t.links.new(t.nodes.new('ShaderNodeNewGeometry').outputs['Parametric'], sep.inputs[0])
+    x, y = (math('MULTIPLY', math('SUBTRACT', sep.outputs[i], 0.5), 2.0) for i in (0, 1))
+    if L.shape in ('DISK', 'ELLIPSE'):
+        r = math('SQRT', math('ADD', math('MULTIPLY', x, x), math('MULTIPLY', y, y)))
+        v = math('DIVIDE', fade(r), 1.0 - f + 0.3 * f * f)
+    else:
+        v = math('DIVIDE', math('MULTIPLY', fade(math('ABSOLUTE', x)), fade(math('ABSOLUTE', y))), (1.0 - 0.5 * f) ** 2)
+    e = t.nodes.new('ShaderNodeEmission')
+    t.links.new(v, e.inputs['Strength'])
+    t.links.new(e.outputs[0], t.nodes.new('ShaderNodeOutputLight').inputs[0])
+
+
 def _light_data(L, d):
     L.color = d['color']
     L.energy = d['energy']
@@ -694,6 +770,7 @@ def _light_data(L, d):
         L.size = d['size'][0]
         L.size_y = d['size'][1]
         L.spread = d['spread']
+        _soft(L, d.get('soft', 0.0))
     if d.get('range') is not None:
         L.use_custom_distance = True
         L.cutoff_distance = d['range']
@@ -837,7 +914,8 @@ def markers(cuts):
 
 _PATHS = {'pos': ('location', 3), 'rot': ('rotation_euler', 3), 'quat': ('rotation_quaternion', 4),
           'scale': ('scale', 3), 'focus': ('dof.focus_distance', 1), 'fstop': ('dof.aperture_fstop', 1),
-          'lens': ('lens', 1), 'shift': ('shift_', 2), 'power': ('energy', 1), 'color': ('color', 3), 'vis': ('hide_render', 1)}
+          'lens': ('lens', 1), 'shift': ('shift_', 2), 'power': ('energy', 1), 'color': ('color', 3), 'vis': ('hide_render', 1),
+          'radius': ('shadow_soft_size', 1), 'angle': ('angle', 1), 'cone': ('spot_size', 1), 'size': ('size', 2)}
 # an inline track replaces the file clip's channels of its group on that object (IR rule)
 _GROUP = {'pos': ('location',), 'rot': ('rotation_euler', 'rotation_quaternion'),
           'quat': ('rotation_euler', 'rotation_quaternion'), 'scale': ('scale',), 'vis': ('hide_render',)}
@@ -974,9 +1052,18 @@ def track(target, prop, interp, times, values):
         paths = [(path, i) for i in range(w)] if w > 1 else [(path, -1)]
         if prop == 'shift':
             paths = [('shift_x', -1), ('shift_y', -1)]
+        if prop == 'size':
+            paths = [('size', -1), ('size_y', -1)]
         d = S.drv.get(target)
         if prop in ('pos', 'rot', 'quat', 'scale') and d is not None and (d[2] is not None or d[1] != Matrix.Identity(4)):
             W('track %s.%s: object has an asset correction; keys set the raw basis' % (target, prop))
+    # the strands of a body are hidden with it
+    for idn in (idn, *((h for h, _ in S.fur.get(target, ())) if prop == 'vis' else ())):
+        _keys(idn, paths, interp, times, values, w)
+
+
+def _keys(idn, paths, interp, times, values, w):
+    per = 3 if interp == 'cubic' else 1
     for c, (path, index) in enumerate(paths):
         for k, fr in enumerate(times):
             v = values[(k * per + (1 if per == 3 else 0)) * w + c]
@@ -1171,6 +1258,7 @@ def arm_mod(name, arm):
     m.use_bone_envelopes = False
     while o.modifiers[0] != m:
         o.modifiers.move(len(o.modifiers) - 1, 0)
+    _fur_follow(name)
 
 
 def bone_parent(name, arm, bone, L):
@@ -1198,8 +1286,340 @@ def obj_cons(name, cons):
 
 # ---------------------------------------------------------------- world, render, compositor, line art
 
-def world(color, strength, hdri, rot, reflect=0.0, fog=None):
+def _fog_density(nt, vol, density, noise=None, height=0.0, base=0.0, soft=0.0, shape='BOX'):
+    """Density of Principled Volume `vol`: a number, or nodes for height fog, uneven drifting fog and soft edges
+    (the same formulas as Kiln's renderer, shaders.metal kv_noise / kiln_body_density)."""
+    def node(idn, **props):
+        n = nt.nodes.new(idn)
+        for k, v in props.items():
+            setattr(n, k, v)
+        return n
+
+    def math(op, *args):
+        n = node('ShaderNodeMath', operation=op)
+        for i, a in enumerate(args):
+            if isinstance(a, bpy.types.NodeSocket):
+                nt.links.new(a, n.inputs[i])
+            else:
+                n.inputs[i].default_value = a
+        return n.outputs[0]
+
+    def smooth(x, lo, hi, top):
+        n = node('ShaderNodeMapRange', interpolation_type='SMOOTHSTEP')
+        nt.links.new(x, n.inputs['Value'])
+        for k, v in (('From Min', lo), ('From Max', hi), ('To Min', 0.0), ('To Max', top)):
+            n.inputs[k].default_value = v
+        return n.outputs['Result']
+
+    for ln in list(nt.links):
+        if ln.to_socket == vol.inputs['Density']:
+            nt.links.remove(ln)
+    vol.inputs['Density'].default_value = density
+    d = None
+    pos = node('ShaderNodeNewGeometry').outputs['Position'] if noise or height > 0 else None
+    if height > 0:
+        sep = node('ShaderNodeSeparateXYZ')
+        nt.links.new(pos, sep.inputs[0])
+        up = math('MAXIMUM', math('SUBTRACT', sep.outputs['Z'], base), 0.0)
+        d = math('EXPONENT', math('MULTIPLY', up, -1.0 / height))
+    if noise:
+        amount, size, wind = noise[0], noise[1], noise[2:5]
+        off = node('ShaderNodeVectorMath', operation='SUBTRACT')
+        nt.links.new(pos, off.inputs[0])
+        rd = S.sc.render
+        for i, w in enumerate(wind):
+            if w:
+                dr = off.inputs[1].driver_add('default_value', i).driver
+                dr.type = 'SCRIPTED'
+                dr.expression = 'frame * %.9g' % (w * rd.fps_base / rd.fps)
+        tex = node('ShaderNodeTexNoise')
+        nt.links.new(off.outputs[0], tex.inputs['Vector'])
+        for k, v in (('Scale', 1.0 / size), ('Detail', 2.0), ('Roughness', 0.5), ('Lacunarity', 2.0), ('Distortion', 0.0)):
+            tex.inputs[k].default_value = v
+        fac = next(o for o in tex.outputs if o.name in ('Fac', 'Factor'))
+        n = math('MULTIPLY_ADD', smooth(fac, 0.35, 0.65, 2.0), amount, 1.0 - amount)
+        d = n if d is None else math('MULTIPLY', d, n)
+    if soft > 0:
+        tc = node('ShaderNodeTexCoord')
+        q = node('ShaderNodeVectorMath', operation='MULTIPLY_ADD')
+        nt.links.new(tc.outputs['Generated'], q.inputs[0])
+        q.inputs[1].default_value = (2.0, 2.0, 2.0)
+        q.inputs[2].default_value = (-1.0, -1.0, -1.0)
+        sep = node('ShaderNodeSeparateXYZ')
+        nt.links.new(q.outputs[0], sep.inputs[0])
+        x, y, z = (math('ABSOLUTE', o) for o in sep.outputs)
+        if shape == 'BOX':
+            far = math('MAXIMUM', math('MAXIMUM', x, y), z)
+        else:
+            r2 = math('ADD', math('MULTIPLY', x, x), math('MULTIPLY', y, y))
+            far = (math('SQRT', math('ADD', r2, math('MULTIPLY', z, z))) if shape == 'BALL'
+                   else math('MAXIMUM', math('SQRT', r2), z))
+        e = smooth(math('SUBTRACT', 1.0, far), 0.0, soft, 1.0)
+        d = e if d is None else math('MULTIPLY', d, e)
+    if d is not None:
+        nt.links.new(math('MULTIPLY', d, density), vol.inputs['Density'])
+
+
+def mat_volume(name, c):
+    """`mat volume=`: a Principled Volume and no surface."""
+    old = bpy.data.materials.get(S.mats.get(name, ''))
+    m = old if old is not None and old.name.startswith('kiln:') else bpy.data.materials.new('kiln:' + name)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new('ShaderNodeOutputMaterial')
+    vol = nt.nodes.new('ShaderNodeVolumePrincipled')
+    vol.inputs['Color'].default_value = (*c['color'], 1.0)
+    vol.inputs['Anisotropy'].default_value = c['aniso']
+    nt.links.new(vol.outputs['Volume'], out.inputs['Volume'])
+    _fog_density(nt, vol, c['density'], c['noise'], soft=c['soft'], shape=c['shape'])
+    S.mats[name] = m.name
+
+
+def _strand_file(path):
+    """The arrays of a strands file (kiln-bridge/src/strands.rs `Bin`)."""
+    import json
+    import numpy as np
+    raw = open(path, 'rb').read()
+    hl = int.from_bytes(raw[:4], 'little')
+    h = json.loads(raw[4:4 + hl])
+    off = 4 + hl
+    n, nv = h['n'], h['verts']
+    for k, t, c in (('pos', '<f4', nv * 3), ('shade', '<f4', nv), ('rad', '<f4', 0 if h['blade'] else nv),
+                    ('uv', '<f4', n * 2), ('bary', '<f4', n * 2), ('rest', '<f4', h['rest'] * 3),
+                    ('faces', '<u4', h['faces'] * 3), ('tri', '<u4', n * 3)):
+        h[k] = np.frombuffer(raw, t, c, off)
+        off += h[k].nbytes
+    return h
+
+
+def strands(name, obj, path, look):
+    """`strands <obj>`: hair curves with a Principled Hair BSDF, or a mesh of blades with the object's material."""
+    import numpy as np
+    h = _strand_file(path)
+    nv, p = h['verts'], S.objs[obj]
+    src = bpy.data.materials.get(S.mats.get(look.get('mat') or '', ''))
+    if src is None and p.type == 'MESH' and len(p.data.materials):   # the material came with the file
+        src = p.data.materials[min(look.get('part', 0), len(p.data.materials) - 1)]
+    m = src.copy() if src else bpy.data.materials.new(name)
+    m.name = name
+    m.use_nodes = True
+    nt = m.node_tree
+    _at_root(nt)
+    if h['blade']:
+        F = h['faces'].astype(np.int32)
+        da = bpy.data.meshes.new(name)
+        da.vertices.add(nv)
+        da.vertices.foreach_set('co', h['pos'])
+        da.loops.add(len(F))
+        da.loops.foreach_set('vertex_index', F)
+        da.polygons.add(len(F) // 3)
+        da.polygons.foreach_set('loop_start', np.arange(0, len(F), 3, dtype=np.int32))
+        da.polygons.foreach_set('use_smooth', np.ones(len(F) // 3, bool))
+        da.update()
+        for n in [n for n in nt.nodes if n.type in ('BSDF_PRINCIPLED', 'BSDF_TRANSLUCENT')]:
+            c = n.inputs['Base Color' if n.type == 'BSDF_PRINCIPLED' else 'Color']
+            _times_shade(nt, c)
+    else:
+        da = bpy.data.hair_curves.new(name)
+        da.add_curves([h['points']] * h['n'])
+        da.points.foreach_set('position', h['pos'])
+        a = da.attributes.get('radius') or da.attributes.new('radius', 'FLOAT', 'POINT')
+        a.data.foreach_set('value', h['rad'])
+        skin = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+        color, link = (*look.get('color', [0.8] * 3), 1.0), None
+        if skin is not None:
+            base = skin.inputs['Base Color']
+            color, link = tuple(base.default_value), base.links[0].from_socket if base.is_linked else None
+        rough = look['rough'] if 'rough' in look else skin.inputs['Roughness'].default_value if skin is not None else 0.5
+        for n in [n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL']:
+            nt.nodes.remove(n)
+        out = nt.nodes.new('ShaderNodeOutputMaterial')
+        b = nt.nodes.new('ShaderNodeBsdfHairPrincipled')
+        b.model = 'CHIANG'
+        b.parametrization = 'COLOR'
+        b.inputs['Color'].default_value = color
+        if link is not None:
+            nt.links.new(link, b.inputs['Color'])
+        b.inputs['Roughness'].default_value = rough
+        b.inputs['Radial Roughness'].default_value = rough
+        b.inputs['Coat'].default_value = 0.0
+        for k in ('Random Color', 'Random Roughness'):
+            if k in b.inputs:
+                b.inputs[k].default_value = 0.0
+        _times_shade(nt, b.inputs['Color'])
+        nt.links.new(b.outputs['BSDF'], out.inputs['Surface'])
+        if hasattr(S.sc, 'cycles_curves'):
+            S.sc.cycles_curves.shape = 'RIBBONS'
+    _strand_attr(da, h, 'kiln_shade', 'FLOAT', h['shade'], per_point=True)
+    uv = np.zeros((h['n'], 3), '<f4')
+    uv[:, 0], uv[:, 1] = h['uv'][0::2], 1.0 - h['uv'][1::2]     # glTF v-down -> Blender v-up
+    _strand_attr(da, h, 'kiln_uv', 'FLOAT_VECTOR', uv)
+    da.materials.append(m)
+    o = _link(bpy.data.objects.new(name, da))
+    o.parent = p
+    o.matrix_parent_inverse = Matrix.Identity(4)
+    o.hide_render, o.hide_viewport = p.hide_render, p.hide_viewport
+    o.visible_camera, o.visible_shadow = p.visible_camera, p.visible_shadow
+    S.fur.setdefault(obj, []).append((o, path))
+    _fur_follow(obj)
+    A('strands %s: %d on %s' % (name, h['n'], obj))
+
+
+def _strand_attr(da, h, name, kind, v, per_point=False):
+    """One value per strand (or point) as an attribute of hair curves or of a mesh of blades."""
+    import numpy as np
+    domain = 'POINT'
+    if not per_point:
+        if h['blade']:
+            v = np.repeat(v, h['verts'] // max(1, h['n']), axis=0)
+        else:
+            domain = 'CURVE'
+    a = da.attributes.new(name, kind, domain)
+    a.data.foreach_set('vector' if kind == 'FLOAT_VECTOR' else 'value', np.ascontiguousarray(v).ravel())
+
+
+def _at_root(nt):
+    """Textures of a strand's material are read at the root of the strand; it has no vertex colours (white)."""
+    at = nt.nodes.new('ShaderNodeAttribute')
+    at.attribute_name = 'kiln_uv'
+    for n in list(nt.nodes):
+        if n.type == 'UVMAP':
+            for l in list(n.outputs[0].links):
+                nt.links.new(at.outputs['Vector'], l.to_socket)
+        elif n.type == 'TEX_IMAGE' and not n.inputs['Vector'].is_linked:
+            nt.links.new(at.outputs['Vector'], n.inputs['Vector'])
+        elif n.type == 'VERTEX_COLOR':
+            for l in [l for s in n.outputs for l in s.links]:
+                to = l.to_socket
+                nt.links.remove(l)
+                if hasattr(to, 'default_value'):
+                    to.default_value = 1.0 if isinstance(to.default_value, float) else [1.0] * len(to.default_value)
+
+
+def _fur_follow(body):
+    """Strands on a body that bends (armature, shape keys): every strand moves with the triangle it is rooted on, in
+    the same frame as Kiln's own renderers use (edge 1, normal, their cross product)."""
+    import numpy as np
+    p = S.objs[body]
+    if p.type != 'MESH' or not (p.data.shape_keys or any(m.type == 'ARMATURE' for m in p.modifiers)):
+        return
+    for o, path in S.fur.get(body, ()):
+        if 'kiln_fur' in o.modifiers:
+            continue
+        h = _strand_file(path)
+        rest, tri = h['rest'].reshape(-1, 3), h['tri'].reshape(-1, 3).astype(np.int64)
+        c0 = rest[tri[:, 0]]
+        e1, e2 = rest[tri[:, 1]] - c0, rest[tri[:, 2]] - c0
+        unit = lambda v: v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-15)
+        fn, ft = unit(np.cross(e1, e2)), unit(e1)
+        fb = np.cross(fn, ft)
+        bary = np.zeros((h['n'], 3), '<f4')
+        bary[:, 0], bary[:, 1] = h['bary'][0::2], h['bary'][1::2]
+        per = h['verts'] // max(1, h['n'])
+        d = h['pos'].reshape(-1, per, 3) - (c0 + e1 * bary[:, :1] + e2 * bary[:, 1:2])[:, None]
+        local = np.stack([np.einsum('spk,sk->sp', d, a) for a in (ft, fb, fn)], axis=2).astype('<f4')
+        if len(p.data.vertices) != len(rest):       # the importer welded or dropped some: the nearest one at rest
+            from mathutils.kdtree import KDTree
+            kd = KDTree(len(p.data.vertices))
+            for i, v in enumerate(p.data.vertices):
+                kd.insert(v.co, i)
+            kd.balance()
+            near = np.zeros(len(rest), np.int64)
+            far = 0.0
+            for i in np.unique(tri):
+                _, near[i], dist = kd.find(rest[i])
+                far = max(far, dist)
+            if far > 1e-3 * max(p.dimensions):
+                W('strands on %s stay at rest: its mesh has other vertices in Blender' % body)
+                continue
+            tri = near[tri]
+        da = o.data
+        _strand_attr(da, h, 'kiln_local', 'FLOAT_VECTOR', local, per_point=True)
+        _strand_attr(da, h, 'kiln_bary', 'FLOAT_VECTOR', bary)
+        for k in range(3):
+            _strand_attr(da, h, 'kiln_v%d' % k, 'INT', tri[:, k].astype(np.int32))
+        m = o.modifiers.new('kiln_fur', 'NODES')
+        m.node_group = _fur_nodes(p)
+
+
+def _fur_nodes(body):
+    """Geometry nodes: position = root on the bent triangle + kiln_local in the triangle's frame."""
+    ng = bpy.data.node_groups.new('kiln:fur ' + body.name, 'GeometryNodeTree')
+    for way in ('INPUT', 'OUTPUT'):
+        ng.interface.new_socket('Geometry', in_out=way, socket_type='NodeSocketGeometry')
+
+    def node(kind, **props):
+        n = ng.nodes.new(kind)
+        for k, v in props.items():
+            setattr(n, k, v)
+        return n
+
+    def math(op, *args):
+        n = node('ShaderNodeVectorMath', operation=op)
+        for s, a in zip([s for s in n.inputs if s.enabled], args):
+            ng.links.new(a, s)
+        return next(s for s in n.outputs if s.enabled)
+
+    def named(name, kind):
+        n = node('GeometryNodeInputNamedAttribute', data_type=kind)
+        n.inputs['Name'].default_value = name
+        return next(s for s in n.outputs if s.enabled)
+
+    def xyz(v):
+        n = node('ShaderNodeSeparateXYZ')
+        ng.links.new(v, n.inputs[0])
+        return n.outputs
+
+    def times(v, k):
+        n = node('ShaderNodeVectorMath', operation='SCALE')
+        ng.links.new(v, n.inputs['Vector'])
+        ng.links.new(k, n.inputs['Scale'])
+        return n.outputs['Vector']
+
+    info = node('GeometryNodeObjectInfo', transform_space='ORIGINAL')
+    info.inputs['Object'].default_value = body
+    at = node('GeometryNodeInputPosition').outputs[0]
+    v = []
+    for k in range(3):
+        n = node('GeometryNodeSampleIndex', data_type='FLOAT_VECTOR', domain='POINT')
+        ng.links.new(info.outputs['Geometry'], n.inputs['Geometry'])
+        ng.links.new(at, next(s for s in n.inputs if s.enabled and s.name == 'Value'))
+        ng.links.new(named('kiln_v%d' % k, 'INT'), n.inputs['Index'])
+        v.append(next(s for s in n.outputs if s.enabled))
+    e1, e2 = math('SUBTRACT', v[1], v[0]), math('SUBTRACT', v[2], v[0])
+    ft, fn = math('NORMALIZE', e1), math('NORMALIZE', math('CROSS_PRODUCT', e1, e2))
+    fb = math('CROSS_PRODUCT', fn, ft)
+    b, l = xyz(named('kiln_bary', 'FLOAT_VECTOR')), xyz(named('kiln_local', 'FLOAT_VECTOR'))
+    pos = v[0]
+    for a, k in ((e1, b[0]), (e2, b[1]), (ft, l[0]), (fb, l[1]), (fn, l[2])):
+        pos = math('ADD', pos, times(a, k))
+    gi, go, sp = node('NodeGroupInput'), node('NodeGroupOutput'), node('GeometryNodeSetPosition')
+    ng.links.new(gi.outputs[0], sp.inputs['Geometry'])
+    ng.links.new(pos, sp.inputs['Position'])
+    ng.links.new(sp.outputs['Geometry'], go.inputs[0])
+    return ng
+
+
+def _times_shade(nt, sock):
+    """Multiply a colour input by the per-point attribute `kiln_shade`."""
+    at = nt.nodes.new('ShaderNodeAttribute')
+    at.attribute_name = 'kiln_shade'
+    mx = nt.nodes.new('ShaderNodeVectorMath')
+    mx.operation = 'MULTIPLY'
+    if sock.is_linked:
+        nt.links.new(sock.links[0].from_socket, mx.inputs[0])
+    else:
+        mx.inputs[0].default_value = sock.default_value[:3]
+    nt.links.new(at.outputs['Fac'], mx.inputs[1])
+    nt.links.new(mx.outputs[0], sock)
+
+
+def world(color, strength, hdri, rot, reflect=0.0, fog=None, more=None):
     sc = S.sc
+    more = more or {}
+    if hasattr(sc, 'cycles'):
+        sc.cycles.volume_bounces = int(more.get('bounces', 0))
     wo = bpy.data.worlds.new('World')
     sc.world = wo
     nt = wo.node_tree
@@ -1246,6 +1666,10 @@ def world(color, strength, hdri, rot, reflect=0.0, fog=None):
         nt.links.new(bg.outputs[0], mix.inputs[1])
         nt.links.new(sky.outputs[0], mix.inputs[2])
         nt.links.new(mix.outputs[0], out.inputs['Surface'])
+    if not fog or len(fog) < 11:
+        box = S.sc.objects.get('KilnFog')     # of an earlier edit
+        if box is not None:
+            bpy.data.objects.remove(box, do_unlink=True)
     if fog:
         # Kiln `world fog=`: a uniform Principled Volume, in a cube for fog_min/fog_max (Blender's usual god-ray
         # setup: a world volume would absorb all sun and sky light), else on the world's Volume output
@@ -1266,15 +1690,18 @@ def world(color, strength, hdri, rot, reflect=0.0, fog=None):
                 fv.name = 'FOG'
                 fm.node_tree.links.new(fv.outputs['Volume'], fo.inputs['Volume'])
                 me.materials.append(fm)
-            ob.location = lo
-            ob.scale = tuple(h - l for l, h in zip(lo, hi))
+            # 1 mm larger: with a floor exactly in a face of the box Cycles takes the light that leaves the floor for
+            # light outside the fog (twice too bright)
+            ob.location = tuple(l - 1e-3 for l in lo)
+            ob.scale = tuple(h - l + 2e-3 for l, h in zip(lo, hi))
             vol = ob.data.materials[0].node_tree.nodes['FOG']
         else:
             out = next(n for n in nt.nodes if n.type == 'OUTPUT_WORLD')
             vol = nt.nodes.new('ShaderNodeVolumePrincipled')
             vol.name = 'FOG'
             nt.links.new(vol.outputs['Volume'], out.inputs['Volume'])
-        vol.inputs['Density'].default_value = fog[0]
+        _fog_density(ob.data.materials[0].node_tree if len(fog) >= 11 else nt, vol, fog[0], more.get('noise'),
+                     more.get('height', 0.0), more.get('base', 0.0))
         vol.inputs['Color'].default_value = (fog[1], fog[2], fog[3], 1.0)
         vol.inputs['Anisotropy'].default_value = fog[4]
     A('world: %s strength %g%s%s' % (os.path.basename(hdri) if hdri else 'colour', strength,
@@ -1384,13 +1811,57 @@ def _sock(coll, ident):
     raise KeyError(ident)
 
 
+# a picture layer of `render layers=` / `comp in=`: Blender's passes that hold it, and the socket `comp` reads
+PASSES = {
+    'depth': (('z',), 'Depth'),
+    'normal': (('normal',), 'Normal'),
+    'color': (('diffuse_color',), 'Diffuse Color'),
+    'glow': (('emit',), 'Emission'),
+    'sky': (('environment',), 'Environment'),
+    'light': (('diffuse_direct', 'diffuse_indirect', 'glossy_direct', 'glossy_indirect'), None),
+    'shadow': (('shadow',), 'Shadow'),
+    'object': (('cryptomatte_object', 'cryptomatte_asset'), None),
+    'material': (('cryptomatte_material',), None),
+    'motion': (('vector',), 'Vector'),
+}
+
+
+def passes(names):
+    """Switch on the passes of these layers. A pass the engine does not have is left out."""
+    for vl in S.sc.view_layers:
+        for n in names:
+            for p in PASSES.get({'mask': 'object', 'mat': 'material'}.get(n.split(':')[0], n), ((),))[0]:
+                if hasattr(vl, 'use_pass_' + p):
+                    setattr(vl, 'use_pass_' + p, True)
+
+
+def _layer(ng, rl, name):
+    """The socket of a picture layer in the compositor tree `ng`."""
+    kind, _, of = name.partition(':')
+    if not of:
+        o = rl.outputs.get(PASSES[name][1])
+        if o is None or not o.enabled:
+            raise RuntimeError('comp: this engine has no %s pass' % name)
+        return o
+    n = ng.nodes.new('CompositorNodeCryptomatteV2')
+    n.source, n.scene = 'RENDER', S.sc
+    n.layer_name = '%s.%s' % (S.sc.view_layers[0].name, 'CryptoObject' if kind == 'mask' else 'CryptoMaterial')
+    o = S.objs.get(of) if kind == 'mask' else None
+    # a material made here is called `kiln:<name>` in Blender
+    n.matte_id = ','.join(x.name for x in [o, *o.children_recursive]) if o is not None else S.mats.get(of, of)
+    return n.outputs['Matte']
+
+
 def comp_graph(spec):
     """kiln `comp` lines (kiln-bridge comp::spec, the kiln-comp parity format) on the Render Layers image."""
     sc = S.sc
     ng = bpy.data.node_groups.new('Compositor', 'CompositorNodeTree')
     ng.interface.new_socket('Image', in_out='OUTPUT', socket_type='NodeSocketColor')
+    used = sorted({v[6:] for nd in spec['nodes'] for v in nd[3].values() if isinstance(v, str) and v.startswith('layer:')})
+    passes(used)
     rl = ng.nodes.new('CompositorNodeRLayers')
     out = ng.nodes.new('NodeGroupOutput')
+    layers = {n: _layer(ng, rl, n) for n in used}
     nodes = []
     for t, ins, props, links in spec['nodes']:
         n = ng.nodes.new(t)
@@ -1422,7 +1893,10 @@ def comp_graph(spec):
             except Exception as e:
                 W('comp %s.%s=%r: %s' % (t, k, v, e))
         for k, src in links.items():
-            o = rl.outputs['Image'] if src == 'render' else _sock(nodes[src[0]].outputs, src[1])
+            if isinstance(src, str):
+                o = rl.outputs['Image'] if src == 'render' else layers[src[6:]]
+            else:
+                o = _sock(nodes[src[0]].outputs, src[1])
             ng.links.new(o, _sock(n.inputs, k))
         nodes.append(n)
     last = _sock(nodes[-1].outputs, spec['out']) if nodes else rl.outputs['Image']
@@ -1571,14 +2045,39 @@ def flat_extras(target, d):
         A('x %s: %s set on the Blender object' % (target, ','.join(done)))
 
 
-def rays(name, shadow, camera):
-    """Ray visibility of an IR object: casts shadows / seen by the camera."""
+def rays(name, shadow, camera, catcher=False, holdout=False):
+    """Ray visibility of an IR object: casts shadows / seen by the camera / shows only shadows / cuts a hole."""
     o = S.objs.get(name)
     if o is None:
         W('rays: %s missing' % name)
         return
-    o.visible_shadow = bool(shadow)
-    o.visible_camera = bool(camera)
+    for o in (o, *(h for h, _ in S.fur.get(name, ()))):
+        o.visible_shadow = bool(shadow)
+        o.visible_camera = bool(camera)
+        o.is_shadow_catcher, o.is_holdout = bool(catcher), bool(holdout)
+
+
+def light_only(name, objs):
+    """Light linking: the light shines on `objs` alone; None = on everything."""
+    o = S.objs.get(name)
+    if o is None:
+        W('light_only: %s missing' % name)
+        return
+    c = o.light_linking.receiver_collection
+    if objs is None:
+        o.light_linking.receiver_collection = None
+        if c is not None:
+            bpy.data.collections.remove(c)
+        return
+    if c is None:
+        c = bpy.data.collections.new('only:' + name)
+        o.light_linking.receiver_collection = c
+    for x in list(c.objects):
+        c.objects.unlink(x)
+    for n in objs:
+        for x in (S.objs.get(n), *(h for h, _ in S.fur.get(n, ()))):
+            if x is not None and x.name not in c.objects:
+                c.objects.link(x)
 
 
 # ---------------------------------------------------------------- rendering
@@ -1617,9 +2116,24 @@ def setup_engine(engine, spp, denoise=True):
     return info
 
 
-def render_frames(engine, spp, frames, out, pattern='frame_%04d.png'):
+def _save_layers(p):
+    """The passes of the frame just rendered, as one multilayer EXR."""
+    im = S.sc.render.image_settings
+    keep = [(k, getattr(im, k)) for k in ('media_type', 'file_format', 'color_mode', 'color_depth', 'compression') if hasattr(im, k)]
+    try:
+        if hasattr(im, 'media_type'):
+            im.media_type = 'MULTI_LAYER_IMAGE'
+        im.file_format, im.color_depth, im.exr_codec = 'OPEN_EXR_MULTILAYER', '16', 'ZIP'
+        bpy.data.images['Render Result'].save_render(p, scene=S.sc)
+    finally:
+        for k, v in keep:
+            setattr(im, k, v)
+
+
+def render_frames(engine, spp, frames, out, pattern='frame_%04d.png', layers=()):
     sc = S.sc
     info = setup_engine(engine, spp)
+    passes(layers)
     # several frames: keep Cycles' scene data on the GPU between them (~0.45 s a 1080p frame)
     sc.render.use_persistent_data = engine == 'cycles' and len(frames) > 1
     os.makedirs(out, exist_ok=True)
@@ -1630,6 +2144,8 @@ def render_frames(engine, spp, frames, out, pattern='frame_%04d.png'):
         sc.render.filepath = p
         t = time.perf_counter()
         bpy.ops.render.render(write_still=True, scene=sc.name)
+        if layers:
+            _save_layers(os.path.splitext(p)[0] + '.exr')
         ms.append(round((time.perf_counter() - t) * 1000, 1))
         files.append(p)
     if engine != 'cycles':

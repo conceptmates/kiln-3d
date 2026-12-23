@@ -1,10 +1,15 @@
 //! The viewer core: one resident kiln-render [`Session`], the loaded IR, the camera, timeline position,
 //! render mode and live reload. Window and headless front ends both drive this.
 
+use crate::edit::{orbit_view, Editor, Tool};
 use crate::orbit::{normalize, Orbit};
+use crate::over::Over;
+use crate::sliders::{self, Slider};
 use crate::watch::{FileWatch, Wake};
-use kiln_ir::{Change, ChangeSet, Id, ObjKind, Scene};
+use kiln_ir::{Change, ChangeSet, Id, ObjKind, Prop, Scene, Track, Transform};
+use kiln_oracle::CamView;
 use kiln_render::{Assets, Frame, FrameDeltas, IrOptions, Mode, RenderRequest, Session, Timeline};
+use std::borrow::Cow;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -214,6 +219,17 @@ fn ir_camera(s: &Scene, aspect: f64) -> Option<IrCam> {
     })
 }
 
+/// `s` with its `shot=` cameras in place and its moves as keys, when it has any: what the renderer gets. It would load a scene
+/// with shots or moves anew at every change.
+fn staged(s: &Scene, assets: &mut Assets) -> Option<Scene> {
+    if !s.has_shots() && !s.has_moves() {
+        return None;
+    }
+    // what is wrong with a shot, the renderer says
+    let s = kiln_io::stage::cameras(Cow::Borrowed(s), assets).ok()?;
+    Some(s.into_owned())
+}
+
 fn scene_box(s: &Scene, assets: &mut Assets) -> Option<([f64; 3], [f64; 3])> {
     let b = kiln_io::bounds::bounds_with(s, assets, &s.world_matrices());
     let mut it = b.values();
@@ -328,6 +344,8 @@ pub struct Viewer {
     assets: Assets,
     path: PathBuf,
     scene: Scene,
+    /// The scene as the renderer has it, when that is not `scene`: see [`staged`].
+    drawn: Option<Scene>,
     hash: u64,
     timeline: Timeline,
     scene_cam: SceneCam,
@@ -351,6 +369,25 @@ pub struct Viewer {
     unshown: Option<EditReport>,
     watch: Option<FileWatch>,
     load_ms: f64,
+    /// Picture size the renderer took the scene camera's field of view from.
+    load_res: [u32; 2],
+    /// Opened by the first click.
+    editor: Option<Editor>,
+    tool: Tool,
+    /// The picture follows a drag (off when the renderer has to load the scene again for it).
+    follow: bool,
+    /// The dragged object as the file has it.
+    base: Transform,
+    /// The slider being dragged, as it was, and its value now.
+    slide: Option<(Slider, f64)>,
+    /// Its value in `drawn` before (a shot can choose the lens).
+    slide_was: Option<f64>,
+    /// The selection was read before the last reload.
+    stale: bool,
+    /// The scene camera at a frame and revision.
+    view: Option<(i64, u64, CamView)>,
+    /// The last line written, or why nothing was.
+    said: Option<String>,
 }
 
 impl Viewer {
@@ -376,7 +413,8 @@ impl Viewer {
         opts.gltf.extras.env_dirs = o.env_dirs.clone();
         opts.gltf.aspect = Some(o.width as f32 / o.height.max(1) as f32);
         let t0 = Instant::now();
-        session.load_ir_with(&scene, &mut assets, &opts)?;
+        let drawn = staged(&scene, &mut assets);
+        session.load_ir_with(drawn.as_ref().unwrap_or(&scene), &mut assets, &opts)?;
         let load_ms = ms(t0);
         let timeline = session.timeline()?;
         let home = Orbit::framing([-1.0; 3], [1.0; 3], 40f64.to_radians());
@@ -385,6 +423,7 @@ impl Viewer {
             assets,
             path: path.to_path_buf(),
             scene,
+            drawn,
             hash: text_hash(&txt),
             timeline,
             scene_cam: SceneCam::Fixed(home),
@@ -411,6 +450,16 @@ impl Viewer {
             unshown: None,
             watch: None,
             load_ms,
+            load_res: [o.width.max(1), o.height.max(1)],
+            editor: None,
+            tool: Tool::Move,
+            follow: true,
+            base: Transform::default(),
+            slide: None,
+            slide_was: None,
+            stale: false,
+            view: None,
+            said: None,
         };
         v.home = v.home_orbit();
         v.orbit = v.home;
@@ -418,10 +467,15 @@ impl Viewer {
         Ok(v)
     }
 
+    /// What the renderer has.
+    fn drawn(&self) -> &Scene {
+        self.drawn.as_ref().unwrap_or(&self.scene)
+    }
+
     fn home_orbit(&mut self) -> Orbit {
         let aspect = f64::from(self.width) / f64::from(self.height);
         let bbox = scene_box(&self.scene, &mut self.assets);
-        match ir_camera(&self.scene, aspect) {
+        match ir_camera(self.drawn(), aspect) {
             Some(c) => {
                 let along = bbox.map(|(lo, hi)| {
                     let m = [
@@ -447,14 +501,20 @@ impl Viewer {
     fn touch_camera(&mut self) -> Result<(), ViewError> {
         let aspect = f64::from(self.width) / f64::from(self.height);
         self.scene_cam = SceneCam::Fixed(self.home);
-        if let Some(c) = ir_camera(&self.scene, aspect) {
+        if let Some(c) = ir_camera(self.drawn(), aspect) {
             let cs = ChangeSet {
                 from: self.scene.rev,
                 to: self.scene.rev,
                 changes: vec![Change::Transform(c.id)],
             };
-            let r = self.session.apply(&self.scene, &cs, &mut self.assets)?;
-            if !r.reloaded {
+            let scene = self.drawn.as_ref().unwrap_or(&self.scene);
+            let r = self.session.apply(scene, &cs, &mut self.assets)?;
+            // loaded anew (code, physics): a camera with keys is sampled all the same
+            let goes = |t: &Track| {
+                t.target == c.id && matches!(t.prop, Prop::Pos | Prop::Rot | Prop::Quat)
+            };
+            let goes = || scene.clips.iter().flat_map(|c| &c.tracks).any(goes);
+            if !r.reloaded || (self.drawn.is_some() && goes()) {
                 self.scene_cam = SceneCam::Sampled;
             }
         }
@@ -576,7 +636,19 @@ impl Viewer {
             return Ok(Some(r));
         }
         let t1 = Instant::now();
-        let a = self.session.apply(&new, &cs, &mut self.assets)?;
+        let drawn = staged(&new, &mut self.assets);
+        let a = match (&self.drawn, &drawn) {
+            (None, None) => self.session.apply(&new, &cs, &mut self.assets)?,
+            _ => {
+                // a thing that moves can move the camera too
+                let to = drawn.as_ref().unwrap_or(&new);
+                let mut cs = kiln_ir::diff(self.drawn(), to);
+                if force {
+                    cs.changes.push(Change::Scene);
+                }
+                self.session.apply(to, &cs, &mut self.assets)?
+            }
+        };
         r.apply_ms = ms(t1);
         r.changes = summarize(&cs, &self.scene, &new);
         r.incremental = a.incremental;
@@ -584,6 +656,10 @@ impl Viewer {
         r.reason = a.reason;
         r.rev = new.rev;
         self.scene = new;
+        self.drawn = drawn;
+        if self.drawn.is_some() && !a.reloaded {
+            self.home = self.home_orbit();
+        }
         if a.reloaded {
             self.timeline = self.session.timeline()?;
             self.home = self.home_orbit();
@@ -595,6 +671,7 @@ impl Viewer {
             self.cam_dirty = true;
         }
         self.touched();
+        self.stale = true;
         self.edits += 1;
         self.unshown = Some(r.clone());
         self.last_edit = Some(r.clone());
@@ -830,7 +907,10 @@ impl Viewer {
     }
 
     /// HUD lines: mode, size, frame time, fps, frame, rev, camera; then the last edit.
-    pub fn hud(&self, frame_ms: f64, fps: f64, playing: bool) -> Vec<String> {
+    pub fn hud(&mut self, frame_ms: f64, fps: f64, playing: bool) -> Vec<String> {
+        if !playing && !self.dragging() {
+            self.renew();
+        }
         let tl = self.timeline;
         let mode = match self.mode {
             Mode::Fast => "fast".to_string(),
@@ -855,6 +935,348 @@ impl Viewer {
         if let Some(e) = &self.last_edit {
             v.push(e.line());
         }
+        if let Some(s) = self.editor.as_ref().and_then(|e| e.sel()) {
+            v.push(format!("{}: {}", self.tool.name(), s.text()));
+        }
+        v.extend(self.said.clone());
+        v.extend(self.editor.as_ref().and_then(|e| e.told.clone()));
         v
+    }
+
+    /// The scene file's editor; opened on first use.
+    fn editor(&mut self) -> Result<&mut Editor, ViewError> {
+        let mut e = match self.editor.take() {
+            Some(e) => e,
+            None => Editor::open(&self.path)?,
+        };
+        e.tool = self.tool;
+        Ok(self.editor.insert(e))
+    }
+
+    /// The camera the picture is seen through.
+    fn cam_view(&mut self) -> Result<CamView, ViewError> {
+        let aspect = f64::from(self.width) / f64::from(self.height);
+        let o = match (self.viewer_cam, self.scene_cam) {
+            (true, _) => self.orbit,
+            (false, SceneCam::Fixed(o)) => o,
+            (false, SceneCam::Sampled) => {
+                let (f, rev, res) = (self.frame, self.scene.rev, self.load_res);
+                if !matches!(&self.view, Some(v) if (v.0, v.1) == (f, rev)) {
+                    self.view = self.editor()?.camera(f, res)?.map(|c| (f, rev, c));
+                }
+                match &self.view {
+                    Some((_, _, c)) => {
+                        let mut c = c.clone();
+                        // the field of view stays up and down when the window changes
+                        c.half[0] = c.half[1] * aspect;
+                        return Ok(c);
+                    }
+                    None => self.home,
+                }
+            }
+        };
+        Ok(orbit_view(&o, aspect))
+    }
+
+    fn uv(&self, p: [f64; 2]) -> [f64; 2] {
+        [p[0] / f64::from(self.width), p[1] / f64::from(self.height)]
+    }
+
+    /// Keep the outcome for the HUD.
+    fn say<T>(
+        &mut self,
+        r: Result<T, ViewError>,
+        line: impl Fn(&T) -> Option<String>,
+    ) -> Result<T, ViewError> {
+        self.said = match &r {
+            Ok(v) => line(v),
+            Err(e) => Some(e.to_string()),
+        };
+        r
+    }
+
+    /// Select what is at pixel `p`: its name, or `None` and nothing selected.
+    pub fn click(&mut self, p: [f64; 2]) -> Result<Option<String>, ViewError> {
+        let r = self.click_(p);
+        self.say(r, |_| None)
+    }
+
+    fn click_(&mut self, p: [f64; 2]) -> Result<Option<String>, ViewError> {
+        let (cam, uv, f) = (self.cam_view()?, self.uv(p), self.frame);
+        self.stale = false;
+        Ok(self.editor()?.pick(&cam, uv, f)?.map(|s| s.name.clone()))
+    }
+
+    /// Select by name.
+    pub fn select(&mut self, name: &str) -> Result<(), ViewError> {
+        let f = self.frame;
+        self.stale = false;
+        let r = self.editor().and_then(|e| e.select(name, f).map(|_| ()));
+        self.say(r, |()| None)
+    }
+
+    /// Name of the selected object.
+    pub fn selected(&self) -> Option<&str> {
+        Some(self.editor.as_ref()?.sel()?.name.as_str())
+    }
+
+    /// Select nothing; `false` when nothing was selected.
+    pub fn deselect(&mut self) -> bool {
+        let had = self.selected().is_some();
+        if let Some(e) = self.editor.as_mut() {
+            e.clear();
+        }
+        self.said = None;
+        had
+    }
+
+    /// What a drag does.
+    pub fn set_tool(&mut self, t: Tool) {
+        self.tool = t;
+    }
+
+    /// Begin a drag when the selected object is at pixel `p`; `false` when it is not.
+    pub fn grab(&mut self, p: [f64; 2]) -> Result<bool, ViewError> {
+        if self.selected().is_none() {
+            return Ok(false);
+        }
+        let r = self.grab_(p);
+        self.say(r, |_| None)
+    }
+
+    fn grab_(&mut self, p: [f64; 2]) -> Result<bool, ViewError> {
+        self.renew();
+        let (cam, uv, f) = (self.cam_view()?, self.uv(p), self.frame);
+        self.follow = true;
+        let name = self.selected().unwrap_or_default();
+        self.base = self
+            .scene
+            .objects
+            .iter()
+            .find(|o| o.name == name)
+            .map(|o| o.xf)
+            .unwrap_or_default();
+        self.editor()?.begin(&cam, uv, f)
+    }
+
+    /// The drag goes to pixel `p`; `up` moves up and down instead of along the ground. Nothing is written yet.
+    pub fn drag_to(&mut self, p: [f64; 2], up: bool) -> Result<(), ViewError> {
+        let (cam, uv) = (self.cam_view()?, self.uv(p));
+        let Some(to) = self.editor()?.drag(&cam, uv, up) else {
+            return Ok(());
+        };
+        self.show(to)
+    }
+
+    /// Show the selected object at `to` without writing it.
+    fn show(&mut self, to: Transform) -> Result<(), ViewError> {
+        match self.pose(to) {
+            Some(id) => self.preview(Change::Transform(id)),
+            None => Ok(()),
+        }
+    }
+
+    /// Show a change of the scene that is not in the file yet.
+    fn preview(&mut self, c: Change) -> Result<(), ViewError> {
+        if !self.follow {
+            return Ok(());
+        }
+        let cs = ChangeSet {
+            from: self.scene.rev,
+            to: self.scene.rev,
+            changes: vec![c],
+        };
+        let scene = self.drawn.as_ref().unwrap_or(&self.scene);
+        let r = self.session.apply(scene, &cs, &mut self.assets)?;
+        if r.reloaded {
+            self.follow = false;
+            self.touch_camera()?;
+            self.frame_dirty = true;
+        }
+        if self.viewer_cam || matches!(self.scene_cam, SceneCam::Fixed(_)) {
+            self.cam_dirty = true;
+        }
+        self.touched();
+        Ok(())
+    }
+
+    /// Set the selected object's transform in the scene shown.
+    fn pose(&mut self, to: Transform) -> Option<Id> {
+        let name = &self.editor.as_ref()?.sel()?.name;
+        let o = self.scene.objects.iter_mut().find(|o| o.name == *name)?;
+        o.xf = to;
+        let id = o.id;
+        // a shot follows when the mouse lets go
+        let drawn = self.drawn.iter_mut().flat_map(|s| &mut s.objects);
+        drawn.filter(|o| o.id == id).for_each(|o| o.xf = to);
+        Some(id)
+    }
+
+    /// A drag is going on.
+    pub fn dragging(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.grabbed())
+    }
+
+    /// End the drag: write the line (`true`) or put the object back.
+    pub fn release(&mut self, write: bool) -> Result<Option<String>, ViewError> {
+        if !self.dragging() {
+            return Ok(None);
+        }
+        let from = self.base;
+        if !write {
+            self.editor()?.cancel();
+            self.follow = true;
+            self.show(from)?;
+            self.frame_dirty = true;
+            return Ok(None);
+        }
+        let r = self.editor()?.drop();
+        if !matches!(r, Ok(Some(_))) {
+            self.follow = true;
+            self.show(from)?;
+        }
+        // from here the reload does it: the file and the picture differ by this one move
+        self.pose(from);
+        self.wrote(r)
+    }
+
+    /// Move the selection by metres in the world, turn it by degrees around the vertical axis, or size it by a factor.
+    pub fn nudge(&mut self, tool: Tool, v: [f64; 3]) -> Result<Option<String>, ViewError> {
+        self.renew();
+        let r = self.editor().and_then(|e| e.nudge(tool, v));
+        self.wrote(r)
+    }
+
+    /// Set a key for the selection at this frame: its place, turn or size, by tool.
+    pub fn key(&mut self) -> Result<Option<String>, ViewError> {
+        self.renew();
+        let t = self.tool;
+        let r = self.editor().and_then(|e| e.key(t));
+        self.wrote(r)
+    }
+
+    /// What to draw over the picture: always the selection, the rest when `lines` is given.
+    pub fn over(&mut self, lines: Option<Vec<String>>) -> Over {
+        let marks = self.marks();
+        let Some(lines) = lines else {
+            return Over {
+                marks,
+                ..Over::default()
+            };
+        };
+        let tl = self.timeline;
+        let span = (tl.end - tl.start).max(1) as f64;
+        let at = |f: f64| (f - tl.start as f64) / span;
+        let keys = self
+            .editor
+            .as_ref()
+            .and_then(|e| e.sel())
+            .map(|s| s.keys.as_slice())
+            .unwrap_or_default();
+        Over {
+            lines,
+            marks,
+            rows: self.sliders(),
+            bar: Some((
+                at(self.frame as f64),
+                keys.iter().map(|k| at(f64::from(*k))).collect(),
+            )),
+        }
+    }
+
+    /// The sliders of the selection: a lamp, a camera, or a thing's material.
+    pub fn sliders(&self) -> Vec<Slider> {
+        self.selected()
+            .map(|n| sliders::of(&self.scene, n))
+            .unwrap_or_default()
+    }
+
+    /// Show the slider `label` at `to`; nothing is written before [`Viewer::slid`].
+    pub fn slide(&mut self, label: &str, to: f64) -> Result<(), ViewError> {
+        if self.slide.is_none() {
+            let Some(r) = self.sliders().into_iter().find(|r| r.label == label) else {
+                return Err(ViewError::new(
+                    "E_SELECT",
+                    format!("the selection has no slider {label}"),
+                ));
+            };
+            self.follow = true;
+            self.slide_was = self.drawn.as_mut().and_then(|s| r.read(s));
+            self.slide = Some((r, to));
+        }
+        let Some((r, at)) = self.slide.as_mut() else {
+            return Ok(());
+        };
+        *at = to;
+        if let Some(s) = &mut self.drawn {
+            r.set(s, to);
+        }
+        match r.set(&mut self.scene, to) {
+            Some(c) => self.preview(c),
+            None => Ok(()),
+        }
+    }
+
+    /// Let go of the slider: write the line, or put the value back.
+    pub fn slid(&mut self, write: bool) -> Result<Option<String>, ViewError> {
+        let Some((r, to)) = self.slide.take() else {
+            return Ok(None);
+        };
+        let done = match write {
+            true => self.editor().and_then(|e| e.set(&r, to)),
+            false => Ok(None),
+        };
+        let c = r.set(&mut self.scene, r.value);
+        if let (Some(s), Some(was)) = (&mut self.drawn, self.slide_was.take()) {
+            r.set(s, was);
+        }
+        if !matches!(done, Ok(Some(_))) {
+            self.follow = true;
+            if let Some(c) = c {
+                self.preview(c)?;
+            }
+        }
+        self.wrote(done)
+    }
+
+    /// Take back the last change made in the viewer, or make it again (`again`).
+    pub fn undo(&mut self, again: bool) -> Result<Option<String>, ViewError> {
+        self.release(false)?;
+        self.slid(false)?;
+        let r = self.editor().and_then(|e| e.undo(again));
+        self.wrote(r)
+    }
+
+    fn wrote(&mut self, r: Result<Option<String>, ViewError>) -> Result<Option<String>, ViewError> {
+        let r = self.say(r, |l| l.as_ref().map(|l| format!("wrote: {l}")))?;
+        if r.is_some() {
+            self.reload(false)?;
+        }
+        Ok(r)
+    }
+
+    fn renew(&mut self) {
+        let f = self.frame;
+        if let Some(e) = self.editor.as_mut() {
+            if self.stale || e.sel().is_some_and(|s| s.frame != f) {
+                e.renew(f);
+            }
+        }
+        self.stale = false;
+    }
+
+    /// The box around the selected object as lines in the picture (0..1 from the top left).
+    pub fn marks(&mut self) -> Vec<[[f64; 2]; 2]> {
+        if self.selected().is_none() {
+            return vec![];
+        }
+        if !self.dragging() {
+            self.renew();
+        }
+        let Ok(cam) = self.cam_view() else {
+            return vec![];
+        };
+        let sel = self.editor.as_ref().and_then(|e| e.sel());
+        sel.map(|s| s.lines(&cam)).unwrap_or_default()
     }
 }

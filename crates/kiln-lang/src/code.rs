@@ -44,14 +44,66 @@ fn open(l: &str) -> Option<usize> {
     None
 }
 
+fn is_code(l: &str) -> bool {
+    l.split([' ', '\t'])
+        .find(|w| !w.is_empty())
+        .is_some_and(|w| w.eq_ignore_ascii_case("code"))
+}
+
+/// Where the block of the `code` line at the start of `rest` opens; `n`: length of that line.
+fn brace(rest: &str, n: usize) -> Option<usize> {
+    let line = &rest[..n];
+    open(line).or_else(|| {
+        // it may stand on the next line
+        let next = &rest[n..];
+        let ws = next.len() - next.trim_start().len();
+        let may = line.ends_with('\n') && !line.contains("file=");
+        (may && next.trim_start().starts_with('{')).then_some(n + ws)
+    })
+}
+
+/// The statements and other lines of a file, each with its line end; a `code` block and its header are one piece, and so is
+/// a `mat` or `shader` over several lines. Put together again they are the file, byte for byte (what [`fold`] does not promise: it tidies the header).
+///
+/// ```
+/// let s = "obj A\r\ncode C  \n{\r\n  x = 1\n}  # end\nobj B";
+/// let v = kiln_lang::code::pieces(s);
+/// assert_eq!(v, ["obj A\r\n", "code C  \n{\r\n  x = 1\n}  # end\n", "obj B"]);
+/// let s = "mat A {\n  rough = 0.5 # 5\" {\n} metal=1 # note\nobj B";
+/// assert_eq!(kiln_lang::code::pieces(s).len(), 2);
+/// ```
+pub fn pieces(src: &str) -> Vec<&str> {
+    let (mut out, mut rest) = (vec![], src);
+    // lines that go on a material block
+    let more = match src.lines().any(crate::matgraph::starts) {
+        true => crate::matgraph::inside(src, &inside(src)),
+        false => vec![],
+    };
+    let mut no = 0;
+    while !rest.is_empty() {
+        let mut n = rest.find('\n').map_or(rest.len(), |i| i + 1);
+        while more.get(no + 1) == Some(&true) && n < rest.len() {
+            n += rest[n..].find('\n').map_or(rest.len() - n, |i| i + 1);
+            no += 1;
+        }
+        let block = is_code(&rest[..n]).then_some(n);
+        let end = block.and_then(|n| brace(rest, n)).map(|b| {
+            let body = &rest[b + 1..];
+            let last = body_end(body).ok().and_then(|k| body.char_indices().nth(k));
+            let last = last.map_or(rest.len(), |x| b + 1 + x.0);
+            rest[last..].find('\n').map_or(rest.len(), |i| last + i + 1)
+        });
+        let (a, b) = rest.split_at(end.unwrap_or(n));
+        no += if end.is_some() { a.matches('\n').count() } else { 1 };
+        out.push(a);
+        rest = b;
+    }
+    out
+}
+
 /// Cut the blocks of `code` lines out of `src`, each replaced by a mark and its line breaks, so all other lines keep
 /// their numbers. `None`: there are none.
 pub(crate) fn extract(src: &str) -> Option<(String, Vec<Body>)> {
-    let is_code = |l: &str| {
-        l.split([' ', '\t'])
-            .find(|w| !w.is_empty())
-            .is_some_and(|w| w.eq_ignore_ascii_case("code"))
-    };
     if !src.lines().any(is_code) {
         return None;
     }
@@ -62,14 +114,7 @@ pub(crate) fn extract(src: &str) -> Option<(String, Vec<Body>)> {
         let line = &rest[..n];
         let mut head = n;
         if is_code(line) {
-            let mut at = open(line);
-            if at.is_none() && line.ends_with('\n') && !line.contains("file=") {
-                // the brace may stand on the next line
-                let next = &rest[n..];
-                let ws = next.len() - next.trim_start().len();
-                at = next.trim_start().starts_with('{').then_some(n + ws);
-            }
-            if let Some(b) = at {
+            if let Some(b) = brace(rest, n) {
                 let start = b + 1;
                 let nl = rest[..start].matches('\n').count();
                 let col = rest[..start]
@@ -402,15 +447,33 @@ pub(crate) fn print(s: &Scene) -> String {
 /// Stands for a line break inside a block, in folded text.
 pub const FOLD: char = '\u{2}';
 
-/// `src` with every `code` block on one line; [`FOLD`] stands for its line breaks. [`unfold`] undoes it.
+/// `src` with every `code` block on one line; [`FOLD`] stands for its line breaks. [`unfold`] undoes it. So with a `mat` or
+/// `shader` over several lines, but for the comments in it.
 ///
 /// ```
 /// let s = "obj A\ncode C {\n  x = 1\n}\nobj B\n";
 /// let f = kiln_lang::code::fold(s);
 /// assert_eq!(f.lines().count(), 3);
 /// assert_eq!(kiln_lang::code::unfold(&f), s);
+/// let f = kiln_lang::code::fold("mat A {\n  rough = 1 # high {\n}\nobj B\n");
+/// assert_eq!(kiln_lang::code::unfold(&f), "mat A {\n  rough = 1 \n}\nobj B\n");
 /// ```
 pub fn fold(src: &str) -> String {
+    let src = fold_code(src);
+    if !src.lines().any(crate::matgraph::starts) {
+        return src;
+    }
+    let one = |p: &str| {
+        let body = p.trim_end_matches(['\n', '\r']);
+        match body.contains('\n') && crate::matgraph::starts(body) {
+            true => crate::matgraph::lines(body)[0].text.replace('\n', &FOLD.to_string()) + &p[body.len()..],
+            false => p.to_string(),
+        }
+    };
+    pieces(&src).into_iter().map(one).collect()
+}
+
+fn fold_code(src: &str) -> String {
     let Some((text, bodies)) = extract(src) else {
         return src.to_string();
     };

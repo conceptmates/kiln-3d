@@ -79,7 +79,7 @@ fn extent(s: &Shape2) -> (f32, f32) {
     }
 }
 
-fn srgb8(c: f32) -> u8 {
+pub(crate) fn srgb8(c: f32) -> u8 {
     let c = c.clamp(0.0, 1.0);
     let s = if c <= 0.003_130_8 {
         12.92 * c

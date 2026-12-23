@@ -11,4 +11,6 @@ kiln-ir = { path = "../kiln-ir" }
 kiln-io = { path = "../kiln-io" }
 
 [dev-dependencies]
+# examples/track_truth.rs lays one camera path over another
+nalgebra = "0.35"
 kiln-lang = { path = "../kiln-lang" }

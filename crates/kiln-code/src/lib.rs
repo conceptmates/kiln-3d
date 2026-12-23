@@ -8,6 +8,7 @@ mod lower;
 mod make;
 mod mesh;
 pub mod run;
+mod shape;
 pub use lower::{forget, library, lower, Host, Stat};
 pub use make::{Draw, Picture};
 pub use run::{num_text, Compiled, Limits, Made, Val};

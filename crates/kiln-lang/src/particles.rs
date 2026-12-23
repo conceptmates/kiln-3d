@@ -474,6 +474,12 @@ pub(super) fn finish(acc: Acc, s: &mut Scene, errs: &mut Vec<Error>) {
                 );
             }
         }
+        for o in p.inst.iter().filter_map(|i| s.object(*i)).filter(|o| !o.strands.is_empty()) {
+            bad(
+                format!("inst '{}' has strands, and particles are drawn without them", o.name),
+                "scatter it with geo, or copy an obj with the same mesh= and no strands line",
+            );
+        }
         for i in &p.inst {
             if !s
                 .object(*i)

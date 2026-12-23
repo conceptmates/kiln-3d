@@ -229,10 +229,56 @@ def _copies(d, raw):
     bpy.data.meshes.remove(old)
 
 
+def _smoke(d, raw):
+    """`draw=fog`: the grid of densities as a volume object with a Principled Volume."""
+    import os
+    import openvdb
+    src = S.objs.get(d['host'])
+    if src is None:
+        return
+    name = d['host'] + '.fog'
+    o = bpy.data.objects.get(name)
+    if o is None:
+        o = bpy.data.objects.new(name, bpy.data.volumes.new(name))
+        S.sc.collection.objects.link(o)
+        m = bpy.data.materials.new('kiln:' + name)
+        m.use_nodes = True
+        m.node_tree.nodes.clear()
+        o.data.materials.append(m)
+        src.hide_render = src.hide_viewport = True
+    n = d['dims']
+    o.hide_render = not n[0]
+    if not n[0]:
+        return
+    g = openvdb.FloatGrid()
+    g.copyFromArray(np.ascontiguousarray(raw.reshape(n[2], n[1], n[0]).transpose(2, 1, 0)))   # it ignores strides
+    g.transform = openvdb.createLinearTransform(voxelSize=d['cell'])
+    # OpenVDB's cells lie around whole numbers
+    g.transform.postTranslate([v + 0.5 * d['cell'] for v in d['lo']])
+    g.name, g.gridClass = 'density', openvdb.GridClass.FOG_VOLUME
+    path = os.path.splitext(d['file'])[0] + '.vdb'
+    openvdb.write(path, grids=[g])
+    o.data.filepath = path
+    o.data.grids.load()
+    PARTICLES.setdefault('vdb', []).append(path)
+    for old in PARTICLES['vdb'][:-8]:
+        if os.path.exists(old):
+            os.remove(old)
+    del PARTICLES['vdb'][:-8]
+    nt = o.data.materials[0].node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new('ShaderNodeOutputMaterial')
+    vol = nt.nodes.new('ShaderNodeVolumePrincipled')
+    vol.inputs['Color'].default_value = (*d['color'], 1.0)
+    vol.inputs['Anisotropy'].default_value = d['aniso']
+    nt.links.new(vol.outputs['Volume'], out.inputs['Volume'])
+    _fog_density(nt, vol, d['density'], d['noise'])
+
+
 def _particles_now(scene, _dg=None):
     for d in PARTICLES['frames'].get(scene.frame_current, ()):
         raw = np.fromfile(d['file'], np.float32)
-        (_copies if d['copies'] else _quads)(d, raw)
+        (_smoke if d.get('smoke') else _copies if d['copies'] else _quads)(d, raw)
 
 
 def particle_frames(frames):

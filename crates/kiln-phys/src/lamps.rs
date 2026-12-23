@@ -3,9 +3,10 @@
 //! point lights shows them.
 //!
 //! A speck that faces the camera with area `A` and emission strength `glow` shines `glow * A` W/sr at it. A point light
-//! of `P` watts shines `P / 4 pi`, so a group's light has `P = 4 pi * sum(glow * A * opacity)`.
+//! of `P` watts shines `P / 4 pi`, so a group's light has `P = 4 pi * sum(glow * A * opacity)`. That is a round speck, which
+//! looks the same from all sides. A card that lies in the scene by itself (`align=tumble|up`) shows half its area on average.
 use crate::cloud::{unpack_look, unpack_rgb, FrameOut};
-use kiln_ir::particles::{Draw, Particles};
+use kiln_ir::particles::{Align, Draw, Particles};
 use serde::{Deserialize, Serialize};
 
 /// Lights a glowing system gets when `lights=` does not say.
@@ -43,8 +44,9 @@ fn area(p: &Particles, size: f32, speed: f32) -> f32 {
         Draw::Dot => 0.3 * PI * size * size,
         Draw::Streak => 0.3 * PI * size * (0.5 * speed * p.stretch * PI / 4.0 + size),
         Draw::Trail => 0.33 * size * speed * p.trail * PI / 4.0 + 0.3 * PI * size * size,
+        Draw::Card if matches!(p.align, Align::Tumble | Align::Up) => 0.15 * size * size,
         Draw::Card => 0.3 * size * size,
-        Draw::Inst => 0.0,
+        Draw::Inst | Draw::Fog => 0.0,
     }
 }
 
@@ -162,5 +164,21 @@ impl Gather {
             .unwrap_or(0.0);
         self.out.radius = (0.5 * mid).clamp(0.01, 1.0);
         self.out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A card that lies in the scene by itself lights half as much as one that turns to every camera.
+    #[test]
+    fn a_tumbling_card_lights_by_half_its_area() {
+        let of = |align| area(&Particles { draw: Draw::Card, align, ..Default::default() }, 0.1, 0.0);
+        let faces = of(Particles::default().align);
+        assert!((faces - 0.003).abs() < 1e-6, "{faces}");
+        for a in [Align::Tumble, Align::Up] {
+            assert!((of(a) - 0.5 * faces).abs() < 1e-6, "{a:?}");
+        }
     }
 }

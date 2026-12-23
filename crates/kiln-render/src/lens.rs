@@ -21,7 +21,7 @@ pub(crate) struct Lens {
     on: bool,
     pub(crate) eye: Option<Half>,
     /// Keys the camera moves amount to.
-    keys: Vec<Track>,
+    pub(crate) keys: Vec<Track>,
     code: Option<(Id, RayCode)>,
     table: Option<([f32; 5], Arc<KilnRays>)>,
 }
@@ -101,7 +101,7 @@ impl Lens {
         }
         for t in tracks(s, &self.keys, id) {
             // Cycles and EEVEE zoom within the shutter, the rest is taken from its middle
-            let v = kiln_io::extras::sample(t, if t.prop == Prop::Lens && t.interp != kiln_ir::Interp::Step { frame } else { mid });
+            let v = kiln_io::extras::sample_at(t, if t.prop == Prop::Lens && t.interp != kiln_ir::Interp::Step { frame } else { mid }, s.timeline.fps);
             match (t.prop, &mut c.dof) {
                 (Prop::Lens, _) => c.lens = v[0],
                 (Prop::Shift, _) => c.shift = [v[0], v[1]],
@@ -139,7 +139,8 @@ impl Lens {
             up: if up.len_sq() > 1e-4 { up } else { Vec3::Z },
             focal_length_mm: c.lens,
             sensor_width_mm: c.sensor,
-            z_near: c.clip[0].max(1e-4),
+            // rays need no near plane: only a written `clip=` cuts
+            z_near: c.near(kiln_ir::Mode::Pt),
             z_far: c.clip[1],
             ..base
         };

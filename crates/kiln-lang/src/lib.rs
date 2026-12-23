@@ -19,11 +19,15 @@
 //! ```
 pub mod code;
 pub mod comp;
-pub mod looks;
 pub mod edit;
+pub mod filetext;
 mod gbnf;
 pub mod geo;
+mod guess;
+pub mod keys;
+mod matgraph;
 mod lex;
+pub mod looks;
 pub mod num;
 mod parse;
 mod print;
@@ -32,6 +36,8 @@ mod schema;
 pub mod seq;
 
 pub use gbnf::Grammar;
+pub use parse::liquid::HELP as LIQUID_HELP;
+pub use parse::smoke::HELP as SMOKE_HELP;
 pub use parse::{parse, parse_onto};
 pub use print::print;
 

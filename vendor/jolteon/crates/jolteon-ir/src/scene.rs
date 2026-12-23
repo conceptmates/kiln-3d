@@ -612,6 +612,10 @@ pub struct SceneObject {
     pub material_override: Option<u32>,
     pub is_hero: bool,
     pub is_shadow_catcher: bool,
+    /// kiln patch k117: transparent to the camera, and hides what is behind it.
+    pub kiln_holdout: bool,
+    /// kiln patch k104: a bit for each set of objects ([`Light::only`]) it belongs to, at most [`Light::SETS`].
+    pub light_sets: u32,
     pub visible: bool,
     /// When `false` (e.g. studio `flag_card` negative-fill absorbers), primary camera rays pass straight
     /// through while secondary bounce and shadow rays interact at full physical opacity.
@@ -621,6 +625,9 @@ pub struct SceneObject {
     pub is_collision_hull: bool,
     /// Optional LOD index parsed from `*_LOD1` / `*_LOD2` (default 0 = base mesh).
     pub lod_level: u8,
+    /// kiln patch m19: for materials with `kiln_vary`: bits 0..7 the size of the pattern (128 + 8 log2 of its cells along
+    /// the longest scaled axis, 0 = none), bits 8..19 which of several equal copies this is (0 = no copy).
+    pub kiln_vary: u32,
 }
 
 impl SceneObject {
@@ -634,11 +641,14 @@ impl SceneObject {
             material_override: None,
             is_hero: true,
             is_shadow_catcher: false,
+            kiln_holdout: false,
+            light_sets: 0,
             visible: true,
             visible_camera: true,
             casts_shadow: true,
             is_collision_hull: false,
             lod_level: 0,
+            kiln_vary: 0,
         }
     }
 
@@ -812,7 +822,7 @@ impl Camera {
 /// so `lumens=`, `cd=` and `lux=` are exact for any tint and `incident()` reads `683 · Y(E)` lux.
 pub const LUMENS_PER_WATT: f32 = 683.0;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LightKind {
     AreaRect { size_x: f32, size_y: f32, spread_rad: f32 },
     AreaDisk { radius: f32, spread_rad: f32 },
@@ -843,11 +853,18 @@ pub struct Light {
     pub falloff_smooth: f32,
     /// kiln patch k90: `fast` traces one shadow ray for all lights of the group instead of one each.
     pub shadow_group: bool,
+    /// kiln patch k100: the light passes through everything (Blender's `use_shadow` off).
+    pub no_shadow: bool,
+    /// kiln patch k104: 0 = shines on everything, n = only on objects with bit n - 1 of `light_sets`.
+    pub only: u32,
     /// Studio softbox UV edge feathering (`0.0` = sharp uniform edge, `0.0..=0.98` = flux-conserving smoothstep baffle roll-off).
     pub feather: f32,
 }
 
 impl Light {
+    /// kiln patch k104: how many different sets of objects lights can be for.
+    pub const SETS: usize = 24;
+
     pub fn area_rect(name: impl Into<String>, pos: Vec3, target: Vec3, size_x: f32, size_y: f32, color: Vec3, power: f32) -> Self {
         let dir = (target - pos).normalize();
         let up = if dir.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
@@ -857,9 +874,11 @@ impl Light {
             angular_profile: None,
             falloff_smooth: 0.0,
             shadow_group: false,
+            no_shadow: false,
+            only: 0,
             feather: 0.0,
             visible_camera: false,
-            kind: LightKind::AreaRect { size_x: size_x.max(0.01), size_y: size_y.max(0.01), spread_rad: PI },
+            kind: LightKind::AreaRect { size_x: size_x.max(0.001), size_y: size_y.max(0.001), spread_rad: PI },
             pos,
             dir,
             up,
@@ -877,9 +896,11 @@ impl Light {
             angular_profile: None,
             falloff_smooth: 0.0,
             shadow_group: false,
+            no_shadow: false,
+            only: 0,
             feather: 0.0,
             visible_camera: false,
-            kind: LightKind::AreaDisk { radius: radius.max(0.005), spread_rad: PI },
+            kind: LightKind::AreaDisk { radius: radius.max(0.0005), spread_rad: PI },
             pos,
             dir,
             up,
@@ -895,6 +916,8 @@ impl Light {
             angular_profile: None,
             falloff_smooth: 0.0,
             shadow_group: false,
+            no_shadow: false,
+            only: 0,
             feather: 0.0,
             visible_camera: false,
             kind: LightKind::Sun { angular_diameter_rad: (angle_deg.max(0.05)) * PI / 180.0 },
@@ -913,6 +936,8 @@ impl Light {
             angular_profile: None,
             falloff_smooth: 0.0,
             shadow_group: false,
+            no_shadow: false,
+            only: 0,
             feather: 0.0,
             visible_camera: false,
             kind: LightKind::Point { radius: radius.max(0.0) },
@@ -942,6 +967,8 @@ impl Light {
             angular_profile: None,
             falloff_smooth: 0.0,
             shadow_group: false,
+            no_shadow: false,
+            only: 0,
             feather: 0.0,
             visible_camera: false,
             kind: LightKind::Spot {
@@ -1053,14 +1080,17 @@ impl Light {
     }
 
     /// Flux-conserving angular honeycomb-grid beam-spread multiplier (`1.0` when `spread_rad >= PI`).
+    /// kiln patch k105: Blender Cycles' soft box (Apache-2.0, Blender Foundation; see `eval_spread_shaping_gpu`).
     #[inline]
     pub fn eval_spread_shaping(spread_rad: f32, cos_l: f32) -> f32 {
         if spread_rad >= PI - 1e-4 {
             return 1.0;
         }
-        let ratio = PI / spread_rad.clamp(0.08, PI);
-        let p = ((ratio * ratio - 1.0) * 1.5).max(0.0);
-        0.5 * (p + 2.0) * cos_l.clamp(0.0, 1.0).powf(p)
+        let h = 0.5 * spread_rad.max(0.01);
+        let c = cos_l.clamp(1e-4, 1.0);
+        let tan_a = (1.0 - c * c).max(0.0).sqrt() / c;
+        let norm = if h > 0.05 { 1.0 / (h.tan() - h) } else { 3.0 / (h * h * h) };
+        ((h.tan() - tan_a) * norm).max(0.0)
     }
 
     /// Exact flux-conserving softbox UV edge feathering + beam-spread multiplier on `AreaRect`
@@ -1136,6 +1166,255 @@ pub struct WorldVolume {
     /// kiln patch k72: optional axis-aligned box (Z-up world min, max) the medium is confined to (`None` = the whole
     /// world). Blender's Principled Volume cube: light from outside (sun, sky) reaches it through clear air.
     pub bounds: Option<(Vec3, Vec3)>,
+}
+
+/// kiln patch k86: uneven, drifting density of the world fog, and bodies of fog (Kiln `mat volume=`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KilnFog {
+    /// Noise of the world fog: amount 0..1, size in metres, wind in metres per second (x, y, z).
+    pub noise: [f32; 5],
+    /// Scatterings beyond the first (Blender: Cycles Light Paths > Volume).
+    pub bounces: u32,
+    /// At most [`KilnFog::MAX_BODIES`].
+    pub bodies: Vec<KilnFogBody>,
+    /// Grids of densities to keep room for (kiln patch k102), [`KilnFogGrid::SIDE`]³ cells each.
+    pub grids: u32,
+    /// Scene time in seconds: the noise has drifted by wind x time.
+    pub time: f32,
+    /// kiln patch s03: the bodies whose density comes cell by cell.
+    pub gas: Vec<KilnGrid>,
+    /// kiln patch s03: words the GPU keeps for them, the most [`KilnGrid::words`] of any frame.
+    pub room: usize,
+    /// The world fog lies this high above the ground instead of above z = 0 (kiln patch k123).
+    pub land: Option<KilnLand>,
+    /// kiln patch k128: index of the sun whose disc the camera sees in the sky.
+    pub sun_disc: Option<u32>,
+    /// Clouds in the sky (kiln patch k125).
+    pub clouds: Option<std::sync::Arc<KilnCloudLayer>>,
+}
+
+/// kiln patch s03: smoke and fire in a box of cells, in place of a [`KilnFogBody`]'s own shape and density.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KilnGrid {
+    /// Index into [`KilnFog::bodies`].
+    pub body: usize,
+    /// The box in the object's space, z up (a glTF mesh has y up).
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    pub n: [u32; 3],
+    /// Extinction in 1/m at a full byte of the first (smoke), the second (heat) value at a full byte.
+    pub peak: [f32; 2],
+    /// Extinction of the flames per unit of heat, 1/m.
+    pub flame: f32,
+    /// Light per metre at heat 0 to 1.
+    pub ramp: [[f32; 3]; 16],
+    /// Smoke and heat per cell, x fastest: the root of the share of `peak` in 255ths.
+    pub cells: Vec<[u8; 2]>,
+}
+
+impl KilnGrid {
+    /// GPU words for `cells` cells: the ramp, then two cells a word.
+    pub fn words(cells: usize) -> usize {
+        48 + cells.div_ceil(2)
+    }
+
+    /// World to -1..1 in the box of a body with this transform, the first three rows.
+    pub fn unit_rows(&self, transform: &Mat4) -> [[f32; 4]; 3] {
+        let m = transform.inverse().cols;
+        // z up from y up: x, -z, y
+        [(0, 1.0), (2, -1.0), (1, 1.0)].map(|(r, s): (usize, f32)| [m[0][r] * s, m[1][r] * s, m[2][r] * s, m[3][r] * s]).into_iter().enumerate().map(|(a, r)| {
+            let (c, h) = (0.5 * (self.lo[a] + self.hi[a]), (0.5 * (self.hi[a] - self.lo[a])).max(1e-5));
+            [r[0] / h, r[1] / h, r[2] / h, (r[3] - c) / h]
+        }).collect::<Vec<_>>().try_into().unwrap_or_default()
+    }
+}
+
+/// kiln patch k125: a layer of clouds that repeats to every side, and the light in it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KilnCloudLayer {
+    /// Height of the underside, thickness, side of a tile and side of a tile of `fine`, in metres.
+    pub base: f32,
+    pub thick: f32,
+    pub tile: f32,
+    pub fine_tile: f32,
+    /// Metres per second to +x and +y.
+    pub wind: [f32; 2],
+    pub to_sun: [f32; 3],
+    /// Light of the sun on a plane that faces it, from the sky above and from the ground.
+    pub sun: [f32; 3],
+    pub above: [f32; 3],
+    pub below: [f32; 3],
+    /// Light lost in clear air per metre.
+    pub air: [f32; 3],
+    /// Shape (0 to 1) and depth towards the sun: `SIDE * SIDE * HIGH`, x first, the lowest layer first.
+    pub cells: Vec<[f32; 2]>,
+    /// Small billows, 0 to 1, [`KilnCloudLayer::FINE`]³.
+    pub fine: Vec<f32>,
+    /// The clear sky behind them, `AROUND * UP`, by the angle from the sun's side and by height.
+    pub clear: Vec<[f32; 3]>,
+}
+
+impl KilnCloudLayer {
+    pub const SIDE: usize = 256;
+    pub const HIGH: usize = 32;
+    pub const FINE: usize = 32;
+    pub const AROUND: usize = 97;
+    pub const UP: usize = 256;
+    /// The largest depth towards the sun that a cell holds.
+    pub const DEEPEST: f32 = 64.0;
+
+    /// The cells as the renderer reads them, two numbers of 16 bits in each value; never a NaN.
+    pub fn packed(&self) -> Vec<[f32; 4]> {
+        let one = |c: &[f32; 2]| {
+            let shape = (c[0].clamp(0.0, 1.0) * 65535.0).round() as u32;
+            let depth = 128 + (c[1].clamp(0.0, Self::DEEPEST) / Self::DEEPEST * 32511.0).round() as u32; // from 128 on, or it is a number so small that a GPU may read 0
+            f32::from_bits(shape | depth << 16)
+        };
+        self.cells.as_chunks::<4>().0.iter().map(|c| c.each_ref().map(one)).collect()
+    }
+}
+
+/// kiln patch k123: the height of the ground at [`KilnLand::SIDE`]² points, x fastest.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KilnLand {
+    pub min: [f32; 2],
+    /// Steps between the points per metre in x and y.
+    pub per_metre: [f32; 2],
+    /// The highest of them.
+    pub top: f32,
+    pub heights: Vec<f32>,
+}
+
+impl KilnLand {
+    pub const SIDE: usize = 128;
+}
+
+impl KilnFog {
+    pub const MAX_BODIES: usize = 8;
+    /// Does the picture change with [`KilnFog::time`] alone?
+    pub fn drifts(&self) -> bool {
+        self.clouds.as_ref().is_some_and(|c| c.wind != [0.0; 2]) || { let windy = |n: &[f32]| n[0] > 0.0 && n[2..5].iter().any(|w| *w != 0.0);
+        windy(&self.noise) || self.bodies.iter().any(|b| windy(&b.volume[6..11])) }
+    }
+}
+
+/// kiln patch k87: strands (fur, hair, grass) drawn as ribbons. Their triangles are the mesh of an object of their own
+/// ([`KilnStrands::mesh`]); the GPU turns the ribbons towards the camera whenever it, the light or the surface moves.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KilnStrands {
+    /// Index into `Scene::objects` of the strands, and of the object they grow on (they share its transform).
+    pub object: usize,
+    pub body: usize,
+    /// The surface deforms (skin, morph): follow its triangles.
+    pub follow: bool,
+    /// Flat blades with the material's own shading instead of round hairs.
+    pub blade: bool,
+    pub segs: u32,
+    /// Colour factor at the root and at the tip.
+    pub ramp: [f32; 2],
+    /// `segs + 1` points per strand in object space, root first; `w` of the first = width, of the second = brightness.
+    /// Emptied once they are on the GPU.
+    pub points: Vec<[f32; 4]>,
+    /// Per strand: corners of the root triangle and the weights of the second and third as two 16 bit fractions.
+    pub roots: Vec<[u32; 4]>,
+}
+
+impl Mesh {
+    /// Area of all triangles in object space (kiln patch k87).
+    pub fn surface_area(&self) -> f32 {
+        let p = |i: u32| self.positions[i as usize];
+        self.indices.iter().map(|t| 0.5 * (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0])).len()).sum()
+    }
+}
+
+impl KilnStrands {
+    /// Ribbons at rest facing up, with the root's texture coordinates: right in place and size for the first BVH.
+    pub fn mesh(&self, name: &str, uvs: &[Vec2], material: u32) -> Mesh {
+        let (w, per) = (self.segs as usize + 1, 2 * self.segs as usize + 1);
+        let n = self.points.len() / w;
+        let mut m = Mesh { name: name.into(), ..Mesh::default() };
+        m.positions.reserve(n * per);
+        m.indices.reserve(n * (per - 2));
+        let at = |p: &[f32; 4]| Vec3::new(p[0], p[1], p[2]);
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for (s, c) in self.points.chunks_exact(w).enumerate() {
+            let first = m.positions.len() as u32;
+            for k in 0..w {
+                let (a, b) = (at(&c[k.saturating_sub(1)]), at(&c[(k + 1).min(w - 1)]));
+                let t = k as f32 / self.segs as f32;
+                let side = (b - a).cross(Vec3::new(0.31, 0.17, 0.93)).normalize() * (0.5 * c[0][3] * (1.0 - t.powf(3.2)));
+                let p = at(&c[k]);
+                if k + 1 < w {
+                    m.positions.extend([p - side, p + side]);
+                } else {
+                    m.positions.push(p);
+                }
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            for k in 0..self.segs {
+                let a = first + 2 * k;
+                m.indices.push([a, a + 1, a + 2]);
+                if k + 1 < self.segs {
+                    m.indices.push([a + 1, a + 3, a + 2]);
+                }
+            }
+            m.uvs.extend(std::iter::repeat_n(uvs.get(s).copied().unwrap_or(Vec2::new(0.0, 0.0)), per));
+        }
+        m.normals = vec![Vec3::new(0.0, 0.0, 1.0); m.positions.len()];
+        m.tri_materials = vec![material; m.indices.len()];
+        m.bounds = Aabb::new(lo, hi);
+        m
+    }
+}
+
+/// kiln patch k86: one body of fog: the box, ellipsoid or cylinder around an object's mesh.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KilnFogBody {
+    /// Index into `Scene::objects` (that object is not drawn).
+    pub object: usize,
+    pub visible: bool,
+    /// Density (1/m), albedo r, g, b, anisotropy, soft edge 0..1, noise amount, noise size, wind x, y, z.
+    pub volume: [f32; 11],
+    /// 0 = box, 1 = ellipsoid, 2 = cylinder along the mesh's `axis`.
+    pub shape: u32,
+    /// 0 = x, 1 = y, 2 = z.
+    pub axis: usize,
+    /// The mesh's bounds in object space.
+    pub center: Vec3,
+    pub half: Vec3,
+    pub transform: Mat4,
+    /// The densities come from a grid that fills the body (`shape` 3, in world space).
+    pub grid: Option<KilnFogGrid>,
+}
+
+/// kiln patch k102: which grid a body of fog has now. Its cells are shares (0..1) of `peak`, x fastest.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KilnFogGrid {
+    pub slot: u32,
+    pub dims: [u32; 3],
+    /// The largest density as a share of the body's; 0 = no fog now.
+    pub peak: f32,
+    /// Factor on the body's colour.
+    pub rgb: [f32; 3],
+}
+
+impl KilnFogGrid {
+    /// Most cells along one side.
+    pub const SIDE: usize = 64;
+}
+
+impl KilnFogBody {
+    /// World to shape space (-1..1, a cylinder along z), the first three rows.
+    pub fn unit_rows(&self) -> [[f32; 4]; 3] {
+        let m = self.transform.inverse().cols;
+        let (c, h) = ([self.center.x, self.center.y, self.center.z], [self.half.x, self.half.y, self.half.z]);
+        std::array::from_fn(|i| {
+            let r = (self.axis + 1 + i) % 3;
+            let s = 1.0 / h[r].max(1e-5);
+            [m[0][r] * s, m[1][r] * s, m[2][r] * s, (m[3][r] - c[r]) * s]
+        })
+    }
 }
 
 impl Default for WorldVolume {
@@ -1346,14 +1625,52 @@ pub enum ToneMapper {
     Standard,
 }
 
+/// kiln patch s02: a colour table, display (sRGB) colours in and out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KilnLut {
+    /// Cells along one side, 2 or more.
+    pub size: usize,
+    /// Red fastest, `size³` colours, for inputs from 0 to 1.
+    pub rgb: Vec<[f32; 3]>,
+}
+
+impl KilnLut {
+    /// The colour for `c` (tetrahedral, as the GPU's `kiln_lut`).
+    ///
+    /// ```
+    /// let swap = jolteon_ir::KilnLut { size: 2, rgb: (0..8).map(|i| [(i >> 2) as f32, (i >> 1 & 1) as f32, (i & 1) as f32]).collect() };
+    /// assert_eq!(swap.at([1.0, 0.25, 0.0]), [0.0, 0.25, 1.0]);
+    /// ```
+    pub fn at(&self, c: [f32; 3]) -> [f32; 3] {
+        let n = self.size;
+        let p = c.map(|x| x.clamp(0.0, 1.0) * (n - 1) as f32);
+        let mut i = p.map(|x| (x as usize).min(n - 2));
+        let f: [f32; 3] = std::array::from_fn(|k| p[k] - i[k] as f32);
+        let mut order = [0, 1, 2];
+        order.sort_by(|a, b| f[*b].total_cmp(&f[*a]));
+        let (mut o, mut left) = ([0.0f32; 3], 1.0);
+        let mut add = |i: [usize; 3], w: f32| {
+            let v = self.rgb[(i[2] * n + i[1]) * n + i[0]];
+            (0..3).for_each(|k| o[k] += v[k] * w);
+        };
+        for k in order {
+            add(i, left - f[k]);
+            left = f[k];
+            i[k] += 1;
+        }
+        add(i, left);
+        o
+    }
+}
+
 impl ToneMapper {
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "agx" => Some(Self::Agx),
             "agx_punchy" | "agx-punchy" | "punchy" => Some(Self::AgxPunchy),
             "agx_high_contrast" | "agx-high-contrast" | "high_contrast" => Some(Self::AgxHighContrast),
-            "pbr_neutral" | "pbr-neutral" | "neutral" | "khronos" => Some(Self::PbrNeutral),
-            "aces" | "aces_fitted" => Some(Self::AcesFitted),
+            "pbr_neutral" | "pbr-neutral" | "neutral" | "khronos" | "khronos pbr neutral" => Some(Self::PbrNeutral),
+            "aces" | "aces_fitted" | "aces 1.3" => Some(Self::AcesFitted),
             "filmic" => Some(Self::Filmic),
             "standard" | "srgb" | "none" => Some(Self::Standard),
             _ => None,
@@ -1429,6 +1746,9 @@ pub struct RenderConfig {
     pub filter_glossy: bool,
     /// kiln patch k47: Blender AgX look (index into `jolteon_cpu::agx_exact::LOOKS`) for `ToneMapper::Agx`.
     pub kiln_look: Option<u8>,
+    /// kiln patch k132: path tracing from a place as a surface there sees it: no lamps, no sun (they are asked for by light
+    /// rays), clear glass lets all rays through, things hidden from the camera are there.
+    pub kiln_eye_is_surface: bool,
 }
 
 impl Default for RenderConfig {
@@ -1467,6 +1787,7 @@ impl Default for RenderConfig {
             indirect_clamp: 10.0,
             filter_glossy: true,
             kiln_look: None,
+            kiln_eye_is_surface: false,
         }
     }
 }
@@ -1622,6 +1943,9 @@ pub struct Scene {
     pub kiln_rays: Option<std::sync::Arc<KilnRays>>,
     pub meshes: Vec<std::sync::Arc<Mesh>>,
     pub mesh_convex_edges: Vec<std::sync::Arc<Vec<ConvexEdgeSeg>>>,
+    /// kiln patch k138: [`Scene::add_mesh`] leaves `mesh_convex_edges` alone. Only the CPU tracer reads them, and it makes
+    /// the ones that are missing; for a wood they are a second of work.
+    pub kiln_no_edges: bool,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture2D>,
     pub objects: Vec<SceneObject>,
@@ -1636,6 +1960,12 @@ pub struct Scene {
     pub cycles_sampling: Option<CyclesSampling>,
     pub env: EnvConfig,
     pub volume: WorldVolume,
+    /// kiln patch k86
+    pub kiln_fog: KilnFog,
+    /// kiln patch k87
+    pub kiln_strands: Vec<KilnStrands>,
+    /// kiln patch k120: Gaussian splats are drawn between the camera and the meshes.
+    pub kiln_splats: bool,
     /// Non-fatal diagnostics (e.g. `.blend` unsupported nodes, loader warnings).
     pub warnings: Vec<String>,
     /// Fatal preflight issues when `--strict` is active (e.g. `.blend` unapplied modifiers/GeoNodes).
@@ -1647,11 +1977,19 @@ pub struct Scene {
     /// kiln patch k39: the source scene had Blender EEVEE Raytracing on (screen-traced reflections); the fast
     /// renderer emulates it.
     pub eevee_raytracing: bool,
+    /// kiln patch m17: trace refracted rays in the fast renderer, and nothing else (`eevee_raytracing` includes them).
+    pub kiln_refraction: bool,
     /// kiln patch k43: Blender Line Art objects of the source scene (glTF extra `jolteon_lineart`).
     pub kiln_lineart: Vec<KilnLineArt>,
     /// kiln patch k47: Blender AgX look of the source scene (index into `jolteon_cpu::agx_exact::LOOKS`, glTF
     /// extra `jolteon_look`); applies with the AgX view.
     pub kiln_look: Option<u8>,
+    /// kiln patch s02: a colour table on the display colours, after the view.
+    pub kiln_lut: Option<std::sync::Arc<KilnLut>>,
+    /// kiln patch k116: pictures leave out the world (Blender's `film_transparent`, glTF extra `jolteon_transparent`).
+    pub kiln_transparent: bool,
+    /// kiln patch k119: sharp outer edges look rounded by this radius (m); 0 = by the size of the object, `None` = off.
+    pub kiln_round: Option<f32>,
     /// kiln patch k48: Kiln `world reflect=` strength (glTF extra `jolteon_world_reflect`): glossy rays see a studio
     /// sky gradient instead of the world colour. 0 = off.
     pub kiln_world_reflect: f32,
@@ -1663,6 +2001,7 @@ impl Default for Scene {
             kiln_rays: None,
             meshes: Vec::new(),
             mesh_convex_edges: Vec::new(),
+            kiln_no_edges: false,
             materials: vec![Material::default()],
             textures: Vec::new(),
             objects: Vec::new(),
@@ -1676,19 +2015,38 @@ impl Default for Scene {
             cycles_sampling: None,
             env: EnvConfig::default(),
             volume: WorldVolume::default(),
+            kiln_fog: KilnFog::default(),
+            kiln_strands: Vec::new(),
+            kiln_splats: false,
             warnings: Vec::new(),
             preflight_errors: Vec::new(),
             focus: None,
             glare: None,
             eevee_raytracing: false,
+            kiln_refraction: false,
             kiln_lineart: Vec::new(),
             kiln_look: None,
+            kiln_lut: None,
+            kiln_transparent: false,
+            kiln_round: None,
             kiln_world_reflect: 0.0,
         }
     }
 }
 
 impl Scene {
+    /// kiln patch m03: what material graphs need from the fast mode's graph pass: 0 = no graphs, 1 = the surface of the
+    /// camera hit, + 2 = something refracts, + 4 = a graph drives alpha.
+    pub fn kiln_graph_parts(&self) -> u32 {
+        let mut graphs = self.materials.iter().filter_map(|m| m.kiln_graph.as_ref()).peekable();
+        if graphs.peek().is_none() {
+            return 0;
+        }
+        let holes = graphs.any(|g| g.words.get(2).is_some_and(|&n| n > 0));
+        let glass = self.materials.iter().any(|m| m.pbr.transmission_weight > 1e-3 || m.kiln_graph.as_ref().is_some_and(|g| g.glass));
+        1 + 2 * glass as u32 + 4 * holes as u32
+    }
+
     pub fn add_material(&mut self, mat: Material) -> u32 {
         let idx = self.materials.len() as u32;
         self.materials.push(mat);
@@ -1706,10 +2064,11 @@ impl Scene {
         mesh.ensure_uvs();
         mesh.ensure_tangents();
         mesh.recompute_bounds();
-        let edges = std::sync::Arc::new(mesh.extract_convex_edges());
         let idx = self.meshes.len();
+        if !self.kiln_no_edges {
+            self.mesh_convex_edges.push(std::sync::Arc::new(mesh.extract_convex_edges()));
+        }
         self.meshes.push(std::sync::Arc::new(mesh));
-        self.mesh_convex_edges.push(edges);
         idx
     }
 

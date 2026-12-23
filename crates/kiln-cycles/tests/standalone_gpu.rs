@@ -62,3 +62,47 @@ fn standalone_cycles_renders_the_bevel_node() {
         a.px.len()
     );
 }
+
+#[path = "../../kiln-render/tests/every_key/mod.rs"]
+mod every_key;
+
+/// No key is dropped in silence: see kiln-render's `tests/every_key/mod.rs`.
+#[test]
+#[ignore = "GPU (OptiX): run with --ignored under the GPU lock"]
+fn every_key_changes_the_picture_or_is_reported() {
+    let tmp = std::env::temp_dir().join(format!("kiln-cycles-keys-{}", std::process::id()));
+    if cfg(&tmp).is_none() {
+        return kiln_skip::skip("KILN_CYCLES / config.ocio not set up");
+    };
+    let all = every_key::cases();
+    let part = |n: usize| {
+        let mut wrong = vec![];
+        let tmp = tmp.join(n.to_string());
+        let cfg = cfg(&tmp).unwrap();
+        for c in all.iter().skip(n).step_by(3) {
+            let fr = match render(&c.scene, Path::new("."), &[0, 10], 16, &tmp.join("k"), &cfg) {
+                Ok(f) => f,
+                // it says what it cannot do instead of a wrong picture
+                Err(e) if e.contains("standalone Cycles cannot render") => continue,
+                Err(e) => {
+                    wrong.push(format!("{}: {e}", c.name));
+                    continue;
+                }
+            };
+            // display values, as the other engines are compared
+            let [a, b] = [0, 1].map(|i| {
+                let e = read_exr(&fr[i].exr).unwrap();
+                e.px.iter().flat_map(|p| [p[0], p[1], p[2]].map(|v| 255.0 * v.clamp(0.0, 1.0).powf(1.0 / 2.2))).collect::<Vec<f32>>()
+            });
+            wrong.extend(every_key::verdict(c, "kiln-cycles", every_key::difference(&a, &b, 3)));
+        }
+        wrong
+    };
+    // most of the time is Cycles starting
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..3).map(|n| { let part = &part; s.spawn(move || part(n)) }).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(wrong.is_empty(), "{} of {} cases:\n{}", wrong.len(), all.len(), wrong.join("\n"));
+}

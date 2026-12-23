@@ -12,10 +12,12 @@
 use crate::field::{as_b, as_f, as_i, as_v, Ctx, Field, RandTy};
 use crate::geom::*;
 use crate::hash::{hash2, hash_float3, normal_to_rotation, Rng};
+use crate::more::{self, Dom, Op};
 use crate::nodes::{spec, Def, In, Spec, Ty};
 use crate::prim;
 use kiln_ir::{GeoArg, GeoGraph, GeoNode};
 use std::collections::HashMap;
+use std::f32::consts::TAU;
 use std::sync::Arc;
 
 /// A socket value.
@@ -34,7 +36,14 @@ pub struct Env<'a> {
     pub host_world: M4,
     /// Object name -> (mesh in its local space, object-to-world).
     pub object: &'a ObjectFn<'a>,
+    /// Grey pictures (`place mask=`).
+    pub picture: &'a PictureFn<'a>,
+    /// Where the camera is during the shots (`place fade=`).
+    pub eyes: &'a [crate::displace::Eye],
 }
+
+/// Picture lookup: file -> grey.
+pub type PictureFn<'a> = dyn Fn(&str) -> Result<Arc<crate::displace::Grey>, String> + 'a;
 
 /// Object lookup: name -> (mesh in its local space, object-to-world).
 pub type ObjectFn<'a> = dyn Fn(&str) -> Option<(Arc<Mesh>, M4)> + 'a;
@@ -174,6 +183,7 @@ impl Ev<'_> {
                 Def::B(b) => Val::Field(Field::B(b)),
                 Def::E(e) => Val::Text(e.into()),
                 Def::Pos => Val::Field(Field::Position),
+                Def::Normal => Val::Field(Field::Normal),
                 Def::Id => Val::Field(Field::Id),
             }),
         }
@@ -211,6 +221,26 @@ impl Ev<'_> {
         }
     }
 
+    /// A field that is `op` of the inputs `keys`.
+    fn call(&mut self, n: &GeoNode, sp: &Spec, op: Op, keys: &[&str]) -> R<Val> {
+        let a = keys.iter().map(|k| self.field(n, sp, k));
+        Ok(Val::Field(Field::Call(op, a.collect::<R<Vec<_>>>()?)))
+    }
+
+    /// The surface at input `key`, with `value` worked out at its vertices.
+    fn sampled(&mut self, n: &GeoNode, sp: &Spec, key: &str) -> R<Arc<more::Sampled>> {
+        let x = self.geo(n, sp, key)?;
+        let v = self.field(n, sp, "value")?;
+        let value = x
+            .mesh
+            .as_ref()
+            .map_or(Col::F(vec![]), |m| more::Dom::verts(m).eval(&v));
+        Ok(Arc::new(more::Sampled {
+            near: more::Near::new(&x, true),
+            value,
+        }))
+    }
+
     /// Single value of a field input (evaluated on one element).
     fn one(&mut self, n: &GeoNode, sp: &Spec, key: &str) -> R<Col> {
         let f = self.field(n, sp, key)?;
@@ -235,7 +265,7 @@ impl Ev<'_> {
 
     fn run(&mut self, n: &GeoNode, sp: &Spec) -> R<Vec<Val>> {
         for (k, _) in &n.args {
-            if sp.input(k).is_none() {
+            if !matches!(sp.kind, "place" | "terrain") && sp.input(k).is_none() {
                 let keys: Vec<&str> = sp.ins.iter().map(|i| i.key).collect();
                 return err(
                     &n.name,
@@ -368,6 +398,41 @@ impl Ev<'_> {
                     out.join(&x);
                 }
                 vec![g(out)]
+            }
+            "terrain" => {
+                return err(
+                    &n.name,
+                    "terrain is a line of its own: geo Land terrain size=1000".to_string(),
+                )
+            }
+            "place" => {
+                let on = match n.arg("on") {
+                    Some(kiln_ir::GeoArg::Text(t)) => (self.env.object)(t),
+                    _ => self.env.host.clone().map(|m| (m, self.env.host_world)),
+                };
+                let Some((m, w)) = on else {
+                    return err(&n.name, "on= needs an object with a mesh".to_string());
+                };
+                let ground = crate::place::Ground {
+                    mesh: m,
+                    world: w,
+                    host: self.env.host_world,
+                    object: self.env.object,
+                    picture: self.env.picture,
+                    eyes: self.env.eyes,
+                };
+                let inst = crate::place::place(n, &ground).or_else(|e| err(&n.name, e))?;
+                // a host that is its own ground keeps its mesh
+                let own = n
+                    .arg("on")
+                    .is_none()
+                    .then_some(self.env.host.as_deref())
+                    .flatten();
+                vec![g(Geometry {
+                    inst: Some(inst),
+                    mesh: own.cloned(),
+                    ..Default::default()
+                })]
             }
             "scatter" => {
                 let src = self.geo(n, sp, "mesh")?;
@@ -522,6 +587,298 @@ impl Ev<'_> {
                     .map(|k| Val::Field(Field::Separate(Box::new(v.clone()), k)))
                     .collect()
             }
+            "map" => {
+                let op = Op::Map(self.text(n, sp, "mode")?, self.text(n, sp, "clamp")? == "1");
+                let keys = ["v", "from_min", "from_max", "to_min", "to_max", "steps"];
+                vec![self.call(n, sp, op, &keys)?]
+            }
+            "mix" => vec![self.call(n, sp, Op::Mix, &["a", "b", "t"])?],
+            "switch" => {
+                let ends = ["a", "b"].map(|k| self.input(n, sp.input(k).expect("spec input")));
+                if ends.iter().any(|e| matches!(e, Ok(Val::Geo(_)))) {
+                    let on = as_b(self.one(n, sp, "on")?)[0];
+                    let [a, b] = ends;
+                    match if on { b? } else { a? } {
+                        Val::Geo(x) => vec![Val::Geo(x)],
+                        // the side that was left out
+                        _ => vec![g(Geometry::default())],
+                    }
+                } else {
+                    vec![self.call(n, sp, Op::Switch, &["a", "b", "on"])?]
+                }
+            }
+            "compare" => {
+                let op = Op::Compare(self.text(n, sp, "op")?);
+                vec![self.call(n, sp, op, &["a", "b", "eps"])?]
+            }
+            "bool" => {
+                let op = Op::Bool(self.text(n, sp, "op")?);
+                vec![self.call(n, sp, op, &["a", "b"])?]
+            }
+            "clamp" => {
+                let a = [
+                    self.field(n, sp, "v")?,
+                    self.field(n, sp, "min")?,
+                    self.field(n, sp, "max")?,
+                ];
+                vec![Val::Field(Field::Math("clamp".into(), Box::new(a)))]
+            }
+            "noise" => {
+                let keys = ["at", "scale", "detail", "rough", "lac", "distort"];
+                vec![
+                    self.call(n, sp, Op::Noise(false), &keys)?,
+                    self.call(n, sp, Op::Noise(true), &keys)?,
+                ]
+            }
+            "near" => {
+                let x = self.geo(n, sp, "geo")?;
+                let near = Arc::new(more::Near::new(&x, self.text(n, sp, "to")? == "faces"));
+                vec![
+                    self.call(n, sp, Op::Near(near.clone(), false), &["at"])?,
+                    self.call(n, sp, Op::Near(near, true), &["at"])?,
+                ]
+            }
+            "voronoi" => {
+                let keys = [
+                    "at", "scale", "detail", "rough", "lac", "smooth", "exp", "random",
+                ];
+                let of = |list: &[&str], t: String| {
+                    list.iter().position(|a| *a == t).unwrap_or(0) as u32
+                };
+                let feature = of(more::FEATURE, self.text(n, sp, "feature")?);
+                let metric = of(more::METRIC, self.text(n, sp, "metric")?);
+                (0..3)
+                    .map(|k| self.call(n, sp, Op::Voronoi(feature, metric, k), &keys))
+                    .collect::<R<Vec<_>>>()?
+            }
+            "raycast" => {
+                let s = self.sampled(n, sp, "geo")?;
+                (0..5)
+                    .map(|k| self.call(n, sp, Op::Ray(s.clone(), k), &["at", "dir", "length"]))
+                    .collect::<R<Vec<_>>>()?
+            }
+            "sample_index" => {
+                let x = self.geo(n, sp, "geo")?;
+                let dom = match (
+                    self.text(n, sp, "domain")?.as_str(),
+                    &x.mesh,
+                    &x.points,
+                    &x.inst,
+                ) {
+                    ("faces", Some(m), ..) => Some(more::Dom::faces(m)),
+                    ("points", Some(m), ..) => Some(more::Dom::verts(m)),
+                    ("points", _, Some(p), _) => Some(more::Dom::points(p)),
+                    ("instances", .., Some(i)) => Some(more::Dom::instances(i)),
+                    _ => None,
+                };
+                let v = self.field(n, sp, "value")?;
+                let c = dom.map_or(Col::F(vec![]), |d| d.eval(&v));
+                let hold = as_b(self.one(n, sp, "clamp")?)[0];
+                vec![self.call(n, sp, Op::Pick(Arc::new(c), hold), &["index"])?]
+            }
+            "sample_nearest" => {
+                let x = self.geo(n, sp, "geo")?;
+                let face = self.text(n, sp, "domain")? == "faces";
+                let near = Arc::new(more::Near::new(&x, face));
+                vec![self.call(n, sp, Op::Nearest(near, face), &["at"])?]
+            }
+            "sample_surface" => {
+                let s = self.sampled(n, sp, "geo")?;
+                vec![
+                    self.call(n, sp, Op::Surface(s.clone(), true), &["at"])?,
+                    self.call(n, sp, Op::Surface(s, false), &["at"])?,
+                ]
+            }
+            "align" => {
+                let at = |t: String| more::AXIS.iter().position(|a| *a == t);
+                let axis = at(self.text(n, sp, "axis")?).unwrap_or(2);
+                let op = Op::Align(axis, at(self.text(n, sp, "pivot")?));
+                vec![self.call(n, sp, op, &["rot", "t", "to"])?]
+            }
+            "attr" => vec![Val::Field(Field::Attr(self.text(n, sp, "name")?))],
+            "store" => {
+                let mut x = (*self.geo(n, sp, "geo")?).clone();
+                let name = self.text(n, sp, "name")?;
+                if name.is_empty() {
+                    return err(&n.name, "store needs a name, e.g. name=color");
+                }
+                let (val, sel) = (self.field(n, sp, "value")?, self.field(n, sp, "sel")?);
+                more::store(&mut x, &self.text(n, sp, "domain")?, &name, &val, &sel);
+                vec![g(x)]
+            }
+            "extrude" => {
+                let x = self.geo(n, sp, "mesh")?;
+                let (sel, off) = (self.field(n, sp, "sel")?, self.field(n, sp, "offset")?);
+                let scale = self.field(n, sp, "scale")?;
+                let each = as_b(self.one(n, sp, "each")?)[0];
+                let m = x.mesh.clone().unwrap_or_default();
+                vec![
+                    mesh(more::extrude(&m, &sel, &off, &scale, each, &n.name)),
+                    Val::Field(Field::Attr(format!("{}.top", n.name))),
+                    Val::Field(Field::Attr(format!("{}.side", n.name))),
+                ]
+            }
+            "scale_faces" => {
+                let mut x = (*self.geo(n, sp, "geo")?).clone();
+                let (sel, scale) = (self.field(n, sp, "sel")?, self.field(n, sp, "scale")?);
+                let center = self.field(n, sp, "center")?;
+                x.object = None;
+                if let Some(m) = &mut x.mesh {
+                    more::scale_faces(m, &sel, &scale, &center);
+                }
+                vec![g(x)]
+            }
+            "subdivide" => {
+                let mut x = (*self.geo(n, sp, "mesh")?).clone();
+                for _ in 0..self.i1(n, sp, "level")?.clamp(0, 6) {
+                    x.object = None;
+                    x.mesh = x.mesh.as_ref().map(more::subdivide);
+                }
+                vec![g(x)]
+            }
+            "delete" | "split" => {
+                let x = self.geo(n, sp, "geo")?;
+                let sel = self.field(n, sp, "sel")?;
+                let dom = self.text(n, sp, "domain")?;
+                let rest = g(more::part(&x, &sel, &dom, false));
+                if sp.kind == "delete" {
+                    vec![rest]
+                } else {
+                    vec![g(more::part(&x, &sel, &dom, true)), rest]
+                }
+            }
+            "weld" => {
+                let mut x = (*self.geo(n, sp, "geo")?).clone();
+                more::weld(&mut x, &self.field(n, sp, "sel")?, self.f1(n, sp, "dist")?);
+                vec![g(x)]
+            }
+            "shade" | "flip" => {
+                let mut x = (*self.geo(n, sp, "mesh")?).clone();
+                let sel = self.field(n, sp, "sel")?;
+                x.object = None;
+                if let Some(m) = &mut x.mesh {
+                    if sp.kind == "flip" {
+                        more::flip(m, &sel);
+                    } else {
+                        let on = self.field(n, sp, "smooth")?;
+                        more::shade(m, &sel, &on, self.f1(n, sp, "angle")?);
+                    }
+                }
+                vec![g(x)]
+            }
+            "bounds" => {
+                let x = self.geo(n, sp, "geo")?;
+                let (b, [lo, hi]) = more::bounds(&x, &|r| resolve(r, self.env));
+                vec![g(b), Val::Field(Field::V(lo)), Val::Field(Field::V(hi))]
+            }
+            "move_inst" | "turn_inst" | "scale_inst" => {
+                let mut x = (*self.geo(n, sp, "inst")?).clone();
+                let (sel, by) = (self.field(n, sp, "sel")?, self.field(n, sp, "by")?);
+                let pivot = match sp.input("pivot") {
+                    Some(_) => self.field(n, sp, "pivot")?,
+                    None => Field::V([0.0; 3]),
+                };
+                let own = self.field(n, sp, "own")?;
+                more::instances(&mut x, sp.kind, &sel, &by, &pivot, &own);
+                vec![g(x)]
+            }
+            "points" => {
+                let count = self.i1(n, sp, "count")?.clamp(0, 10_000_000) as usize;
+                let (pos, r) = (self.field(n, sp, "pos")?, self.f1(n, sp, "radius")?);
+                vec![g(Geometry {
+                    points: Some(more::points(count, &pos, r)),
+                    ..Default::default()
+                })]
+            }
+            "ico" => vec![mesh(more::ico(
+                self.f1(n, sp, "r")?,
+                self.i1(n, sp, "sub")?,
+            ))],
+            "spiral" => {
+                let turns = self.f1(n, sp, "turns")?;
+                let steps = ((self.i1(n, sp, "res")? as f32 * turns) as usize).clamp(1, 1_000_000);
+                let (r1, r2) = (self.f1(n, sp, "r1")?, self.f1(n, sp, "r2")?);
+                let h = self.f1(n, sp, "height")?;
+                let way = if as_b(self.one(n, sp, "reverse")?)[0] {
+                    1.0
+                } else {
+                    -1.0
+                };
+                vec![g(more::curve(steps + 1, false, |k| {
+                    let t = k as f32 / steps as f32;
+                    let (s, c) = (way * TAU * turns * t).sin_cos();
+                    let r = r1 + (r2 - r1) * t;
+                    [r * c, r * s, h * t]
+                }))]
+            }
+            "star" => {
+                let count = self.i1(n, sp, "points")?.clamp(3, 100_000) as usize;
+                let (r1, r2) = (self.f1(n, sp, "r1")?, self.f1(n, sp, "r2")?);
+                let twist = self.f1(n, sp, "twist")?;
+                vec![g(more::curve(count * 2, true, |k| {
+                    let (r, by) = if k % 2 == 0 { (r2, 0.0) } else { (r1, twist) };
+                    let (s, c) = (TAU * k as f32 / (count * 2) as f32 + by).sin_cos();
+                    [r * c, r * s, 0.0]
+                }))]
+            }
+            "rect" => {
+                let (x, y) = (self.f1(n, sp, "x")? * 0.5, self.f1(n, sp, "y")? * 0.5);
+                let at = [[x, y, 0.0], [-x, y, 0.0], [-x, -y, 0.0], [x, -y, 0.0]];
+                vec![g(more::curve(4, true, |k| at[k]))]
+            }
+            "arc" => {
+                let res = self.i1(n, sp, "res")?.clamp(2, 1_000_000) as usize;
+                let (r, start) = (self.f1(n, sp, "r")?, self.f1(n, sp, "start")?);
+                let sweep = self.f1(n, sp, "sweep")?;
+                vec![g(more::curve(res, false, |k| {
+                    let (s, c) = (start + sweep * k as f32 / (res - 1) as f32).sin_cos();
+                    [r * c, r * s, 0.0]
+                }))]
+            }
+            "bezier" => {
+                let res = self.i1(n, sp, "res")?.clamp(1, 1_000_000) as usize;
+                let p = [
+                    self.v1(n, sp, "start")?,
+                    self.v1(n, sp, "h1")?,
+                    self.v1(n, sp, "h2")?,
+                    self.v1(n, sp, "end")?,
+                ];
+                vec![g(more::curve(res + 1, false, |k| {
+                    let t = k as f32 / res as f32;
+                    let u = 1.0 - t;
+                    let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                    (0..4).fold([0.0; 3], |s, i| add(s, mul(p[i], w[i])))
+                }))]
+            }
+            "trim" => {
+                let x = self.geo(n, sp, "curve")?;
+                let (a, b) = (self.f1(n, sp, "start")?, self.f1(n, sp, "end")?);
+                let of = |c: &Curves| Curves {
+                    curves: c.curves.iter().map(|c| more::trim(c, a, b)).collect(),
+                };
+                vec![g(Geometry {
+                    curves: x.curves.as_ref().map(of),
+                    ..Default::default()
+                })]
+            }
+            "to_points" => {
+                let x = self.geo(n, sp, "curve")?;
+                let count = self.i1(n, sp, "count")?.clamp(1, 1_000_000) as usize;
+                let cs = x.curves.clone().unwrap_or_default();
+                let mut out = vec![g(Geometry {
+                    points: Some(more::to_points(&cs, count, &n.name)),
+                    ..Default::default()
+                })];
+                for k in ["tangent", "normal", "rot"] {
+                    out.push(Val::Field(Field::Attr(format!("{}.{k}", n.name))));
+                }
+                out
+            }
+            "fill" => {
+                let x = self.geo(n, sp, "curve")?;
+                let cs = x.curves.clone().unwrap_or_default();
+                vec![mesh(more::fill(&cs).or_else(|e| err(&n.name, e))?)]
+            }
             k => return err(&n.name, format!("node kind '{k}' is not evaluated")),
         })
     }
@@ -543,6 +900,10 @@ pub fn scatter(m: &Mesh, density: &Field, seed: i32, sel: &Field, node: &str) ->
     let simple = density.is_const() && matches!(sel, Field::B(true));
     let corner_d: Vec<f32> = if simple {
         vec![]
+    } else if !m.face_attrs.is_empty() {
+        let at = Dom::corners(m);
+        let d = as_f(at.eval(density)).into_iter().zip(at.sel(sel));
+        d.map(|(d, s)| if s { d.max(0.0) } else { 0.0 }).collect()
     } else {
         let vn = m.vert_normals();
         let cx = Ctx {
@@ -690,7 +1051,7 @@ pub fn instance(pg: &Geometry, ig: &Geometry, sel: &Field, rot: &Field, scale: &
     };
     if let Some(m) = &pg.mesh {
         let vn = m.vert_normals();
-        put(&m.pos, Some(&vn), &m.attrs);
+        put(&m.pos, Some(&vn), &more::vert_attrs(m));
     }
     if let Some(p) = &pg.points {
         put(&p.pos, None, &p.attrs);
@@ -786,7 +1147,7 @@ pub fn set_pos(g: &mut Geometry, sel: &Field, pos: &Field, off: &Field) {
     };
     if let Some(m) = &mut g.mesh {
         let vn = m.vert_normals();
-        let attrs = m.attrs.clone();
+        let attrs = more::vert_attrs(m);
         apply(&mut m.pos, Some(&vn), &attrs);
         m.corner_normals = None;
     }

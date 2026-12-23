@@ -468,6 +468,16 @@ pub struct Cloud {
     pub data: Arc<Data>,
 }
 
+impl Cloud {
+    /// Is it the same system with the same frames? Their check sums are compared, not the particles.
+    pub fn same(&self, b: &Cloud) -> bool {
+        let Cloud { host, name, p, protos, shapes, bodies, lit, lamps, puff, start, fps, data } = self;
+        (host, name, p, protos, shapes, bodies) == (&b.host, &b.name, &b.p, &b.protos, &b.shapes, &b.bodies)
+            && (lit, lamps, puff, start, fps) == (&b.lit, &b.lamps, &b.puff, &b.start, &b.fps)
+            && data.index == b.data.index
+    }
+}
+
 /// How the rows of [`Instance::mat`] change until the middle of a shutter, and after it.
 pub type InstanceStep = [[[f32; 4]; 3]; 2];
 

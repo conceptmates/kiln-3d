@@ -1,0 +1,35 @@
+# look shadow-picture: loose sticks in the air, their shadow on the wall is a sailing boat
+# find: shadow picture silhouette projection art illusion reveal wall lamp anamorphic hidden meaning
+# keep: one small lamp, everything else dark; pieces lie on the lines from the lamp to the drawing on the wall
+# change: the drawing (lines on the wall), how far each piece is pulled towards the lamp, stick material
+# check: f1: the boat reads on the wall while the sticks alone show nothing
+# risk: a soft or broken drawing: the lamp is larger than 2 cm or has moved; pieces belong to this one lamp position
+# without: light LookLamp pos=1.6,-2.6,2.2 rot=70,0,22
+# lamps: hide
+kiln 1
+scene look_shadow_picture
+timeline fps=24 frames=1..1
+extra style "shadow"
+mat wall base=0.72,0.68,0.6 rough=0.9 x={"jolteon_shader":"base=base*(0.92+0.16*noise(pos*5))"}
+mat floor base=0.3,0.2,0.13 rough=0.6 x={"jolteon_shader":"base=base*(0.7+0.6*noise(pos*rgb(30,2,2)));rough=0.4+0.4*noise(pos*6)"}
+mat wood base=0.42,0.24,0.11 rough=0.6 x={"jolteon_shader":"base=base*(0.7+0.6*noise(pos*18))"}
+mesh sheet plane size=1
+mesh stick cylinder r=0.5 depth=1 verts=32
+obj Wall mesh=sheet mat=wall pos=0,1.2,1.5 rot=90,0,0 scale=7,5,1
+obj Floor mesh=sheet mat=floor pos=0,-1,0 scale=7,5,1
+obj Stick0 mesh=stick mat=wood pos=-0.035,-0.176,0.759 rot=90.30,0,96.10 scale=0.034,0.034,0.756
+obj Stick1 mesh=stick mat=wood pos=-0.431,0.474,0.628 rot=137.71,0,74.91 scale=0.041,0.041,0.263
+obj Stick2 mesh=stick mat=wood pos=0.284,-0.073,0.668 rot=137.16,0,-135.86 scale=0.035,0.035,0.241
+obj Stick3 mesh=stick mat=wood pos=-0.028,-0.613,0.644 rot=90.23,0,92.18 scale=0.028,0.028,0.421
+obj Stick4 mesh=stick mat=wood pos=-0.039,0.249,1.213 rot=22.90,0,-179.32 scale=0.039,0.039,1.012
+obj Stick5 mesh=stick mat=wood pos=0.116,-0.890,1.131 rot=142.62,0,47.24 scale=0.025,0.025,0.641
+obj Stick6 mesh=stick mat=wood pos=0.160,-0.555,0.871 rot=90.51,0,138.05 scale=0.029,0.029,0.560
+obj Stick7 mesh=stick mat=wood pos=-0.170,-0.159,1.166 rot=131.48,0,-23.21 scale=0.034,0.034,0.894
+obj Stick8 mesh=stick mat=wood pos=-0.246,0.683,0.856 rot=90.29,0,-115.57 scale=0.044,0.044,0.452
+obj Stick9 mesh=stick mat=wood pos=0.165,0.166,1.013 rot=88.94,0,121.17 scale=0.038,0.038,0.300
+obj Stick10 mesh=stick mat=wood pos=0.054,-0.886,1.101 rot=95.29,0,13.55 scale=0.025,0.025,0.463
+cam Cam lens=30 pos=2.1,-2.5,1.5 rot=84,0,34
+# technique
+render mode=pt look="AgX - Medium High Contrast"
+world color=0.012,0.014,0.02 strength=1
+light LookLamp spot power=420 radius=0.008 temp=3400 cone=60 blend=0.3 pos=0,-3,0.9 rot=90,0,0

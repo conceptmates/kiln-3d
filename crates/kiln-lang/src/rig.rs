@@ -133,6 +133,19 @@ pub fn split(target: &str, is_obj: impl Fn(&str) -> bool) -> Option<(&str, &str)
         .find(|(a, b)| !b.is_empty() && is_obj(a))
 }
 
+/// The legs among the bones of a rig: thigh, shin and foot (which may not be there) of each side, by their names.
+///
+/// ```
+/// let b = ["pelvis", "thigh_L", "shin_L", "foot_L", "thigh_R", "shin_R", "tail"].map(String::from);
+/// let l = kiln_lang::rig::legs(&b);
+/// assert_eq!(l, [["thigh_L", "shin_L", "foot_L"], ["thigh_R", "shin_R", "foot_R"]]);
+/// ```
+pub fn legs(bones: &[String]) -> Vec<[String; 3]> {
+    let side = |b: &String| b.strip_prefix("thigh").map(str::to_string);
+    let has = |n: &String| bones.contains(n);
+    bones.iter().filter_map(side).map(|s| ["thigh", "shin", "foot"].map(|p| format!("{p}{s}"))).filter(|l| has(&l[1])).collect()
+}
+
 /// One bone keyframe (`pose <Arm>.<bone> frame=N ...`): the components it sets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Key {

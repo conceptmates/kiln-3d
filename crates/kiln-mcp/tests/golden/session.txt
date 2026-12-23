@@ -25,7 +25,7 @@ track spin Box.rot linear 0:0,0,0 47:0,0,90
 @rev 0 f0 cam Cam 35mm 1280x720 right=1,0,0 fwd=0,0.98,-0.17
 subject Box,Ball: c=57,61 off=+7,+11% fill=7% cut=- pitch=-10° horizon=20%
 light Key lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2%
-Floor bb=-2,-2,-0.1..2,2,0 size=4,4,0.1 | nothing below | frame=39.9% c=50,78 vis=94% occ=Box cut=63%LRB dist=4.19
+Floor bb=-2,-2,-0.1..2,2,0 size=4,4,0.1 | frame=39.9% c=50,78 vis=94% occ=Box cut=63%LRB dist=4.19
 Box bb=-0.25,-0.25,0..0.25,0.25,0.5 size=0.5,0.5,0.5 | on Floor | frame=3.2% c=50,61 vis=100% dist=4.11
 Ball bb=0.35,-0.25,0..0.85,0.25,0.5 size=0.5,0.5,0.5 | on Floor | frame=2% c=64,60 vis=100% dist=4.15
 >>> inspect {"frame":47,"sel":"Box,Cam,Key","what":"all"}
@@ -36,7 +36,7 @@ fast 448x252 stub (stub) luma mean=0.5 p5=0.05 p50=0.49 p95=0.95 clip=0.4% crush
 motion f0..47: Box swings 90°
 Box bb=-0.25,-0.25,0..0.25,0.25,0.5 size=0.5,0.5,0.5 | on Floor | frame=3.2% c=50,61 vis=100% dist=4.11 luma=0.61 clip=0% crush=0% | anim rot keys 0..47 (2) turns 90 rot z=0..90
 Cam (cam) pos=0,-4,1.2 | static
-Key (light) pos=-1,-1,2 | out of frame | static | aim=0,0,-1 from above -> Floor 2m | lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2% | power=300 color=1,1,1 at the subject: the key
+Key (light) pos=-1,-1,2 | out of frame | static | aim=0,0,-1 from above -> Floor 2m | lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2% | power=300 color=1,1,1 | at Box: 15 W/m2, main lamp; side -45 up 51, looks 6° wide
 >>> edit {"kiln":"obj Box pos+=0.1,0,0\nmat red base=0.1,0.2,0.9"}
 ok rev 1: mat red, xf Box
 >>> scene {"since":0}
@@ -60,7 +60,7 @@ fast f23 448x252 stub (stub) Nms luma mean=0.5 p5=0.05 p50=0.49 p95=0.95 clip=0.
 subject Box,Ball,Rod: c=41,53 off=-9,+3% fill=17% cut=- pitch=-10° horizon=20%
 Rod frame=1.1% c=26,49 vis=100% dist=4.18 luma=0.49 clip=0% on Floor
 >>> edit {"kiln":"obj Box colour=1"}
-[error] E_PARSE at 1:9: unknown key 'colour' for obj; hint: 'colour' is a world/mat/light/lineart/particles key, not obj; valid: mesh skin morph armature parent bone pos rot scale hide tags outline ink outline_offset outline_flip outline_rim outline_mat_offset outline_baked shadow camera src pose_pos pose_rot pose_scale mat; x={json} keeps data, x={"bpy":{"":{"attr":v}}} sets Blender attributes
+[error] E_PARSE at 1:9: unknown key 'colour' for obj; hint: a material: mat Red base=0.6,0.05,0.03, then mat=Red; valid: mesh skin morph armature parent bone pos rot scale hide tags outline ink outline_offset outline_flip outline_rim outline_mat_offset outline_baked shadow camera shadow_catcher holdout subsurf crease uv disp height dice src pose_pos pose_rot pose_scale mat; x={json} keeps data, x={"bpy":{"":{"attr":v}}} sets Blender attributes
 >>> edit {"kiln":"obj Nope pos+=1,0,0"}
 [error] E_EDIT at 1:10: 'pos+=1,0,0' on a new entity; hint: += changes an existing entity; check the name or use key=
 >>> edit {"kiln":"rm Rodd"}
@@ -72,8 +72,10 @@ ok rev 7: cam Cam
 ! Floor frame=6.9% c=50,86 vis=25% occ=Box cut=99%LRB dist=4.19
 ! Box frame=35.3% c=50,76 vis=100% cut=66%B dist=4.12
 ! Ball frame=8.3% c=64,78 vis=31% occ=Box cut=57%B dist=4.11
+Cam: Ball 52% high 68% wide, 31% seen from its front (Box hides it), cut bottom; 200mm 4.1m; the set ends in the picture: Floor (far end)
 >>> edit {"kiln":"undo"}
 ok rev 8: undo to rev 6
+Cam: Ball 21% high 12% wide, 41% seen from its front (Box hides it); 35mm 4.1m; the set ends in the picture: Floor (far end)
 >>> edit {"kiln":"obj Box pos=0,0,0.25"}
 ok rev 9: xf Box
 >>> edit {"kiln":"undo 99"}
@@ -88,9 +90,11 @@ track spin Box.rot linear 0:0,0,0 47:0,0,90
 [error] E_ARG: since=99 is ahead of @rev 10; hint: use since=10 or less
 >>> render {"mode":"fast"}
 done fast stub (stub) 1f 1280x720 32spp Nms -> renders/r10_fast_f0.png
+fake: flat-colour floor: one flat colour on 37% of the picture (edit fix=flat-colour: adds a pattern to it)
 >>> render {"frames":"0..3","mode":"pt","res":"50%"}
 job 1 pt stub (stub) 4f 640x360 spp=64 -> renders/r10_pt_f0-3.mp4; wait jobs=1
 ! pt drops: glass on 1 mat a bit darker than Cycles; mode=blender keeps it
+fake: razor-edge Floor: edges with no radius, they catch no highlight (edit fix=razor-edge)
 >>> render {"engine":"eevee","frames":"0,12","mode":"blender","out":"renders/x.png"}
 job 2 blender eevee (stub) 2f 1280x720 -> renders/x.png; wait jobs=2
 >>> wait {"jobs":"1,2"}
@@ -118,7 +122,7 @@ stub bpy: scene fixture rev 10, 2 lines of code
 no material images and no tex lines; `tex <name> star points=5 fill=#ff4fa0 fill2=#9e2f5f` makes one (rect disc ring star poly), `mat X base_tex=<name>` uses it
 >>> inspect {"sel":"type=light"}
 @rev 10 f0 cam Cam 35mm 1280x720 right=1,0,0 fwd=0,0.98,-0.17
-Key (light) pos=-1,-1,2 | out of frame | aim=0,0,-1 from above -> Floor 2m | lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2% | power=300 color=1,1,1 at the subject: the key
+Key (light) pos=-1,-1,2 | out of frame | aim=0,0,-1 from above -> Floor 2m | lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2% | power=300 color=1,1,1 | at Box: 15 W/m2, main lamp; side -45 up 51, looks 6° wide
 >>> wait {"jobs":"9"}
 [error] E_ARG: no job 9; hint: jobs: [1, 2]
 >>> edit {"bogus":1}
@@ -131,5 +135,5 @@ ok rev 11: +obj Far
 @rev 11 f0 cam Cam 35mm 1280x720 right=1,0,0 fwd=0,0.98,-0.17
 fast 448x252 stub (stub) luma mean=0.5 p5=0.05 p50=0.49 p95=0.95 clip=0.4% crush=1.2%
 Box luma=0.61 clip=0% crush=0%
-Key (light) aim=0,0,-1 from above -> Floor 2m | lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2% | power=300 color=1,1,1 at the subject: the key
 Far not visible
+Key (light) aim=0,0,-1 from above -> Floor 2m | lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2% | power=300 color=1,1,1 | at Box: 15 W/m2, main lamp; side -45 up 51, looks 6° wide

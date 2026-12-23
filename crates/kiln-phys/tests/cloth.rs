@@ -12,7 +12,7 @@ fn sag_converges_with_substeps() {
     let z: Vec<f64> = std::thread::scope(|t| {
         let h: Vec<_> = [40, 80, 160, 320]
             .map(|n| t.spawn(move || {
-                let s = sim(&format!("timeline fps=24 frames=0..72\nmesh p plane size=1\nobj C mesh=p\ncloth C cotton pin=corners detail=0.09 substeps={n} damping=1\n"));
+                let s = sim(&format!("timeline fps=24 frames=0..72\nphysics frames=0..72\nmesh p plane size=1\nobj C mesh=p\ncloth C cotton pin=corners detail=0.09 substeps={n} damping=1\n"));
                 (low(&s.verts("C", 72.0)), s.rep.cloths[0].stretch)
             }))
             .into_iter()
@@ -82,7 +82,7 @@ fn folds_onto_itself() {
 #[test]
 fn pins_follow_and_wind_blows() {
     let src = |wind: &str| {
-        format!("timeline fps=24 frames=0..48\nphysics {wind}seed=1\nmesh p plane size=1\nmesh r cylinder r=0.01 depth=1.2\nobj Rod mesh=r rot=0,90,0 pos=0,0,0.5\nclip a\ntrack a Rod.pos linear 0:0,0,0.5 24:0.3,0,0.5\nobj C mesh=p rot=90,0,0\ncloth C linen pin=@Rod detail=0.06\n")
+        format!("timeline fps=24 frames=0..48\nphysics frames=0..48 {wind}seed=1\nmesh p plane size=1\nmesh r cylinder r=0.01 depth=1.2\nobj Rod mesh=r rot=0,90,0 pos=0,0,0.5\nclip a\ntrack a Rod.pos linear 0:0,0,0.5 24:0.3,0,0.5\nobj C mesh=p rot=90,0,0\ncloth C linen pin=@Rod detail=0.06\n")
     };
     let (a, b) = (sim(&src("")), sim(&src("wind=0,4,0 gust=0.3 ")));
     let top = |s: &Sim, f: f32| {
@@ -151,7 +151,7 @@ fn same_bytes_and_seek_equals_play() {
 
 #[test]
 fn normals_follow_the_cloth() {
-    let s = sim("timeline fps=24 frames=0..24\nmesh p plane size=1\nobj C mesh=p\ncloth C cotton pin=left detail=0.1\n");
+    let s = sim("timeline fps=24 frames=0..24\nphysics frames=0..24\nmesh p plane size=1\nobj C mesh=p\ncloth C cotton pin=left detail=0.1\n");
     let kiln_ir::ObjKind::Mesh(mi) = &s.scene.object(s.id("C")).unwrap().kind else {
         panic!()
     };

@@ -27,8 +27,8 @@ fn window_sun_fill_and_lamps_in_one_line() {
     let (t, e) = s.call("edit", &json!({"kiln": "add part=window_frame w=2 h=1.5 at=0,3,0.9 name=Win\nadd part=floor_lamp at=2,2,0 name=Lamp\nadd lights=interior"}));
     assert!(!e, "{t}");
     assert!(
-        t.contains("lights: Sun through Win, Win_fill, window_frame_glass = thin pane, Lamp_light")
-            && t.contains("also lit by Key"),
+        t.contains("lights: Sun through Win, Win_fill, window_frame_glass lets the light in, Lamp_light")
+            && t.contains("the start lamp Key is gone") && !t.contains("also lit by"),
         "{t}"
     );
     let fill = line(&d, "light Win_fill area");
@@ -67,7 +67,7 @@ fn window_sun_fill_and_lamps_in_one_line() {
     assert!(y > 6.0, "outside: {sun}");
     let g = line(&d, "mat window_frame_glass");
     assert!(
-        g.contains("alpha=blend") && !g.contains("transmission=1"),
+        g.contains("transmission=1") && g.contains("shadow=clear"),
         "{g}"
     );
     assert!(line(&d, "light Lamp_light point").contains("power=40"));
@@ -80,9 +80,11 @@ fn window_sun_fill_and_lamps_in_one_line() {
     let txt = std::fs::read_to_string(d.join("r.kiln")).unwrap();
     assert_eq!(
         txt.lines().filter(|l| l.starts_with("light ")).count(),
-        4,
+        3,
         "{txt}"
     );
+    // the sun through the window took the place of the start lamp
+    assert!(!txt.contains("light Key "), "{txt}");
     assert!(
         line(&d, "light Win_fill area").contains("power=120")
             && line(&d, "light Sun").contains("strength=3")
@@ -107,7 +109,7 @@ fn errors_and_parse_help() {
     }
     let (t, e) = s.call("edit", &json!({"kiln": "light A area shape=rect size=2,1"}));
     assert!(!e, "{t}");
-    // fields still being added to the renderer are not offered
+    // what the renderer draws is offered
     let (t, _) = s.call("inspect", &json!({"what": "help"}));
-    assert!(!t.contains("fog") && !t.contains(" bevel"), "{t}");
+    assert!(t.contains(" fog "), "{t}");
 }

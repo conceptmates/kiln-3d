@@ -6,22 +6,30 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 
 | Command | Crate | What |
 |---|---|---|
-| `kiln import <scene.glb\|sequence.json> [--extras x.json] [-o scene.kiln]` | kiln-io | glTF (+ Kiln extras) or a shot sequence to `.kiln` |
-| `kiln check <scene.kiln> [--deep]` | kiln-lang | errors as `file:line:col: msg (hint)`; exit 1 on error |
+| `kiln import <file.glb\|gltf\|obj\|stl\|ply\|fbx\|bvh\|spz\|sequence.json> [--scale N] [--up y\|z] [--extras x.json] [-o scene.kiln]` | kiln-io, kiln-files | a model, a motion or a shot sequence to `.kiln` ([below](#files-from-other-programs)); materials without any gloss in the file get a likely `rough=` / `metal=` by their name, and the reply says which |
+| `kiln check <scene.kiln> [--deep]` | kiln-lang | errors as `file:line:col: msg (hint)`; exit 1 on error; `--deep` also opens every file the scene names (meshes, clips, textures, `strands map=`). What the renderer leaves out or takes differently comes as `note:` with its place (more than 8 bodies of fog, fog on other shapes than cube, sphere and cylinder, samples outside 1..1024, `light only=` on fog, `shadow=clear` without transmission, `--deep`: strands that grow nowhere), and what a near limit takes out of the picture: a written `clip=`, or Blender's own 0.1 m in `mode=blender` |
 | `kiln print <scene.kiln> [--all] [-o out.kiln]` | kiln-lang | canonical text |
 | `kiln info <scene.kiln>` | kiln-ir | counts, timeline, render settings |
-| `kiln export <scene.kiln> -o <out.glb\|sequence.json>` | kiln-io | glTF + `extras.json` |
+| `kiln export <scene.kiln> -o <out.glb\|obj\|stl\|ply\|sequence.json>` | kiln-io, kiln-files | glTF + `extras.json`, or the meshes of the first frame |
 | `kiln sel <scene.kiln> <selector>` | kiln-ir | what a selector picks |
-| `kiln render <scene.kiln> [--mode fast\|pt\|blender] [--engine cycles\|eevee\|kiln-cycles] [--frames 0..59\|0,30] [--res WxH\|N%] [-o out.png\|out.mp4] [--stills 0,30] [--denoise oidn\|kiln\|off]` | kiln-mcp backends: kiln-render, kiln-bridge, kiln-cycles | one PNG per still, an MP4 for several frames; waits and prints the result line |
+| `kiln render <scene.kiln> [--mode fast\|pt\|blender] [--engine cycles\|eevee\|kiln-cycles] [--frames 0..59\|0,30] [--res WxH\|N%] [-o out.png\|out.mp4] [--stills 0,30] [--layers all\|depth,object,...] [--layers-as exr\|png\|exr,png] [--denoise oidn\|kiln\|off]` | kiln-mcp backends: kiln-render, kiln-bridge, kiln-cycles | one PNG per still, an MP4 for several frames; waits and prints the result line |
+| `kiln render <film.kiln> --hosts local,mini [--mode fast\|pt] [--frames a..b] [--res ..] [--spp N] [-o out.mp4]` | kiln-cli | one film on several machines ([below](#one-film-on-several-machines)) |
+| `kiln cam <scene.kiln> [Cam] [check\|places\|sheet\|use N]` | kiln-io | what a camera shows and one fix; problems over time; other places for a shot ([CAMERAS.md](CAMERAS.md)) |
 | `kiln sim <scene.kiln> [--json] [--fresh] [--all]` | kiln-phys | bakes rigid bodies and cloth; contacts, rest, overlap, stretch, time ([PHYSICS.md](PHYSICS.md)) |
-| `kiln seq render <edit.kiln\|frames/\|f_####.png> <out.mp4> [--fps N] [--finish shot.kiln] [--codec h264_nvenc\|hevc_nvenc\|h264_videotoolbox] [--audio aac\|opus] [--frames a..b] [--res WxH] [--spp N] [--comp graph.kiln]` | kiln-seq | the video sequencer: strips and sounds in the `.kiln` file to an MP4 (GPU composite + GPU encode); `--comp`: a kiln-comp graph (`comp` lines, `render` = the edit) run on every frame before encoding; `--finish`: the same in linear light, with the shot's scene for flares ([COMP.md](COMP.md#on-finished-frames)); `kiln seq check\|print <edit.kiln>` |
+| `kiln track <clip.mp4> [-o clip.kiln] [--floor ..] [--size ..\|--height m] [--lens mm] [--frames a..b] [--look look.png]` | kiln-track | the camera and the lens of a real clip as a scene with keys, or `cannot solve, because ...` ([TRACK.md](TRACK.md)) |
+| `kiln look <real.jpg\|png\|webp\|mp4> [at=s\|a..b] [vs=render.png] [scene=shot.kiln] [depth=file]` | kiln-io, kiln-mcp | what a real picture or film shows, and what a render does otherwise ([below](#match-a-real-picture)) |
+| `kiln seq render <edit.kiln\|frames/\|f_####.png> <out.mp4> [--fps N] [--finish shot.kiln] [--codec h264_nvenc\|hevc_nvenc\|h264_videotoolbox] [--audio aac\|opus] [--frames a..b] [--res WxH] [--mode fast\|pt] [--spp N] [--denoise oidn\|kiln\|off] [--comp graph.kiln]` | kiln-seq | the video sequencer: strips and sounds in the `.kiln` file to an MP4 (GPU composite + GPU encode); `--comp`: a kiln-comp graph (`comp` lines, `render` = the edit) run on every frame before encoding; `--finish`: the same in linear light, with the shot's scene for flares ([COMP.md](COMP.md#on-finished-frames)); `kiln seq check\|print <edit.kiln>` |
 | `kiln view <scene.kiln> [...]` | kiln-viewer | live window, or headless `--once --out f.png` / `--script steps.txt --out DIR` ([VIEWER.md](VIEWER.md)) |
 | `kiln parts list\|describe\|make\|add\|bench ...` | kiln-parts | the parts catalog ([PARTS.md](PARTS.md)) |
 | `kiln plugin list\|install\|run\|run-script ...` | kiln-plugin | plugins and scripts ([PLUGINS.md](PLUGINS.md)) |
 | `kiln blender render\|script\|bench\|check <scene.kiln> ...` | kiln-bridge | Blender-identical mode; one JSON object on stdout |
 | `kiln blender geo-import <file.blend>` | kiln-bridge | its Geometry Nodes modifiers as `geo` lines (or what kiln-geo lacks); JSON ([GEO.md](GEO.md)) |
 | `kiln blender import <file.blend> -o <scene.kiln> [--frame N]` | kiln-bridge + kiln-io | Blender exports the scene (glTF + extras; card materials get alpha, Backfacing→Transparent becomes back-face cull), kiln-io imports it; writes `scene.kiln`, `scene.glb`, `scene.extras.json`; JSON with every drop and why ([SHORTS.md](SHORTS.md)) |
+| `kiln edit <scene.kiln> '<lines>' [check=fast\|blender] [frames=1,48]` | kiln-mcp | the MCP tool `edit` from a shell: same lines (`add`, `import`, `key`, `aim=`, `undo`, `try` / `use N`), same reply, same care for the file ([below](#edit-and-inspect-from-a-shell)) |
+| `kiln inspect <scene.kiln> what=<topic>[,..] [sel=<names>] [frame=N]` | kiln-mcp | the MCP tool `inspect` from a shell; `what=help` lists the topics |
+| `kiln guide [word]` | kiln-mcp | start here: one card with what you want and the line that does it, common mistakes, all words; `kiln guide cloth` explains one with lines that run. The same text as the MCP call `inspect what=help sel=<word>` |
 | `kiln mcp [--project scene.kiln]` | kiln-mcp | stdio MCP server (setup in [START.md](START.md#4-let-an-agent-do-it)) |
+| `kiln warm [--graphs]` | kiln-render | compiles the GPU kernels ahead (`--graphs` = also material graphs on blended surfaces); they stay in `~/.cache/jolteon` (macOS `~/Library/Caches/jolteon`) or `JOLTEON_SHADER_CACHE_DIR`, some 40 MB per version and driver, safe to delete |
 | `kiln doctor [--json]` | kiln-cli | what works on this machine, with fixes |
 | `kiln --version` | kiln-cli | version and built-in features |
 
@@ -32,13 +40,49 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 answers `E_NO_RENDER`; without `bridge`, `--mode blender` answers `E_NO_BLENDER`. The kiln-mcp crate has a
 `plugins` feature too (default on); a lean `kiln` leaves wasmtime out and plugin calls answer `E_NO_PLUGINS`.
 
+## What is written into a scene file
+
+Kiln changes only the lines an edit is about. Comments, spelling, order and line ends of every other line stay byte for
+byte. This holds for MCP `edit`, `undo` and `use N`, `kiln edit`, `kiln parts add`, `kiln cam .. use N` and `kiln-plugin run`.
+- An edit that cannot be written that way is refused with `E_KEEP`, which names the lines that would be lost. The line
+  `rewrite` in the same MCP edit, or `--rewrite` on the command line, writes the whole file anew; the text before it goes
+  to `.kiln/old/`.
+- `E_CHANGED`: another program wrote the file in the same moment, or it looks cut off, as if a program stopped while it
+  wrote. `E_BUSY`: another Kiln program holds it. `E_READONLY`: it is write protected. In all of them nothing was changed.
+- What somebody writes into the file between two edits is taken in as a revision of its own.
+- `undo` takes back the caller's own edits. What others wrote since stays; where both changed the same value it is refused
+  and names it. `undo to=<rev>` goes back to that revision whoever changed the file since, and says so.
+- A render never writes the scene file. The exposure it measures for a scene that sets none is in the picture and in the
+  reply ([CHECK.md](CHECK.md#the-exposure-of-the-camera)).
+- A render writes only `.png` and `.mp4` files (`out=`, `-o`), and never over a file that is neither picture nor film.
+- `.kiln/` next to the scene holds the locks, old texts and other things Kiln can make again (except `old/`). It does not
+  belong in version control.
+
+## Edit and inspect from a shell
+
+Agents without MCP, scripts and people reach the same two tools:
+
+```sh
+kiln edit a.kiln 'add part=table name=Desk at=2,2,0; light Key aim=Desk'   # a new name starts a scene
+kiln edit a.kiln < lines.txt                 # or the lines from standard input
+kiln inspect a.kiln what=frame,contacts sel=Desk frame=48
+kiln edit a.kiln undo
+```
+
+The reply goes to stdout. A refused edit changes nothing, says why on stderr and ends with exit code 1; a wrong call with 2.
+Every call is a process of its own, so what the next one needs is kept in `.kiln/`: the last 20 revisions for `undo` (at most
+2 MB) and the versions of the last `try`. All calls from a shell count as one caller: `undo` takes back the last edit made
+there and leaves what an MCP session or a person wrote. A new MCP session can go back to earlier revisions with
+`undo to=<rev>`. A simulation that `inspect` needs is waited for, up to ten minutes. Pictures are drawn in a file; for one
+in full size use `kiln render`.
+
 ## `kiln render`
 
 The same code as the MCP `render` tool: the scene is opened as a project (so `PROJECT.kiln.md` and `.kiln/` next
 to it hold the render log), the render runs on the resident backend, and the command waits for it (`wait` calls
 until the job is done). `-o` is relative to the current folder; without it, files go to `renders/` next to the
 scene as `r<rev>_<mode>_<frames>.png|mp4`. Without `--mode` a render uses the scene's `render mode=fast|pt`. Scenes
-started with MCP `scene open=<new name>` say `mode=pt` (best quality). In a pt scene toon, ink and flat looks and
+started with MCP `scene open=<new name>` say `mode=fast`; `mode=pt` is best quality. In a pt scene toon, ink and flat looks and
 stills at half size or less still render `fast`; `--mode pt` forces pt. A scene with neither goes native when that keeps the whole scene: `fast` for an EEVEE scene, `pt` for a
 Cycles one, and `blender` when the native renderer would drop something (the reply's `route:` line says which and
 why; as in the MCP tool). Native finals render `fast` at 32 samples.
@@ -46,12 +90,83 @@ In blender mode `--engine cycles` (and a Cycles scene without `--engine`) is Ble
 is set; `--engine kiln-cycles` is the standalone Cycles build in `KILN_CYCLES` (Cycles XML, not Blender) and fails when
 the job could not run on it. The command prints `engine: Blender Cycles` (or the other name) on stderr.
 `kiln blender render` uses the same names.
+The first render of a new `kiln` waits while the graphics driver compiles the renderer; a line says so while it does,
+and the reply how long it took. `$KILN_HOME/renderer` remembers that this build has rendered here.
+
+**Long films stop and go on.** A `pt` film of 12 frames or more, and every video edit with scene strips, keeps its finished
+frames in `.<name>.mp4.parts/` beside the output. Stop it with Ctrl-C, or lose the power: the same command goes on after
+the frames that are there (at most the last minute, or 12 frames when they take longer, is drawn again). When the scene, a
+file it uses, the settings or Kiln itself changed, it starts at the first frame. The output file appears when the film is
+complete, an older one stays until then, and the parts are removed. Films in Blender mode run in one go.
+Over MCP: `wait jobs=2 timeout=0` says how far a job is and what is left, `wait jobs=2 stop=true` ends it after the frame it
+is at, the same `render` goes on, and `scene open` names unfinished films in `renders/`. A `wait` holds up no other call, and
+a client that sends a `progressToken` gets `notifications/progress`.
 `KILN_MCP_BACKEND=stub` swaps in the test backends. Exit 0 on success, 1 when the render fails, 2 on bad
 arguments or a scene that does not parse.
 
 `--denoise` picks the `pt` denoiser for this render (else the scene's `render denoise=` line, default `oidn`):
-`oidn` = Intel Open Image Denoise when `KILN_OIDN` points at the library (Kiln's own denoiser otherwise, and a line on stderr says so), `kiln` =
+`oidn` = Intel Open Image Denoise, found by itself on a Mac with Blender or Homebrew's `open-image-denoise`, else where `KILN_OIDN` points (Kiln's own denoiser without the library, and the reply says so and how to get it;
+out of GPU memory it tries again with less scratch memory, then the render fails), `kiln` =
 Kiln's own, `off` = none. The result line names the one that ran (`jolteon-vulkan+oidn-cuda`, `+kiln`, `+off`).
+
+### Files from other programs
+
+`kiln import chair.fbx -o chair.kiln`, `scene open=chair.fbx`, or in an edit `import "chair.fbx" at=1,0,0`.
+
+| Format | In | Out | Units and up |
+|---|---|---|---|
+| glTF, GLB | everything | yes | metres, Y up |
+| FBX | meshes, materials, textures (also packed ones), bones, skin, shape keys, clips; read by [ufbx](https://github.com/ufbx/ufbx) | no | the file says both |
+| OBJ + MTL | groups, normals, UVs, vertex colours, materials and textures | yes | metres, Y up |
+| STL | both kinds | binary | mm when longer than 10 units, else metres; Z up |
+| PLY | both kinds, colours, UVs | binary | metres, Z up |
+| BVH | the skeleton and its motion | no | cm when taller than 5 units, else metres; Y up |
+
+`--scale` (metres per unit) and `--up y|z` say it when a file means something else; in an edit they are `scale=` and `up=`.
+What was guessed or left out is in the reply. Everything but glTF is turned into a `.glb` in `assets/import/` next to the
+scene, and the scene names that one. A broken file is an error; files over 2 GiB or 40 million triangles are refused.
+
+**Photo scans:** a `.ply` with Gaussian splats, or a `.spz`, becomes an object like any other: move, turn, scale, hide and
+parent it. Its mesh is the box around the scan. How it looks is in [LOOKS.md](LOOKS.md).
+
+**Motion onto a character:** `import "walk.bvh" onto=Hero` takes only the first motion of the file (BVH, FBX or glTF) and
+moves a character that is in the scene. Bones are matched by their names (`Hips`, `LeftArm`, `upper_arm.L`,
+`Bip01 L Thigh`, `mixamorig:LeftForeArm`), so sizes, facings and rest poses may differ. A character from a file gets a
+`clip` line, a rig of `bone` lines gets as few `pose` keys as keep the motion within half a degree, and its `ik` lines on
+those bones go to `influence=0`.
+
+### One film on several machines
+
+`kiln render film.kiln --hosts local,mini -o film.mp4` renders a scene, or a video edit with its sound, on this machine
+(`local`) and on `mini`, over plain `ssh` and `rsync`. It needs a key login (`ssh mini` without a password question) and
+the same Kiln on every machine: a `kiln` built from other sources is refused, because its frames would not match.
+
+- **Ranges, not turns:** every machine gets whole stretches of frames, because two GPUs differ in the last digits of a
+  colour. A stretch ends where the film cuts when there is a cut in reach. When a machine has to go on inside a shot of
+  another one, the command names the frame at the end.
+- **How much each one gets:** `--hosts local,mini=2` says `mini` is twice as fast. Without a number all start with the same
+  share. The time of the finished ranges then decides how much a machine that is done takes over from the slowest one.
+- **What is copied:** the scene and the files it names (glTF buffers and textures, image sequences, scenes in the edit,
+  sounds, `plugins/` when a line uses one), nothing else. All machines render that copy, so edits you make in the meantime
+  wait for the next render. On the other machine it is removed after the film.
+- **Stop and go on:** finished frames are PNGs in `film.frames-<key>/` next to the film. The same command renders only the
+  frames that are missing. The key changes with the scene, its files, the settings and the renderer, so old and new frames
+  never mix. The folder stays after the film; delete it when you no longer need it.
+- **A machine that fails** twice in a row is out and the others get its frames. When nobody is left the command says why,
+  machine by machine, and exits with 1.
+
+Hosts are ssh names, or lines in `$KILN_HOME/hosts` (default `~/.kiln/hosts`), every key optional:
+
+```text
+# name  keys
+mini    ssh=me@mini.local kiln=tools/kiln dir=farm speed=2 env="KILN_OIDN=/opt/oidn"
+local   speed=1
+```
+
+`ssh=` where to connect (default: the name), `kiln=` the program there (default `kiln` on its PATH; a path without a leading
+`/` starts at the home folder), `dir=` the work folder (default `.cache/kiln-farm`), `speed=` the same as `mini=2` (the number in the command wins),
+`env=` a variable to set (repeat it for more), `wrap=` a command in front of kiln, for a machine with a queue. With `pt`
+every machine needs Open Image Denoise, or say `--denoise kiln`.
 
 ## `kiln seq`
 
@@ -104,11 +219,46 @@ sound v1 file=vo.flac frames=20..80 vol=20:0,30:1 pan=-0.3
   strip s1 scene=chase.kiln cam=Side frames=1..240 ch=1
   sound engine file=engine.wav frames=1..240 loop=1 vol_from="Car.speed 0:0.2,30:1" pitch_from="Car.speed 0:0.7,30:1.6" lowpass_from="Car.dist 3:16000,60:700"
   ```
+- **Sound from a place:** `at=Car` (an object or camera of the scene strip on screen) or `at=3,0,1` (metres) puts a sound
+  into the scene. The camera on screen hears it: it pans to the side it is on, has its full level within `near=2` m and half
+  of it at twice that distance (-6 dB), and jumps with a cut. A stereo file becomes one source. For the pan alone, or your
+  own curve, `"Car.side -1:.."` and `"Car.dist .."` are readings for the `_from=` keys above.
+
+  ```
+  sound engine file=engine.wav frames=1..240 loop=1 at=Car near=3
+  sound stream file=water.wav frames=1..240 loop=1 at=-4,6,0 vol=0.6
+  ```
+- **Sound of hits:** `sound knocks hits=Ball,Box* frames=1..240` plays once for every hit of those physics bodies (`body`
+  lines; `*` = all), at its moment (slow motion and reverse too) and place, as loud as it is fast (full from 5 m/s, nothing
+  under 0.2 m/s). Without `file=` Kiln builds the sound: the kind from the words in the material's or object's name (oak,
+  steel, glass, rock ..), else from its look, or `kind=wood|metal|glass|stone|plastic|rubber|soft`; big things sound deeper,
+  hard hits brighter. `file=knock.wav` plays that file, a little higher or lower each time. `near=` as above.
+
+  ```
+  strip s1 scene=tower.kiln frames=1..240 ch=1
+  sound knocks hits=Box* frames=1..240 near=5
+  sound ball hits=Ball file=thud.wav frames=1..240 vol=0.8
+  ```
 - **Loudness:** `seq loudness=-14 peak=-1` brings the whole mix to -14 LUFS (EBU R128) with a limiter that keeps the true
   peak under -1 dBTP; `peak=` alone only limits. -14 suits the web, -23 TV. The limit holds for
   the finished file: what AAC or Opus put on top is measured and taken off. The render prints the loudness it reached.
 - **GPU only:** frames are composited with wgpu and encoded with NVENC (Linux) or VideoToolbox (macOS); `--codec libx264`
-  answers `E_CODEC`. Scene strips render with the Kiln renderer (fast mode; `--spp N` for final quality).
+  answers `E_CODEC`.
+- **Quality of scene strips:** a strip shows the picture its scene shows when you render it alone: `render mode=pt` or `fast`, its
+  `spp=` and `denoise=`, motion blur, rigs, physics, `code` and `comp` lines. Shots of one edit can differ. `--mode`,
+  `--spp` and `--denoise` win over all scenes. Slow motion is rendered at the moments in between, in pt too. A pt edit prints how
+  long it takes after its second picture, and so does a fast one of more than a minute. Fast renders 32 samples a picture;
+  `--spp 8` is about four times quicker.
+
+  ```sh
+  kiln seq render edit.kiln film.mp4                      # every shot as its scene says
+  kiln seq render edit.kiln draft.mp4 --mode fast --spp 1 # a quick look
+  kiln seq render edit.kiln best.mp4 --mode pt --spp 256
+  ```
+
+  Over MCP, `render` of an edit does the same: no `mode` = as each scene says, and `mode=` wins. An edit is a job whose first
+  reply says how long it takes and what would be quicker; `mode=fast out=film.mp4` renders the same frames fast and stops it. Contact sheets (listed
+  frames, or `mode=fast` without `out`) stay fast with one sample.
 - **Where to put it:** `kiln check`, `kiln render` and the MCP tools read the scene lines only and reject `strip`/`sound`/`seq`
   lines, so keep the edit in its own file next to the scene (`edit.kiln` with `strip s1 scene=main.kiln ...`); both
   files stay editable by every tool.
@@ -133,10 +283,10 @@ warn display  no DISPLAY or WAYLAND_DISPLAY: kiln view runs headless only; fix: 
 |---|---|---|
 | `kiln` | all default features are built in | warn, with the install command |
 | `gpu` | kiln-render opens a session (Vulkan ray queries on Linux, Metal on macOS); prints backend and device | fail (needs the `render` feature for the check itself) |
-| `oidn` | Open Image Denoise loads (`KILN_OIDN`) and opens a device; prints device, version and library | warn: `pt` uses Kiln's own denoiser |
+| `oidn` | Open Image Denoise loads (`KILN_OIDN`, or a usual place on a Mac) and opens a device; prints device, version and library | warn: `pt` uses Kiln's own denoiser |
 | `blender` | Blender found (`KILN_BLENDER`, `~/sdk/blender-5.3.1-linux-x64/blender`, `PATH`) and `--version` says 5.3 | warn if missing or another version; fail if it does not run |
 | `cycles` | the standalone Cycles binary (`KILN_CYCLES`) and an OCIO config (`KILN_OCIO`) exist | warn: no `--engine kiln-cycles` (`--engine cycles` is Blender Cycles either way) |
-| `ffmpeg` | ffmpeg runs, lists the OS's hardware encoder (`h264_nvenc` on Linux, `h264_videotoolbox` on macOS) and a 0.2 s test encode with it works | fail: no MP4 output |
+| `ffmpeg` | ffmpeg runs (from `PATH`, else `/opt/homebrew/bin` or `/usr/local/bin`: programs started from the Dock have a short `PATH`), lists the OS's hardware encoder (`h264_nvenc` on Linux, `h264_videotoolbox` on macOS) and a 0.2 s test encode with it works | fail: no MP4 output |
 | `python` | `KILN_PYTHON` (default `python3`) runs | warn: Python plugins off, WASM plugins work |
 | `home` | `KILN_HOME` (default `~/.kiln`) is writable, or can be created | fail |
 | `display` | macOS, or `DISPLAY` / `WAYLAND_DISPLAY` is set | warn: `kiln view` headless only |
@@ -173,7 +323,7 @@ Blender's Cycles, whether `KILN_CYCLES` is set or not.
 | `KILN_BLENDER` | `~/sdk/blender-5.3.1-linux-x64/blender`, then `blender` on `PATH` | Blender for `--mode blender` |
 | `KILN_CYCLES` | none | standalone Cycles binary, used only by `engine=kiln-cycles` |
 | `KILN_OCIO` | Blender's `config.ocio` under `~/sdk/blender-5.3.1-linux-x64` | colour config for standalone Cycles |
-| `KILN_OIDN` | none (`pt` uses Kiln's own denoiser) | Open Image Denoise 2.x folder (the unpacked release; or its `lib` dir or library file); `off` disables it |
+| `KILN_OIDN` | the loader's path, next to `kiln`, on a Mac also Homebrew and Blender.app (none there: `pt` uses Kiln's own denoiser) | Open Image Denoise 2.x folder (the unpacked release; or its `lib` dir or library file); `off` disables it |
 | `KILN_OIDN_DEVICE` | `auto` (a GPU when the library has one, else CPU) | `cuda`, `metal`, `hip`, `sycl` or `cpu` |
 | `KILN_OIDN_MAX_MB` | `1024` | most graphics memory Open Image Denoise may take per step; use `256` on a 4 GB card |
 | `KILN_ASSETS_DIR` | `~/.cache/kiln/assets` | where Poly Haven downloads are kept; `KILN_ASSETS_NET=off` stops downloads |
@@ -183,3 +333,47 @@ Blender's Cycles, whether `KILN_CYCLES` is set or not.
 | `KILN_MCP_LOCK_WAIT` | `120` | seconds an inline check waits for those locks before `E_BUSY` |
 
 Test-only variables are in [DEV.md](DEV.md).
+
+## Match a real picture
+
+`kiln look` measures a picture or a film, so that a scene is matched to it by numbers. No model runs, all of it is arithmetic on the
+processor.
+
+```text
+kiln look real.mp4                                      the whole film, a line for every shot
+kiln look real.mp4 at=15
+kiln look real.mp4 at=15 vs=mine.png scene=shot.kiln
+kiln look real.mp4 at=14..16.2                          a whole shot: colours of all of it, the rest from its middle
+kiln edit shot.kiln 'comp Match grade like=real.mp4 at=15 frame=40'
+```
+
+| It says | How |
+|---|---|
+| brightness at 1, 10, 50, 90 and 99 % of the picture, tint of the dark, middle and light parts, colour strength | CIE Lab |
+| up to eight main colours with their share | clusters in Lab, near ones joined |
+| what is sharp, in 3 x 4 fields | fine detail against broad detail; `?` where there is none to tell by |
+| light spots | bright round islands of one size; with `focus=<metres>` (and `lens=`) the f-stop that makes them |
+| blur along a line, its length and direction | the edges that come back one smear further on (Yitzhaky and Kopeika 1997) |
+
+What cannot be measured clearly is left out. A film without `at=` is measured on 24 pictures spread over it, colours only.
+`vs=` prints only what the render does otherwise and the setting that moves it. Both are measured at the same width, 960 pixels or the
+smaller of the two.
+
+**A whole film.** Without `at=` a film becomes one page of at most 1,200 tokens: a line for each shot with its seconds, light, tints,
+main colours, sharp fields and movement. A shot begins where the look changes: at a cut, a quick turn, a fade or after black. A blink is
+listed as a dark moment and begins none, and a long shot is parted where it changes most ("goes on"). The movement is that of the
+picture; `forward` or `to the left` is said when most of the shot agrees.
+
+**The grade.** `comp <name> grade like=<file>` in an edit takes up to three small pictures of the scene in its own mode and becomes a
+`color_balance` line (and an `hsv` line for the colour strength) that brings the dark, middle and light parts to those of the real
+picture: the brightness of all of it, the tint of its greyest tenth, since a green hill does not mean that greys are green. `frame=<n>` or
+`a..b` says which frames of the scene are measured. The scene keeps only the numbers, the same ones for every frame. The grade may go only so far, so that skin, sky and white do
+not break; the reply says how near it comes, and what is left is a matter of light. It is fitted through AgX with its looks and
+through Standard, not under a `lut=`.
+
+**Depth.** Kiln brings no program that guesses depth. If you have a file from one, `depth=` takes `.npz` or `.npy` (arrays `depth` and, in
+degrees, `fovx`), a `Depth` layer in an `.exr`, or a grey PNG of 16 bits with `near=` and `far=`, the metres of black and white
+(`inverse=true` if it holds one divided by the distance). Such depth has the right proportions and often the wrong size, so the reply
+speaks in multiples of the nearest thing until `size=x0,y0,x1,y1,<metres>` names one thing you know. With `vs=` the render's own depth is
+compared after the one factor that fits best (`kiln render --layers depth`, over MCP `render layers=depth`, writes it beside the picture): how much of the picture is within 25 %,
+and which fields are too near or too far.

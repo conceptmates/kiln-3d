@@ -9,17 +9,34 @@
 //! - [`eval::eval`]: graph -> [`geom::Geometry`];
 //! - [`lower::lower`]: scene -> scene with every graph's result as plain IR (inline meshes, and
 //!   instances as child objects sharing one mesh id);
+//! - [`subsurf`]: Catmull-Clark subdivision surfaces (`subsurf=` on an object);
+//! - [`uv`]: UVs for meshes without any, or other ones (`uv=` on an object);
+//! - [`displace`]: heights that move the surface (`disp=` on an object), diced for the camera;
+//! - [`relief`]: the same for the height picture of a material, where the camera is near;
+//! - [`place`]: copies over a surface by spacing, slope, height, patches, clearances and camera;
+//! - [`curves`]: the shapes made from curves of [`kiln_curves`], one line each;
+//! - [`terrain`]: land shaped by water and falling stones, cut for the camera;
 //! - [`recipe`]: the one-line `scatter` / `array` / `grid` / `tube` forms.
+pub mod curves;
+pub mod displace;
 pub mod eval;
 pub mod field;
 pub mod geom;
 pub mod hash;
+pub mod lod;
 pub mod lower;
+pub mod more;
 pub mod nodes;
+pub mod place;
 pub mod polyfill;
 pub mod prim;
 pub mod recipe;
+pub mod relief;
+pub mod subsurf;
+pub mod terrain;
+pub mod uv;
 
 pub use eval::{eval, Env, GeoError};
 pub use geom::Geometry;
-pub use lower::{has_geo, lower, Stat};
+pub use kiln_curves;
+pub use lower::{has_geo, lower, Source, Stat};

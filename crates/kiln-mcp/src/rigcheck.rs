@@ -6,6 +6,8 @@
 //! - feet sliding: a foot bone whose lowest end is down (within 1.5 cm of its lowest over the
 //!   timeline, rising or sinking under 6 mm a frame) and moving sideways; fix: the armature's travel re-keyed at the speed the planted
 //!   feet ask for, when it is a straight line;
+//! - the foot that carries sliding on a walk: at every step the stillest end (heel or toe) of the feet near the lowest;
+//! - `ik` on a leg that is straight at rest, which it cannot bend;
 //! - an Euler key flipping across ±180: Blender interpolates the long way round; fix: the keys
 //!   unwrapped, so each turn takes the short way.
 use crate::review::fix;
@@ -14,7 +16,9 @@ use kiln_ir::math::{self, Mat4};
 use kiln_ir::{Id, Object, Prop, Scene};
 use kiln_oracle::Anim;
 use kiln_rig::bmath::{self as bm, M4, V3};
+use kiln_rig::rig::{ConKind, Target};
 use kiln_rig::Rot;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::Path;
@@ -78,8 +82,10 @@ pub fn lines(s: &Scene, anim: &Anim, dir: &Path, cache: &mut RigCache) -> String
     if !s.objects.iter().any(|o| !o.rig.is_empty()) {
         return String::new();
     }
+    let (s, told) = walked(s, dir);
+    let s = &*s;
     let fr = frames(s, anim);
-    let mut out = String::new();
+    let mut out: String = told.iter().map(|t| format!("\n{t}")).collect();
     for arm in s.objects.iter().filter(|o| !o.rig.is_empty()) {
         if fr.first().is_none_or(|f| !f.posed.contains_key(&arm.id)) {
             continue;
@@ -96,10 +102,14 @@ pub fn lines(s: &Scene, anim: &Anim, dir: &Path, cache: &mut RigCache) -> String
             None => {}
         }
         match feet(anim, arm, &fr) {
-            Some(t) if t.is_empty() => ok.push("planted feet stay put"),
+            Some(t) if t.is_empty() => match carrying(s, arm, &fr) {
+                Some(t) => out += &t,
+                None => ok.push("planted feet stay put"),
+            },
             Some(t) => out += &t,
             None => {}
         }
+        out += &missed(s, arm, &fr);
         if !ok.is_empty() {
             let _ = write!(
                 out,
@@ -112,6 +122,14 @@ pub fn lines(s: &Scene, anim: &Anim, dir: &Path, cache: &mut RigCache) -> String
         }
     }
     out
+}
+
+/// `s` with the bone keys of the figures that walk and of what swings on them, and what they do on their way.
+pub fn walked<'a>(s: &'a Scene, dir: &Path) -> (Cow<'a, Scene>, Vec<String>) {
+    if !s.objects.iter().any(|o| o.moves.iter().any(|m| m.kind.legs() || m.kind == kiln_ir::moves::MoveKind::Flap || m.bone.is_some())) {
+        return (Cow::Borrowed(s), vec![]);
+    }
+    kiln_io::code::walked(s, &mut kiln_io::glb::Assets::new(dir))
 }
 
 /// Euler keys crossing ±180 between neighbours: the keys from there on, unwrapped.
@@ -470,6 +488,91 @@ fn limb_fix(
     Some(format!("pose {}.{}{at} {rot}", arm.name, bones[r].def.name))
 }
 
+/// How far the foot that carries a walk slides, when that is a good part of the way. The heel and the toe of every foot are
+/// looked at apart, and what counts is the stillest one of those within 3 cm of the lowest. Steps where all feet are in the
+/// air do not count, nor does a figure whose feet do not walk (it rides).
+fn carrying(s: &Scene, arm: &Object, fr: &[Frame]) -> Option<String> {
+    let bones = &fr.first()?.posed.get(&arm.id)?.rig.arm.bones;
+    let feet: Vec<usize> = (0..bones.len()).filter(|&i| named(&bones[i].def.name, &FEET)).collect();
+    if feet.len() < 2 {
+        return None;
+    }
+    let flat = |a: V3, b: V3| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let root = |f: &Frame| {
+        let m = f.worlds.get(&arm.id).copied().unwrap_or(math::IDENTITY);
+        [m[0][3] as f32, m[1][3] as f32, 0.0]
+    };
+    let ends: Vec<Vec<V3>> = fr
+        .iter()
+        .map(|f| f.posed.get(&arm.id).map_or(vec![], |p| feet.iter().flat_map(|&i| <[V3; 2]>::from(p.bone_world(i))).collect()))
+        .collect();
+    let low: Vec<f32> = ends.iter().map(|e| e.iter().map(|p| p[2]).fold(f32::MAX, f32::min)).collect();
+    let near = (s.timeline.fps * 0.5).ceil() as usize;
+    let air = |k: usize| low[k] > low[k.saturating_sub(near)..(k + near + 1).min(low.len())].iter().copied().fold(f32::MAX, f32::min) + 0.03;
+    let (mut slid, mut way, mut steps) = (0f32, 0f32, 0f32);
+    for k in 0..fr.len() - 1 {
+        let (a, b) = (&ends[k], &ends[k + 1]);
+        let (r0, r1) = (root(&fr[k]), root(&fr[k + 1]));
+        way += flat(r0, r1);
+        if a.len() != b.len() || a.is_empty() {
+            continue;
+        }
+        steps += flat(bm::sub(a[0], r0), bm::sub(b[0], r1));
+        if air(k) || air(k + 1) {
+            continue;
+        }
+        let down = |i: &usize| a[*i][2] <= low[k] + 0.03 && b[*i][2] <= low[k + 1] + 0.03;
+        slid += (0..a.len()).filter(down).map(|i| flat(a[i], b[i])).min_by(f32::total_cmp).unwrap_or(0.0);
+    }
+    (way > 0.5 && steps > 0.2 * way && slid > 0.1 && slid > 0.15 * way).then(|| {
+        format!("\n! {}: the carrying foot slides {:.0} % of the way ({} of {})", arm.name, 100.0 * slid / way, cm(slid), cm(way))
+    })
+}
+
+/// `ik` whose end stays off a target it could reach: its bones lie in one line at rest, so the solver (Blender's) has no side to
+/// bend them to, or it starts so far off that the solver stops on the way.
+fn missed(s: &Scene, arm: &Object, fr: &[Frame]) -> String {
+    let mut out = String::new();
+    let Some(p) = fr.first().and_then(|f| f.posed.get(&arm.id)) else { return out };
+    let bones = &p.rig.arm.bones;
+    let way = |i: usize| bm::norm(bm::sub(bones[i].def.tail, bones[i].def.head));
+    for (i, cons) in p.rig.cons.iter().enumerate() {
+        for c in cons {
+            let (ConKind::Ik(ik), Target::Object(t)) = (c.kind, c.target) else { continue };
+            let from = if ik.use_tail { Some(i) } else { bones[i].parent };
+            let n = if ik.chain == 0 { usize::MAX } else { ik.chain as usize };
+            let chain: Vec<usize> = std::iter::successors(from, |&b| bones[b].parent).take(n).collect();
+            let Some(&root) = chain.last().filter(|_| chain.len() > 1 && c.influence > 0.99) else { continue };
+            let line = chain.windows(2).all(|w| bm::dot(way(w[0]), way(w[1])) >= 0.99995);
+            // how far its end is off, when the target is not further than the limb is long
+            let off = |f: &Frame| -> Option<f32> {
+                let p = f.posed.get(&arm.id)?;
+                let ends = |i: usize| p.bone_world(i);
+                let (h, e) = ends(i);
+                let m = f.worlds.get(&s.objects.get(t)?.id)?;
+                let goal = [m[0][3] as f32, m[1][3] as f32, m[2][3] as f32];
+                let long: f32 = chain.iter().map(|&b| bm::len(bm::sub(ends(b).1, ends(b).0))).sum();
+                let near = bm::len(bm::sub(goal, ends(root).0)) < 0.995 * long;
+                near.then(|| bm::len(bm::sub(if ik.use_tail { e } else { h }, goal)))
+            };
+            let worst = fr.iter().filter_map(|f| Some((off(f)?, f.f))).max_by(|a, b| a.0.total_cmp(&b.0));
+            let Some((d, f)) = worst.filter(|w| w.0 > 0.01) else { continue };
+            let why = if line {
+                "ik cannot bend a limb that is straight at rest"
+            } else {
+                "ik stops on the way"
+            };
+            let what = if line {
+                "move the joint between 3 cm to the side it bends to, then fit again".into()
+            } else {
+                format!("turn {}.{} towards the target with a pose line first", arm.name, bones[root].def.name)
+            };
+            let _ = write!(out, "\n! {}.{}: {why}, its end is {} off its target at f{f}; {what}", arm.name, bones[i].def.name, cm(d));
+        }
+    }
+    out
+}
+
 /// None: no foot bones.
 ///
 /// ```
@@ -496,26 +599,23 @@ fn feet(anim: &Anim, arm: &Object, fr: &[Frame]) -> Option<String> {
     type Span = (usize, usize, usize, Vec<(V3, V3)>);
     let mut spans: Vec<Span> = vec![];
     for i in (0..bones.len()).filter(|&i| named(&bones[i].def.name, &FEET)) {
-        // the lower end of the foot at every frame
-        let low: Vec<Option<V3>> = fr
-            .iter()
-            .map(|f| {
-                let p = f.posed.get(&arm.id)?;
-                let (h, t) = p.bone_world(i);
-                Some(if h[2] <= t[2] { h } else { t })
-            })
-            .collect();
-        let Some(ground) = low.iter().flatten().map(|p| p[2]).min_by(f32::total_cmp) else {
+        // heel and toe of the foot at every frame
+        let ends: Vec<Option<[V3; 2]>> = fr.iter().map(|f| Some(f.posed.get(&arm.id)?.bone_world(i).into())).collect();
+        let Some(ground) = ends.iter().flatten().flatten().map(|p| p[2]).min_by(f32::total_cmp) else {
             continue;
         };
-        let down = |k: usize| low[k].is_some_and(|p| p[2] - ground < 0.015);
+        // the end that is down at a frame and the next one, the stiller one when both are: a foot rolls from heel to toe
+        let step = |k: usize| -> Option<V3> {
+            let (a, b) = (ends[k]?, ends[k + 1]?);
+            let down = |e: &usize| a[*e][2] - ground < 0.015 && b[*e][2] - ground < 0.015 && (b[*e][2] - a[*e][2]).abs() < 0.006;
+            let way = |e: usize| [b[e][0] - a[e][0], b[e][1] - a[e][1], 0.0];
+            (0..2).filter(down).map(way).min_by(|x, y| bm::len(*x).total_cmp(&bm::len(*y)))
+        };
         let mut cur: Option<Span> = None;
         for k in 0..fr.len().saturating_sub(1) {
-            let planted = matches!((low[k], low[k + 1]), (Some(p), Some(q)) if down(k) && down(k + 1) && (q[2] - p[2]).abs() < 0.006);
-            if planted {
-                let (p, q) = (low[k].unwrap_or_default(), low[k + 1].unwrap_or_default());
+            if let Some(way) = step(k) {
                 let (r0, r1) = (root(&fr[k]), root(&fr[k + 1]));
-                let st = ([q[0] - p[0], q[1] - p[1], 0.0], bm::sub(r1, r0));
+                let st = (way, bm::sub(r1, r0));
                 let c = cur.get_or_insert((i, k, k, vec![]));
                 c.2 = k + 1;
                 c.3.push(st);

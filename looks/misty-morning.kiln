@@ -1,0 +1,135 @@
+# look misty-morning: depth made by fog, near things dark, far things pale
+# find: mist fog haze morning forest calm soft depth atmosphere lake mystery dawn overcast
+# keep: fog thick enough that the third row of things is half gone; one soft pale light; dark things in front
+# change: what stands in the rows, fog density with the size of the place, tint
+# check: f1: at least three steps from dark to pale with distance, no hard shadow
+# risk: a grey picture: something dark has to stand near the camera; halve the fog for a place twice as deep
+# without: world fog=0
+# lamps: hide
+kiln 1
+scene look_misty_morning
+timeline fps=24 frames=1..1
+extra style "misty"
+mat earth base=0.05,0.045,0.03 rough=0.95 x={"jolteon_shader":"base=base*(0.6+0.4*noise(pos*0.7)+0.4*noise(pos*15))"}
+mat needle base=0.008,0.016,0.01 rough=0.8 x={"jolteon_shader":"base=base*(0.5+1*noise(pos*4))"}
+mat bark base=0.02,0.015,0.012 rough=0.9 x={"jolteon_shader":"base=base*(0.6+0.8*noise(pos*12))"}
+mat rock base=0.05,0.05,0.05 rough=0.85 x={"jolteon_shader":"base=base*(0.6+0.8*noise(pos*3))"}
+mesh ground plane size=120
+mesh pine cone r1=0.75 r2=0.01 depth=3.8 verts=48
+mesh stem cylinder r=0.09 depth=0.8 verts=32
+mesh rock ico r=0.5 subdiv=4
+mesh near cylinder r=0.09 depth=0.8 verts=128
+obj Ground mesh=ground mat=earth
+obj Rock mesh=rock mat=rock pos=-0.7,1.2,0.12 scale=1.1,0.8,0.55 rot=0,0,30
+obj RockB mesh=rock mat=rock pos=-0.1,1.7,0.06 scale=0.5,0.6,0.35 rot=0,0,110
+obj Near mesh=near mat=bark pos=-1.05,-0.3,1.6 scale=2,2,4.5 rot=3,2,0
+obj Bough mesh=stem mat=bark pos=-0.72,-0.32,2.2 scale=0.5,0.5,1.2 rot=0,62,0
+obj Pine0a mesh=pine mat=needle pos=-2.33,3.00,1.587 scale=1.02,1.02,0.63 rot=-2.2,2.2,3
+obj Pine0b mesh=pine mat=needle pos=-2.33,3.00,2.560 scale=0.78,0.78,0.56 rot=-1.0,-0.2,309
+obj Pine0c mesh=pine mat=needle pos=-2.33,3.00,3.482 scale=0.51,0.51,0.51 rot=-2.5,0.3,315
+obj Stem0 mesh=stem mat=bark pos=-2.33,3.00,0.410 scale=1.02,1.02,1.02
+obj Pine1a mesh=pine mat=needle pos=1.42,4.15,1.917 scale=1.24,1.24,0.77 rot=-2.0,2.7,216
+obj Pine1b mesh=pine mat=needle pos=1.42,4.15,3.092 scale=0.94,0.94,0.68 rot=-2.1,-1.6,56
+obj Pine1c mesh=pine mat=needle pos=1.42,4.15,4.206 scale=0.62,0.62,0.62 rot=-2.2,2.2,302
+obj Stem1 mesh=stem mat=bark pos=1.42,4.15,0.495 scale=1.24,1.24,1.24
+obj Pine2a mesh=pine mat=needle pos=-3.52,5.30,1.880 scale=1.21,1.21,0.75 rot=1.7,2.3,149
+obj Pine2b mesh=pine mat=needle pos=-3.52,5.30,3.033 scale=0.92,0.92,0.67 rot=-1.8,-1.7,215
+obj Pine2c mesh=pine mat=needle pos=-3.52,5.30,4.124 scale=0.61,0.61,0.61 rot=2.3,1.6,107
+obj Stem2 mesh=stem mat=bark pos=-3.52,5.30,0.485 scale=1.21,1.21,1.21
+obj Pine3a mesh=pine mat=needle pos=-2.63,6.45,1.558 scale=1.00,1.00,0.62 rot=-2.7,1.3,2
+obj Pine3b mesh=pine mat=needle pos=-2.63,6.45,2.512 scale=0.76,0.76,0.55 rot=2.3,-2.7,193
+obj Pine3c mesh=pine mat=needle pos=-2.63,6.45,3.417 scale=0.50,0.50,0.50 rot=2.1,-2.2,121
+obj Stem3 mesh=stem mat=bark pos=-2.63,6.45,0.402 scale=1.00,1.00,1.00
+obj Pine4a mesh=pine mat=needle pos=-2.45,7.60,2.083 scale=1.34,1.34,0.83 rot=-2.3,0.6,62
+obj Pine4b mesh=pine mat=needle pos=-2.45,7.60,3.360 scale=1.02,1.02,0.74 rot=1.6,-1.8,103
+obj Pine4c mesh=pine mat=needle pos=-2.45,7.60,4.569 scale=0.67,0.67,0.67 rot=-1.0,2.4,68
+obj Stem4 mesh=stem mat=bark pos=-2.45,7.60,0.538 scale=1.34,1.34,1.34
+obj Pine5a mesh=pine mat=needle pos=2.14,8.75,1.256 scale=0.81,0.81,0.50 rot=-2.5,-0.0,101
+obj Pine5b mesh=pine mat=needle pos=2.14,8.75,2.026 scale=0.62,0.62,0.45 rot=-0.5,-0.6,327
+obj Pine5c mesh=pine mat=needle pos=2.14,8.75,2.756 scale=0.41,0.41,0.41 rot=1.6,1.2,74
+obj Stem5 mesh=stem mat=bark pos=2.14,8.75,0.324 scale=0.81,0.81,0.81
+obj Pine6a mesh=pine mat=needle pos=-3.90,9.90,1.806 scale=1.17,1.17,0.72 rot=2.7,-2.7,284
+obj Pine6b mesh=pine mat=needle pos=-3.90,9.90,2.913 scale=0.89,0.89,0.64 rot=1.1,2.1,137
+obj Pine6c mesh=pine mat=needle pos=-3.90,9.90,3.962 scale=0.58,0.58,0.58 rot=1.4,0.5,17
+obj Stem6 mesh=stem mat=bark pos=-3.90,9.90,0.466 scale=1.17,1.17,1.17
+obj Pine7a mesh=pine mat=needle pos=-4.88,11.05,1.896 scale=1.22,1.22,0.76 rot=2.7,-1.6,312
+obj Pine7b mesh=pine mat=needle pos=-4.88,11.05,3.058 scale=0.93,0.93,0.67 rot=0.0,1.4,345
+obj Pine7c mesh=pine mat=needle pos=-4.88,11.05,4.159 scale=0.61,0.61,0.61 rot=0.1,0.4,352
+obj Stem7 mesh=stem mat=bark pos=-4.88,11.05,0.489 scale=1.22,1.22,1.22
+obj Pine8a mesh=pine mat=needle pos=-5.72,12.20,1.563 scale=1.01,1.01,0.63 rot=2.2,0.5,231
+obj Pine8b mesh=pine mat=needle pos=-5.72,12.20,2.521 scale=0.77,0.77,0.55 rot=-1.7,-1.8,294
+obj Pine8c mesh=pine mat=needle pos=-5.72,12.20,3.428 scale=0.50,0.50,0.50 rot=1.5,-0.7,311
+obj Stem8 mesh=stem mat=bark pos=-5.72,12.20,0.403 scale=1.01,1.01,1.01
+obj Pine9a mesh=pine mat=needle pos=-2.54,13.35,1.643 scale=1.06,1.06,0.66 rot=-1.7,-0.3,166
+obj Pine9b mesh=pine mat=needle pos=-2.54,13.35,2.650 scale=0.81,0.81,0.58 rot=1.9,-1.2,145
+obj Pine9c mesh=pine mat=needle pos=-2.54,13.35,3.604 scale=0.53,0.53,0.53 rot=-2.4,1.7,13
+obj Stem9 mesh=stem mat=bark pos=-2.54,13.35,0.424 scale=1.06,1.06,1.06
+obj Pine10a mesh=pine mat=needle pos=-1.87,14.50,1.761 scale=1.14,1.14,0.70 rot=-0.4,-0.9,127
+obj Pine10b mesh=pine mat=needle pos=-1.87,14.50,2.841 scale=0.86,0.86,0.62 rot=0.4,-2.6,331
+obj Pine10c mesh=pine mat=needle pos=-1.87,14.50,3.863 scale=0.57,0.57,0.57 rot=-1.6,2.8,205
+obj Stem10 mesh=stem mat=bark pos=-1.87,14.50,0.455 scale=1.14,1.14,1.14
+obj Pine11a mesh=pine mat=needle pos=0.17,15.65,2.129 scale=1.37,1.37,0.85 rot=0.4,-2.2,148
+obj Pine11b mesh=pine mat=needle pos=0.17,15.65,3.434 scale=1.04,1.04,0.76 rot=-2.0,2.1,132
+obj Pine11c mesh=pine mat=needle pos=0.17,15.65,4.670 scale=0.69,0.69,0.69 rot=-2.8,2.6,88
+obj Stem11 mesh=stem mat=bark pos=0.17,15.65,0.549 scale=1.37,1.37,1.37
+obj Pine12a mesh=pine mat=needle pos=-4.20,16.80,1.393 scale=0.90,0.90,0.56 rot=-2.3,-2.1,24
+obj Pine12b mesh=pine mat=needle pos=-4.20,16.80,2.246 scale=0.68,0.68,0.49 rot=-2.6,-1.7,199
+obj Pine12c mesh=pine mat=needle pos=-4.20,16.80,3.055 scale=0.45,0.45,0.45 rot=-1.2,-2.9,181
+obj Stem12 mesh=stem mat=bark pos=-4.20,16.80,0.359 scale=0.90,0.90,0.90
+obj Pine13a mesh=pine mat=needle pos=-4.02,17.95,1.687 scale=1.09,1.09,0.67 rot=-1.3,2.8,284
+obj Pine13b mesh=pine mat=needle pos=-4.02,17.95,2.721 scale=0.83,0.83,0.60 rot=-1.2,-2.3,215
+obj Pine13c mesh=pine mat=needle pos=-4.02,17.95,3.701 scale=0.54,0.54,0.54 rot=-0.3,1.2,196
+obj Stem13 mesh=stem mat=bark pos=-4.02,17.95,0.435 scale=1.09,1.09,1.09
+obj Pine14a mesh=pine mat=needle pos=1.73,19.10,1.987 scale=1.28,1.28,0.79 rot=1.0,-1.4,305
+obj Pine14b mesh=pine mat=needle pos=1.73,19.10,3.204 scale=0.97,0.97,0.70 rot=2.3,-0.0,50
+obj Pine14c mesh=pine mat=needle pos=1.73,19.10,4.358 scale=0.64,0.64,0.64 rot=2.5,-1.3,65
+obj Stem14 mesh=stem mat=bark pos=1.73,19.10,0.513 scale=1.28,1.28,1.28
+obj Pine15a mesh=pine mat=needle pos=-6.73,20.25,1.826 scale=1.18,1.18,0.73 rot=-2.5,1.7,113
+obj Pine15b mesh=pine mat=needle pos=-6.73,20.25,2.945 scale=0.90,0.90,0.65 rot=2.2,-1.8,242
+obj Pine15c mesh=pine mat=needle pos=-6.73,20.25,4.005 scale=0.59,0.59,0.59 rot=-0.3,0.4,198
+obj Stem15 mesh=stem mat=bark pos=-6.73,20.25,0.471 scale=1.18,1.18,1.18
+obj Pine16a mesh=pine mat=needle pos=-8.99,21.40,1.750 scale=1.13,1.13,0.70 rot=0.6,-1.4,34
+obj Pine16b mesh=pine mat=needle pos=-8.99,21.40,2.823 scale=0.86,0.86,0.62 rot=2.6,-2.8,299
+obj Pine16c mesh=pine mat=needle pos=-8.99,21.40,3.839 scale=0.56,0.56,0.56 rot=2.3,0.3,268
+obj Stem16 mesh=stem mat=bark pos=-8.99,21.40,0.452 scale=1.13,1.13,1.13
+obj Pine17a mesh=pine mat=needle pos=0.61,22.55,1.837 scale=1.18,1.18,0.73 rot=1.8,2.3,293
+obj Pine17b mesh=pine mat=needle pos=0.61,22.55,2.962 scale=0.90,0.90,0.65 rot=0.3,-1.2,114
+obj Pine17c mesh=pine mat=needle pos=0.61,22.55,4.029 scale=0.59,0.59,0.59 rot=1.3,-2.4,358
+obj Stem17 mesh=stem mat=bark pos=0.61,22.55,0.474 scale=1.18,1.18,1.18
+obj Pine18a mesh=pine mat=needle pos=-0.20,23.70,1.296 scale=0.84,0.84,0.52 rot=2.3,1.4,347
+obj Pine18b mesh=pine mat=needle pos=-0.20,23.70,2.091 scale=0.64,0.64,0.46 rot=0.6,-0.8,234
+obj Pine18c mesh=pine mat=needle pos=-0.20,23.70,2.843 scale=0.42,0.42,0.42 rot=-1.6,1.9,293
+obj Stem18 mesh=stem mat=bark pos=-0.20,23.70,0.335 scale=0.84,0.84,0.84
+obj Pine19a mesh=pine mat=needle pos=3.06,24.85,2.055 scale=1.33,1.33,0.82 rot=-2.8,0.6,313
+obj Pine19b mesh=pine mat=needle pos=3.06,24.85,3.314 scale=1.01,1.01,0.73 rot=-2.7,-0.5,301
+obj Pine19c mesh=pine mat=needle pos=3.06,24.85,4.507 scale=0.66,0.66,0.66 rot=-2.6,-1.9,311
+obj Stem19 mesh=stem mat=bark pos=3.06,24.85,0.530 scale=1.33,1.33,1.33
+obj Pine20a mesh=pine mat=needle pos=6.43,26.00,1.319 scale=0.85,0.85,0.53 rot=-2.8,0.7,280
+obj Pine20b mesh=pine mat=needle pos=6.43,26.00,2.127 scale=0.65,0.65,0.47 rot=0.2,-2.8,38
+obj Pine20c mesh=pine mat=needle pos=6.43,26.00,2.892 scale=0.43,0.43,0.43 rot=-1.0,1.7,4
+obj Stem20 mesh=stem mat=bark pos=6.43,26.00,0.340 scale=0.85,0.85,0.85
+obj Pine21a mesh=pine mat=needle pos=-0.95,27.15,1.658 scale=1.07,1.07,0.66 rot=-2.1,-0.7,244
+obj Pine21b mesh=pine mat=needle pos=-0.95,27.15,2.674 scale=0.81,0.81,0.59 rot=2.0,-2.4,178
+obj Pine21c mesh=pine mat=needle pos=-0.95,27.15,3.636 scale=0.53,0.53,0.53 rot=1.0,-0.3,66
+obj Stem21 mesh=stem mat=bark pos=-0.95,27.15,0.428 scale=1.07,1.07,1.07
+obj Pine22a mesh=pine mat=needle pos=-8.43,28.30,1.446 scale=0.93,0.93,0.58 rot=-2.3,-2.3,330
+obj Pine22b mesh=pine mat=needle pos=-8.43,28.30,2.332 scale=0.71,0.71,0.51 rot=2.9,-0.8,12
+obj Pine22c mesh=pine mat=needle pos=-8.43,28.30,3.171 scale=0.47,0.47,0.47 rot=-0.2,0.1,189
+obj Stem22 mesh=stem mat=bark pos=-8.43,28.30,0.373 scale=0.93,0.93,0.93
+obj Pine23a mesh=pine mat=needle pos=10.61,29.45,1.315 scale=0.85,0.85,0.53 rot=-3.0,1.6,349
+obj Pine23b mesh=pine mat=needle pos=10.61,29.45,2.122 scale=0.64,0.64,0.47 rot=-1.8,-0.4,312
+obj Pine23c mesh=pine mat=needle pos=10.61,29.45,2.886 scale=0.42,0.42,0.42 rot=-2.9,-2.4,213
+obj Stem23 mesh=stem mat=bark pos=10.61,29.45,0.339 scale=0.85,0.85,0.85
+obj Pine24a mesh=pine mat=needle pos=-12.96,30.60,1.474 scale=0.95,0.95,0.59 rot=2.1,0.6,112
+obj Pine24b mesh=pine mat=needle pos=-12.96,30.60,2.377 scale=0.72,0.72,0.52 rot=0.8,1.1,67
+obj Pine24c mesh=pine mat=needle pos=-12.96,30.60,3.233 scale=0.48,0.48,0.48 rot=-1.2,1.8,180
+obj Stem24 mesh=stem mat=bark pos=-12.96,30.60,0.380 scale=0.95,0.95,0.95
+obj Pine25a mesh=pine mat=needle pos=8.67,31.75,2.079 scale=1.34,1.34,0.83 rot=2.6,2.3,154
+obj Pine25b mesh=pine mat=needle pos=8.67,31.75,3.353 scale=1.02,1.02,0.74 rot=2.8,-2.4,162
+obj Pine25c mesh=pine mat=needle pos=8.67,31.75,4.560 scale=0.67,0.67,0.67 rot=-0.4,-0.5,164
+obj Stem25 mesh=stem mat=bark pos=8.67,31.75,0.536 scale=1.34,1.34,1.34
+cam Cam lens=35 pos=0,-2.6,1.5 rot=89,0,0
+# technique
+render mode=fast look="AgX - Medium High Contrast" exposure=0.7
+world color=0.8,0.86,0.92 strength=1.6 fog=0.06 fog_color=1.5,1.62,1.75
+light LookPale sun strength=0.8 temp=6200 angle=25 rot=62,0,-150

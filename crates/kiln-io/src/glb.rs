@@ -4,6 +4,7 @@ use crate::Error;
 use gltf::Document;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 const MAGIC: &[u8; 4] = b"glTF";
 const CHUNK_JSON: u32 = 0x4E4F_534A;
@@ -521,7 +522,34 @@ pub struct Assets {
     pub base: PathBuf,
     /// First and last frame the scene is lowered for; `None` = its whole timeline ([`crate::code::lowered`]).
     pub frames: Option<(i32, i32)>,
+    /// What looks at the scene does not wait for a long simulation ([`crate::stage::Stage::waits`]).
+    pub quick: bool,
+    /// [`crate::export::export`] for a renderer: draw with detail levels that err at most this many pixels (0 = as it
+    /// is), if the scene draws at least so many triangles.
+    pub levels: Option<(f32, usize)>,
+    /// What they saved, after the export.
+    pub leveled: Option<kiln_geo::lod::Report>,
+    /// The cells of the scene's `smoke` lines, after [`crate::phys::lowered_all`] and [`crate::export::export`].
+    pub gas: Vec<crate::gas::Gas>,
+    /// The surfaces of its `liquid` lines, likewise.
+    pub liquid: Vec<crate::liquid::Flow>,
+    /// Liquids that are poured already: a scene posed for one frame at a time gets these and none is simulated.
+    pub poured: Vec<crate::liquid::Flow>,
+    /// Where the things that bones hold and constraints move are in the world on every frame of the timeline, for the walls of
+    /// a liquid: this crate only knows keys and parents.
+    pub places: std::sync::Arc<HashMap<kiln_ir::Id, Vec<kiln_ir::math::Mat4>>>,
+    /// The film of `world pano=`, after [`crate::export::export`].
+    pub reel: Option<crate::pano::Reel>,
     map: HashMap<PathBuf, Asset>,
+    /// Every file asked for, as it was when it was first asked for.
+    seen: Mutex<HashMap<PathBuf, Option<Stamp>>>,
+}
+
+/// Size and time of change of a file.
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp(p: &Path) -> Option<Stamp> {
+    std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()))
 }
 
 impl Assets {
@@ -535,18 +563,53 @@ impl Assets {
         Assets {
             base: base.into(),
             frames: None,
+            quick: false,
+            levels: None,
+            leveled: None,
+            gas: vec![],
+            liquid: vec![],
+            poured: vec![],
+            places: Default::default(),
+            reel: None,
             map: HashMap::new(),
+            seen: Mutex::default(),
         }
+    }
+
+    /// [`Assets::new`] for a look at the scene that does not wait for a long simulation.
+    pub fn quick(base: impl Into<PathBuf>) -> Assets {
+        Assets { quick: true, ..Assets::new(base) }
     }
 
     /// Resolved filesystem path of an asset file reference.
     pub fn path(&self, file: &str) -> PathBuf {
-        let p = Path::new(file);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            self.base.join(p)
+        let p = self.base.join(file); // an absolute one stays as it is
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains_key(&p) {
+            seen.insert(p.clone(), stamp(&p));
         }
+        drop(seen);
+        p
+    }
+
+    /// Whether every file asked for so far ([`Assets::path`], [`Assets::get`]) is still the same one on the disk: then
+    /// what was made of them holds.
+    ///
+    /// ```
+    /// let d = std::env::temp_dir().join(format!("kiln-same-{}", std::process::id()));
+    /// std::fs::create_dir_all(&d).unwrap();
+    /// std::fs::write(d.join("a.png"), "1").unwrap();
+    /// let a = kiln_io::glb::Assets::new(&d);
+    /// a.path("a.png");
+    /// a.path("b.png"); // not there yet
+    /// assert!(a.unchanged());
+    /// std::fs::write(d.join("b.png"), "1").unwrap();
+    /// assert!(!a.unchanged());
+    /// # std::fs::remove_dir_all(&d).unwrap();
+    /// ```
+    pub fn unchanged(&self) -> bool {
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.iter().all(|(p, was)| stamp(p) == *was)
     }
 
     /// Load (once) and return an asset.
@@ -559,6 +622,18 @@ impl Assets {
         let p = self.path(file);
         if !self.map.contains_key(&p) {
             let a = Asset::open(&p)?;
+            // the files a .gltf names
+            let buffers = a.doc.buffers().filter_map(|b| match b.source() {
+                gltf::buffer::Source::Uri(u) => Some(u),
+                gltf::buffer::Source::Bin => None,
+            });
+            let images = a.doc.images().filter_map(|i| match i.source() {
+                gltf::image::Source::Uri { uri, .. } => Some(uri),
+                gltf::image::Source::View { .. } => None,
+            });
+            for uri in buffers.chain(images).filter(|u| !u.starts_with("data:")) {
+                self.path(&p.with_file_name("").join(percent_decode(uri)).to_string_lossy());
+            }
             self.map.insert(p.clone(), a);
         }
         Ok(&self.map[&p])

@@ -10,8 +10,14 @@ force Rain turbulence strength=0.5 scale=2
 rule Rain opacity = 0.4*(1-age)
 ```
 
-Ready-made ones to copy from: [presets/particles](../presets/particles) (rain, snow, sparks, embers, dust, leaves,
-confetti, fireworks, smoke, magic, fireflies, flock).
+Ready-made ones: [presets/particles](../presets/particles) (rain, snow, sparks, embers, dust, leaves, confetti,
+fireworks, smoke, magic, fireflies, flock). They are built into the MCP server: `add preset=rain at=x,y,z [name=N]` in an
+edit writes the lines of the effect into the scene and makes what it falls on solid (`body X passive`);
+`inspect what=assets sel=particles` lists them. The effects are Kiln's own, no credit is owed. Real flames, and smoke that
+flows around things: [SMOKE.md](SMOKE.md).
+
+`inspect frames=1,12,24` reads the baked simulation: where bodies are, the centre and size of cloths, the point a joint
+holds, how many particles are alive and where.
 
 The name is an object. `obj Rain ...` can be declared (and animated, parented) as usual; otherwise the line makes an
 empty one, placed with `pos=`, `rot=` and `parent=`. `a..b` gives every particle its own value in that range.
@@ -51,7 +57,14 @@ Functions are GLSL's (`sin mix clamp smoothstep length normalize ...`) plus `hsv
 | `card` | camera-facing square, with `mat=` a textured one; `flip=4x4@12` plays a flipbook (0 fps = once over the life) |
 | `streak` | drawn along the velocity, `stretch=` seconds long |
 | `trail` | a ribbon through the last `trail=` seconds |
-| `inst` | copies of the objects in `inst=A,B` (picked at random), `align=auto|vel|tumble|up`; full meshes with their materials, normals and shadows |
+| `inst` | copies of the objects in `inst=A,B` (picked at random; objects without `strands`), `align=auto|vel|tumble|up`; full meshes with their materials, normals and shadows |
+| `fog` | every particle is a soft ball of real fog of that `size=`; together they are one body of smoke, dust or steam that catches light, darkens the ground and itself, and lets sun shafts through |
+
+`draw=fog` takes its density and colour from a `mat volume=` (see [LOOKS.md](LOOKS.md)), as in
+`mat Smoke volume=6 volume_color=0.9,0.9,0.92` with `particles Plume ... draw=fog mat=Smoke size=0.3 fade=0.05,0.6`.
+`opacity=` and `fade=` thin a particle out; a system has one colour, the mean of its particles. The fog lives in a grid of
+at most 64 cells a side, so a plume of 6 m shows details of about 20 cm: use cards for wisps, fog for mass. A scene has
+room for 8 bodies of fog. Fog does not blur with `shutter=`, and gives off no light of its own (`glow=` does nothing).
 
 `size=` (m; scale for `inst`), `color=#a,#b` (one each), `glow=` (W/m², seen by bloom), `opacity=`, `fade=in,out` (shares
 of the life), `soft=true` (light passes through: smoke, dust).

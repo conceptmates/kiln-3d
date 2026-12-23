@@ -775,6 +775,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fax"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1143,6 +1149,59 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "i_float"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ecaff1ce29bcacd72cdf581ba6fce636ef4c4e0b2da7e7846dd0137d98141e2"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "i_key_sort"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14269ee362009550495e20650ff3c2bca14a8147fe251e216760381ffed90b6f"
+
+[[package]]
+name = "i_overlay"
+version = "9.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ffb12fa208a33ee7d5f02b46af34ee3d98518f11bd86cc10a842c8660970a25"
+dependencies = [
+ "i_float",
+ "i_key_sort",
+ "i_shape",
+ "i_tree",
+]
+
+[[package]]
+name = "i_shape"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa1878f91ef7921feaf1b2346253ebc5e661878b22d5715195c1d5dcf0f20ae5"
+dependencies = [
+ "i_float",
+]
+
+[[package]]
+name = "i_tree"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "048af31de955890c62a8506fec511335a5089e91e1c516537add16f96c507d84"
+
+[[package]]
+name = "i_triangle"
+version = "0.53.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b852955a7aa1662ffcec10006b78291c22c361907f92cf0d9a1218f98c707065"
+dependencies = [
+ "i_key_sort",
+ "i_overlay",
+ "i_tree",
+]
+
+[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1150,9 +1209,11 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "exr",
  "moxcms",
  "num-traits",
  "png 0.18.1",
+ "tiff",
  "zune-core",
  "zune-jpeg",
 ]
@@ -1368,6 +1429,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-check"
+version = "0.0.1"
+dependencies = [
+ "jolteon-cpu",
+ "jolteon-ir",
+ "kiln-io",
+ "kiln-ir",
+ "kiln-lang",
+ "kiln-oracle",
+ "serde_json",
+]
+
+[[package]]
 name = "kiln-cli"
 version = "0.0.1"
 dependencies = [
@@ -1384,6 +1458,7 @@ dependencies = [
  "kiln-render",
  "kiln-seq",
  "kiln-skip",
+ "kiln-track",
  "kiln-viewer",
  "serde_json",
 ]
@@ -1396,6 +1471,7 @@ dependencies = [
  "kiln-lang",
  "libm",
  "rayon",
+ "sculta-core",
  "serde_json",
  "wasm-encoder 0.264.0",
  "wasmtime",
@@ -1415,6 +1491,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-curves"
+version = "0.0.1"
+dependencies = [
+ "i_overlay",
+ "i_triangle",
+ "kiln-ir",
+ "quick-xml",
+ "ttf-parser",
+]
+
+[[package]]
 name = "kiln-cycles"
 version = "0.0.1"
 dependencies = [
@@ -1423,6 +1510,7 @@ dependencies = [
  "kiln-io",
  "kiln-ir",
  "kiln-lang",
+ "kiln-mat",
  "kiln-skip",
  "mikktspace",
  "png 0.18.1",
@@ -1431,10 +1519,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-files"
+version = "0.0.1"
+dependencies = [
+ "exr",
+ "flate2",
+ "image",
+ "serde_json",
+ "ufbx",
+ "zstd",
+]
+
+[[package]]
+name = "kiln-fluid"
+version = "0.0.1"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
 name = "kiln-geo"
 version = "0.0.1"
 dependencies = [
+ "kiln-curves",
  "kiln-ir",
+ "kiln-lang",
+ "kiln-mat",
+ "rayon",
  "serde_json",
 ]
 
@@ -1442,14 +1553,25 @@ dependencies = [
 name = "kiln-io"
 version = "0.0.1"
 dependencies = [
+ "flate2",
  "gltf",
+ "image",
  "image-webp",
+ "jolteon-cpu",
+ "jolteon-ir",
  "kiln-code",
+ "kiln-files",
+ "kiln-fluid",
+ "kiln-geo",
  "kiln-ir",
  "kiln-lang",
+ "kiln-mat",
  "kiln-phys",
+ "kiln-rig",
  "kiln-skip",
+ "moxcms",
  "png 0.18.1",
+ "rayon",
  "serde_json",
 ]
 
@@ -1468,9 +1590,18 @@ dependencies = [
  "kiln-comp",
  "kiln-geo",
  "kiln-ir",
+ "kiln-mat",
  "kiln-rig",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "kiln-mat"
+version = "0.0.1"
+dependencies = [
+ "kiln-ir",
 ]
 
 [[package]]
@@ -1480,6 +1611,7 @@ dependencies = [
  "image",
  "jpeg-encoder",
  "kiln-bridge",
+ "kiln-check",
  "kiln-code",
  "kiln-comp",
  "kiln-cycles",
@@ -1487,8 +1619,10 @@ dependencies = [
  "kiln-io",
  "kiln-ir",
  "kiln-lang",
+ "kiln-mat",
  "kiln-oracle",
  "kiln-parts",
+ "kiln-phys",
  "kiln-plugin",
  "kiln-render",
  "kiln-rig",
@@ -1505,17 +1639,21 @@ dependencies = [
  "kiln-io",
  "kiln-ir",
  "kiln-lang",
+ "nalgebra 0.35.0",
 ]
 
 [[package]]
 name = "kiln-parts"
 version = "0.0.1"
 dependencies = [
+ "kiln-geo",
  "kiln-io",
  "kiln-ir",
  "kiln-lang",
+ "kiln-oracle",
  "kiln-render",
  "kiln-rig",
+ "png 0.18.1",
  "sculta-core",
  "serde_json",
 ]
@@ -1564,6 +1702,7 @@ dependencies = [
  "kiln-io",
  "kiln-ir",
  "kiln-lang",
+ "kiln-mat",
  "kiln-skip",
  "png 0.17.16",
  "rayon",
@@ -1586,8 +1725,12 @@ dependencies = [
  "bytemuck",
  "image",
  "kiln-comp",
+ "kiln-io",
  "kiln-ir",
  "kiln-lang",
+ "kiln-mcp",
+ "kiln-oracle",
+ "kiln-phys",
  "kiln-render",
  "kiln-skip",
  "pollster",
@@ -1600,6 +1743,16 @@ name = "kiln-skip"
 version = "0.0.1"
 
 [[package]]
+name = "kiln-track"
+version = "0.0.1"
+dependencies = [
+ "kiln-ir",
+ "kiln-lang",
+ "nalgebra 0.35.0",
+ "serde_json",
+]
+
+[[package]]
 name = "kiln-viewer"
 version = "0.0.1"
 dependencies = [
@@ -1608,6 +1761,8 @@ dependencies = [
  "kiln-io",
  "kiln-ir",
  "kiln-lang",
+ "kiln-mcp",
+ "kiln-oracle",
  "kiln-render",
  "kiln-skip",
  "notify",
@@ -3281,6 +3436,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiff"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
+dependencies = [
+ "fax",
+ "flate2",
+ "half",
+ "quick-error",
+ "weezl",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "tiny-xlib"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3386,6 +3555,15 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "ufbx"
+version = "0.11.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c3d27f38be3c988016adb527b782f326ec92aa528fbc1c730412cf64ea21db"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "unicode-ident"
@@ -3879,6 +4057,12 @@ dependencies = [
  "js-sys",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wgpu"
