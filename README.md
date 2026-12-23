@@ -15,6 +15,10 @@
   <a href="docs/INDEX.md">Docs</a>
 </p>
 
+<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/squirrel.mp4"><img src="docs/img/squirrel_loop.webp" alt="A leap through a misty forest onto a mossy branch, seen through the eyes of a squirrel, rendered by Kiln" width="100%"></a>
+
+*Our remake of a video by [@DanielZambrini](https://x.com/danielzambrini/status/2135352552531108343). Every frame is path traced: around 12 s a picture, around 3 h for the 30 s film, on a Mac mini (M6). Made with the version we are building now, **not in the download yet**. Trees, squirrel, skies and sound are made by our own scripts; textures and the clover are [CC0](docs/CREDITS.md).*
+
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/room_film.mp4"><img src="docs/img/room_loop.webp" alt="Camera move through a living room, rendered by Kiln" width="100%"></a>
 
 <table>

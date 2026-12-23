@@ -9,7 +9,7 @@
 - [Open Image Denoise](https://github.com/RenderKit/oidn) (Intel, Apache-2.0) is loaded when you install it; it is not
   included.
 
-**Pictures.** All third-party assets are [CC0 from Poly Haven](https://polyhaven.com/license) and are not in this repository:
+**Pictures.** All third-party assets are CC0, from [Poly Haven](https://polyhaven.com/license) and [ambientCG](https://docs.ambientcg.com/license/), and are not in this repository:
 
 | Asset | By | Seen in |
 |---|---|---|
@@ -37,5 +37,11 @@
 | [Withered Grass](https://polyhaven.com/a/withered_grass) | Charlotte Baglioni | falcon |
 | [Forest Leaves 03](https://polyhaven.com/a/forest_leaves_03) | Rob Tuytel, Dimitrios Savva | falcon |
 | [Bark Brown 02](https://polyhaven.com/a/bark_brown_02) | Rob Tuytel | falcon |
+| [Tree Bark 03](https://polyhaven.com/a/tree_bark_03), [Bark Brown 01](https://polyhaven.com/a/bark_brown_01) | Rob Tuytel | squirrel |
+| [Bark Willow 02](https://polyhaven.com/a/bark_willow_02), [Japanese Sycamore](https://polyhaven.com/a/japanese_sycamore) | Charlotte Baglioni | squirrel |
+| [Leaves Forest Ground](https://polyhaven.com/a/leaves_forest_ground), [Roots](https://polyhaven.com/a/roots) | Dimitrios Savva, Dario Barresi | squirrel |
+| [Cracked Red Ground](https://polyhaven.com/a/cracked_red_ground), [Excavated Soil Wall](https://polyhaven.com/a/excavated_soil_wall) | Amal Kumar | squirrel |
+| [Shrub Sorrel 01](https://polyhaven.com/a/shrub_sorrel_01) | Rico Cilliers | squirrel |
+| [Leaf Set 030](https://ambientcg.com/a/LeafSet030), [Leaf Set 012](https://ambientcg.com/a/LeafSet012) | ambientCG | squirrel |
 
 Everything else in the pictures is ours. Label font: DejaVu Sans.
