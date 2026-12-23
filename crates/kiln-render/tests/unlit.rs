@@ -60,6 +60,10 @@ fn unlit_surfaces_show_their_colour_and_nothing_else() {
         assert!(near(c, [0.6, 0.3, 0.1], 0.006), "{mode}: the sun colours an unlit ball: {c:?}");
         // No shadow, no bounced light: the floor does not know the ball.
         assert!(near(floor, was, 0.004), "{mode}: {floor:?} {was:?}");
+        // A glow on top of it (glTF: `KHR_materials_unlit` with an emission) is not drawn and lights nothing, as in Blender.
+        let glow = shot(&mut s, &req, "mat glow base=0.6,0.3,0.1 unlit=true emit=1,0.5,0.2 emit_strength=4\nobj Ball mesh=ball mat=glow pos=0,0,0.31");
+        let (c, floor) = (mean(&glow, N / 2, N / 2, 6), mean(&glow, N / 2, 82, 8));
+        assert!(near(c, [0.6, 0.3, 0.1], 0.006) && near(floor, was, 0.004), "{mode}: an unlit ball glows: {c:?} {floor:?} {was:?}");
         // The rim is the ball's colour or the floor's, never dark.
         let least = |f: &Frame| f.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap_or(0);
         assert!(least(&ball) + 6 >= least(&bare), "{mode}: {} {}", least(&ball), least(&bare));

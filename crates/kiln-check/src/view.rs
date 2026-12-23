@@ -477,6 +477,7 @@ impl<'a> View<'a> {
             points: vec![],
         };
         v.trace(cache);
+        cache.settle(s);
         v
     }
 
@@ -551,8 +552,13 @@ impl<'a> View<'a> {
             let o = &self.obs[k];
             let ob = &self.s.objects[o.i];
             let me = &self.s.meshes[o.mesh];
-            let mesh = if o.skinned { None } else { cache.get(me).ok() };
-            let tris = mesh.as_ref().map_or(0, |g| g.tris.len());
+            // counted before it is built: a wood of six trees took half a gigabyte and seconds only to be boxes here
+            let huge = cache.count(me).filter(|n| *n > MAX_TRIS && !o.skinned);
+            let mesh = match huge {
+                None if !o.skinned => cache.get(me).ok(),
+                _ => None,
+            };
+            let tris = huge.unwrap_or_else(|| mesh.as_ref().map_or(0, |g| g.tris.len()));
             let mesh = mesh.filter(|g| g.tris.len() <= MAX_TRIS);
             let big = mesh.as_ref().is_some_and(|g| g.tris.len() > HEAVY);
             heavy += big as usize;

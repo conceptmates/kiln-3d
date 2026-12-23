@@ -30,7 +30,7 @@ pub fn step(name: &'static str) -> Step {
 }
 
 /// Memory of this program, MB.
-fn memory() -> u64 {
+pub fn memory() -> u64 {
     // quick, where there is one: starting `ps` takes longer than many a step on a busy machine
     if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
         return s.split(' ').nth(1).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0) * 4 / 1024;

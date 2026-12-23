@@ -22,7 +22,9 @@ kernel void kernel_kiln_mat_eval(
         c.base = float3(0.8f); c.metal = 0.0f; c.rough = 0.5f; c.alpha = 1.0f; c.emit = float3(0.0f);
         KmOut o;
         o.mask = 0u; o.base = c.base; o.alpha = 1.0f;
-        km_run(words, off + words[off + 6u], words[off], c, o, tex_descs, tex_pixels);
+        KmTurns tn;
+        tn.n = 1u; tn.pc = 0u; tn.count = 0u;
+        km_run(words, off + words[off + 6u], words[off], c, o, tn, tex_descs, tex_pixels);
         outs[i] = float4(o.base, o.alpha);
     }
 }

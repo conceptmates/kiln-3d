@@ -199,6 +199,7 @@ impl Checker {
             }
         }
         let mut out = std::mem::take(&mut cx.out);
+        cx.cache.settle(s);
         let n = out.len();
         out.retain(|f| !ig.iter().any(|g| hides(g, f)));
         r.ignored = n - out.len();

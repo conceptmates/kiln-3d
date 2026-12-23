@@ -86,6 +86,24 @@ pub fn open(b: &[u8]) -> Result<Photo, String> {
     Ok(Photo { w: w as usize, h: h as usize, px, cut, plain })
 }
 
+/// The pixels of a JPEG as they are in the file, with size and alpha: what the renderer reads its pictures with. Also
+/// progressive ones, and coarse colour is smoothed over the pixels between.
+pub fn read_jpeg(b: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    pixels(b, image::ImageFormat::Jpeg).map_err(|e| format!("jpeg: {e}"))
+}
+
+/// The same for a PNG: also 16 bits a channel, interlaced ones, and palettes that are partly see-through.
+pub fn read_png(b: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    pixels(b, image::ImageFormat::Png).map_err(|e| format!("png: {e}"))
+}
+
+fn pixels(b: &[u8], format: image::ImageFormat) -> Result<(u32, u32, Vec<u8>), image::ImageError> {
+    let mut r = image::ImageReader::with_format(std::io::Cursor::new(b), format);
+    r.no_limits(); // a panorama of 16384 x 8192 is over the usual one
+    let i = r.decode()?.into_rgba8();
+    Ok((i.width(), i.height(), i.into_raw()))
+}
+
 /// Colours of the profile `icc` (phones: Display P3) as sRGB. False when they are that already, or nobody can read it.
 fn to_srgb(icc: &[u8], i: &mut [u8]) -> bool {
     use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};

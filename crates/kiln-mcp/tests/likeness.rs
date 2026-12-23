@@ -39,8 +39,27 @@ fn a_real_picture_becomes_an_ordinary_grade() {
     let (t, e) = s.call("edit", &json!({"kiln": "comp Match grade like=same.png"}));
     assert!(!e && t.contains("is met already"), "{t}");
     assert_eq!(comp().len(), 1, "{:?}", comp());
+    let (t, e) = s.call("edit", &json!({"kiln": "comp Match grade like=same.png"}));
+    assert!(!e && t.starts_with("unchanged @rev") && t.contains("same.png is met already"), "{t}");
     let (t, e) = s.call("edit", &json!({"kiln": "comp Match grade like=none.png"}));
     assert!(e && t.contains("E_LIKE") && t.contains("none.png"), "{t}");
+}
+
+#[test]
+fn a_grade_waits_in_a_held_list_like_any_line() {
+    let (d, mut s) = server("held");
+    photo(&d.join("warm.png"), [1.0, 0.86, 0.66]);
+    let file = || std::fs::read_to_string(d.join("r.kiln")).unwrap();
+    // the mistake is in another line: nothing goes in, and the grade is not wrong
+    let (t, e) = s.call("edit", &json!({"kiln": "world color=0.1,0.1,x\ncomp Match grade like=warm.png\nmesh c cube"}));
+    assert!(e && t.contains("2 of 3 lines are good, held") && t.contains("at 1:") && !t.contains("at 2:"), "{t}");
+    let (t, e) = s.call("edit", &json!({"kiln": "fix 1: world color=0.1,0.1,0.1"}));
+    assert!(!e && t.contains("grade like warm.png") && file().contains("comp Match color_balance") && file().contains("mesh c"), "{t}");
+    // the mistake is the picture: its own line has it, and `fix` takes the right one
+    let (t, e) = s.call("edit", &json!({"kiln": "mesh d cube\ncomp Match grade like=none.png"}));
+    assert!(e && t.contains("1 of 2 lines are good, held") && t.contains("E_LIKE at 2:") && !file().contains("mesh d"), "{t}");
+    let (t, e) = s.call("edit", &json!({"kiln": "fix 2: comp Match grade like=warm.png"}));
+    assert!(!e && t.contains("grade like warm.png") && file().contains("mesh d") && !file().contains("like="), "{t}");
 }
 
 #[test]

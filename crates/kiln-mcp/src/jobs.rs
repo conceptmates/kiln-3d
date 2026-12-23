@@ -7,7 +7,8 @@ use kiln_ir::Scene;
 use kiln_oracle::Image;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -213,6 +214,9 @@ pub struct Jobs {
     imgs: Mutex<Vec<(u32, Vec<u8>)>>,
     /// Colour management of the last Blender render: (job, [`crate::look::view_key`]).
     view: Mutex<Option<(u32, ViewKey)>>,
+    /// Memory of the card, looked at while the renderer waits for work ([`Jobs::watch_card`]).
+    card: Mutex<Option<Card>>,
+    watch: AtomicBool,
 }
 
 impl Jobs {
@@ -421,10 +425,14 @@ impl Jobs {
     /// Finish with a result summary or an error.
     pub fn finish(&self, id: u32, r: Result<String, ToolError>) {
         self.with(id, |j| {
-            if j.finished() {
+            let over = j.finished();
+            if !over || j.secs == 0.0 {
+                j.secs = j.t0.elapsed().as_secs_f64().max(1e-9);
+            }
+            if over {
+                // stopped in the queue: now the renderer has passed it ([`Jobs::forget`])
                 return;
             }
-            j.secs = j.t0.elapsed().as_secs_f64();
             j.state = match r {
                 Ok(s) => {
                     j.done = j.total;
@@ -454,6 +462,31 @@ impl Jobs {
         let (take, keep): (Vec<_>, Vec<_>) = v.drain(..).partition(|(i, _)| ids.contains(i));
         *v = keep;
         take.into_iter().map(|x| x.1).collect()
+    }
+
+    /// From now on the renderer looks at the memory of the card while it waits for work.
+    pub fn watch_card(&self) {
+        self.watch.store(true, Ordering::Relaxed);
+    }
+
+    /// The memory of the card as it was two seconds ago at most ([`Jobs::watch_card`]).
+    pub fn card(&self) -> Option<Card> {
+        *self.card.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Forgets all jobs, the next one is number 1 again. `false`: the renderer still has one of them before it after
+    /// `wait`.
+    pub(crate) fn forget(&self, wait: Duration) -> bool {
+        // one that was stopped in the queue is over at once, and stays there until its turn
+        let before = |v: &mut Vec<Job>| v.iter().any(|j| !j.finished() || (j.stop && j.secs == 0.0));
+        let (mut v, late) = self.cv.wait_timeout_while(self.m.lock().unwrap(), wait, before).unwrap();
+        if late.timed_out() {
+            return false;
+        }
+        v.clear();
+        self.imgs.lock().unwrap().clear();
+        *self.view.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        true
     }
 
     /// Snapshot of jobs (all when `ids` is empty).
@@ -782,7 +815,8 @@ impl GpuLocks {
             if now >= end {
                 return None;
             }
-            std::thread::sleep((end - now).min(Duration::from_millis(200)));
+            // twice within the moment in which a long run lets go of them (`kiln farm-part`)
+            std::thread::sleep((end - now).min(Duration::from_millis(40)));
         }
     }
 
@@ -841,6 +875,19 @@ fn spawn_worker<W: Send + 'static>(
     (tx, drx)
 }
 
+/// The next work, or `None` when there will be none. Looks at the card meanwhile, when somebody wants to know.
+fn next_work(rx: &Receiver<NativeWork>, jobs: &Jobs, be: Option<&dyn RenderBackend>) -> Option<NativeWork> {
+    while jobs.watch.load(Ordering::Relaxed) {
+        *jobs.card.lock().unwrap_or_else(|e| e.into_inner()) = be.and_then(|b| b.card());
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(w) => return Some(w),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    rx.recv().ok()
+}
+
 /// The native render worker.
 pub fn render_worker(factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork> {
     Lazy {
@@ -851,10 +898,13 @@ pub fn render_worker(factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork
                 let locks = GpuLocks::from_env();
                 let wait = GpuLocks::wait_from_env();
                 let mut factory = Some(factory);
-                let mut be = None;
+                let mut be: Option<Result<Box<dyn RenderBackend>, BackendError>> = None;
                 // jobs that came in while a film ran, in their order
                 let mut later = VecDeque::new();
-                while let Some(mut w) = later.pop_front().or_else(|| rx.recv().ok()) {
+                while let Some(mut w) = later.pop_front().or_else(|| {
+                    let b = be.as_ref().and_then(|b| b.as_ref().ok());
+                    next_work(&rx, &jobs, b.map(|b| b.as_ref()))
+                }) {
                     if jobs.stopped(w.job).is_err_and(|e| jobs.ended(w.job, e)) {
                         continue;
                     }
@@ -1233,33 +1283,44 @@ fn run_native(
         }
         (out, _) => {
             let many = w.frames.len() > 1;
-            for (i, f) in w.frames.iter().enumerate() {
-                jobs.stopped(w.job)?;
-                let img = b.frame(*f, &w.req)?;
-                if let Some(out) = out {
-                    let p = frame_path(out, *f, many);
-                    if let Some(d) = p.parent() {
-                        std::fs::create_dir_all(d).map_err(|e| io_err(d, e))?;
-                    }
-                    if let Some(ask) = &w.layers {
-                        layers.extend(b.save_layers([img.w, img.h], &p, ask)?);
-                    }
-                    if !crate::layerfile::is(&p) {
-                        std::fs::write(&p, b.png(&img)).map_err(|e| io_err(&p, e))?;
-                        files.push(p);
-                    }
-                }
-                if i == 0 && w.inline {
-                    jpeg = crate::preview::jpeg(&img).ok();
-                }
-                if i == 0 && w.keep_image {
-                    image = Some(img);
-                }
-                prog(i + 1);
+            let mut all = || -> Result<(), BackendError> {
                 if many {
-                    between(b)?;
+                    b.film_start(&w.frames, &w.req)?;
                 }
+                for (i, f) in w.frames.iter().enumerate() {
+                    jobs.stopped(w.job)?;
+                    let img = if many { b.film_frame(*f, &w.req) } else { b.frame(*f, &w.req) }?;
+                    if let Some(out) = out {
+                        let p = frame_path(out, *f, many);
+                        if let Some(d) = p.parent() {
+                            std::fs::create_dir_all(d).map_err(|e| io_err(d, e))?;
+                        }
+                        if let Some(ask) = &w.layers {
+                            layers.extend(b.save_layers([img.w, img.h], &p, ask)?);
+                        }
+                        if !crate::layerfile::is(&p) {
+                            std::fs::write(&p, b.png(&img)).map_err(|e| io_err(&p, e))?;
+                            files.push(p);
+                        }
+                    }
+                    if i == 0 && w.inline {
+                        jpeg = crate::preview::jpeg(&img).ok();
+                    }
+                    if i == 0 && w.keep_image {
+                        image = Some(img);
+                    }
+                    prog(i + 1);
+                    if many {
+                        between(b)?;
+                    }
+                }
+                Ok(())
+            };
+            let r = all();
+            if many {
+                b.film_end(r.is_ok());
             }
+            r?;
         }
     }
     Ok(NativeDone {

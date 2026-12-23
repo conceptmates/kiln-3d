@@ -458,6 +458,24 @@ pub fn hard_skin(cx: &mut Cx, r: &Rule) {
     }
 }
 
+/// Metres along u and v of a plane, or of the largest face of a box as `kiln-io` lays it out.
+fn sides(v: &View, k: usize) -> Option<[f32; 2]> {
+    let o = &v.obs[k];
+    let l = |a: V3| crate::view::len(xdir(&o.m, a));
+    match v.prim(k)? {
+        Prim::Plane { size } => Some([size * l([1.0, 0.0, 0.0]), size * l([0.0, 1.0, 0.0])]),
+        Prim::Cube { size } => {
+            let [x, y, z] =
+                [l([1.0, 0.0, 0.0]), l([0.0, 1.0, 0.0]), l([0.0, 0.0, 1.0])].map(|x| x * size);
+            let faces = [[x, y], [x, z], [y, z]];
+            faces
+                .into_iter()
+                .max_by(|a, b| (a[0] * a[1]).total_cmp(&(b[0] * b[1])))
+        }
+        _ => None,
+    }
+}
+
 /// A picture of a surface shows one or two metres of it. Only shapes whose UVs are known: planes and cubes.
 pub fn tex_scale(cx: &mut Cx, r: &Rule) {
     let v = cx.v;
@@ -468,26 +486,7 @@ pub fn tex_scale(cx: &mut Cx, r: &Rule) {
             continue;
         }
         // the largest visible carrier decides; a material shared by other shapes stays as it is
-        let sides = |k: usize| -> Option<[f32; 2]> {
-            let o = &v.obs[k];
-            let l = |a: V3| crate::view::len(xdir(&o.m, a));
-            match v.prim(k)? {
-                Prim::Plane { size } => {
-                    Some([size * l([1.0, 0.0, 0.0]), size * l([0.0, 1.0, 0.0])])
-                }
-                Prim::Cube { size } => {
-                    let [x, y, z] = [l([1.0, 0.0, 0.0]), l([0.0, 1.0, 0.0]), l([0.0, 0.0, 1.0])]
-                        .map(|x| x * size);
-                    // u and v of its largest face, as `kiln-io` lays them out
-                    let faces = [[x, y], [x, z], [y, z]];
-                    faces
-                        .into_iter()
-                        .max_by(|a, b| (a[0] * a[1]).total_cmp(&(b[0] * b[1])))
-                }
-                _ => None,
-            }
-        };
-        let all: Option<Vec<[f32; 2]>> = obs.iter().map(|&k| sides(k)).collect();
+        let all: Option<Vec<[f32; 2]>> = obs.iter().map(|&k| sides(v, k)).collect();
         let Some(all) = all else { continue };
         if obs.iter().any(|&k| says(&v.ob(k).name, ONCE)) {
             continue;
@@ -537,5 +536,244 @@ pub fn tex_scale(cx: &mut Cx, r: &Rule) {
     }
     if !names.is_empty() {
         cx.hit(r, sum, names, why, fix);
+    }
+}
+
+/// Ground that may be turned: `loose()` hides its repeats altogether.
+const LOOSE: &[&str] = &[
+    "grass", "gravel", "leaf", "leave", "soil", "dirt", "mud", "moss", "sand", "forest", "pebble",
+    "snow", "lawn",
+];
+
+/// The two colour axes of CIE Lab of an sRGB colour; brightness is left out, as every stone has light and dark places.
+fn hue(c: [f32; 3]) -> [f32; 2] {
+    let [r, g, b] = c.map(|x| {
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let f = |t: f32| {
+        if t > 0.008856 {
+            t.cbrt()
+        } else {
+            7.787 * t + 16.0 / 116.0
+        }
+    };
+    let x = f((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.9505);
+    let y = f(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    let z = f((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.089);
+    [500.0 * (x - y), 200.0 * (y - z)]
+}
+
+/// The one spot of a picture whose colour is far off the rest of it, if it has one: the orange stone in a grey wall.
+/// Its share of the area, and whether it is more colourful than the rest. Read on 64 x 64 cells; the picture repeats,
+/// so a spot may run over its edge. Limits: 30 surface photos, where it finds an orange stone and a dark burnt place.
+fn spot(px: &[[f32; 3]; 4096]) -> Option<(f32, bool)> {
+    let at = |x: usize, y: usize| y % 64 * 64 + x % 64;
+    let mut ab = vec![[0.0f32; 2]; 4096];
+    for (i, out) in ab.iter_mut().enumerate() {
+        // a little blurred: joints and single leaves are no spot
+        let mut c = [0.0; 3];
+        for (k, w) in [1.0, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0]
+            .into_iter()
+            .enumerate()
+        {
+            let from = px[at(i % 64 + 63 + k % 3, i / 64 + 63 + k / 3)];
+            for (c, x) in c.iter_mut().zip(from) {
+                *c += x * w / 16.0;
+            }
+        }
+        *out = hue(c);
+    }
+    let middle = |f: &dyn Fn(&[f32; 2]) -> f32| {
+        let mut v: Vec<f32> = ab.iter().map(f).collect();
+        v.sort_by(f32::total_cmp);
+        v[2048]
+    };
+    let [a, b] = [middle(&|c| c[0]), middle(&|c| c[1])];
+    let off = |c: &[f32; 2]| (c[0] - a).hypot(c[1] - b);
+    let from = (4.0 * middle(&off)).max(9.0);
+    let mut left: Vec<bool> = ab.iter().map(|c| off(c) > from).collect();
+    // many coloured stones are a mixture, no single one stands out
+    if left.iter().filter(|x| **x).count() > 4096 * 12 / 100 {
+        return None;
+    }
+    let mut vivid = 0.0;
+    let (mut most, mut next) = (0, 0);
+    for i in 0..4096 {
+        if !std::mem::take(&mut left[i]) {
+            continue;
+        }
+        let (mut todo, mut size, mut colour) = (vec![i], 0, 0.0);
+        while let Some(i) = todo.pop() {
+            size += 1;
+            colour += ab[i][0].hypot(ab[i][1]);
+            let (x, y) = (i % 64, i / 64);
+            for (x, y) in [(x + 1, y), (x + 63, y), (x, y + 1), (x, y + 63)] {
+                let k = at(x, y);
+                if std::mem::take(&mut left[k]) {
+                    todo.push(k);
+                }
+            }
+        }
+        if size > most {
+            (most, next) = (size, most);
+            vivid = colour / size as f32;
+        } else {
+            next = next.max(size);
+        }
+    }
+    (most >= 12 && most >= 2 * next).then(|| (most as f32 / 4096.0, vivid > a.hypot(b)))
+}
+
+/// `spot` of a picture file; `None` when it cannot be read.
+fn spot_of(path: &std::path::Path) -> Option<(f32, bool)> {
+    let b = std::fs::read(path).ok()?;
+    let (w, h, px) = if kiln_io::webp::is_webp(&b) {
+        kiln_io::webp::decode(&b).ok()?
+    } else {
+        jolteon_cpu::loaders::decode_image_rgba(&b).ok()?
+    };
+    let (w, h) = (w as usize, h as usize);
+    if w < 64 || h < 64 {
+        return None;
+    }
+    // sixteen looks into each cell are enough to know its colour
+    let mut cells = Box::new([[0.0f32; 3]; 4096]);
+    for (i, c) in cells.iter_mut().enumerate() {
+        for k in 0..16 {
+            let at = |cell: usize, sub: usize, n: usize| ((cell * 4 + sub) * 2 + 1) * n / 512;
+            let p = (at(i / 64, k / 4, h) * w + at(i % 64, k % 4, w)) * 4;
+            for (c, x) in c.iter_mut().zip(&px[p..p + 3]) {
+                *c += *x as f32 / 255.0 / 16.0;
+            }
+        }
+    }
+    spot(&cells)
+}
+
+/// The words after a photo that make its copies differ, as the edit line writes them; `None` when nothing is left to say.
+/// `old` = the program of the material, `calm` = `laid()` knows that word.
+fn calmed(old: Option<&str>, loose: bool, calm: bool) -> Option<String> {
+    let word = match () {
+        _ if loose => "loose()",
+        _ if calm => "laid(calm=0.8)",
+        _ => "laid()",
+    };
+    let Some(old) = old.map(str::trim).filter(|x| !x.is_empty()) else {
+        return Some(word.to_string());
+    };
+    // only the library's words: what somebody mixed on their own stays
+    let own = |l: &str| !l.is_empty() && !l.starts_with("laid(") && !l.starts_with("dust(");
+    if old.split([';', '\n']).any(|l| own(l.trim())) || old.contains("calm") {
+        return None;
+    }
+    let Some((a, b)) = old.split_once("laid(") else {
+        return Some(format!("{{ {word}; {old} }}"));
+    };
+    let more = if b.trim_start().starts_with(')') {
+        ""
+    } else {
+        ", "
+    };
+    calm.then(|| format!("{{ {a}laid(calm=0.8{more}{b} }}"))
+}
+
+/// One orange stone among grey ones, in the same place of every copy of the photo, stands in a row.
+pub fn same_stone(cx: &mut Cx, r: &Rule) {
+    let v = cx.v;
+    let calm = kiln_lang::parse("kiln 1\nscene s\nmat W laid(calm=0.8)\n").is_ok();
+    let mut hits = vec![];
+    for (i, (share, obs)) in v.mat_use().into_iter().enumerate() {
+        let m = &v.s.materials[i];
+        let photo = m.tex.iter().find(|t| t.slot == TexSlot::Base);
+        let Some(t) = photo.filter(|t| t.uv == 0 && t.wrap != kiln_ir::Wrap::Clamp) else {
+            continue;
+        };
+        if share < 0.05 || m.name.is_empty() || m.unlit || sets(m, "base") || says(&m.name, ONCE) {
+            continue;
+        }
+        let xf =
+            t.xf.map(|x| x.scale)
+                .unwrap_or([1.0; 2])
+                .map(|x| x.abs().max(1e-3));
+        // how often the picture is seen, and its width in pixels where it is seen best
+        let (mut copies, mut wide) = (0.0f32, 0.0f32);
+        for &k in &obs {
+            let o = &v.obs[k];
+            let size = match v.ob(k).uv {
+                Some(kiln_ir::UvMap::Box(d)) => Some([d; 2]),
+                Some(kiln_ir::UvMap::Auto) => None,
+                None => sides(v, k),
+            };
+            let Some([a, b]) = size else { continue };
+            let px = v.px_per_m(o.near);
+            let one = a / xf[0] * b / xf[1] * px * px;
+            let [w, h] = v.s.render.res.map(|x| x as f32);
+            let seen = o.seen / o.mats.len().max(1) as f32 * 1920.0 * 1920.0 * h / w;
+            copies += seen / one.max(1.0);
+            wide = wide.max(one.sqrt());
+        }
+        if copies < 3.0 {
+            continue;
+        }
+        let loose = says(&m.name, LOOSE) || says(&t.src.file, LOOSE);
+        let Some(words) = calmed(m.graph.as_ref().map(|g| g.src.as_str()), loose, calm) else {
+            continue;
+        };
+        let path = cx.cache.assets.path(&t.src.file);
+        let one = *cx.facts.spot.entry(path).or_insert_with_key(|p| spot_of(p));
+        // a stone of a few pixels nobody knows again
+        let known = |&(a, _): &(f32, bool)| a.sqrt() * wide >= 16.0;
+        // `laid()` takes colour out of a place, it has nothing for a grey one
+        if let Some((a, _)) = one.filter(known).filter(|x| x.1 || loose) {
+            hits.push((share, m.name.clone(), copies, a, words));
+        }
+    }
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let Some((_, _, copies, a, _)) = hits.first() else {
+        return;
+    };
+    let why = format!(
+        "the same spot of another colour ({}% of the photo) comes back {} times; or mix in a second photo, or lay a larger piece",
+        n(a * 100.0),
+        copies.round()
+    );
+    let share = hits.iter().map(|h| h.0).sum();
+    let names = hits.iter().map(|h| h.1.clone()).collect();
+    let fix = hits
+        .iter()
+        .map(|h| format!("mat {} {}", q(&h.1), h.4))
+        .collect();
+    cx.hit(r, share, names, why, fix);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calmed;
+
+    #[test]
+    fn the_words_go_in_front_of_what_is_there() {
+        let of = |old: &str, loose, calm| calmed(Some(old), loose, calm).unwrap_or_default();
+        assert_eq!(calmed(None, false, true).unwrap(), "laid(calm=0.8)");
+        assert_eq!(of("", false, false), "laid()");
+        assert_eq!(of("dust()", true, true), "{ loose(); dust() }");
+        assert_eq!(of("dust()", false, false), "{ laid(); dust() }");
+        assert_eq!(
+            of("laid(patches=0.1); dust()", false, true),
+            "{ laid(calm=0.8, patches=0.1); dust() }"
+        );
+        assert_eq!(of("laid()", false, true), "{ laid(calm=0.8) }");
+        // nothing left to say
+        for (old, calm) in [
+            ("laid()", false),
+            ("laid(calm=0.3)", true),
+            ("loose()", true),
+            ("base = base*0.5; laid()", true),
+        ] {
+            assert_eq!(calmed(Some(old), false, calm), None, "{old}");
+        }
     }
 }

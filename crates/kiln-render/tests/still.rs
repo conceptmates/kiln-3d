@@ -147,6 +147,8 @@ fn it_says_why_a_frame_is_traced_in_full() {
     assert_eq!(run(cam, &[0, 1, 5, 6, 7], pt(8)), [Some("the camera moves"), Some("the camera moves"), Some("the first frame"), None, None]);
     let lamp = "clip c\ntrack c Lamp.power linear 0:90 9:20";
     assert_eq!(run(lamp, &[0, 5, 12, 13], pt(8)), [Some("a lamp changes"), Some("a lamp changes"), Some("the first frame"), None]);
+    let layer = &format!("{TOY}\ncomp f mix b=0.6,0.7,0.8,1 fac=mask:Toy");
+    assert_eq!(run(layer, &[0, 15], pt(8)), [Some("layers need the whole frame"); 2]);
     let own = RenderRequest { denoise: Denoise::Kiln, ..pt(8) };
     assert_eq!(run(TOY, &[0, 15], own), [Some("Kiln's own denoiser needs the whole frame"); 2]);
 }

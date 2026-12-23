@@ -4,6 +4,7 @@
 //! - each instance becomes a child object whose mesh is the *shared* instanced mesh id (an
 //!   object's own mesh, or one inline mesh per generated geometry), so renderers that build one
 //!   BLAS per mesh instance it rather than copying it.
+use crate::quick::Map;
 use crate::displace::{Dice, Eye, Height};
 use crate::eval::{eval, Env};
 use crate::geom::*;
@@ -46,6 +47,10 @@ pub fn has_geo(s: &Scene) -> bool {
 
 /// Where a scene's meshes, height pictures and camera places come from (kiln-io has the real one).
 pub trait Source {
+    /// The folder where meshes that take long to make are kept for the next program, if there is one.
+    fn store(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     fn mesh(&mut self, m: &kiln_ir::Mesh) -> Option<MeshData>;
     /// Height (0 to 1) from the source of a `disp=`, and a number that changes with it.
     fn height(&mut self, s: &Scene, src: &str) -> Result<(Box<Height>, u64), String> {
@@ -551,13 +556,13 @@ fn from_m4(m: &M4) -> kiln_ir::math::Mat4 {
 }
 
 /// Object-to-world of every object (rest transforms, parent chains).
-pub fn worlds(s: &Scene) -> HashMap<Id, M4> {
-    let by: HashMap<Id, &Object> = s.objects.iter().map(|o| (o.id, o)).collect();
-    let mut out: HashMap<Id, kiln_ir::math::Mat4> = HashMap::new();
+pub fn worlds(s: &Scene) -> Map<Id, M4> {
+    let by: Map<Id, &Object> = s.objects.iter().map(|o| (o.id, o)).collect();
+    let mut out: Map<Id, kiln_ir::math::Mat4> = Map::default();
     fn go(
         id: Id,
-        by: &HashMap<Id, &Object>,
-        out: &mut HashMap<Id, kiln_ir::math::Mat4>,
+        by: &Map<Id, &Object>,
+        out: &mut Map<Id, kiln_ir::math::Mat4>,
         depth: usize,
     ) -> kiln_ir::math::Mat4 {
         if let Some(m) = out.get(&id) {

@@ -59,6 +59,7 @@ pub(super) fn line(st: &St, names: &Names, acc: &mut Acc, errs: &mut Vec<Error>)
     };
     x.count = whole("count", 1, MAX, d.count);
     x.segs = whole("segs", 2, 15, d.segs);
+    c.off("mat", Kind::Material);
     x.mat = c.rf("mat", Kind::Material);
     x.blade = c.boolean("blade").unwrap_or(false);
     // a `tex` line's name stands for its generated file

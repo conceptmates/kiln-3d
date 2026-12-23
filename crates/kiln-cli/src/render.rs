@@ -18,6 +18,8 @@ pub const USAGE: &str = "usage: kiln render <scene.kiln> [--mode fast|pt|blender
   --engine: eevee / cycles = Blender EEVEE / Blender Cycles in blender mode (always Blender); kiln-cycles = the standalone Cycles build in KILN_CYCLES (Cycles XML, not Blender; implies --mode blender)
   --spp: samples per pixel of this render (default: fast 32, pt/blender the scene's render spp)
   --layers all|depth,object,...: the picture taken apart, as passes in <out>.exr beside it; --layers-as png: as pictures (docs/LAYERS.md)
+  --keep, --keep=10m: the scene stays loaded for the next render --keep, until 5 minutes pass, `kiln keep stop`, or another
+    Kiln program needs the card; KILN_KEEP=5m asks for it every time (macOS, Linux)
   --hosts local,mini: the frames of an .mp4 on several machines; hosts: $KILN_HOME/hosts or ssh names (docs/CLI.md)";
 
 /// Parsed `kiln render` arguments: the scene and the MCP `render` arguments.
@@ -153,6 +155,16 @@ pub fn run(raw: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    #[cfg(unix)]
+    let (rest, keep) = match crate::keep::asked(raw, std::env::var("KILN_KEEP").ok().as_deref()) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("kiln render: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    #[cfg(unix)]
+    let raw = &rest[..];
     let a = match parse(raw, &cwd) {
         Ok(a) => a,
         Err(e) => {
@@ -170,10 +182,27 @@ pub fn run(raw: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    let mut srv = kiln_mcp::Server::new(kiln_mcp::Config::from_env());
+    #[cfg(unix)]
+    if let Some(idle) = keep.filter(|_| a.tool.get("mode").and_then(Value::as_str) != Some("blender")) {
+        if let Some(code) = crate::keep::ask(raw, a.scene.as_ref(), &cwd, idle) {
+            return ExitCode::from(code);
+        }
+    }
+    #[cfg(all(unix, feature = "render"))]
+    let scene = a.scene.clone();
+    let code = here(a, &mut kiln_mcp::Server::new(kiln_mcp::Config::from_env()));
+    #[cfg(all(unix, feature = "render"))]
+    if code == 0 && keep.is_none() {
+        crate::keep::hint(scene.as_ref(), kiln_mcp::gpu::load_secs());
+    }
+    ExitCode::from(code)
+}
+
+/// The render `a` in this program, with a server that has nothing open: the exit code.
+pub fn here(a: Args, srv: &mut kiln_mcp::Server) -> u8 {
     if let Err(e) = srv.open(&a.scene) {
         eprintln!("{}", kiln_mcp::out::errors(&e));
-        return ExitCode::from(2);
+        return 2;
     }
     // loading prints the warnings about the scene; the errors were caught above
     let _ = crate::load(&a.scene);
@@ -189,7 +218,7 @@ pub fn run(raw: &[String]) -> ExitCode {
     let (mut t, err) = srv.call_telling("render", &Value::Object(a.tool), every, &mut say);
     if err {
         eprintln!("{t}");
-        return ExitCode::FAILURE;
+        return 1;
     }
     // The route line comes with the first reply only; the job reply replaces it.
     for l in t.lines().filter(|l| l.starts_with("route:")) {
@@ -200,7 +229,11 @@ pub fn run(raw: &[String]) -> ExitCode {
     }
     println!("{t}");
     if states(&t).any(|s| s == "failed") {
-        return ExitCode::FAILURE;
+        return 1;
+    }
+    kiln_mcp::cli::seen(std::path::Path::new(&a.scene));
+    if let Some(l) = kiln_mcp::cli::held(std::path::Path::new(&a.scene)) {
+        println!("{l}");
     }
     // Without the library `pt` falls back to Kiln's own denoiser: say so, the pictures differ.
     #[cfg(feature = "oidn")]
@@ -225,9 +258,9 @@ pub fn run(raw: &[String]) -> ExitCode {
                 "cycles"
             }
         );
-        ExitCode::FAILURE
+        1
     } else {
-        ExitCode::SUCCESS
+        0
     }
 }
 

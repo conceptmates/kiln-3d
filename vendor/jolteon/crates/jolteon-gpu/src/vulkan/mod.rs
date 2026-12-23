@@ -2,6 +2,7 @@
 mod acceleration;
 mod buffer;
 mod compute;
+mod kiln_fold;
 
 pub use acceleration::AccelerationStructure;
 

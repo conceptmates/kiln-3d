@@ -13,7 +13,7 @@ pub const USAGE: &str =
 const EDIT: &str = "usage: kiln edit <scene.kiln> '<lines>' [check=fast|blender] [frames=1,48]
   the MCP tool `edit` from a shell: same lines, same reply. Lines end with a new line or ;, several arguments are several
   lines, - or nothing reads them from standard input. A new file name starts a scene. kiln edit a.kiln undo takes back the
-  last edit made here.
+  last edit made here. With a mistake nothing goes in and the list is held: kiln edit a.kiln 'fix 3: <the line put right>'.
   kiln edit a.kiln 'add part=table name=Desk at=2,2,0; light Key aim=Desk'";
 
 const INSPECT: &str = "usage: kiln inspect <scene.kiln> [what=]<topic>[,..] [sel=<names>] [frame=N] ...
@@ -21,7 +21,7 @@ const INSPECT: &str = "usage: kiln inspect <scene.kiln> [what=]<topic>[,..] [sel
   kiln inspect a.kiln what=frame,contacts sel=Hero frame=48";
 
 /// `kiln edit <scene.kiln> '<lines>'`: the `edit` tool for agents without MCP, and for people. The reply goes to stdout,
-/// an edit that is refused to stderr with exit code 1.
+/// an edit that did not go in to stderr, with exit code 1. A list with a mistake is held for the next call (`fix N: ..`).
 ///
 /// ```
 /// use std::process::ExitCode;
@@ -136,6 +136,22 @@ fn shell() -> crate::Server {
     // nobody asks a second time: the next call is a new process
     c.sim_wait = Duration::from_secs(600);
     crate::Server::new(c)
+}
+
+/// `kiln render` drew the scene: the next `kiln edit` counts what changed from here.
+pub fn seen(scene: &Path) {
+    if let Some(f) = crate::tools::unseen_file(scene) {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// One line about a list of lines that waits for its corrections, and is in no picture.
+///
+/// ```
+/// assert_eq!(kiln_mcp::cli::held("nothing/there.kiln".as_ref()), None);
+/// ```
+pub fn held(scene: &Path) -> Option<String> {
+    crate::held::note(scene)
 }
 
 fn answer((text, wrong): (String, bool)) -> ExitCode {

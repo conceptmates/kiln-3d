@@ -245,11 +245,11 @@ pub fn intersections(geo: &Geo, i: usize) -> Vec<(usize, f32)> {
         let eps = 1e-4 / bs;
         // only A's triangles near B: a ground has a million of them and thousands of things on it
         near.clear();
-        a.mesh.bvh.query(&b.bb.transform(&a.inv), &mut |k| near.push(k));
+        a.mesh.bvh().query(&b.bb.transform(&a.inv), &mut |k| near.push(k));
         let hit = near.iter().any(|&k| {
             let t = a.mesh.tris[k].map(|p| xform(&m, p));
             cand.clear();
-            b.mesh.bvh.query(&Aabb::of(&t), &mut |k| cand.push(k));
+            b.mesh.bvh().query(&Aabb::of(&t), &mut |k| cand.push(k));
             cand.iter().any(|&k| tri_tri(&t, &b.mesh.tris[k], eps))
         });
         if hit {

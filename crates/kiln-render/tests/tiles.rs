@@ -55,7 +55,7 @@ const PIECES: [[u32; 4]; 6] =
     [[200, 120, 96, 64], [0, 0, 40, 24], [440, 246, 40, 24], [101, 77, 61, 35], [0, 130, 9, 100], [470, 3, 10, 50]];
 
 const PLAIN: &str = "base=0.5,0.5,0.5 rough=0.5";
-/// A cloud of fog beside the box (another kernel: `KILN_RICH`).
+/// A cloud of fog beside the box (another build of the path tracer: the whole one).
 const FOG: &str = "base=0.5,0.5,0.5 rough=0.5\nmat puff volume=2 volume_soft=0.5\nmesh ball sphere r=0.7\n\
                    obj Puff mesh=ball pos=0.7,0.2,0.7 mat=puff";
 
@@ -64,10 +64,10 @@ const FOG: &str = "base=0.5,0.5,0.5 rough=0.5\nmat puff volume=2 volume_soft=0.5
 #[ignore = "takes minutes the first time"]
 fn compile_ahead() {
     let Some(s) = session() else { return };
-    for rich in [false, true] {
+    for (build, name) in [(0, "lean"), (5, "whole")] {
         let t = std::time::Instant::now();
-        s.warm_tiles(rich).unwrap();
-        eprintln!("the path tracer for pieces, rich {rich}: {:.0} s", t.elapsed().as_secs_f64());
+        s.warm_tiles(build).unwrap();
+        eprintln!("the path tracer for pieces, {name}: {:.0} s", t.elapsed().as_secs_f64());
     }
 }
 
@@ -112,7 +112,7 @@ fn pieces_are_the_same_as_in_the_whole_picture() {
             eprintln!("  piece {t:?}: {d} of {n} pixels differ (another seed: {o})");
             assert_eq!(d, 0, "{name} {t:?}");
         }
-        // the kernel that can start anywhere, over everything
+        // one piece over everything
         s.set_raw_tiles(Some(&[[0, 0, W, H]]));
         let all = s.render(&req).unwrap();
         s.set_raw_tiles(None);

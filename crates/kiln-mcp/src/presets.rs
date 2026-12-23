@@ -190,7 +190,7 @@ pub fn expand(pr: &mut Project, st: Vec<Stmt>) -> Result<(Vec<Stmt>, String), To
             if kiln_io::phys::check(&pr.scene, &mut a).is_ok() {
                 let m = format!("with this preset the scene cannot be simulated: {e}");
                 let hint =
-                    "nothing was changed; correct that first, or give the preset another at=";
+                    "correct that first, or give the preset another at=";
                 return Err(ToolError::new("E_PHYS", m, hint).at(first, 1));
             }
         }

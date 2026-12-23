@@ -39,6 +39,7 @@ Cam (cam) pos=0,-4,1.2 | static
 Key (light) pos=-1,-1,2 | out of frame | static | aim=0,0,-1 from above -> Floor 2m | lands: 98% of view lit; on Floor 98% c=50,80 at -0.009,-0.514,0, Box 100% c=50,61 at 0,-0.219,0.281; shaded by Box 2% | power=300 color=1,1,1 | at Box: 15 W/m2, main lamp; side -45 up 51, looks 6° wide
 >>> edit {"kiln":"obj Box pos+=0.1,0,0\nmat red base=0.1,0.2,0.9"}
 ok rev 1: mat red, xf Box
+not seen yet: mat red, Box 3.2% middle
 >>> scene {"since":0}
 @rev 1 since 0: 2 lines
 mat red base=0.1,0.2,0.9 rough=0.4
@@ -48,38 +49,48 @@ unchanged @rev 1
 >>> edit {"kiln":"obj Box pos+=0,0,0.2"}
 ok rev 2: xf Box
 ! Box floats 0.2 above Floor
+not seen yet: Box 3.2% middle, mat red
 >>> edit {"kiln":"obj Box location=0,0,0.2"}
 ok rev 3: xf Box
 ! Box sunk 0.05 into Floor
+read location as pos
+not seen yet: Box 2.9% middle, mat red
 >>> edit {"kiln":"obj Ball pos=0.1,0,0.25"}
 ok rev 4: xf Ball
 ! Ball hits Box(0.4)
+not seen yet: Ball 0.4% middle, Box, +1
 >>> edit {"check":"fast","kiln":"mesh rod cylinder r=0.05 depth=1 mat=red; obj Rod mesh=rod pos=-1,0,0.5"}
 ok rev 5: +mesh rod, +obj Rod
 fast f23 448x252 stub (stub) Nms luma mean=0.5 p5=0.05 p50=0.49 p95=0.95 clip=0.4% crush=1.2% png=.kiln/check_r5.png
 subject Box,Ball,Rod: c=41,53 off=-9,+3% fill=17% cut=- pitch=-10° horizon=20%
 Rod frame=1.1% c=26,49 vis=100% dist=4.18 luma=0.49 clip=0% on Floor
+not seen yet: Rod 1.1% left, mesh rod, +3
 >>> edit {"kiln":"obj Box colour=1"}
-[error] E_PARSE at 1:9: unknown key 'colour' for obj; hint: a material: mat Red base=0.6,0.05,0.03, then mat=Red; valid: mesh skin morph armature parent bone pos rot scale hide tags outline ink outline_offset outline_flip outline_rim outline_mat_offset outline_baked shadow camera shadow_catcher holdout subsurf crease uv disp height dice src pose_pos pose_rot pose_scale mat; x={json} keeps data, x={"bpy":{"":{"attr":v}}} sets Blender attributes
+[error] E_PARSE at 1:9: unknown key 'colour' for obj; hint: a colour belongs to a material: base= on its mat line
 >>> edit {"kiln":"obj Nope pos+=1,0,0"}
 [error] E_EDIT at 1:10: 'pos+=1,0,0' on a new entity; hint: += changes an existing entity; check the name or use key=
 >>> edit {"kiln":"rm Rodd"}
-[error] E_EDIT at 1:4: nothing named 'Rodd'; hint: did you mean 'Rod'?
+[error] E_EDIT at 1:4: nothing named 'Rodd'; hint: did you mean 'Rod'?; also near: Box, Floor (6 in all: inspect what=bbox)
 >>> edit {"kiln":"rm Rod rod"}
 ok rev 6: -mesh rod, -obj Rod
+not seen yet: mesh rod, Ball 0.4% middle, +2
 >>> edit {"kiln":"cam Cam lens=200"}
 ok rev 7: cam Cam
 ! Floor frame=6.9% c=50,86 vis=25% occ=Box cut=99%LRB dist=4.19
 ! Box frame=35.3% c=50,76 vis=100% cut=66%B dist=4.12
 ! Ball frame=8.3% c=64,78 vis=31% occ=Box cut=57%B dist=4.11
-Cam: Ball 52% high 68% wide, 31% seen from its front (Box hides it), cut bottom; 200mm 4.1m; the set ends in the picture: Floor (far end)
+Cam: Ball 52% high 68% wide, 38% seen from its front (Box hides it), cut bottom; 200mm 4.1m; the set ends in the picture: Floor (far end)
+not seen yet: Cam, mesh rod, +3
 >>> edit {"kiln":"undo"}
 ok rev 8: undo to rev 6
-Cam: Ball 21% high 12% wide, 41% seen from its front (Box hides it); 35mm 4.1m; the set ends in the picture: Floor (far end)
+Cam: Ball 21% high 12% wide, 29% seen from its front (Box hides it); 35mm 4.1m; the set ends in the picture: Floor (far end); fix: cam Cam pos=-0.06,-8.6,0.85 rot=86,0,-1.43
+not seen yet: Cam, mesh rod, +3
 >>> edit {"kiln":"obj Box pos=0,0,0.25"}
 ok rev 9: xf Box
+not seen yet: Box 3.2% middle, Cam, +3
 >>> edit {"kiln":"undo 99"}
 ok rev 10: undo to rev 0
+not seen yet: Box 3.2% middle, Cam, +3
 >>> scene {"sel":"Box"}
 @rev 10 fixture.kiln sel Box: 4 lines
 mat red base=0.8,0.05,0.05 rough=0.4
@@ -92,13 +103,13 @@ track spin Box.rot linear 0:0,0,0 47:0,0,90
 done fast stub (stub) 1f 1280x720 32spp Nms -> renders/r10_fast_f0.png
 fake: flat-colour floor: one flat colour on 37% of the picture (edit fix=flat-colour: adds a pattern to it)
 >>> render {"frames":"0..3","mode":"pt","res":"50%"}
-job 1 pt stub (stub) 4f 640x360 spp=64 -> renders/r10_pt_f0-3.mp4; wait jobs=1
+job 1 pt stub (stub) 4f 640x360 64spp spp=64 -> renders/r10_pt_f0-3.mp4; wait jobs=1
 ! pt drops: glass on 1 mat a bit darker than Cycles; mode=blender keeps it
 fake: razor-edge Floor: edges with no radius, they catch no highlight (edit fix=razor-edge)
 >>> render {"engine":"eevee","frames":"0,12","mode":"blender","out":"renders/x.png"}
 job 2 blender eevee (stub) 2f 1280x720 -> renders/x.png; wait jobs=2
 >>> wait {"jobs":"1,2"}
-job 1 done N.Ns pt stub (stub) 4f 640x360 -> renders/r10_pt_f0-3.mp4
+job 1 done N.Ns pt stub (stub) 4f 640x360 64spp -> renders/r10_pt_f0-3.mp4
 job 2 done N.Ns blender eevee (stub) 2f 1280x720 -> renders/x_0000.png .. renders/x_0012.png (2 files)
 review f12, as rendered (largest first):
   Floor: light grey, col base=#e7e7e7 rendered=#d4d4d4 sat .00>.00
@@ -110,7 +121,7 @@ frame luma p5/p50/p95 .00/.43/1.00 sat .00
 open: 3 ! items
 >>> wait {}
 no unfinished jobs
-job 1 done N.Ns pt stub (stub) 4f 640x360 -> renders/r10_pt_f0-3.mp4
+job 1 done N.Ns pt stub (stub) 4f 640x360 64spp -> renders/r10_pt_f0-3.mp4
 job 2 done N.Ns blender eevee (stub) 2f 1280x720 -> renders/x_0000.png .. renders/x_0012.png (2 files)
 open: 3 ! items (3 unchanged, said before)
 >>> run {"code":"import bpy\nprint(len(bpy.data.objects))"}
@@ -131,6 +142,7 @@ Key (light) pos=-1,-1,2 | out of frame | aim=0,0,-1 from above -> Floor 2m | lan
 ok rev 11: +obj Far
 ! Far nothing below
 ! Far out of frame (R)
+not seen yet
 >>> inspect {"sel":"Far,Box,Key","what":"exposure"}
 @rev 11 f0 cam Cam 35mm 1280x720 right=1,0,0 fwd=0,0.98,-0.17
 fast 448x252 stub (stub) luma mean=0.5 p5=0.05 p50=0.49 p95=0.95 clip=0.4% crush=1.2%

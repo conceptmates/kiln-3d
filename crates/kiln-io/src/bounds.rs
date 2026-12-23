@@ -49,16 +49,23 @@ fn local(assets: &mut Assets, src: &MeshSrc) -> Option<[[f32; 3]; 2]> {
 /// assert_eq!(b[&id], [[-1.0, -1.0, 0.0], [1.0, 1.0, 2.0]]);
 /// ```
 pub fn bounds_with(s: &Scene, assets: &mut Assets, world: &HashMap<Id, Mat4>) -> HashMap<Id, Aabb> {
+    bounds_list(s, assets, world).into_iter().collect()
+}
+
+/// [`bounds_with`] in the order of the objects.
+pub(crate) fn bounds_list(s: &Scene, assets: &mut Assets, world: &HashMap<Id, Mat4>) -> Vec<(Id, Aabb)> {
     let mut cache: HashMap<Id, Option<[[f32; 3]; 2]>> = HashMap::new();
-    let mut out = HashMap::new();
+    let mut out = vec![];
+    let files = s.meshes.iter().filter_map(|m| match &m.src {
+        MeshSrc::Ref(r) => Some(r.file.as_str()),
+        _ => None,
+    });
+    assets.open(&files.collect::<Vec<_>>());
     for o in s.objects.iter().filter(|o| o.visible) {
         let ObjKind::Mesh(mi) = &o.kind else { continue };
-        let Some(mesh) = s.mesh(mi.mesh) else {
-            continue;
-        };
         let lb = *cache
-            .entry(mesh.id)
-            .or_insert_with(|| local(assets, &mesh.src));
+            .entry(mi.mesh)
+            .or_insert_with(|| s.mesh(mi.mesh).and_then(|m| local(assets, &m.src)));
         let (Some(lb), Some(w)) = (lb, world.get(&o.id)) else {
             continue;
         };
@@ -73,7 +80,7 @@ pub fn bounds_with(s: &Scene, assets: &mut Assets, world: &HashMap<Id, Mat4>) ->
             }
         }
         if let Some(b) = bb {
-            out.insert(o.id, b);
+            out.push((o.id, b));
         }
     }
     out

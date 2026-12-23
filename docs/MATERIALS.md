@@ -128,8 +128,8 @@ card once. A graph that sets `normal` and wants real relief says how high the su
 |---|---|
 | `bricks` | brick with its joint 22 x 7.5 cm, joint 1 cm |
 | `planks` | board 1.6 m x 16 cm, gap 4 mm |
-| `bark` | ridges 4 cm wide, 20 cm long, 1 cm deep |
-| `moss` | cushions 10 cm, tufts 3 cm |
+| `bark` | ridges 2 to 3 cm wide, up to 30 cm long, 2 cm deep |
+| `moss` | patches of colour 40 cm, cushions 12 cm, tips 1 cm |
 | `asphalt` | stones 1 cm, puddles about 1 m (`wet=0` to `1`) |
 | `marble` | veins 25 to 70 cm apart |
 | `rust` | patches about 45 cm, flakes 3 cm |

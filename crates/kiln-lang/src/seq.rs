@@ -96,6 +96,29 @@ pub fn is_seq_line(line: &str) -> bool {
 /// Parse a whole `.kiln` file: sequencer lines here, the rest with [`crate::parse`] (line
 /// numbers kept). Scene references (`scene=`, `cam=`) are checked against the file's scene.
 pub fn parse_doc(src: &str) -> Result<Doc, Vec<Error>> {
+    // one edit reads the same long text several times, before and after it is written
+    static LAST: std::sync::Mutex<Vec<(String, Doc)>> = std::sync::Mutex::new(vec![]);
+    if src.len() < LONG {
+        return read_doc(src);
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = last.iter().position(|(t, _)| t == src) {
+        let hit = last.remove(i);
+        last.insert(0, hit);
+        return Ok(last[0].1.clone());
+    }
+    drop(last);
+    let d = read_doc(src)?;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    last.insert(0, (src.to_string(), d.clone()));
+    last.truncate(3);
+    Ok(d)
+}
+
+/// Texts of this many bytes are kept by [`parse_doc`], the last three of them.
+const LONG: usize = 100_000;
+
+fn read_doc(src: &str) -> Result<Doc, Vec<Error>> {
     let mut rest = String::with_capacity(src.len());
     let mut seq_src = String::new();
     let mut has_scene = false;

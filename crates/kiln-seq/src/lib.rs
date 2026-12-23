@@ -378,6 +378,32 @@ pub fn stills(
     opts: &Options,
     scenes: &mut dyn SceneRender,
 ) -> Result<Vec<Still>> {
+    let mut out = Vec::with_capacity(frames.len());
+    each_still(doc, dir, frames, opts, scenes, &mut |s| {
+        out.push(s);
+        Ok(Next::On)
+    })?;
+    Ok(out)
+}
+
+/// What comes after a picture of [`each_still`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    On,
+    /// The next one, with nothing left in it of those before, as if it were the first.
+    Afresh,
+    Stop,
+}
+
+/// [`stills`], handed over one by one: many frames need the room of one, and their scenes are loaded once.
+pub fn each_still(
+    doc: &Doc,
+    dir: &Path,
+    frames: &[i32],
+    opts: &Options,
+    scenes: &mut dyn SceneRender,
+    take: &mut dyn FnMut(Still) -> Result<Next>,
+) -> Result<()> {
     let (fps, [w, h], _) = settings(doc, opts)?;
     let q: &Sequence = &doc.seq;
     let mut gpu = gpu::Gpu::new(w, h)?;
@@ -385,7 +411,6 @@ pub fn stills(
     let mut srcs =
         sources::Sources::new(&gpu, q, doc.scene.as_ref(), dir, fps, opts, scenes)?;
     let bg = q.bg.unwrap_or([0.0, 0.0, 0.0, 1.0]);
-    let mut out = Vec::with_capacity(frames.len());
     for &f in frames {
         let layers = timeline::layers(q, f);
         srcs.prepare(&gpu, &layers, scenes)?;
@@ -394,14 +419,13 @@ pub fn stills(
         }
         let ops = srcs.ops(&gpu, q, &layers);
         let yuv = gpu.compose_now(bg, &ops)?;
-        out.push(Still {
-            frame: f,
-            w,
-            h,
-            rgb: rgb_of(&yuv, w, h),
-        });
+        match take(Still { frame: f, w, h, rgb: rgb_of(&yuv, w, h) })? {
+            Next::On => {}
+            Next::Afresh => srcs.afresh(),
+            Next::Stop => break,
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Parse a `.kiln` file and render its sequence to `out`. A directory of images or a `f_####.png` pattern is rendered

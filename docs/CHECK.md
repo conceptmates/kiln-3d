@@ -39,7 +39,7 @@ twilight, noir, candle, horror, basement, cave or low key in it (`NIGHT_ROOM`, `
 | MCP call | does |
 |---|---|
 | `inspect what=realism [frame=N]` | the list |
-| edit `fix=1,3` | applies these findings as one transaction (also by rule id: `fix=no-blur`) |
+| edit `fix=1,3` | applies these findings as one step (also by rule id: `fix=no-blur`) |
 | edit `fix=all` | applies the listed ones that change only small numbers of materials and edges (`base`, `rough`, `vary`, `bevel`, `translucency`, `subsurface`, segments). Whatever moves, turns, scales, swaps, removes, adds, puts on a picture or a pattern, or changes a lamp, the camera or the render line is listed: `left for you: fix=1 (swaps Sofa), fix=4 (turns Rock1 +11)` |
 | edit `ignore=2` | keeps finding 2 as it is, also against a `fix=all` in the same edit; saved in the scene as `extra check_ignore "..."`; `ignore=none` empties the list |
 | `inspect what=looks sel=<words>` | three looks that fit; `sel=<name>` shows the card |
@@ -86,6 +86,7 @@ makes it go away, and scenes where it must stay silent (`crates/kiln-check/tests
 | `long-blur` | a shutter longer than a real camera's | shutter 1.5 smears; film cameras use 0.5 | `render shutter=0.5` |
 | `strong-finish` | bloom, vignette, grain or fringing you notice first | bloom strength 2.5 and threshold 0.1, lens dispersion 0.2: you notice the effect first | `bloom strength=0.3 threshold=1` |
 | `tex-scale` | a texture stretched over a large surface | one tile covers 12 m | `mat ground base_tex_xf=0,0,0,6,6` |
+| `same-stone` | one odd stone of a photo comes back in every copy | the same spot of another colour (1.4% of the photo) comes back 11 times; or mix in a second photo, or lay a larger piece | `mat Wall laid()` |
 | `flat-rough` | one roughness number over a whole surface | rough=0.4 everywhere on 52% of the picture | `mat ground vary=1` |
 | `flat-colour` | ground, stone, wood or wool in exactly one colour | one flat colour on 52% of the picture | `mat ground x={"jolteon_shader":"base=base*(0.8+0.22*noise(pos*1.73)+0.18*noise(pos*27.2))"}` |
 | `same-colour` | natural copies in exactly one colour | 9 natural copies in one colour | `mat bark x={"jolteon_shader":"rough=0.9*noise(pos);base=base*(0.65+0.7*noise(pos*0.238))"}` |
@@ -164,6 +165,8 @@ Each of these wrecked a scene in a review and is now a test (`crates/kiln-check/
   none.
 - `weak-sun` does not cut the sky below a third, and leaves an overcast HDRI with a faint sun as it is.
 - `tex-scale` knows which side of a box is u and which is v. `pure-colour` keeps the opacity.
+- `same-stone` reads the photo: it speaks only when the colour of one spot is far off the rest and the photo is seen three times
+  or more. Many coloured stones, plain brick, `loose()` and a material somebody mixed on their own say nothing.
 - `simple-object` takes numbered things that touch (`Chair0_Back`, `Chair1_Back`) for several; a row without numbers that is
   far wider than the model is not offered one.
 

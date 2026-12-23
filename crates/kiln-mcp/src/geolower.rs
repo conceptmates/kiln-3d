@@ -1,6 +1,8 @@
 //! Geometry Nodes (`geo` lines) for the backends and oracles: every graph evaluated by kiln-geo
 //! and written back as plain IR (inline meshes; instances as child objects sharing the
 //! instanced mesh id, so kiln-render builds one BLAS per mesh, not one copy per instance).
+use kiln_io::fit::{Fit, LIBRARY, MOST};
+use kiln_io::glb::Assets;
 use kiln_ir::Scene;
 use std::borrow::Cow;
 use std::path::Path;
@@ -42,6 +44,61 @@ pub fn raised<'a>(s: &Scene, low: Cow<'a, Scene>, dir: &Path) -> Cow<'a, Scene> 
     Cow::Owned(low)
 }
 
+/// `low`, which is `s` lowered, with pictures as large as the cameras need them ([`kiln_io::fit`]): for the native renderers.
+/// The size is for the whole take, also where only the frames `part` of it are baked.
+pub fn fitted<'a>(s: &Scene, low: Cow<'a, Scene>, part: Option<(i32, i32)>, files: &mut Assets) -> (Cow<'a, Scene>, Vec<Fit>) {
+    if low.materials.iter().all(|m| m.tex.is_empty()) {
+        return (low, vec![]);
+    }
+    let mut low = low.into_owned();
+    if part.is_none() {
+        let fits = kiln_io::fit::fit(&mut low, files);
+        return (Cow::Owned(low), fits);
+    }
+    // `verts` code is what costs, and it moves no camera and no object
+    let mut all = s.clone();
+    all.code.retain(|c| c.kind != kiln_ir::code::CodeKind::Verts);
+    let mut all = lowered(&all, &files.base.clone()).0.into_owned();
+    let fits = kiln_io::fit::fit(&mut all, files);
+    for m in &all.materials {
+        let to = low.materials.iter_mut().find(|x| x.name == m.name);
+        if let (Some(x), Some(to)) = (m.extras.get(MOST), to) {
+            to.extras.insert(MOST.into(), x.clone());
+        }
+    }
+    (Cow::Owned(low), fits)
+}
+
+/// Which pictures of the library are too small for how near the camera comes, and the name of a larger one: one line, or "".
+///
+/// ```
+/// let f = |want, file: u32, src: &str| kiln_io::fit::Fit { mat: "Wall".into(), src: src.into(), file, want, most: file };
+/// let brick = "assets/polyhaven/red_brick_2k/red_brick_diff_2k.jpg";
+/// assert_eq!(
+///     kiln_mcp::geolower::small(&[f(3300.0, 2048, brick)]),
+///     "\npictures too small for so near a camera: Wall is seen at 3300 pixels, its file has 2048 (red_brick@4k)"
+/// );
+/// // nearly enough, the largest there is, a file of one's own
+/// let own = "assets/wall.jpg";
+/// assert_eq!(kiln_mcp::geolower::small(&[f(2400.0, 2048, brick), f(9000.0, 4096, brick), f(3300.0, 1024, own)]), "");
+/// ```
+pub fn small(fits: &[Fit]) -> String {
+    let mut all: Vec<&Fit> = fits.iter().filter(|f| f.file < 4096 && f.want > 1.5 * f.file as f32).collect();
+    all.sort_by(|a, b| (b.want / b.file as f32).total_cmp(&(a.want / a.file as f32)));
+    let one = |f: &&Fit| {
+        let at = f.src.split(LIBRARY).nth(1)?.split('/').next()?;
+        let (id, _) = at.rsplit_once('_')?;
+        let next = if f.want > 2048.0 { "4k" } else { "2k" };
+        Some(format!("{} is seen at {:.0} pixels, its file has {} ({id}@{next})", f.mat, f.want, f.file))
+    };
+    let all: Vec<String> = all.iter().filter_map(one).collect();
+    if all.is_empty() {
+        return String::new();
+    }
+    let more = if all.len() > 3 { format!("; {} more", all.len() - 3) } else { String::new() };
+    format!("\npictures too small for so near a camera: {}{more}", all[..all.len().min(3)].join("; "))
+}
+
 /// The frames to bake for a look at `frames`: with room for the shutter of motion blur.
 ///
 /// ```
@@ -61,6 +118,20 @@ pub fn span(s: &Scene, frames: &[i32]) -> Option<(i32, i32)> {
 /// Run the `code` blocks: what each did, or the first mistake.
 pub fn code(s: &Scene, dir: &Path) -> Result<Vec<kiln_code::Stat>, Vec<kiln_lang::Error>> {
     kiln_io::code::lowered(s, &mut kiln_io::glb::Assets::new(dir)).map(|r| r.1)
+}
+
+/// Lines without the time something took, which is another one every time.
+///
+/// ```
+/// let t = "geo Trees: 412 instances (2.5 ms)\ncode Fly: 181 frames (0.1 ms, kept)\n  a (b)";
+/// assert_eq!(kiln_mcp::geolower::untimed(t), "geo Trees: 412 instances\ncode Fly: 181 frames\n  a (b)");
+/// ```
+pub fn untimed(t: &str) -> String {
+    let cut = |l: &str| match l.rfind(" (").map(|i| (i, &l[i + 2..])) {
+        Some((i, r)) if r.ends_with(" ms)") || r.ends_with(" ms, kept)") => l[..i].to_string(),
+        _ => l.to_string(),
+    };
+    t.split('\n').map(cut).collect::<Vec<_>>().join("\n")
 }
 
 /// One line per graph: what it made, or why it failed.
@@ -116,4 +187,29 @@ pub fn stat_lines(st: &[kiln_geo::Stat]) -> String {
         }
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_part_of_a_take_has_the_pictures_of_the_whole() {
+        let dir = std::env::temp_dir().join(format!("kiln-fitted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::GrayImage::new(4096, 4096).save(dir.join("a.png")).unwrap();
+        // code brings the camera to the wall at frame 60
+        let s = kiln_lang::parse(
+            "render res=1000x500\nmat M base_tex=\"a.png\"\nmesh p plane size=2 mat=M\nobj a mesh=p rot=90,0,0\nobj b mesh=p rot=90,0,0 pos=0,9,0\n\
+             cam C lens=36 sensor=36 rot=90,0,0 pos=0,-10,0\ntimeline fps=24 frames=1..120\n\
+             code come frame {\n  C.pos.y = -10 + 8.7*(1 - abs(frame - 60)/60)\n}\ncode wave verts on=b {\n  pos.z += 0.01*sin(time)\n}\n",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let of = |part| {
+            let low = super::lowered_at(&s, &dir, part).0;
+            let (low, fits) = super::fitted(&s, low, part, &mut super::Assets::new(&dir));
+            (low.materials[0].extras.get("kiln_most").cloned(), fits[0].most)
+        };
+        assert_eq!(of(None), (Some(2048.into()), 2048));
+        assert_eq!(of(Some((1, 2))), of(None));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

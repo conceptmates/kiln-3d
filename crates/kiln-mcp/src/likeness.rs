@@ -258,9 +258,15 @@ pub struct Like {
 /// ```
 pub fn take(st: &[Stmt]) -> Result<Option<(Like, Vec<Stmt>)>, ToolError> {
     let of = |l: &str| {
+        if !l.trim_start().starts_with("comp") {
+            return false;
+        }
         let t = tokens(l);
         t.first().is_some_and(|w| w.text == "comp") && t.get(2).is_some_and(|w| w.text == "grade")
     };
+    if !st.iter().any(|s| of(&s.1)) {
+        return Ok(None);
+    }
     let mut found = None;
     let mut rest = vec![];
     for (no, l) in st {

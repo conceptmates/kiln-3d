@@ -29,7 +29,7 @@ fn flat(piece: &str) -> Cow<'_, str> {
 /// `line` may be a statement of several lines.
 fn id(line: &str) -> Option<Id> {
     let line = flat(line);
-    let t = tokens(&line);
+    let t = tokens(head(&line));
     let kw = keyword(&t.first()?.text);
     Some(match key(&t) {
         // `comp bloom ..` is printed as `bloom ..`
@@ -40,6 +40,29 @@ fn id(line: &str) -> Option<Id> {
             Id::Of(kw, name.unwrap_or_default())
         }
     })
+}
+
+/// As much of a line as says what it is about: a big scene has ten thousands of `obj` lines and long `track` lines, and an
+/// edit asks for each of them several times.
+fn head(line: &str) -> &str {
+    let mut words = line.split_whitespace();
+    let more = match words.next() {
+        Some("obj") => 1,
+        Some("track") => 2,
+        _ => return line,
+    };
+    let mut end = 0;
+    for _ in 0..more {
+        // brackets, quotes and loose commas may go on: then all of it counts
+        let Some(w) = words.next().filter(|w| !w.contains(['"', '=', ',', '#', '(', ')', '[', ']', '{', '}'])) else {
+            return line;
+        };
+        end = w.as_ptr() as usize - line.as_ptr() as usize + w.len();
+    }
+    match words.next() {
+        Some(w) if w.starts_with(['=', ',']) => line,
+        _ => &line[..end],
+    }
 }
 
 /// Places of the lines about the same thing, in order.
@@ -778,6 +801,8 @@ pub enum Denied {
     /// It is empty or stops in the middle of this line.
     Half(usize),
     Unkept(Unkept),
+    /// Written anew it could not be opened again: the first error in it.
+    Broken(String),
     Io(PathBuf, std::io::Error),
 }
 
@@ -824,6 +849,11 @@ impl Denied {
                 ),
             ),
             Denied::Unkept(u) => ("E_KEEP", format!("{file}:{u}"), format!("{kept}; {}", u.hint)),
+            Denied::Broken(e) => (
+                "E_KEEP",
+                format!("{file} would not open again after this edit: {e}"),
+                format!("{kept}; send the edit without the line this is about"),
+            ),
             Denied::Io(p, e) => ("E_IO", format!("{}: {e}", p.display()), kept.to_string()),
         }
     }
@@ -961,11 +991,20 @@ pub fn store(path: &Path, seen: &str, name: &str, new: &str, how: How) -> Result
     let new = plain(new);
     let (text, old) = match patch_as(seen, name, &old, &new, how.was) {
         Ok(t) => (t, None),
-        Err(_) if how.anew => (new, Some(put_by(path, seen)?)),
+        Err(_) if how.anew => {
+            opens(&new)?;
+            (new, Some(put_by(path, seen)?))
+        }
         Err(u) => return Err(Denied::Unkept(u)),
     };
     replace(path, seen, &text)?;
     Ok(Stored { text, old })
+}
+
+/// Is `new`, a whole file written anew, one that can be read again?
+fn opens(new: &str) -> Result<(), Denied> {
+    let first = |e: Vec<crate::Error>| e.first().map_or(String::new(), |e| e.to_string());
+    crate::seq::parse_doc(new).map(|_| ()).map_err(|e| Denied::Broken(first(e)))
 }
 
 /// The text [`store`] would write, without writing it.
@@ -1014,7 +1053,10 @@ pub fn update(
         let (old, new) = (printed(seen, &scene.name).unwrap_or_default(), plain(&new));
         let text = match patch(seen, &scene.name, &old, &new) {
             Ok(t) => t,
-            Err(_) if anew => new,
+            Err(_) if anew => {
+                opens(&new)?;
+                new
+            }
             Err(u) => return Err(Denied::Unkept(u)),
         };
         replace(out, &was, &text)?;
@@ -1254,6 +1296,17 @@ mod tests {
 
     /// An editor that moves the file away, writes a new one and drops the old: at every moment of it our text goes in
     /// whole or not at all, and never over the new one.
+    #[test]
+    fn the_head_of_a_line_says_what_it_is_about() {
+        let all = "obj A|obj A mesh=b pos=1,2,3|obj A = b|obj A , b|obj \"A B\" mesh=c|obj|obj #x|obj A#x y|obj A # x|  obj  A\tpos=1
+track c A.pos linear 0:0,0,0|track c \"A b\".pos linear 0:1|track c A.pos|track c|track c, d A.pos|track c A.pos = 1|mesh b cube|mat m base=1,0,0";
+        for l in all.split(['|', '\n']) {
+            let of = |l: &str| (key(&tokens(l)), tokens(l).get(1).map(|t| t.text.clone()));
+            assert_eq!(of(head(l)), of(l), "{l}");
+        }
+        assert_eq!(head("track c A.pos linear 0:0,0,0 5:1,1,1"), "track c A.pos");
+    }
+
     #[test]
     fn a_file_that_is_moved_away_is_not_written_over() {
         let d = std::env::temp_dir().join(format!("kiln-moved-{}", std::process::id()));

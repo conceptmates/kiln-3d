@@ -7,8 +7,8 @@
 //! height too, whatever their UVs or normals.
 use crate::geom::{add, cross, dot, len, mul, norm, sub, xform, M4, V3};
 use kiln_ir::{MeshData, PrimData};
+use crate::quick::Map;
 use rayon::prelude::*;
-use std::collections::HashMap;
 
 /// A place the camera is at during the shot.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -60,6 +60,10 @@ pub struct Dice {
 }
 
 const NO: u32 = u32::MAX;
+/// Fewer items than this are done by one core: on a busy machine the wait for another one costs more than the work.
+const FEW: usize = 8192;
+/// The same for heights, which take longer.
+const FEW_HEIGHTS: usize = 1024;
 
 struct Fine {
     /// place of each vertex
@@ -69,6 +73,8 @@ struct Fine {
     rows: Vec<f32>,
     stride: usize,
     tris: Vec<[u32; 3]>,
+    /// no edge of it is too long: it stays as it is
+    done: Vec<bool>,
     /// first triangle of each primitive, plus the end
     prim: Vec<usize>,
 }
@@ -81,6 +87,7 @@ impl Fine {
             rows: vec![],
             stride: 3 + 4 + 4,
             tris: vec![],
+            done: vec![],
             prim: vec![0],
         };
         let mut all = vec![];
@@ -114,6 +121,7 @@ impl Fine {
             f.pos[*v as usize] = all[i];
         }
         f.at = id;
+        f.done = vec![false; f.tris.len()];
         f.tris
             .iter()
             .for_each(|t| debug_assert!(t.iter().all(|i| (*i as usize) < all.len())));
@@ -131,16 +139,30 @@ impl Fine {
             let (a, b) = (f.at[a as usize], f.at[b as usize]);
             u64::from(a.min(b)) << 32 | u64::from(a.max(b))
         };
-        let mut edges: Vec<u64> = self
-            .tris
-            .par_iter()
-            .flat_map_iter(|t| [0, 1, 2].map(|k| key(self, t[k], t[(k + 1) % 3])))
-            .filter(|k| {
-                let (a, b) = ((k >> 32) as usize, *k as u32 as usize);
-                a != b && long(self.pos[a], self.pos[b])
+        // the edges of each triangle that are too long, one bit each, and all of them in order
+        let ends = |k: u64| (self.pos[(k >> 32) as usize], self.pos[k as u32 as usize]);
+        let bits: Vec<u8> = (&self.tris, &self.done)
+            .into_par_iter()
+            .with_min_len(FEW)
+            .map(|(t, done)| {
+                let is = |k: usize| {
+                    let e = key(self, t[k], t[(k + 1) % 3]);
+                    let (a, b) = ends(e);
+                    (e >> 32) != u64::from(e as u32) && long(a, b)
+                };
+                if *done { 0 } else { (0..3).fold(0, |o, k| o | u8::from(is(k)) << k) }
             })
             .collect();
-        edges.par_sort_unstable();
+        let mut edges: Vec<u64> = (&self.tris, &bits)
+            .into_par_iter()
+            .with_min_len(FEW)
+            .flat_map_iter(|(t, b)| (0..3).filter(move |k| b >> k & 1 != 0).map(|k| key(self, t[k], t[(k + 1) % 3])))
+            .collect();
+        if edges.len() < 4 * FEW {
+            edges.sort_unstable();
+        } else {
+            edges.par_sort_unstable();
+        }
         edges.dedup();
         if edges.is_empty() {
             return false;
@@ -148,6 +170,7 @@ impl Fine {
         let base = self.pos.len() as u32;
         let mid: Vec<V3> = edges
             .par_iter()
+            .with_min_len(FEW)
             .map(|k| {
                 mul(
                     add(self.pos[(k >> 32) as usize], self.pos[*k as u32 as usize]),
@@ -156,67 +179,115 @@ impl Fine {
             })
             .collect();
         self.pos.extend(mid);
-        // the vertices in the middle, one per pair of vertices
-        let mut made: HashMap<(u32, u32), u32> = HashMap::with_capacity(edges.len() * 2);
-        let mut o = Vec::with_capacity(self.tris.len() * 2);
-        let mut prim = vec![0];
-        for w in 0..self.prim.len() - 1 {
-            for i in self.prim[w]..self.prim[w + 1] {
-                let t = self.tris[i];
-                let m = [0, 1, 2].map(|k| {
-                    let (a, b) = (t[k], t[(k + 1) % 3]);
-                    let Ok(e) = edges.binary_search(&key(self, a, b)) else {
-                        return NO;
-                    };
-                    *made.entry((a.min(b), a.max(b))).or_insert_with(|| {
-                        let (a, b) = (a as usize * self.stride, b as usize * self.stride);
-                        for k in 0..self.stride {
-                            self.rows.push((self.rows[a + k] + self.rows[b + k]) * 0.5);
-                        }
-                        self.at.push(base + e as u32);
-                        self.at.len() as u32 - 1
-                    })
-                });
-                let [a, b, c] = t;
-                match m.map(|x| x != NO) {
-                    [false, false, false] => o.push(t),
-                    [true, true, true] => o.extend([
-                        [a, m[0], m[2]],
-                        [m[0], b, m[1]],
-                        [m[2], m[1], c],
-                        [m[0], m[1], m[2]],
-                    ]),
-                    _ => {
-                        // turn the triangle until its first edge is split and the last is not
-                        let mut r = 0;
-                        while m[r] == NO || m[(r + 2) % 3] != NO {
-                            r += 1;
-                        }
-                        let v = [t[r], t[(r + 1) % 3], t[(r + 2) % 3]];
-                        let (x, y) = (m[r], m[(r + 1) % 3]);
-                        if y == NO {
-                            o.extend([[v[0], x, v[2]], [x, v[1], v[2]]]);
-                        } else {
-                            // the shorter diagonal of the part that is left
-                            let p = |i: u32| self.pos[self.at[i as usize] as usize];
-                            let d = |a, b| {
-                                let e = sub(p(a), p(b));
-                                dot(e, e)
-                            };
-                            o.push([x, v[1], y]);
-                            if d(v[0], y) < d(x, v[2]) {
-                                o.extend([[v[0], x, y], [v[0], y, v[2]]]);
-                            } else {
-                                o.extend([[v[0], x, v[2]], [x, y, v[2]]]);
-                            }
-                        }
-                    }
+        // the split edges of each triangle
+        let cut: Vec<[u32; 3]> = (&self.tris, &bits)
+            .into_par_iter()
+            .with_min_len(FEW)
+            .map(|(t, b)| {
+                [0, 1, 2].map(|k| match b >> k & 1 {
+                    0 => NO,
+                    _ => edges.binary_search(&key(self, t[k], t[(k + 1) % 3])).map_or(NO, |e| e as u32),
+                })
+            })
+            .collect();
+        // the vertices in the middle, one per pair of vertices, numbered in the order of the triangles. Nearly every edge
+        // has one pair; those at a seam have more
+        let old = self.at.len();
+        let mut first = vec![(NO, NO, NO); edges.len()];
+        let mut more: Map<(u32, u32), u32> = Map::default();
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(edges.len());
+        let mut cut = cut;
+        for (t, m) in self.tris.iter().zip(&mut cut) {
+            for k in 0..3 {
+                let e = m[k];
+                if e == NO {
+                    continue;
                 }
+                let (a, b) = (t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3]));
+                let mut new = || {
+                    pairs.push((a, b));
+                    self.at.push(base + e);
+                    self.at.len() as u32 - 1
+                };
+                let f = &mut first[e as usize];
+                m[k] = if f.2 == NO {
+                    *f = (a, b, new());
+                    f.2
+                } else if (f.0, f.1) == (a, b) {
+                    f.2
+                } else {
+                    *more.entry((a, b)).or_insert_with(new)
+                };
+            }
+        }
+        let stride = self.stride;
+        self.rows.resize((old + pairs.len()) * stride, 0.0);
+        let (from, to) = self.rows.split_at_mut(old * stride);
+        to.par_chunks_mut(stride).zip(&pairs).with_min_len(FEW).for_each(|(r, (a, b))| {
+            let (a, b) = (&from[*a as usize * stride..][..stride], &from[*b as usize * stride..][..stride]);
+            r.iter_mut().zip(a.iter().zip(b)).for_each(|(r, (a, b))| *r = (a + b) * 0.5);
+        });
+        let part = |tris: &[[u32; 3]], cut: &[[u32; 3]]| {
+            let (mut o, mut done) = (Vec::with_capacity(tris.len() * 2), Vec::with_capacity(tris.len() * 2));
+            for (t, m) in tris.iter().zip(cut) {
+                self.pieces(*t, *m, &mut o);
+                done.resize(o.len(), *m == [NO; 3]);
+            }
+            (o, done)
+        };
+        const PART: usize = 1 << 14;
+        let (mut o, mut done, mut prim) = (Vec::with_capacity(self.tris.len() * 2), vec![], vec![0]);
+        for w in self.prim.windows(2) {
+            let (t, m) = (&self.tris[w[0]..w[1]], &cut[w[0]..w[1]]);
+            let all: Vec<_> = t.par_chunks(PART).zip(m.par_chunks(PART)).map(|(t, m)| part(t, m)).collect();
+            for (a, b) in all {
+                o.extend(a);
+                done.extend(b);
             }
             prim.push(o.len());
         }
+        self.done = done;
         (self.tris, self.prim) = (o, prim);
         true
+    }
+
+    /// Triangle `t` cut at the vertices `m` in the middle of its edges ([`NO`]: not there).
+    fn pieces(&self, t: [u32; 3], m: [u32; 3], o: &mut Vec<[u32; 3]>) {
+        let [a, b, c] = t;
+        match m.map(|x| x != NO) {
+            [false, false, false] => o.push(t),
+            [true, true, true] => o.extend([
+                [a, m[0], m[2]],
+                [m[0], b, m[1]],
+                [m[2], m[1], c],
+                [m[0], m[1], m[2]],
+            ]),
+            _ => {
+                // turn the triangle until its first edge is split and the last is not
+                let mut r = 0;
+                while m[r] == NO || m[(r + 2) % 3] != NO {
+                    r += 1;
+                }
+                let v = [t[r], t[(r + 1) % 3], t[(r + 2) % 3]];
+                let (x, y) = (m[r], m[(r + 1) % 3]);
+                if y == NO {
+                    o.extend([[v[0], x, v[2]], [x, v[1], v[2]]]);
+                    return;
+                }
+                // the shorter diagonal of the part that is left
+                let p = |i: u32| self.pos[self.at[i as usize] as usize];
+                let d = |a, b| {
+                    let e = sub(p(a), p(b));
+                    dot(e, e)
+                };
+                o.push([x, v[1], y]);
+                if d(v[0], y) < d(x, v[2]) {
+                    o.extend([[v[0], x, y], [v[0], y, v[2]]]);
+                } else {
+                    o.extend([[v[0], x, v[2]], [x, y, v[2]]]);
+                }
+            }
+        }
     }
 }
 
@@ -229,6 +300,11 @@ pub fn mesh(
     dice: Dice,
     height: &(dyn Fn(&Point) -> f32 + Sync),
 ) -> MeshData {
+    // as one of the workers, not as somebody who waits for them at every step
+    rayon::scope(|_| diced(d, world, eyes, dice, height))
+}
+
+fn diced(d: &MeshData, world: &M4, eyes: &[Eye], dice: Dice, height: &(dyn Fn(&Point) -> f32 + Sync)) -> MeshData {
     let mut px = dice.px.max(0.25);
     let start = Fine::new(d);
     if start.tris.is_empty() {
@@ -302,7 +378,7 @@ fn move_out(
         dir[*p as usize] = add(dir[*p as usize], [r[0], r[1], r[2]]);
         n[*p as usize] += 1;
     }
-    let dir: Vec<V3> = dir.into_par_iter().map(norm).collect();
+    let dir: Vec<V3> = dir.into_par_iter().with_min_len(FEW).map(norm).collect();
     // metres of height in the object's own space, along each direction
     let own = |n: V3| {
         let w = crate::geom::xdir(world, n);
@@ -316,6 +392,7 @@ fn move_out(
     }
     let hs: Vec<f32> = (0..f.at.len())
         .into_par_iter()
+        .with_min_len(FEW_HEIGHTS)
         .map(|v| {
             let p = f.at[v] as usize;
             let r = f.row(v as u32);
@@ -333,59 +410,60 @@ fn move_out(
     }
     let pos: Vec<V3> = (0..f.pos.len())
         .into_par_iter()
+        .with_min_len(FEW)
         .map(|i| add(f.pos[i], mul(dir[i], h[i] * own(dir[i]))))
         .collect();
     // normals of the moved triangles, kept apart where the old normals were (hard edges)
-    let mut group: HashMap<(u32, [i32; 3]), u32> = HashMap::new();
-    let of: Vec<u32> = (0..f.at.len())
-        .map(|v| {
-            let r = f.row(v as u32);
-            let q = norm([r[0], r[1], r[2]]).map(|x| (x * 200.0).round() as i32);
-            let n = group.len() as u32;
-            *group.entry((f.at[v], q)).or_insert(n)
-        })
-        .collect();
-    let mut sum = vec![[0f32; 3]; group.len()];
-    for t in &f.tris {
-        let [a, b, c] = t.map(|i| pos[f.at[i as usize] as usize]);
-        let n = cross(sub(b, a), sub(c, a));
-        for i in t {
-            let s = &mut sum[of[*i as usize] as usize];
-            *s = add(*s, n);
+    let (mut of, mut sum) = (vec![], vec![]);
+    if !keep {
+        let mut group: Map<(u32, [i32; 3]), u32> = Map::default();
+        of = (0..f.at.len())
+            .map(|v| {
+                let r = f.row(v as u32);
+                let q = norm([r[0], r[1], r[2]]).map(|x| (x * 200.0).round() as i32);
+                let n = group.len() as u32;
+                *group.entry((f.at[v], q)).or_insert(n)
+            })
+            .collect::<Vec<u32>>();
+        sum = vec![[0f32; 3]; group.len()];
+        for t in &f.tris {
+            let [a, b, c] = t.map(|i| pos[f.at[i as usize] as usize]);
+            let n = cross(sub(b, a), sub(c, a));
+            for i in t {
+                let s = &mut sum[of[*i as usize] as usize];
+                *s = add(*s, n);
+            }
         }
     }
     let prims = d.prims.par_iter().enumerate().map(|(k, src)| {
         if src.mode != 4 {
             return src.clone();
         }
-        let mut p = PrimData::default();
-        let mut id: HashMap<u32, u32> = HashMap::new();
-        for t in &f.tris[f.prim[k]..f.prim[k + 1]] {
-            for i in t {
-                let j = *id.entry(*i).or_insert_with(|| {
-                    let r = f.row(*i);
-                    p.positions.push(pos[f.at[*i as usize] as usize]);
-                    let n = sum[of[*i as usize] as usize];
-                    p.normals.push(if dot(n, n) > 0.0 && !keep {
-                        norm(n)
-                    } else {
-                        [r[0], r[1], r[2]]
-                    });
-                    if !src.uv0.is_empty() {
-                        p.uv0.push([r[3], r[4]]);
-                    }
-                    if !src.uv1.is_empty() {
-                        p.uv1.push([r[5], r[6]]);
-                    }
-                    if !src.colors.is_empty() {
-                        p.colors.push([r[7], r[8], r[9], r[10]]);
-                    }
-                    p.positions.len() as u32 - 1
-                });
-                p.indices.push(j);
+        // the vertices in the order the triangles use them
+        let (mut id, mut order, mut indices) = (vec![NO; f.at.len()], vec![], vec![]);
+        for i in f.tris[f.prim[k]..f.prim[k + 1]].iter().flatten() {
+            let j = &mut id[*i as usize];
+            if *j == NO {
+                *j = order.len() as u32;
+                order.push(*i);
             }
+            indices.push(*j);
         }
-        p
+        let normal = |i: &u32| {
+            let n = if keep { [0.0; 3] } else { sum[of[*i as usize] as usize] };
+            let r = f.row(*i);
+            if dot(n, n) > 0.0 { norm(n) } else { [r[0], r[1], r[2]] }
+        };
+        let all = order.par_iter().with_min_len(FEW);
+        PrimData {
+            positions: all.clone().map(|i| pos[f.at[*i as usize] as usize]).collect(),
+            normals: all.clone().map(normal).collect(),
+            uv0: if src.uv0.is_empty() { vec![] } else { all.clone().map(|i| [f.row(*i)[3], f.row(*i)[4]]).collect() },
+            uv1: if src.uv1.is_empty() { vec![] } else { all.clone().map(|i| [f.row(*i)[5], f.row(*i)[6]]).collect() },
+            colors: if src.colors.is_empty() { vec![] } else { all.map(|i| [0, 1, 2, 3].map(|k| f.row(*i)[7 + k])).collect() },
+            indices,
+            ..Default::default()
+        }
     });
     MeshData {
         prims: prims.collect(),
@@ -419,5 +497,161 @@ impl Grey {
         let a = p(i, j) + (p(i + 1, j) - p(i, j)) * u;
         let b = p(i, j + 1) + (p(i + 1, j + 1) - p(i, j + 1)) * u;
         a + (b - a) * v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    impl Fine {
+        /// [`Fine::split`] as it was first written: every edge of every triangle each time, one after the other.
+        fn split_plain(&mut self, long: &(dyn Fn(V3, V3) -> bool + Sync)) -> bool {
+            // edges by place
+            let key = |f: &Fine, a: u32, b: u32| {
+                let (a, b) = (f.at[a as usize], f.at[b as usize]);
+                u64::from(a.min(b)) << 32 | u64::from(a.max(b))
+            };
+            let mut edges: Vec<u64> = self
+                .tris
+                .par_iter()
+                .flat_map_iter(|t| [0, 1, 2].map(|k| key(self, t[k], t[(k + 1) % 3])))
+                .filter(|k| {
+                    let (a, b) = ((k >> 32) as usize, *k as u32 as usize);
+                    a != b && long(self.pos[a], self.pos[b])
+                })
+                .collect();
+            edges.par_sort_unstable();
+            edges.dedup();
+            if edges.is_empty() {
+                return false;
+            }
+            let base = self.pos.len() as u32;
+            let mid: Vec<V3> = edges
+                .par_iter()
+                .map(|k| {
+                    mul(
+                        add(self.pos[(k >> 32) as usize], self.pos[*k as u32 as usize]),
+                        0.5,
+                    )
+                })
+                .collect();
+            self.pos.extend(mid);
+            // the vertices in the middle, one per pair of vertices
+            let mut made: HashMap<(u32, u32), u32> = HashMap::with_capacity(edges.len() * 2);
+            let mut o = Vec::with_capacity(self.tris.len() * 2);
+            let mut prim = vec![0];
+            for w in 0..self.prim.len() - 1 {
+                for i in self.prim[w]..self.prim[w + 1] {
+                    let t = self.tris[i];
+                    let m = [0, 1, 2].map(|k| {
+                        let (a, b) = (t[k], t[(k + 1) % 3]);
+                        let Ok(e) = edges.binary_search(&key(self, a, b)) else {
+                            return NO;
+                        };
+                        *made.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                            let (a, b) = (a as usize * self.stride, b as usize * self.stride);
+                            for k in 0..self.stride {
+                                self.rows.push((self.rows[a + k] + self.rows[b + k]) * 0.5);
+                            }
+                            self.at.push(base + e as u32);
+                            self.at.len() as u32 - 1
+                        })
+                    });
+                    let [a, b, c] = t;
+                    match m.map(|x| x != NO) {
+                        [false, false, false] => o.push(t),
+                        [true, true, true] => o.extend([
+                            [a, m[0], m[2]],
+                            [m[0], b, m[1]],
+                            [m[2], m[1], c],
+                            [m[0], m[1], m[2]],
+                        ]),
+                        _ => {
+                            // turn the triangle until its first edge is split and the last is not
+                            let mut r = 0;
+                            while m[r] == NO || m[(r + 2) % 3] != NO {
+                                r += 1;
+                            }
+                            let v = [t[r], t[(r + 1) % 3], t[(r + 2) % 3]];
+                            let (x, y) = (m[r], m[(r + 1) % 3]);
+                            if y == NO {
+                                o.extend([[v[0], x, v[2]], [x, v[1], v[2]]]);
+                            } else {
+                                // the shorter diagonal of the part that is left
+                                let p = |i: u32| self.pos[self.at[i as usize] as usize];
+                                let d = |a, b| {
+                                    let e = sub(p(a), p(b));
+                                    dot(e, e)
+                                };
+                                o.push([x, v[1], y]);
+                                if d(v[0], y) < d(x, v[2]) {
+                                    o.extend([[v[0], x, y], [v[0], y, v[2]]]);
+                                } else {
+                                    o.extend([[v[0], x, v[2]], [x, y, v[2]]]);
+                                }
+                            }
+                        }
+                    }
+                }
+                prim.push(o.len());
+            }
+            (self.tris, self.prim) = (o, prim);
+            true
+        }
+    }
+
+    /// Two walls of a box and a plane under them, cut into tiles that share places but not all vertices.
+    fn walls() -> MeshData {
+        let quad = |o: V3, u: V3, v: V3, n: usize, own: bool| {
+            let mut p = PrimData::default();
+            let way = norm(cross(u, v));
+            for t in 0..n {
+                let (a, b) = (t as f32 / n as f32, (t + 1) as f32 / n as f32);
+                let base = p.positions.len() as u32;
+                for (x, y) in [(a, 0.0), (b, 0.0), (b, 1.0), (a, 1.0)] {
+                    p.positions.push(add(o, add(mul(u, x), mul(v, y))));
+                    p.normals.push(way);
+                    p.uv0.push(if own { [x - a, y] } else { [x, y] });
+                    p.colors.push([x, y, 0.3, 1.0]);
+                }
+                p.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+            }
+            p
+        };
+        MeshData {
+            prims: vec![
+                quad([0.0; 3], [3.0, 0.0, 0.0], [0.0, 0.0, 1.7], 5, true),
+                quad([0.0; 3], [0.0, 2.0, 0.0], [0.0, 0.0, 1.7], 3, false),
+                PrimData { mode: 1, positions: vec![[0.0; 3]; 2], ..Default::default() },
+                quad([-1.0, -1.0, 0.0], [5.0, 0.3, 0.0], [0.0, 4.0, 0.0], 1, false),
+            ],
+        }
+    }
+
+    #[test]
+    fn the_quick_split_is_the_plain_one_to_the_last_bit() {
+        let d = walls();
+        for eye in [[0.4, -0.3, 0.8], [6.0, 5.0, 2.0]] {
+            let long = |a: V3, b: V3| {
+                let l = len(sub(a, b));
+                l > 0.03 * len(sub(mul(add(a, b), 0.5), eye)).max(0.3)
+            };
+            let (mut a, mut b) = (Fine::new(&d), Fine::new(&d));
+            let mut passes = 0;
+            loop {
+                let more = a.split(&long);
+                assert_eq!(more, b.split_plain(&long));
+                assert!(a.at == b.at && a.tris == b.tris && a.prim == b.prim, "pass {passes}");
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert!(bits(&a.rows) == bits(&b.rows) && bits(a.pos.as_flattened()) == bits(b.pos.as_flattened()));
+                if !more {
+                    break;
+                }
+                passes += 1;
+            }
+            assert!(passes > 6 && a.tris.len() > 5000, "{passes} passes, {} triangles", a.tris.len());
+        }
     }
 }

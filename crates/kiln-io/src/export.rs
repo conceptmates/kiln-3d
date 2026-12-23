@@ -14,9 +14,63 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
+/// A glTF document in memory: every buffer view of it is a buffer of its own, and pictures may still lie in their files.
+pub struct Parts {
+    /// The document. Pictures from a file on disk have its whole path as `uri`.
+    pub root: Value,
+    /// The buffers, by number.
+    pub bufs: Vec<Vec<u8>>,
+}
+
+impl Parts {
+    /// As one `.glb`: all buffers behind each other in one.
+    fn glb(mut self) -> Result<Vec<u8>, Error> {
+        let mut starts = Vec::with_capacity(self.bufs.len());
+        let mut len = 0usize;
+        for b in &self.bufs {
+            len = len.next_multiple_of(4);
+            starts.push(len);
+            len += b.len();
+        }
+        len = len.next_multiple_of(4);
+        for v in self.root.get_mut("bufferViews").and_then(Value::as_array_mut).into_iter().flatten() {
+            let i = v["buffer"].as_u64().unwrap_or(0) as usize;
+            v["buffer"] = json!(0);
+            v["byteOffset"] = json!(starts[i]);
+        }
+        if len > 0 {
+            self.root["buffers"] = json!([{ "byteLength": len }]);
+        } else if let Some(r) = self.root.as_object_mut() {
+            r.remove("buffers");
+        }
+        let mut json = serde_json::to_vec(&self.root).map_err(|e| Error::Json(e.to_string()))?;
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let total = 12 + 8 + json.len() + if len == 0 { 0 } else { 8 + len };
+        let mut o = Vec::with_capacity(total);
+        o.extend(b"glTF");
+        o.extend(2u32.to_le_bytes());
+        o.extend((total as u32).to_le_bytes());
+        o.extend((json.len() as u32).to_le_bytes());
+        o.extend(0x4E4F_534Au32.to_le_bytes());
+        o.extend(&json);
+        if len > 0 {
+            o.extend((len as u32).to_le_bytes());
+            o.extend(0x004E_4942u32.to_le_bytes());
+            let from = o.len();
+            // each is let go as soon as it is copied, so the meshes are there once
+            for (b, at) in self.bufs.into_iter().zip(starts) {
+                o.resize(from + at, 0);
+                o.extend(b);
+            }
+            o.resize(from + len, 0);
+        }
+        Ok(o)
+    }
+}
+
 /// Export result.
 pub struct Exported {
-    /// GLB bytes.
+    /// GLB bytes (none from [`parts`]).
     pub glb: Vec<u8>,
     /// `extras.json` contents.
     pub extras: Value,
@@ -89,11 +143,13 @@ pub fn invert(m: &Mat4) -> Mat4 {
 
 #[derive(Default)]
 struct W {
-    bin: Vec<u8>,
+    bufs: Vec<Vec<u8>>,
     views: Vec<Value>,
     acc: Vec<Value>,
     /// Leave out what hangs on what in a plant (`_PIVOT`, `_SWAY`): no renderer reads it.
     bare: bool,
+    /// Leave pictures in their files.
+    refer: bool,
 }
 
 const F32: u32 = 5126;
@@ -102,15 +158,12 @@ const U32: u32 = 5125;
 const U8: u32 = 5121;
 
 impl W {
-    fn view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
-        while !self.bin.len().is_multiple_of(4) {
-            self.bin.push(0);
-        }
-        let mut v = json!({"buffer": 0, "byteOffset": self.bin.len(), "byteLength": bytes.len()});
+    fn view(&mut self, bytes: Vec<u8>, target: Option<u32>) -> usize {
+        let mut v = json!({"buffer": self.bufs.len(), "byteOffset": 0, "byteLength": bytes.len()});
         if let Some(t) = target {
             v["target"] = json!(t);
         }
-        self.bin.extend_from_slice(bytes);
+        self.bufs.push(bytes);
         self.views.push(v);
         self.views.len() - 1
     }
@@ -123,7 +176,7 @@ impl W {
         minmax: bool,
         target: Option<u32>,
     ) -> usize {
-        let v = self.view(&le_bytes(data, f32::to_le_bytes), target);
+        let v = self.view(le_bytes(data, f32::to_le_bytes), target);
         let mut a =
             json!({"bufferView": v, "componentType": F32, "count": data.len() / n, "type": ty});
         if minmax && !data.is_empty() {
@@ -152,7 +205,7 @@ impl W {
                 .flat_map(|j| j.to_le_bytes())
                 .collect()
         };
-        let v = self.view(&bytes, Some(34962));
+        let v = self.view(bytes, Some(34962));
         self.acc.push(json!({"bufferView": v, "componentType": if small { U8 } else { U16 }, "count": data.len(), "type": "VEC4"}));
         self.acc.len() - 1
     }
@@ -167,7 +220,7 @@ impl W {
         } else {
             (le_bytes(data, u32::to_le_bytes), U32)
         };
-        let v = self.view(&bytes, Some(34963));
+        let v = self.view(bytes, Some(34963));
         self.acc.push(
             json!({"bufferView": v, "componentType": ct, "count": data.len(), "type": "SCALAR"}),
         );
@@ -247,7 +300,7 @@ fn mesh_json(w: &mut W, m: &Mesh, data: &MeshData, mat_idx: &HashMap<Id, usize>)
             attr.insert("_PIVOT".into(), json!(w.floats(&f, 3, "VEC3", false, tgt)));
         }
         if !p.sway.is_empty() && !w.bare {
-            let v = w.view(p.sway.as_flattened(), tgt);
+            let v = w.view(p.sway.as_flattened().to_vec(), tgt);
             w.acc.push(
                 json!({"bufferView": v, "componentType": U8, "count": p.sway.len(), "type": "VEC4"}),
             );
@@ -412,13 +465,20 @@ impl Images<'_> {
         }
         let (bytes, mime, name) = if r.frag.is_empty() {
             let p = self.assets.path(&r.file);
-            let b =
-                std::fs::read(&p).map_err(|e| Error::Io(p.display().to_string(), e.to_string()))?;
+            let io = |e: std::io::Error| Error::Io(p.display().to_string(), e.to_string());
             let stem = Path::new(&r.file)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            (b, glb::mime_of(&r.file).to_string(), stem)
+            if let Some(uri) = p.to_str().filter(|_| w.refer) {
+                if !std::fs::File::open(&p).and_then(|f| f.metadata()).map_err(io)?.is_file() {
+                    return Err(Error::Io(uri.into(), "is not a file".into()));
+                }
+                self.images.push(json!({"name": stem, "uri": uri}));
+                self.index.insert(key, self.images.len() - 1);
+                return Ok(self.images.len() - 1);
+            }
+            (std::fs::read(&p).map_err(io)?, glb::mime_of(&r.file).to_string(), stem)
         } else {
             let a = self.assets.get(&r.file)?;
             let glb::Frag::Img(i) = glb::resolve(&a.doc, &r.frag)? else {
@@ -433,14 +493,14 @@ impl Images<'_> {
                 .unwrap_or_else(|| format!("image{i}"));
             (b, m, name)
         };
-        // the renderer's texture loader reads PNG and JPEG: WebP goes in as PNG
-        let (bytes, mime) = if mime == "image/webp" || crate::webp::is_webp(&bytes) {
+        // a glTF file without extensions has PNG and JPEG: WebP goes in as PNG
+        let (bytes, mime) = if !w.refer && (mime == "image/webp" || crate::webp::is_webp(&bytes)) {
             let p = crate::webp::to_png(&bytes).map_err(|e| Error::Ref(format!("{key}: {e}")))?;
             (p.to_vec(), "image/png".to_string())
         } else {
             (bytes, mime)
         };
-        let v = w.view(&bytes, None);
+        let v = w.view(bytes, None);
         self.images
             .push(json!({"name": name, "bufferView": v, "mimeType": mime}));
         self.index.insert(key, self.images.len() - 1);
@@ -740,6 +800,23 @@ fn euler_keys(t: &Track, interp: &mut Interp, fps: f32) -> (Vec<f32>, Vec<[f64; 
 /// assert_eq!(doc.meshes().count(), 1);
 /// ```
 pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
+    let (mut e, p) = written(s, assets, false)?;
+    e.glb = p.glb()?;
+    Ok(e)
+}
+
+/// The same for a program that reads it right away, as [`Parts`]: nothing is packed, and the pictures stay in their files.
+///
+/// ```
+/// use kiln_io::{export, glb::Assets};
+/// let (e, p) = export::parts(&kiln_ir::Scene::new("x"), &mut Assets::new(".")).unwrap();
+/// assert!(e.glb.is_empty() && p.root["scenes"][0]["name"] == "x" && p.bufs.is_empty());
+/// ```
+pub fn parts(s: &Scene, assets: &mut Assets) -> Result<(Exported, Parts), Error> {
+    written(s, assets, true)
+}
+
+fn written(s: &Scene, assets: &mut Assets, refer: bool) -> Result<(Exported, Parts), Error> {
     // physics: simulated here (or read from the bake cache), so no native route renders it unbaked
     let own: Vec<Id> = s.clips.iter().map(|c| c.id).collect();
     let t = crate::times::step("physics");
@@ -770,6 +847,7 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
     let s: &Scene = &lowered;
     let mut w = W {
         bare: assets.levels.is_some(),
+        refer,
         ..Default::default()
     };
     let mut used: BTreeSet<&'static str> = BTreeSet::new();
@@ -852,7 +930,10 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
                         }
                         match held.get(&key) {
                             Some(d) => std::borrow::Cow::Borrowed(d),
-                            None => std::borrow::Cow::Owned(load::mesh_data(assets, r)?),
+                            None => std::borrow::Cow::Owned(match assets.meshes.remove(&key) {
+                                Some(d) => d,
+                                None => load::mesh_data(assets, r)?,
+                            }),
                         }
                     }
                 }
@@ -863,6 +944,7 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
         meshes.push(mesh_json(&mut w, m, &data, &mat_idx));
         mesh_idx.insert(m.id, meshes.len() - 1);
     }
+    assets.meshes.clear();
     for m in &s.meshes {
         if !mesh_idx.contains_key(&m.id) {
             dropped.insert(format!("mesh {} (unused)", m.name));
@@ -1069,9 +1151,6 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
         anims.push(a);
     }
 
-    while !w.bin.len().is_multiple_of(4) {
-        w.bin.push(0);
-    }
     let mut root = json!({
         "asset": {"version": "2.0", "generator": concat!("kiln ", env!("CARGO_PKG_VERSION"))},
         "scene": 0, "scenes": [{"name": s.name, "nodes": roots}], "nodes": nodes
@@ -1091,31 +1170,12 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
     put(&mut root, "animations", anims);
     put(&mut root, "accessors", std::mem::take(&mut w.acc));
     put(&mut root, "bufferViews", std::mem::take(&mut w.views));
-    if !w.bin.is_empty() {
-        root["buffers"] = json!([{ "byteLength": w.bin.len() }]);
-    }
+    put(&mut root, "buffers", w.bufs.iter().map(|b| json!({"byteLength": b.len()})).collect());
     if !lights.is_empty() {
         root["extensions"] = json!({"KHR_lights_punctual": {"lights": lights}});
     }
     if !used.is_empty() {
         root["extensionsUsed"] = json!(used);
-    }
-    let mut json_bytes = serde_json::to_vec(&root).map_err(|e| Error::Json(e.to_string()))?;
-    while !json_bytes.len().is_multiple_of(4) {
-        json_bytes.push(b' ');
-    }
-    let mut glb_bytes = Vec::with_capacity(28 + json_bytes.len() + w.bin.len());
-    let total = 12 + 8 + json_bytes.len() + if w.bin.is_empty() { 0 } else { 8 + w.bin.len() };
-    glb_bytes.extend(b"glTF");
-    glb_bytes.extend(2u32.to_le_bytes());
-    glb_bytes.extend((total as u32).to_le_bytes());
-    glb_bytes.extend((json_bytes.len() as u32).to_le_bytes());
-    glb_bytes.extend(0x4E4F_534Au32.to_le_bytes());
-    glb_bytes.extend(&json_bytes);
-    if !w.bin.is_empty() {
-        glb_bytes.extend((w.bin.len() as u32).to_le_bytes());
-        glb_bytes.extend(0x004E_4942u32.to_le_bytes());
-        glb_bytes.extend(&w.bin);
     }
     let ex = extras::build(&resolved, &base);
     let keys = |f: &dyn Fn(&Track) -> bool| -> Vec<Track> {
@@ -1129,8 +1189,8 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
         _ => None,
     });
     let lights = lights.collect();
-    Ok(Exported {
-        glb: glb_bytes,
+    let e = Exported {
+        glb: vec![],
         extras: ex,
         dropped: dropped.into_iter().collect(),
         clouds,
@@ -1139,7 +1199,8 @@ pub fn export(s: &Scene, assets: &mut Assets) -> Result<Exported, Error> {
         shown: keys(&|t| t.prop == Prop::Vis),
         nodes: s.objects.iter().map(|o| o.id).collect(),
         graphs: s.materials.iter().filter(|m| m.graph.is_some()).cloned().collect(),
-    })
+    };
+    Ok((e, Parts { root, bufs: w.bufs }))
 }
 
 /// Export to `out` (GLB) and write `extras.json` next to it (`<stem>.extras.json`, or `extras.json`

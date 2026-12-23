@@ -27,6 +27,9 @@ pub(crate) fn scan(line: &str, no: usize, lenient: bool) -> Result<Vec<Tok>, Err
 
 /// The character a comment begins at.
 pub(crate) fn comment(line: &str) -> Option<usize> {
+    if !line.contains('#') {
+        return None;
+    }
     split_line(line, 1, true).ok()?.1
 }
 

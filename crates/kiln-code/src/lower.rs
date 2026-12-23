@@ -167,6 +167,7 @@ static LIB: LazyLock<Vec<St>> =
     LazyLock::new(|| parse(include_str!("lib.kc")).expect("the library parses"));
 static READY: LazyLock<Mutex<Vec<Arc<Ready>>>> = LazyLock::new(Default::default);
 static BAKES: LazyLock<Mutex<Vec<Baked>>> = LazyLock::new(Default::default);
+static SAID: LazyLock<Mutex<Vec<(u128, Vec<String>)>>> = LazyLock::new(Default::default);
 /// Compiled blocks kept.
 const KEEP: usize = 128;
 /// Floats of bakes kept in memory.
@@ -190,6 +191,7 @@ pub fn library() -> Vec<String> {
 pub fn forget() {
     READY.lock().expect("no panic inside").clear();
     BAKES.lock().expect("no panic inside").clear();
+    SAID.lock().expect("no panic inside").clear();
 }
 
 fn compiled(c: &Code, text: &str, env: &Seen) -> R<(Arc<Ready>, bool)> {
@@ -293,6 +295,33 @@ fn bake(
         }
     }
     Ok((keep(Arc::new(v)), false))
+}
+
+/// What the code of a bake said: kept with the bake, so a bake that is used again says the same.
+fn said(key: u128, cache: Option<&Path>, kept: bool, log: Vec<String>) -> Vec<String> {
+    let mut all = SAID.lock().expect("no panic inside");
+    let file = cache.map(|d| d.join(format!("{key:032x}.log")));
+    if let Some(l) = all.iter().find(|l| kept && l.0 == key) {
+        return l.1.clone();
+    }
+    let log = match (&file, kept) {
+        (Some(f), true) => std::fs::read_to_string(f)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default(),
+        (Some(f), false) if !log.is_empty() && f.with_extension("f32").exists() => {
+            // a cache that cannot be written only says less
+            let _ = std::fs::write(f, serde_json::to_string(&log).unwrap_or_default());
+            log
+        }
+        _ => log,
+    };
+    all.retain(|l| l.0 != key);
+    if all.len() >= KEEP {
+        all.remove(0);
+    }
+    all.push((key, log.clone()));
+    log
 }
 
 /// All parts, or the error of the earliest one: the same mistake is reported on every run.
@@ -876,7 +905,7 @@ fn frames(
     let st = Stat {
         frames: fr.len(),
         kept,
-        log: log.into_iter().take(200).map(|l| l.2).collect(),
+        log: said(key, h.cache.as_deref(), kept, log.into_iter().take(200).map(|l| l.2).collect()),
         ..Default::default()
     };
     Ok((out, st))

@@ -361,6 +361,16 @@ fn noise_behind_a_hard_edge_does_not_fade() {
     }
 }
 
+#[test]
+fn the_threads_of_weave_fade_far_away() {
+    let g = graph("weave(scale=16)", library()).unwrap();
+    let u = compile::uses(&g);
+    let fine: Vec<_> = g.nodes.iter().zip(&u).filter(|(n, _)| matches!(n.kind.as_str(), "wave" | "noise")).collect();
+    assert_eq!(fine.len(), 5);
+    assert!(fine.iter().all(|(_, u)| u.steep <= 3.0), "{fine:?}");
+    assert!(!g.nodes.iter().any(|n| matches!(n.kind.as_str(), "checker" | "fract" | "floor")));
+}
+
 /// A material with a colour, a normal and a height picture, repeated, turned and moved.
 fn pictured() -> kiln_ir::Material {
     use kiln_ir::{AssetRef, Tex, TexSlot, TexXf};

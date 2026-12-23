@@ -4,7 +4,8 @@ use crate::Error;
 use gltf::Document;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::SystemTime;
 
 const MAGIC: &[u8; 4] = b"glTF";
 const CHUNK_JSON: u32 = 0x4E4F_534A;
@@ -210,6 +211,30 @@ pub struct Asset {
     pub path: PathBuf,
     pub doc: Document,
     pub buffers: Vec<Vec<u8>>,
+}
+
+/// The file at `path`: who asks while another still has it open gets the same one, so that a big scene is in memory once
+/// though several steps look at it, each with its own [`Assets`]. A file that has changed is read again.
+fn shared(path: &Path) -> Result<Arc<Asset>, Error> {
+    type Open = HashMap<PathBuf, (SystemTime, u64, Weak<Asset>)>;
+    static OPEN: LazyLock<Mutex<Open>> = LazyLock::new(Mutex::default);
+    let is = std::fs::metadata(path).and_then(|m| Ok((m.modified()?, m.len()))).ok();
+    // a `.gltf` has its meshes in files of their own, which may change alone
+    let is = is.filter(|_| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb")));
+    let open = || OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, len)) = is {
+        let has = open().get(path).filter(|f| (f.0, f.1) == (at, len)).and_then(|f| f.2.upgrade());
+        if let Some(a) = has {
+            return Ok(a);
+        }
+    }
+    let a = Arc::new(Asset::open(path)?);
+    if let Some((at, len)) = is {
+        let mut o = open();
+        o.retain(|_, f| f.2.strong_count() > 0);
+        o.insert(path.to_path_buf(), (at, len, Arc::downgrade(&a)));
+    }
+    Ok(a)
 }
 
 impl Asset {
@@ -540,16 +565,49 @@ pub struct Assets {
     pub places: std::sync::Arc<HashMap<kiln_ir::Id, Vec<kiln_ir::math::Mat4>>>,
     /// The film of `world pano=`, after [`crate::export::export`].
     pub reel: Option<crate::pano::Reel>,
-    map: HashMap<PathBuf, Asset>,
+    /// Meshes of files as [`crate::fit`] held them against the cameras, by reference.
+    pub(crate) measured: HashMap<String, Arc<Vec<crate::fit::Part>>>,
+    /// And as they were read for it: the export takes them.
+    pub(crate) meshes: HashMap<String, kiln_ir::MeshData>,
+    /// For a first load: a renderer lets the files go ([`Assets::keep`]) as soon as the scene is made from them.
+    pub once: bool,
+    map: HashMap<PathBuf, Arc<Asset>>,
     /// Every file asked for, as it was when it was first asked for.
     seen: Mutex<HashMap<PathBuf, Option<Stamp>>>,
 }
 
 /// Size and time of change of a file.
-type Stamp = (u64, Option<std::time::SystemTime>);
+type Stamp = (u64, Option<SystemTime>);
 
 fn stamp(p: &Path) -> Option<Stamp> {
     std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+/// Remember what `p` is, the first time it is asked for.
+fn see(seen: &Mutex<HashMap<PathBuf, Option<Stamp>>>, p: &Path) {
+    let held = || seen.lock().unwrap_or_else(|e| e.into_inner());
+    if !held().contains_key(p) {
+        let now = stamp(p);
+        held().entry(p.to_path_buf()).or_insert(now);
+    }
+}
+
+/// Read an asset; the files a `.gltf` names are remembered too.
+fn read_in(seen: &Mutex<HashMap<PathBuf, Option<Stamp>>>, p: &Path) -> Result<Arc<Asset>, Error> {
+    see(seen, p);
+    let a = shared(p)?;
+    let buffers = a.doc.buffers().filter_map(|b| match b.source() {
+        gltf::buffer::Source::Uri(u) => Some(u),
+        gltf::buffer::Source::Bin => None,
+    });
+    let images = a.doc.images().filter_map(|i| match i.source() {
+        gltf::image::Source::Uri { uri, .. } => Some(uri),
+        gltf::image::Source::View { .. } => None,
+    });
+    for uri in buffers.chain(images).filter(|u| !u.starts_with("data:")) {
+        see(seen, &p.with_file_name("").join(percent_decode(uri)));
+    }
+    Ok(a)
 }
 
 impl Assets {
@@ -571,6 +629,9 @@ impl Assets {
             poured: vec![],
             places: Default::default(),
             reel: None,
+            measured: HashMap::new(),
+            meshes: HashMap::new(),
+            once: false,
             map: HashMap::new(),
             seen: Mutex::default(),
         }
@@ -584,11 +645,7 @@ impl Assets {
     /// Resolved filesystem path of an asset file reference.
     pub fn path(&self, file: &str) -> PathBuf {
         let p = self.base.join(file); // an absolute one stays as it is
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.contains_key(&p) {
-            seen.insert(p.clone(), stamp(&p));
-        }
-        drop(seen);
+        see(&self.seen, &p);
         p
     }
 
@@ -621,28 +678,94 @@ impl Assets {
     pub fn get(&mut self, file: &str) -> Result<&Asset, Error> {
         let p = self.path(file);
         if !self.map.contains_key(&p) {
-            let a = Asset::open(&p)?;
-            // the files a .gltf names
-            let buffers = a.doc.buffers().filter_map(|b| match b.source() {
-                gltf::buffer::Source::Uri(u) => Some(u),
-                gltf::buffer::Source::Bin => None,
-            });
-            let images = a.doc.images().filter_map(|i| match i.source() {
-                gltf::image::Source::Uri { uri, .. } => Some(uri),
-                gltf::image::Source::View { .. } => None,
-            });
-            for uri in buffers.chain(images).filter(|u| !u.starts_with("data:")) {
-                self.path(&p.with_file_name("").join(percent_decode(uri)).to_string_lossy());
-            }
+            let a = read_in(&self.seen, &p)?;
             self.map.insert(p.clone(), a);
         }
         Ok(&self.map[&p])
+    }
+
+    /// Open these files at the same time, so that [`Assets::get`] has them. One that cannot be read is left to `get`,
+    /// which says why.
+    ///
+    /// ```
+    /// let mut a = kiln_io::glb::Assets::new(".");
+    /// a.open(&["none.glb", "none2.glb"]);
+    /// assert!(a.held("none.glb").is_none() && a.get("none.glb").is_err());
+    /// ```
+    pub fn open(&mut self, files: &[&str]) {
+        let mut todo: Vec<PathBuf> = files.iter().map(|f| self.base.join(f)).filter(|p| !self.map.contains_key(p)).collect();
+        todo.sort_unstable();
+        todo.dedup();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(todo.len());
+        if cores < 2 {
+            return;
+        }
+        let (seen, next) = (&self.seen, Mutex::new(todo.into_iter()));
+        let one = || {
+            let mut got = vec![];
+            loop {
+                let Some(p) = next.lock().unwrap_or_else(|e| e.into_inner()).next() else { break got };
+                if let Ok(a) = read_in(seen, &p) {
+                    got.push((p, a));
+                }
+            }
+        };
+        let got: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..cores).map(|_| s.spawn(one)).collect();
+            all.into_iter().flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        });
+        self.map.extend(got);
+    }
+
+    /// The asset, if it is loaded already.
+    pub fn held(&self, file: &str) -> Option<&Asset> {
+        self.map.get(&self.base.join(file)).map(|a| &**a)
+    }
+
+    /// Let every file go but `files`, once what is in them has been taken over; [`Assets::get`] opens one again when it is
+    /// asked for.
+    ///
+    /// ```
+    /// let mut a = kiln_io::glb::Assets::new(".");
+    /// a.keep(["walk.glb"]);
+    /// assert!(a.get("no.glb").is_err());
+    /// ```
+    pub fn keep<'a>(&mut self, files: impl IntoIterator<Item = &'a str>) {
+        let paths: Vec<PathBuf> = files.into_iter().map(|f| self.path(f)).collect();
+        self.map.retain(|p, _| paths.contains(p));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two who look at a file at once have one copy of it; when nobody has it any more, or it has changed, it is read again.
+    #[test]
+    fn a_file_is_in_memory_once() {
+        let dir = std::env::temp_dir().join(format!("kiln-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let json = format!(r#"{{"asset":{{"version":"2.0"}},"meshes":[],"nodes":[{{"name":"{name}"}}]}}"#);
+            let json = format!("{json:<width$}", width = json.len().next_multiple_of(4));
+            let head = [0x4654_6C67, 2, 20 + json.len() as u32, json.len() as u32, 0x4E4F_534A];
+            let mut b: Vec<u8> = head.iter().flat_map(|x| x.to_le_bytes()).collect();
+            b.extend(json.as_bytes());
+            std::fs::write(dir.join("a.glb"), b).unwrap();
+        };
+        file("One");
+        let (mut a, mut b) = (Assets::new(&dir), Assets::new(&dir));
+        let at = |a: &mut Assets| a.get("a.glb").unwrap() as *const Asset;
+        assert_eq!(at(&mut a), at(&mut b));
+        file("Another");
+        let name = |a: &mut Assets| a.get("a.glb").unwrap().doc.nodes().next().unwrap().name().unwrap().to_string();
+        assert_eq!((name(&mut a), name(&mut Assets::new(&dir))), ("One".into(), "Another".into()));
+        a.keep(["a.glb"]);
+        assert_eq!(name(&mut a), "One");
+        a.keep([]);
+        assert_eq!(name(&mut a), "Another");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn glb_split_roundtrip() {

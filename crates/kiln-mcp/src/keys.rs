@@ -27,8 +27,19 @@ pub struct KeyLine {
     pub strength: bool,
 }
 
-fn nums(v: &str) -> Option<Vec<f32>> {
-    v.split(',').map(|x| x.trim().parse::<f32>().ok()).collect()
+/// Numbers; angles come in degrees or as `1.57rad`, a colour also as `#ff8000`: as on every other line.
+fn nums(v: &str, p: Prop) -> Option<Vec<f32>> {
+    if p == Prop::Color {
+        if let Some(c) = crate::words::colour(v) {
+            return kiln_lang::num::hex_to_linear(&c).map(|c| c[..3].to_vec());
+        }
+    }
+    let angle = p == Prop::Rot || p.is_angle();
+    let one = |x: &str| match x.strip_suffix("rad").filter(|_| angle) {
+        Some(r) => r.parse::<f32>().ok().map(f32::to_degrees),
+        None => x.parse::<f32>().ok(),
+    };
+    v.split(',').map(|x| one(x.trim())).collect()
 }
 
 /// Parse the words after `key`.
@@ -41,6 +52,9 @@ fn nums(v: &str) -> Option<Vec<f32>> {
 /// assert_eq!(k.vals[1].1, vec![2.0, 2.0, 2.0]);
 /// assert_eq!(k.vals[2], (kiln_ir::Prop::Vis, vec![0.0]));
 /// assert!(kiln_mcp::keys::parse(&kiln_mcp::text::tokens("key Box rot=1,2,3")).is_err());
+/// let v = |l: &str| kiln_mcp::keys::parse(&kiln_mcp::text::tokens(l)[1..]).unwrap().vals[0].1.clone();
+/// assert!((v("key Box frame=1 rot=0,0,1.5rad")[2] - 1.5).abs() < 1e-6);
+/// assert_eq!(v("key Sun frame=1 color=#ff0000"), [1.0, 0.0, 0.0]);
 /// ```
 pub fn parse(toks: &[Tok]) -> Result<KeyLine, ToolError> {
     let err = |msg: String, col: usize| ToolError::new("E_PARSE", msg, HINT).at(1, col);
@@ -108,13 +122,12 @@ pub fn parse(toks: &[Tok]) -> Result<KeyLine, ToolError> {
             "focus" => (Prop::Focus, 1),
             "fstop" => (Prop::Fstop, 1),
             _ => {
-                return Err(err(
-                    format!("unknown key '{key}' for key; valid: frame pos rot scale vis interp clear lens focus fstop power strength color radius angle cone size"),
-                    t.col,
-                ))
+                let mut e = err(format!("unknown key '{key}' for key"), t.col);
+                e.hint = "valid: frame pos rot scale vis interp clear lens focus fstop power strength color radius angle cone size".into();
+                return Err(e);
             }
         };
-        let mut x = nums(v).ok_or_else(bad)?;
+        let mut x = nums(v, prop).ok_or_else(bad)?;
         if matches!(prop, Prop::Scale | Prop::Size) && x.len() == 1 {
             x = vec![x[0]; w];
         }

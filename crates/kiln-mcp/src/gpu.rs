@@ -5,6 +5,7 @@ use kiln_ir::Scene;
 use kiln_oracle::Image;
 use kiln_render::{Assets, Mp4Writer, RenderRequest, Session, ShotId, VideoOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Resident `kiln-render` session: one scene, or the scenes of a video edit ([`EditScenes`]).
@@ -20,6 +21,10 @@ pub struct GpuRender {
     still: bool,
     filming: bool,
     sum: std::cell::RefCell<kiln_render::StillSum>,
+    /// Pictures that are too small ([`crate::geolower::small`]), and what was said of them last.
+    small: (String, String),
+    /// A folder's files, opened to measure a scene that is not loaded yet.
+    fresh: Option<(PathBuf, Assets)>,
     /// What liquids said when they were simulated, and how many of these a reply had.
     told: (Vec<String>, usize),
 }
@@ -72,6 +77,22 @@ fn conv(e: kiln_render::RenderError) -> BackendError {
     BackendError::new(code, e.message, hint)
 }
 
+/// ms of the longest load of a scene in this program.
+static LOADED: AtomicU64 = AtomicU64::new(0);
+
+struct Load(Instant);
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        LOADED.fetch_max(self.0.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Seconds the longest load of a scene took in this program.
+pub fn load_secs() -> f64 {
+    LOADED.load(Ordering::Relaxed) as f64 / 1e3
+}
+
 impl GpuRender {
     /// Open a session (`E_NO_GPU` without a usable GPU).
     pub fn new() -> Result<GpuRender, BackendError> {
@@ -84,6 +105,8 @@ impl GpuRender {
             still: false,
             filming: false,
             sum: Default::default(),
+            small: Default::default(),
+            fresh: None,
             told: Default::default(),
         })
     }
@@ -166,8 +189,10 @@ impl GpuRender {
             _ => {
                 // a full load replaces the active shot in place and frees the old copy
                 // (kiln-render k74; P2 room r1/r2 rendered a stale first scene for ~50 calls)
-                let mut a = Assets::new(dir);
+                let a = self.fresh.take().filter(|(d, a)| d == dir && a.unchanged());
+                let mut a = a.map_or_else(|| Assets::new(dir), |x| x.1);
                 a.poured = self.on.poured.clone();
+                a.once = true;
                 let _t = kiln_io::times::step("full load");
                 let r = match self.on.shot {
                     Some(_) => self.s.reload_ir_with(scene, &mut a, &ir_opts()),
@@ -183,6 +208,7 @@ impl GpuRender {
                         return Err(conv(e));
                     }
                 }
+                a.once = false;
                 self.on.assets = Some(a);
                 self.on.dir = dir.to_path_buf();
             }
@@ -288,6 +314,10 @@ impl RenderBackend for GpuRender {
     fn backend(&self) -> String {
         "kiln-render".into()
     }
+    fn card(&self) -> Option<crate::backend::Card> {
+        let held = self.s.memory().allocated_bytes >> 20;
+        Some(crate::backend::Card { held, free: self.s.free_memory_mb() })
+    }
     /// pt results name the denoiser that ran (`jolteon-vulkan+oidn-cuda`, `+kiln`, `+off`).
     fn engine(&self, mode: NativeMode) -> String {
         match (mode, self.s.last_denoise().0) {
@@ -316,7 +346,12 @@ impl RenderBackend for GpuRender {
     }
     fn told(&mut self) -> String {
         let new = std::mem::replace(&mut self.told.1, self.told.0.len());
-        self.told.0[new..].iter().map(|l| format!("\n{l}")).collect()
+        let mut all: String = self.told.0[new..].iter().map(|l| format!("\n{l}")).collect();
+        if self.small.0 != self.small.1 {
+            self.small.1 = self.small.0.clone();
+            all += &self.small.0;
+        }
+        all
     }
     fn sync(&mut self, scene: &Scene, dir: &Path) -> Result<(), BackendError> {
         self.still = scene.render.still;
@@ -325,12 +360,27 @@ impl RenderBackend for GpuRender {
             return Ok(());
         }
         let written = scene;
+        let _load = Load(Instant::now());
         let _all = kiln_io::times::step("sync");
         let t = kiln_io::times::step("code and geo");
         let (scene, _) = crate::geolower::lowered_at(scene, dir, self.on.window);
         let scene = &*scene;
         // geo graphs: evaluated here, instances arrive as objects sharing one mesh id
         let (low, _) = crate::geolower::lowered(scene, dir);
+        drop(t);
+        let t = kiln_io::times::step("picture sizes");
+        // with the files that are open already, or that the full load goes on with
+        let open = self.on.assets.as_mut().filter(|a| self.on.dir == dir && a.unchanged());
+        let (low, fits) = match open {
+            Some(a) => crate::geolower::fitted(written, low, self.on.window, a),
+            None => {
+                let mut a = Assets::new(dir);
+                let r = crate::geolower::fitted(written, low, self.on.window, &mut a);
+                self.fresh = Some((dir.to_path_buf(), a));
+                r
+            }
+        };
+        self.small.0 = crate::geolower::small(&fits);
         drop(t);
         let t = kiln_io::times::step("relief");
         let low = crate::geolower::raised(written, low, dir);
@@ -362,6 +412,9 @@ impl RenderBackend for GpuRender {
         self.s.reset_history();
         Ok(())
     }
+    fn afresh(&mut self) {
+        self.s.reset_history();
+    }
     fn frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError> {
         // one frame alone is always traced in full
         self.s.hold_still(true);
@@ -383,15 +436,33 @@ impl RenderBackend for GpuRender {
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         between: &mut crate::backend::Between,
     ) -> Result<(), BackendError> {
+        let r = self.film_start(frames, req).and_then(|()| self.film(frames, fps, req, out, each, between));
+        self.film_end(r.is_ok());
+        r
+    }
+    fn film_start(&mut self, frames: &[i32], req: &FrameReq) -> Result<(), BackendError> {
+        self.sum.take();
         self.filming = self.still && req.mode == NativeMode::Pt && frames.len() > 1;
         self.s.set_still(self.filming);
-        let r = self.film(frames, fps, req, out, each, between);
+        self.need(frames)
+    }
+    fn film_frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError> {
+        let f = self.picture(f64::from(frame), None, req)?;
+        if let Some(s) = self.s.last_still().filter(|_| self.filming) {
+            self.sum.borrow_mut().add(s);
+        }
+        Ok(Image {
+            w: f.width,
+            h: f.height,
+            rgba: f.rgba,
+        })
+    }
+    fn film_end(&mut self, ok: bool) {
         self.filming = false;
         self.s.set_still(false);
-        if r.is_err() {
+        if !ok {
             self.sum.take();
         }
-        r
     }
     fn layers(&mut self, ask: Option<&crate::layerfile::Ask>) -> Result<(), BackendError> {
         crate::layerfile::want(&mut self.s, ask)
@@ -423,22 +494,13 @@ impl GpuRender {
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         between: &mut crate::backend::Between,
     ) -> Result<(), BackendError> {
-        self.need(frames)?;
         let opts = VideoOptions {
             fps: fps as f64,
             ..Default::default()
         };
         let mut w = Mp4Writer::start(out, req.w, req.h, &opts).map_err(conv)?;
         for f in frames {
-            let fr = self.picture(f64::from(*f), None, req)?;
-            if let Some(s) = self.s.last_still().filter(|_| self.filming) {
-                self.sum.borrow_mut().add(s);
-            }
-            let img = Image {
-                w: fr.width,
-                h: fr.height,
-                rgba: fr.rgba,
-            };
+            let img = self.film_frame(*f, req)?;
             each(*f, &img)?;
             w.push(img.rgba).map_err(conv)?;
             match between(self) {

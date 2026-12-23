@@ -195,7 +195,7 @@ pub const TOPICS: &[Topic] = &[
     t(
         &["obj", "object"],
         "a thing in the scene: a mesh at pos (metres), rot (degrees), scale; parent=<obj> moves with it, hide=true, \
-         shadow=off, camera=off. Without mesh= an empty.",
+         shadow=off, camera=off; mat=none, parent=none take them off, pos= stays as it is written. Without mesh= an empty.",
         "mesh leg cube size=0.2\nobj Table pos=0,0,0\nobj Leg mesh=leg parent=Table pos=0.5,0,0.1",
     ),
     t(

@@ -564,7 +564,7 @@ mod tests {
         for i in 0..=n {
             for j in 0..=m {
                 let (a, b) = (
-                    i as f32 / n as f32 * 3.141_592_7,
+                    i as f32 / n as f32 * std::f32::consts::PI,
                     j as f32 / m as f32 * 6.283_185_5,
                 );
                 // the seam and the poles are the same places to the bit
@@ -595,7 +595,7 @@ mod tests {
     fn ramp() -> PrimData {
         let mut p = PrimData::default();
         for i in 0..=80 {
-            let a = i as f32 / 80.0 * 4.0 * 3.141_592_7;
+            let a = i as f32 / 80.0 * 4.0 * std::f32::consts::PI;
             for r in [1.0, 2.0] {
                 p.positions.push([r * a.cos(), r * a.sin(), a * 0.1]);
             }

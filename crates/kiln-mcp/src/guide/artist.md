@@ -185,8 +185,8 @@ is one of its own. Text before the first `##` is not shown. `tests/guide.rs` run
 
 ## window
 - A room: sel=interior. Its light on a wall: light Key pattern=window aim=Hero (also blinds, leaves).
-- mode=fast lights a room by itself, its mirrors show the room a little soft; off: world room_light=false
-- The pane: part=window_frame lets the sun in by itself (off: mat window_frame_glass shadow=full); own pane: mat Pane transmission=1 rough=0 shadow=clear
+- mode=fast lights a room by itself, mirrors show it soft; off: world room_light=false
+- The pane: part=window_frame lets the sun in (off: mat window_frame_glass shadow=full); your own: mat Pane transmission=1 rough=0 shadow=clear
 
 ## night
 - world color=0.01,0.015,0.03; light Moon sun strength=0.1 temp=8000 rot=50,0,150 | from behind

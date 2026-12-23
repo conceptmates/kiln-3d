@@ -228,7 +228,9 @@ fn as_far_as_the_camera_sees() {
     let far = "obj Moon mesh=body pos=0,0,2000 scale=1200\ncam C pos=0,-3000,2000 rot=90,0,0 fstop=8 focus_obj=Moon";
     let l = line(far);
     assert!(l.contains("0% seen") && l.contains("beyond clip=0.1,1000") && l.contains("fix: cam C clip=0.01,10000"), "{l}");
-    assert!(fixed(far, &l).contains("75% seen"), "{}", fixed(far, &l));
+    // what is above and below the picture is cut, not hidden
+    let l = fixed(far, &l);
+    assert!(l.contains("100% seen") && l.contains("cut top bottom") && !l.contains("hides"), "{l}");
 }
 
 /// Thousands of things: a camera is still answered at once, and what it says is the same.

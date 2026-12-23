@@ -213,7 +213,7 @@ fn inputs(scene: &Scene, q: &Sequence, dir: &Path, out: &mut Vec<Item>) {
     let missing = |what: &str, name: &str, f: &str| {
         Item::hard(
             "E_SEQ_FILE",
-            format!("{what} {name}: no file {f} (paths are relative to the .kiln file)"),
+            format!("{what} {name}: no file {f} (paths are relative to the .kiln file); {}", crate::near::files(dir, f)),
         )
     };
     for st in &q.strips {

@@ -64,6 +64,73 @@ pub fn kiln_rich(scene: &Scene) -> bool {
     world || f.land.is_some() || f.clouds.is_some() || scene.kiln_splats || !scene.kiln_strands.is_empty() || !f.bodies.is_empty() || scene.materials.iter().any(|m| m.textures.kiln_sss[3] > 0.0)
 }
 
+/// kiln patch k155: the parts of the path tracer that a build can lack, in the order of the bits of `KILN_PARTS` (`KILN_PART`,
+/// `KILN_ALSO` and `KILN_SURE` in `shaders.metal`), and whether a scene needs them.
+pub const PARTS: [(&str, fn(&Scene) -> bool); 17] = [
+    ("fog", |s| s.volume.is_active() || !s.kiln_fog.bodies.is_empty() || s.kiln_fog.land.is_some()),
+    // of the renderer below: relief, wear, dust, scratches, decals
+    ("detail", |s| {
+        let on = |d: &jolteon_ir::SurfaceDetail| {
+            [d.bevel_radius, d.kiln_bevel_radius, d.bump_amplitude, d.smudge_roughness, d.edge_wear, d.cavity_dirt, d.joint_grime, d.dust, d.scratches].iter().any(|v| *v != 0.0)
+        };
+        !s.decals.is_empty() || s.materials.iter().any(|m| on(&m.detail))
+    }),
+    ("bevel", |s| s.materials.iter().any(|m| m.detail.kiln_bevel_radius != 0.0)),
+    ("matte", |s| s.objects.iter().any(|o| o.kiln_holdout || o.is_shadow_catcher)),
+    ("toon", |s| s.materials.iter().any(|m| m.textures.kiln_toon_ramp.is_some())),
+    ("hologram", |s| s.materials.iter().any(|m| m.detail.collimated_axis != [0.0; 3])),
+    ("program", |s| s.materials.iter().any(|m| !m.svm.is_empty())),
+    // light rays that pass glass and take its colour: never with Blender's limits (k56)
+    ("tinted_shadow", |s| s.cycles_sampling.is_none()),
+    // the switches KILN_PT_QMC and KILN_PT_AUX (k97, k98)
+    ("trial", |_| false), // `kiln_parts`
+    ("hair", |s| !s.kiln_strands.is_empty()),
+    ("skin", |s| s.materials.iter().any(|m| m.textures.kiln_sss[3] > 0.0)),
+    ("uneven", |s| s.volume.is_active() && s.kiln_fog.noise[0] > 0.0),
+    ("clouds", |s| s.kiln_fog.clouds.is_some()),
+    ("land", |s| s.kiln_fog.land.is_some()),
+    ("splats", |s| s.kiln_splats),
+    ("bodies", |s| !s.kiln_fog.bodies.is_empty()),
+    ("particles", |_| false), // known from what was uploaded: `kiln_parts` too
+];
+
+const fn mask(parts: &[usize]) -> u32 {
+    let (mut m, mut i) = (0, 0);
+    while i < parts.len() {
+        m |= 1 << parts[i];
+        i += 1;
+    }
+    m
+}
+
+/// kiln patch k160: the path tracers that there are, and the parts they have. A scene takes the first one that has all it needs. Few,
+/// because the graphics card's driver compiles each for up to a minute or two when it is first used.
+pub const BUILDS: [(&str, u32); 6] = [
+    ("lean", 0),
+    ("fur", mask(&[9, 10])),
+    ("film", mask(&[0, 6, 9, 10, 11])),
+    ("sparks", mask(&[0, 6, 16])),
+    ("plain", mask(&[0, 1, 2, 3, 4, 5, 6, 7, 8])),
+    ("whole", mask(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])),
+];
+
+/// Is one of the switches for tried things set, by the names of its variables?
+pub fn kiln_trial(set: impl Fn(&str) -> bool) -> bool {
+    ["KILN_PT_QMC", "KILN_PT_AUX"].into_iter().any(set)
+}
+
+/// The parts of the path tracer that the scene needs, at any time: nothing that `PARTS` looks at can have keys (`Prop` in
+/// kiln-ir), and what appears later (fog bodies, smoke, hair, hidden objects) is in the scene from the start.
+pub fn kiln_parts(scene: &Scene, particles: bool, trial: bool) -> u32 {
+    let needs = |i: &usize| PARTS[*i].1(scene) || (particles && PARTS[*i].0 == "particles") || (trial && PARTS[*i].0 == "trial");
+    (0..PARTS.len()).filter(needs).fold(0, |m, i| m | 1 << i)
+}
+
+/// The first of [`BUILDS`] that has the parts `need`.
+pub fn kiln_build(need: u32) -> usize {
+    BUILDS.iter().position(|b| need & !b.1 == 0).unwrap_or(BUILDS.len() - 1)
+}
+
 /// Materials whose triangles are looked at one by one: their objects are in the alpha groups of the ray masks.
 const ALPHA_GROUP: u32 = LOBE_ALPHA_MASK | LOBE_ALPHA_BLEND | LOBE_CULL_BACK | LOBE_UNLIT | LOBE_CLEAR_SHADOW;
 
@@ -247,27 +314,54 @@ pub struct GpuGlow {
 /// More glowing objects than this share the last sphere.
 pub const MAX_GLOWS: usize = 16;
 
+/// kiln patch k153: the materials of the meshes that were asked for, each once. A scene that moves packs its fog for every
+/// pose; going through all triangles of all meshes again took 18 ms of each. Good as long as the meshes stay the same.
+#[derive(Default)]
+pub struct MeshMaterials(Vec<Option<Vec<u32>>>);
+
+impl MeshMaterials {
+    fn of(&mut self, scene: &Scene, mesh: usize) -> &[u32] {
+        if self.0.len() <= mesh {
+            self.0.resize(mesh + 1, None);
+        }
+        self.0[mesh].get_or_insert_with(|| {
+            let mut all: Vec<u32> = vec![];
+            for m in scene.meshes.get(mesh).into_iter().flat_map(|m| &m.tri_materials) {
+                if all.last() != Some(m) && !all.contains(m) {
+                    all.push(*m);
+                }
+            }
+            all
+        })
+    }
+}
+
 /// kiln patch k115: the spheres around everything that glows, the strongest first; none without fog. A sphere only says where
 /// to look: what is outside of one (a deformed mesh, a copy) is still found, with more grain.
-fn pack_glows(scene: &Scene) -> Vec<GpuGlow> {
+fn pack_glows(scene: &Scene, seen: &mut MeshMaterials) -> Vec<GpuGlow> {
     let fog = scene.volume.density > 0.0 || scene.kiln_fog.bodies.iter().any(|b| b.visible && b.volume[0] > 0.0);
     let own = |m: &jolteon_ir::Material| m.pbr.emission_luminance.max(0.0) * m.pbr.emission_color.iter().fold(0.0f32, |a, c| a.max(*c));
     // kiln patch m22: a graph that makes the emission leaves the material's own as it was, mostly black
     let glow = |m: &jolteon_ir::Material| m.kiln_graph.as_ref().and_then(|g| g.light).unwrap_or_else(|| own(m));
+    // kiln patch k149: an unlit surface lights nothing (k101), so a ray aimed at it is lost, and a sky ball took most of them
+    let glow = |m: &jolteon_ir::Material| if m.pbr.flags & LOBE_UNLIT != 0 { 0.0 } else { glow(m) };
     let of: Vec<f32> = if fog { scene.materials.iter().map(glow).collect() } else { vec![] };
     if !of.iter().any(|g| *g > 1e-5) {
         return vec![];
     }
     let of = |m: u32| of.get(m as usize).copied().unwrap_or(0.0);
-    let mut by_mesh = std::collections::HashMap::new();
+    let mut by_mesh = vec![None; scene.meshes.len()];
     let mut all: Vec<GpuGlow> = vec![];
     for (i, o) in scene.objects.iter().enumerate().filter(|(_, o)| o.visible) {
-        let Some(mesh) = scene.meshes.get(o.mesh_idx) else { continue };
-        let own = || *by_mesh.entry(o.mesh_idx).or_insert_with(|| mesh.tri_materials.iter().fold(0.0f32, |a, m| a.max(of(*m))));
+        let Some(known) = by_mesh.get_mut(o.mesh_idx) else { continue };
+        let own = || *known.get_or_insert_with(|| seen.of(scene, o.mesh_idx).iter().fold(0.0f32, |a, m| a.max(of(*m))));
         let light = o.material_override.map_or_else(own, of);
+        if light <= 1e-5 {
+            continue;
+        }
         let b = scene.object_bounds(i);
         let r = 0.5 * (b.max - b.min).len();
-        if light > 1e-5 && r > 0.0 && r.is_finite() {
+        if r > 0.0 && r.is_finite() {
             let c = (b.min + b.max) * 0.5;
             all.push(GpuGlow { ball: [c.x, c.y, c.z, r], light: [light, 0.0, 0.0, 0.0] });
         }
@@ -299,6 +393,11 @@ pub fn kiln_clear_glass(scene: &Scene) -> bool {
 
 /// kiln patch k86: the fog of `scene` at its `kiln_fog.time`.
 pub fn pack_fog(scene: &Scene) -> GpuFog {
+    pack_fog_again(scene, &mut MeshMaterials::default())
+}
+
+/// kiln patch k153: [`pack_fog`] for a scene whose meshes were looked through before.
+pub fn pack_fog_again(scene: &Scene, seen: &mut MeshMaterials) -> GpuFog {
     let f = &scene.kiln_fog;
     // amount, size, wind -> drift, 1 / size
     let noise = |n: &[f32]| [n[2] * f.time, n[3] * f.time, n[4] * f.time, 1.0 / n[1].max(1e-3)];
@@ -354,7 +453,7 @@ pub fn pack_fog(scene: &Scene) -> GpuFog {
     inv[2] = inv[2].max(2.0 * vol.height_falloff);
     let reach = 3.0 / inv.iter().sum::<f32>().max(1e-6);
     g.more = [w[3], n as f32, f.bounces as f32, reach.min(vol.effective_max_distance())];
-    let glows = pack_glows(scene);
+    let glows = pack_glows(scene, seen);
     g.glow_info[0] = glows.len() as f32;
     g.glow_info[1] = f32::from(u8::from(kiln_clear_glass(scene)));
     g.glow[..glows.len()].copy_from_slice(&glows);
@@ -597,8 +696,12 @@ pub fn plan_instanced_scene_dyn(
     let transl = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_some_and(|m| m.pbr.diffuse_transmission_weight > 0.0);
     // kiln patch k83: a subsurface walk stays inside its own instance, so those objects keep one too.
     let sss = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_some_and(|m| m.textures.kiln_sss[3] > 0.0);
+    // kiln patch k150: light rays pass through unlit surfaces (k42), so an object with nothing else stays out of their search.
+    // Clear glass (k118) does not: they look for its tint.
+    let lit = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_none_or(|m| m.pbr.flags & (LOBE_UNLIT | LOBE_CLEAR_SHADOW) != LOBE_UNLIT);
     let mut own = vec![false; scene.objects.len()];
     let mut solid = vec![false; scene.objects.len()];
+    let mut unlit = vec![false; scene.objects.len()];
     // kiln patch k138: a mesh is looked through once, not once for each object that has it; the closed ones all at once
     let mut mats: Vec<Option<Vec<u32>>> = vec![None; scene.meshes.len()];
     let mut ask = vec![false; scene.meshes.len()];
@@ -613,6 +716,7 @@ pub fn plan_instanced_scene_dyn(
         solid[oi] = uses(&transl);
         ask[obj.mesh_idx] |= solid[oi];
         own[oi] = uses(&sss);
+        unlit[oi] = !uses(&lit);
     }
     let ask: Vec<usize> = (0..ask.len()).filter(|&i| ask[i]).collect();
     let found: Vec<std::sync::OnceLock<bool>> = ask.iter().map(|_| Default::default()).collect();
@@ -651,8 +755,8 @@ pub fn plan_instanced_scene_dyn(
             if eff_shadow { MASK_FLAG_SHADOW } else { MASK_BOUNCE_ONLY }
         } else {
             match (inst_alpha, inst_trans, eff_shadow) {
-                (true, _, true) => MASK_ALPHA_SHADOW,
-                (true, _, false) => MASK_ALPHA_NOSHADOW,
+                (true, _, true) if !unlit[oi] => MASK_ALPHA_SHADOW,
+                (true, _, _) => MASK_ALPHA_NOSHADOW,
                 (false, true, true) => MASK_TRANS_SHADOW,
                 (false, true, false) => MASK_TRANS_NOSHADOW,
                 (false, false, true) => MASK_OPAQUE_SHADOW,
@@ -1076,13 +1180,14 @@ pub(crate) fn kiln_heap_bytes(d: &GpuTexDesc) -> usize {
 /// ```
 pub fn kiln_with_mips(mut rgba: Vec<u8>, [w, h]: [u32; 2]) -> Vec<u8> {
     rgba.resize(rgba.len() + kiln_mip_tail_bytes(w, h), 0);
-    kiln_build_mips(&mut rgba, w, h, true);
+    kiln_build_mips(&mut rgba, w, h, true, None);
     rgba
 }
 
 /// kiln patch k15: fill levels 1.. after level 0 in `px` with 2x2 box-filtered mips (sRGB textures averaged in
-/// linear light, alpha linearly; odd sizes clamp the second tap).
-fn kiln_build_mips(px: &mut [u8], w: u32, h: u32, srgb: bool) {
+/// linear light, alpha linearly; odd sizes clamp the second tap). kiln patch k166: `cut` from [`kiln_cuts`]: what is
+/// see-through gives no colour to the edge of a leaf, and the leaf keeps its size.
+fn kiln_build_mips(px: &mut [u8], w: u32, h: u32, srgb: bool, cut: Option<f32>) {
     let dec: Vec<f32> = (0..256)
         .map(|i| {
             let c = i as f32 / 255.0;
@@ -1113,22 +1218,78 @@ fn kiln_build_mips(px: &mut [u8], w: u32, h: u32, srgb: bool) {
     for _ in 1..kiln_mip_levels(w, h) {
         let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
         let dst = src + sw * sh * 4;
-        for y in 0..dh {
+        let (px, small) = px[src..].split_at_mut(sw * sh * 4);
+        let row = |y: usize, out: &mut [u8]| {
             let (y0, y1) = ((2 * y).min(sh - 1), (2 * y + 1).min(sh - 1));
             for x in 0..dw {
                 let (x0, x1) = ((2 * x).min(sw - 1), (2 * x + 1).min(sw - 1));
-                let taps = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(tx, ty)| src + (ty * sw + tx) * 4);
-                let o = dst + (y * dw + x) * 4;
-                for c in 0..3 {
-                    let l: f32 = taps.iter().map(|&t| dec[px[t + c] as usize]).sum::<f32>() * 0.25;
-                    px[o + c] = enc[((l * ENC_N as f32) + 0.5) as usize];
-                }
+                let taps = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(tx, ty)| (ty * sw + tx) * 4);
+                let o = x * 4;
                 let a: u32 = taps.iter().map(|&t| px[t + 3] as u32).sum();
-                px[o + 3] = ((a + 2) / 4) as u8;
+                // where nothing can be seen the colour stays, for the next smaller copy
+                let by_alpha = cut.is_some() && a > 0;
+                let weight = taps.map(|t| if by_alpha { px[t + 3] as f32 / a as f32 } else { 0.25 });
+                for c in 0..3 {
+                    let l: f32 = taps.iter().zip(weight).map(|(&t, w)| dec[px[t + c] as usize] * w).sum();
+                    out[o + c] = enc[(((l * ENC_N as f32) + 0.5) as usize).min(ENC_N)];
+                }
+                out[o + 3] = ((a + 2) / 4) as u8;
             }
-        }
+        };
+        // kiln patch k170: a panorama on all threads (the other pictures are done long before it)
+        let rows = if dw * dh < 1 << 20 { dh } else { 32 };
+        let parts: Vec<_> = small[..dw * dh * 4].chunks_mut(rows * dw * 4).map(std::sync::Mutex::new).collect();
+        parallel_for_chunks(parts.len(), |i| {
+            let mut part = parts[i].lock().unwrap_or_else(|e| e.into_inner());
+            part.chunks_exact_mut(dw * 4).enumerate().for_each(|(k, out)| row(i * rows + k, out));
+        });
         (sw, sh, src) = (dw, dh, dst);
     }
+    if let Some(cut) = cut.filter(|c| *c > 0.0) {
+        kiln_keep_cover(px, w, h, ((cut * 255.0).ceil() as usize).clamp(1, 255));
+    }
+}
+
+/// kiln patch k166: a smaller copy of a cut-out leaf that lost more than 5 % of it gets more alpha, until as large a share of
+/// its pixels is over the cut (`cut` of 255) as in the full picture. Last of all: no copy is made from these.
+fn kiln_keep_cover(px: &mut [u8], w: u32, h: u32, cut: usize) {
+    let (mut w, mut h, mut at, mut full) = (w as usize, h as usize, 0, None);
+    for _ in 0..kiln_mip_levels(w as u32, h as u32) {
+        let copy = &mut px[at..at + w * h * 4];
+        let mut of = [0usize; 256];
+        copy.iter().skip(3).step_by(4).for_each(|&a| of[a as usize] += 1);
+        let over: usize = of[cut..].iter().sum();
+        let share = *full.get_or_insert(over as f64 / (w * h) as f64);
+        let want = (share * (w * h) as f64).round() as usize;
+        if (over as f64) < 0.95 * share * (w * h) as f64 {
+            // the alpha that nearly this many pixels reach. Many of one alpha come all at once: then the nearer of both,
+            // rather none of them than a sheet where blades were
+            let mut n = over;
+            let reached = (1..cut).rev().map(|a| { n += of[a]; (n.abs_diff(want), a) });
+            let best = std::iter::once((want.abs_diff(over), cut)).chain(reached).min_by_key(|x| x.0).map_or(cut, |x| x.1);
+            let more = cut as f32 / best as f32;
+            copy.iter_mut().skip(3).step_by(4).for_each(|a| *a = (*a as f32 * more).ceil().min(255.0) as u8);
+        }
+        at += w * h * 4;
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+    }
+}
+
+/// kiln patch k166: for each picture, whether its alpha cuts something out (`Some`), and from which alpha on it is solid
+/// (0: it fades, nothing is cut). Of any other material alpha means nothing.
+fn kiln_cuts(scene: &Scene) -> Vec<Option<f32>> {
+    let mut cuts = vec![None; scene.textures.len()];
+    for m in &scene.materials {
+        let at = match m.pbr.flags {
+            f if f & LOBE_ALPHA_MASK != 0 => m.pbr.alpha_cutoff / m.pbr.opacity.max(1e-3),
+            f if f & LOBE_ALPHA_BLEND != 0 => 0.0,
+            _ => continue,
+        };
+        if let Some(c) = m.textures.base_color.and_then(|t| cuts.get_mut(t as usize)) {
+            *c = Some(at.min(1.0).max(c.unwrap_or(0.0)));
+        }
+    }
+    cuts
 }
 
 /// kiln patch k93: bytes of the ray table.
@@ -1186,6 +1347,7 @@ pub fn pack_textures_into(scene: &Scene, plan: &TextureHeapPlan, dst: &mut [u8])
         return;
     }
     let dst_ptr = dst.as_mut_ptr() as usize;
+    let cuts = kiln_cuts(scene);
     parallel_for_chunks(scene.textures.len(), |ti| {
         let tex = &scene.textures[ti];
         let off = plan.descs[ti].offset as usize;
@@ -1209,7 +1371,7 @@ pub fn pack_textures_into(scene: &Scene, plan: &TextureHeapPlan, dst: &mut [u8])
             slice.fill(255);
         }
         if mips {
-            kiln_build_mips(all, tex.width, tex.height, tex.is_srgb);
+            kiln_build_mips(all, tex.width, tex.height, tex.is_srgb, cuts[ti].filter(|_| tex.is_srgb));
         }
     });
 }
@@ -1901,9 +2063,10 @@ pub fn set_gpu_instance_transform(inst: &mut GpuInstance, m: &jolteon_ir::Mat4) 
     inst.xform_r0 = [c[0][0], c[1][0], c[2][0], c[3][0]];
     inst.xform_r1 = [c[0][1], c[1][1], c[2][1], c[3][1]];
     inst.xform_r2 = [c[0][2], c[1][2], c[2][2], c[3][2]];
-    inst.nrm_r0 = [inv[0][0], inv[0][1], inv[0][2], inst.nrm_r0[3]];
-    inst.nrm_r1 = [inv[1][0], inv[1][1], inv[1][2], inst.nrm_r1[3]];
-    inst.nrm_r2 = [inv[2][0], inv[2][1], inv[2][2], inst.nrm_r2[3]];
+    // kiln patch k153: the fourth numbers stay, and are not read: `inst` may lie in the card's memory
+    inst.nrm_r0[..3].copy_from_slice(&inv[0][..3]);
+    inst.nrm_r1[..3].copy_from_slice(&inv[1][..3]);
+    inst.nrm_r2[..3].copy_from_slice(&inv[2][..3]);
 }
 
 /// kiln patch k02: CPU reference of the oct encoding `kernel_kiln_deform` uses for normals and tangents.
@@ -1912,9 +2075,111 @@ pub fn kiln_oct_encode(n: Vec3) -> u32 {
 }
 
 #[cfg(test)]
+mod kiln_glow_tests {
+    use super::*;
+    use jolteon_ir::{Aabb, Material, Mesh, SceneObject};
+
+    /// What was looked up once gives the same fog as a fresh look, also when materials, places and visibility change.
+    #[test]
+    fn meshes_looked_through_once_give_the_same_glows() {
+        let mut s = Scene::default();
+        s.volume.density = 0.1;
+        s.materials = vec![Material::default(); 4];
+        let mesh = |m: &[u32]| {
+            let bounds = Aabb { min: Vec3::ZERO, max: Vec3::new(1.0, 1.0, 1.0) };
+            Mesh { tri_materials: m.to_vec(), bounds, ..Mesh::default() }.into()
+        };
+        s.meshes = vec![mesh(&[0, 0, 1, 1, 0]), mesh(&[2]), mesh(&[0, 3, 0])];
+        s.objects = [0, 1, 2, 1].map(|m| SceneObject::new(0, "o", m)).to_vec();
+        let mut seen = MeshMaterials::default();
+        let mut counts = vec![];
+        for step in 0..6 {
+            match step {
+                1 => s.materials[1].pbr.emission_luminance = 5.0,
+                2 => s.materials[3].pbr.emission_luminance = 9.0,
+                3 => s.objects[2].visible = false,
+                4 => s.objects[0].transform.cols[3][0] = 7.0,
+                5 => (s.materials[1].pbr.emission_luminance, s.objects[3].material_override) = (0.0, Some(3)),
+                _ => {}
+            }
+            let (a, b) = (pack_fog(&s), pack_fog_again(&s, &mut seen));
+            assert_eq!(a.glow_info, b.glow_info, "step {step}");
+            for (a, b) in a.glow.iter().zip(&b.glow) {
+                assert_eq!((a.ball, a.light), (b.ball, b.light), "step {step}");
+            }
+            counts.push(b.glow_info[0]);
+        }
+        assert_eq!(counts, [0.0, 1.0, 2.0, 1.0, 1.0, 1.0]);
+    }
+
+    /// k149: what is unlit lights nothing, so no ray from fog may be sent there; other glows keep their places.
+    #[test]
+    fn unlit_surfaces_are_no_glows() {
+        let mut s = Scene::default();
+        s.volume.density = 0.1;
+        s.materials = vec![Material::default(); 2];
+        s.materials.iter_mut().for_each(|m| m.pbr.emission_luminance = 5.0);
+        let bounds = Aabb { min: Vec3::ZERO, max: Vec3::new(1.0, 1.0, 1.0) };
+        s.meshes = [0, 1].map(|m| Mesh { tri_materials: vec![m], bounds, ..Mesh::default() }.into()).to_vec();
+        s.objects = [0, 1].map(|m| SceneObject::new(0, "o", m)).to_vec();
+        s.objects[1].transform.cols[3][0] = 7.0;
+        let both = pack_fog(&s);
+        s.materials[1].pbr.flags |= LOBE_UNLIT;
+        let one = pack_fog(&s);
+        assert_eq!((both.glow_info[0], one.glow_info[0]), (2.0, 1.0));
+        assert!(one.glow[0].ball[0] < 2.0, "the lit one stays");
+        s.materials[0].pbr.flags |= LOBE_UNLIT;
+        assert_eq!(pack_fog(&s).glow_info[0], 0.0);
+    }
+
+    /// k150: an object with only unlit materials gets the plan it had with `shadow=false`; one lit triangle, clear glass or a
+    /// body that only casts shadows keep what they had.
+    #[test]
+    fn light_rays_do_not_search_unlit_objects() {
+        let mask = |flags: [u32; 2], tris: &[u32], set: &dyn Fn(&mut SceneObject)| {
+            let mut s = Scene::default();
+            s.materials = vec![Material::default(); 2];
+            (0..2).for_each(|i| s.materials[i].pbr.flags |= flags[i]);
+            let corners = vec![Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
+            let bounds = Aabb { min: Vec3::ZERO, max: Vec3::new(1.0, 1.0, 1.0) };
+            s.meshes = vec![Mesh { positions: corners, indices: vec![[0, 1, 2]; tris.len()], tri_materials: tris.to_vec(), bounds, ..Mesh::default() }.into()];
+            s.objects = vec![SceneObject::new(0, "o", 0)];
+            set(&mut s.objects[0]);
+            let plan = plan_instanced_scene(&s, false, 0);
+            (plan.tlas_instances[0].mask, plan.has_alpha_mask)
+        };
+        let same = |_: &mut SceneObject| ();
+        let u = LOBE_UNLIT;
+        assert_eq!(mask([u, 0], &[0, 0], &same), (MASK_ALPHA_NOSHADOW, true));
+        assert_eq!(mask([u, 0], &[0, 0], &|o| o.casts_shadow = false), (MASK_ALPHA_NOSHADOW, true));
+        assert_eq!(mask([u, 0], &[1], &|o| o.material_override = Some(0)), (MASK_ALPHA_NOSHADOW, true));
+        assert_eq!(mask([u, 0], &[0, 1], &same).0, MASK_ALPHA_SHADOW, "one lit triangle");
+        assert_eq!(mask([u | LOBE_CLEAR_SHADOW, 0], &[0], &same).0, MASK_ALPHA_SHADOW, "clear glass");
+        assert_eq!(mask([LOBE_ALPHA_MASK, 0], &[0], &same).0, MASK_ALPHA_SHADOW, "a leaf");
+        assert_eq!(mask([0, 0], &[0], &same).0, MASK_OPAQUE_SHADOW);
+        assert_eq!(mask([u, 0], &[0], &|o| o.visible_camera = false).0, MASK_FLAG_SHADOW, "a body for shadows only");
+    }
+}
+
+#[cfg(test)]
 mod kiln_mip_tests {
     use super::*;
     use jolteon_ir::Texture2D;
+
+    /// k170: a large picture is halved on many threads, to the same numbers as strips of it, each on one.
+    #[test]
+    fn a_large_picture_is_halved_as_its_strips_are() {
+        let (w, h) = (4096usize, 1024usize);
+        let px: Vec<u8> = (0..w * h * 4).map(|i| ((i * 2654435761) >> 13) as u8).collect();
+        let level1 = |px: &[u8], h: usize| {
+            let mut all = px.to_vec();
+            all.resize(px.len() + kiln_mip_tail_bytes(w as u32, h as u32), 0);
+            kiln_build_mips(&mut all, w as u32, h as u32, true, Some(0.0));
+            all[w * h * 4..][..w * h].to_vec()
+        };
+        let strips: Vec<u8> = px.chunks(w * 128 * 4).flat_map(|s| level1(s, 128)).collect();
+        assert!(level1(&px, h) == strips);
+    }
 
     #[test]
     fn heap_mips_are_box_filtered_in_linear_light() {
@@ -1936,6 +2201,54 @@ mod kiln_mip_tests {
         // Level 1 (2 x 1): black, white. Level 2 (1 x 1): linear 0.5 -> sRGB 188, alpha 128.
         assert_eq!(&heap[32..40], &[0, 0, 0, 0, 255, 255, 255, 255]);
         assert_eq!(&heap[40..44], &[188, 188, 188, 128]);
+    }
+
+    /// The smaller copies of `px` (`n` x `n`) in a material with these flags.
+    fn copies(px: Vec<u8>, n: u32, flags: u32) -> Vec<u8> {
+        let mut scene = Scene::default();
+        let t = scene.add_texture(Texture2D::from_rgba8("leaf", n, n, px, true));
+        let mut m = jolteon_ir::Material::default();
+        (m.pbr.flags, m.pbr.alpha_cutoff, m.textures.base_color) = (flags, 0.5, Some(t));
+        scene.materials.push(m);
+        let plan = plan_texture_heap(&scene);
+        let mut heap = vec![0u8; plan.total_bytes];
+        pack_textures_into(&scene, &plan, &mut heap);
+        heap.split_off((n * n * 4) as usize)
+    }
+
+    /// kiln patch k166: what is see-through gives no colour to the edge of a leaf.
+    #[test]
+    fn small_copies_of_a_leaf_keep_its_colour() {
+        let (leaf, nothing) = ([40, 100, 30, 255], [255, 255, 255, 0]);
+        let px: Vec<u8> = [leaf, nothing, nothing, leaf].concat();
+        for flags in [LOBE_ALPHA_MASK, LOBE_ALPHA_BLEND] {
+            assert_eq!(copies(px.clone(), 2, flags), [40, 100, 30, 128]);
+        }
+        assert_eq!(copies(px, 2, 0), [189, 198, 189, 128]);
+    }
+
+    /// kiln patch k166: thin needles (one pixel in four, here and there) are still there in the smaller copies.
+    #[test]
+    fn small_copies_of_needles_keep_their_share() {
+        let (n, mut x) = (128, 1u32);
+        let mut dice = || {
+            (x ^= x << 13, x ^= x >> 17, x ^= x << 5);
+            x >> 30 == 0
+        };
+        let px: Vec<u8> = (0..n * n).flat_map(|_| [60, 90, 30, if dice() { 255 } else { 0 }]).collect();
+        let shares = |flags| {
+            let (all, mut w, mut at) = (copies(px.clone(), n, flags), n as usize / 2, 0);
+            let mut out = vec![];
+            while w >= 8 {
+                let copy = &all[at..at + w * w * 4];
+                out.push(copy.iter().skip(3).step_by(4).filter(|a| **a >= 128).count() as f32 / (w * w) as f32);
+                (at, w) = (at + w * w * 4, w / 2);
+            }
+            out
+        };
+        let (averaged, kept) = (shares(LOBE_ALPHA_BLEND), shares(LOBE_ALPHA_MASK));
+        assert!(averaged[1..].iter().all(|s| *s < 0.05), "{averaged:?}");
+        assert!(kept.iter().all(|s| (0.18..0.28).contains(s)), "{kept:?}");
     }
 }
 
@@ -2027,6 +2340,66 @@ mod kiln_pick_tests {
     use jolteon_ir::{Light, Scene};
 
     /// The chances add up to one, are what the table of sums gives, and leave no lamp that is on far behind.
+    /// Whoever gives another part of the path tracer a name has to add it to `PARTS`, and a scene here.
+    #[test]
+    fn a_scene_gets_a_path_tracer_with_all_it_needs() {
+        use super::{kiln_build, kiln_parts, BUILDS, PARTS};
+        type Edit = fn(&mut Scene);
+        let need: [(&str, &str, Edit); 22] = [
+            ("fog", "fog", |s| s.volume.density = 0.1),
+            ("detail", "relief", |s| s.materials[0].detail.bump_amplitude = 1e-5),
+            ("detail", "wear", |s| s.materials[0].detail.edge_wear = 0.5),
+            ("detail", "dirt", |s| s.materials[0].detail.cavity_dirt = 0.5),
+            ("detail", "grime", |s| s.materials[0].detail.joint_grime = 0.5),
+            ("detail", "dust", |s| s.materials[0].detail.dust = 0.5),
+            ("detail", "scratches", |s| s.materials[0].detail.scratches = 0.5),
+            ("detail", "smudges", |s| s.materials[0].detail.smudge_roughness = 0.1),
+            ("bevel", "a bevel", |s| s.materials[0].detail.kiln_bevel_radius = 0.01),
+            ("matte", "a holdout", |s| s.objects[0].kiln_holdout = true),
+            ("matte", "a shadow catcher", |s| s.objects[0].is_shadow_catcher = true),
+            ("toon", "a toon ramp", |s| s.materials[0].textures.kiln_toon_ramp = Some(0)),
+            ("hologram", "a hologram", |s| s.materials[0].detail.collimated_axis = [0.0, 0.0, 1.0]),
+            ("program", "a shader program", |s| s.materials[0].svm.push(jolteon_ir::SvmOp::default())),
+            ("tinted_shadow", "the renderer's own shadows of glass", |s| s.cycles_sampling = None),
+            ("hair", "hair", |s| s.kiln_strands.push(Default::default())),
+            ("skin", "skin", |s| s.materials[0].textures.kiln_sss[3] = 0.5),
+            ("uneven", "uneven fog", |s| (s.volume.density, s.kiln_fog.noise[0]) = (0.1, 1.0)),
+            ("clouds", "clouds", |s| s.kiln_fog.clouds = Some(Default::default())),
+            ("land", "fog that lies on the land", |s| s.kiln_fog.land = Some(Default::default())),
+            ("splats", "splats", |s| s.kiln_splats = true),
+            ("bodies", "a hidden body of fog", |s| {
+                let volume = Default::default();
+                s.kiln_fog.bodies.push(jolteon_ir::KilnFogBody { object: 0, visible: false, volume, shape: 3, axis: 2, center: Default::default(), half: Default::default(), transform: Default::default(), grid: None });
+            }),
+        ];
+        let limits = jolteon_ir::CyclesSampling { max_bounces: 12, direct_clamp: 0.0, indirect_clamp: 10.0, bounce_limits: None };
+        let mut base = Scene { cycles_sampling: Some(limits), materials: vec![Default::default()], ..Scene::default() };
+        base.add_object(jolteon_ir::SceneObject::new(0, "o", 0));
+        assert_eq!((kiln_parts(&base, false, false), kiln_build(0)), (0, 0));
+        let bit = |name: &str| 1u32 << PARTS.iter().position(|p| p.0 == name).expect(name);
+        assert_eq!((kiln_parts(&base, true, false), kiln_parts(&base, false, true)), (bit("particles"), bit("trial")));
+        assert!(["KILN_PT_QMC", "KILN_PT_AUX"].iter().all(|k| super::kiln_trial(|v| v == *k)) && !super::kiln_trial(|_| false));
+        for (part, what, edit) in need {
+            let mut s = base.clone();
+            edit(&mut s);
+            let parts = kiln_parts(&s, false, false);
+            assert!(parts & bit(part) != 0, "{what}: {parts:b}");
+            assert_eq!(parts & !BUILDS[kiln_build(parts)].1, 0, "{what}: {}", BUILDS[kiln_build(parts)].0);
+        }
+        // every part has a build, and what films use comes without the rest
+        assert_eq!(BUILDS[5].1, (1 << PARTS.len()) - 1);
+        assert_eq!([bit("hair") | bit("skin"), bit("uneven") | bit("fog") | bit("program") | bit("hair"), bit("particles"), bit("bevel")].map(|m| BUILDS[kiln_build(m)].0), ["fur", "film", "sparks", "plain"]);
+        // the shader has the same names in the same order, uses each, and every one is tried here
+        let text = include_str!("shaders.metal");
+        let line = text.lines().find(|l| l.starts_with("constant uint KP_")).unwrap();
+        let bits: Vec<String> = PARTS.iter().enumerate().map(|(i, p)| format!("KP_{} = {}u", p.0, 1u32 << i)).collect();
+        assert_eq!(line, format!("constant uint {};", bits.join(", ")));
+        for (part, _) in PARTS {
+            assert!(["KILN_PART(", "KILN_ALSO(", "KILN_SURE("].iter().any(|m| [",", ")"].iter().any(|e| text.contains(&format!("{m}{part}{e}")))), "{part} is not in the shader");
+            assert!(["trial", "particles"].contains(&part) || need.iter().any(|n| n.0 == part), "no scene here for {part}");
+        }
+    }
+
     #[test]
     fn every_lamp_gets_its_turn() {
         let mut many = vec![2.0; 200];

@@ -168,6 +168,50 @@ fn is_formula(rest: &str) -> bool {
         .any(|o| set.starts_with(o))
 }
 
+/// Where a statement of this line ends: each `;` outside quotes, brackets and comments.
+pub(crate) fn ends(line: &str) -> Vec<usize> {
+    let line = &line[..kiln_lang::edit::comment(line).unwrap_or(line.len())];
+    let (mut q, mut depth, mut out) = (false, 0i32, vec![]);
+    for (at, c) in line.char_indices() {
+        match c {
+            '"' => q = !q,
+            '{' | '[' | '(' if !q => depth += 1,
+            '}' | ']' | ')' if !q => depth -= 1,
+            ';' if !q && depth == 0 => out.push(at),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The text with its blocks folded, those that start behind a `;` too: they get a line of their own. The lines that are
+/// new, counted from 0.
+fn folded(src: &str) -> (String, Vec<usize>) {
+    let block = |l: &str| {
+        let own = |w: &str| ["code", "mat", "material", "shader"].iter().any(|k| w.eq_ignore_ascii_case(k));
+        l.split_whitespace().next().is_some_and(own) && l.matches('{').count() > l.matches('}').count()
+    };
+    let (mut done, mut rest, mut new, mut n) = (String::new(), kiln_lang::code::fold(src), vec![], 0);
+    loop {
+        let (mut from, mut hit) = (0, None);
+        for l in rest.split_inclusive('\n') {
+            hit = ends(l).into_iter().find(|i| !is_code(l) && block(&l[i + 1..])).map(|i| from + i);
+            n += 1;
+            if hit.is_some() {
+                break;
+            }
+            from += l.len();
+        }
+        let Some(at) = hit else {
+            return (done + &rest, new);
+        };
+        new.push(n);
+        done += &rest[..at];
+        done.push('\n');
+        rest = kiln_lang::code::fold(kiln_lang::code::unfold(&rest[at + 1..]).trim_start());
+    }
+}
+
 /// Split edit text into statements: lines, and `;` outside quotes and brackets. A `code` block is one statement,
 /// folded to one line ([`kiln_lang::code::fold`]), and a `rule` keeps its formulas (`rule Embers size=..; glow=..`).
 ///
@@ -180,18 +224,26 @@ fn is_formula(rest: &str) -> bool {
 /// }
 /// let s = kiln_mcp::text::statements("obj A pos=0,0,1; mat red base=\"#f00;\"\n\nrm B");
 /// assert_eq!(s, vec![(1, "obj A pos=0,0,1".to_string()), (1, "mat red base=\"#f00;\"".to_string()), (3, "rm B".to_string())]);
+/// let s = kiln_mcp::text::statements("# old plan; rm A\nobj N mesh=c # was red; rm A");
+/// assert_eq!(s, vec![(2, "obj N mesh=c".to_string())]);
+/// // a block is one statement wherever it starts, and the lines keep their numbers
+/// let s = kiln_mcp::text::statements("obj D mesh=c; code N {\n  // off; box(size=9)\n  box(size=1)\n}\nobj E; mat M {\n  base = #ff0000\n}\nrm B");
+/// assert_eq!(s.iter().map(|s| s.0).collect::<Vec<_>>(), [1, 1, 5, 5, 8]);
+/// assert!(s[1].1.contains("// off; box(size=9)") && s[3].1.contains("base = #ff0000"));
 /// ```
 pub fn statements(src: &str) -> Vec<Stmt> {
     let mut out = vec![];
-    let src = kiln_lang::code::fold(src);
-    let mut folded = 0;
+    let (src, new) = folded(src);
+    let mut hidden = 0;
     for (i, line) in src.lines().enumerate() {
-        let i = i + folded;
-        folded += line.matches(kiln_lang::code::FOLD).count();
+        let i = i + hidden - new.iter().filter(|n| **n <= i).count();
+        hidden += line.matches(kiln_lang::code::FOLD).count();
         if is_code(line) {
             out.push((i + 1, line.trim().to_string()));
             continue;
         }
+        // a comment goes to the end of the line, whatever is in it
+        let line = &line[..kiln_lang::edit::comment(line).unwrap_or(line.len())];
         let mut cur = String::new();
         let (mut q, mut depth) = (false, 0i32);
         for (at, c) in line.char_indices() {

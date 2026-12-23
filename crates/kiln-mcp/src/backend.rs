@@ -105,6 +105,13 @@ pub type Between<'a> = dyn FnMut(&mut dyn RenderBackend) -> Result<bool, Backend
 /// Not a failure: the film is cut here, and what was drawn so far is a complete file.
 pub const CUT: &str = "E_CUT";
 
+/// Memory of the card in MB: held by the renderer, and free (`None`: the driver does not tell).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Card {
+    pub held: u64,
+    pub free: Option<u64>,
+}
+
 /// Native renderer (`kiln-render` resident session, or a stub).
 pub trait RenderBackend {
     /// Backend name for result labels (`kiln-render`, `stub`).
@@ -115,7 +122,7 @@ pub trait RenderBackend {
     fn denoised(&self, _req: &FrameReq) -> String {
         String::new()
     }
-    /// What simulations of the synced scene had to say, once each, as reply lines.
+    /// What simulations of the synced scene had to say, and which pictures are too small for it, once each, as reply lines.
     fn told(&mut self) -> String {
         String::new()
     }
@@ -123,6 +130,8 @@ pub trait RenderBackend {
     fn sync(&mut self, scene: &Scene, dir: &Path) -> Result<(), BackendError>;
     /// Render one frame of the synced scene.
     fn frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError>;
+    /// The next frame is drawn as if it were the first, with nothing left in it of those before.
+    fn afresh(&mut self) {}
     /// Encode frames to an MP4, calling `each(frame, image)` once per rendered frame (progress,
     /// stills, inline preview) before it is encoded, and `between` after it.
     fn video(
@@ -134,6 +143,17 @@ pub trait RenderBackend {
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         between: &mut Between,
     ) -> Result<(), BackendError>;
+    /// The frames of a film that is written as pictures: `film_start`, [`RenderBackend::film_frame`] for each of them,
+    /// `film_end`. In between [`RenderBackend::frame`] is still one picture alone.
+    fn film_start(&mut self, _frames: &[i32], _req: &FrameReq) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// See [`RenderBackend::film_start`].
+    fn film_frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError> {
+        self.frame(frame, req)
+    }
+    /// See [`RenderBackend::film_start`]; `ok`: all frames were made.
+    fn film_end(&mut self, _ok: bool) {}
     /// Make these layers with the next frames, or none ([`crate::layerfile`]).
     fn layers(&mut self, ask: Option<&crate::layerfile::Ask>) -> Result<(), BackendError> {
         match ask {
@@ -156,6 +176,10 @@ pub trait RenderBackend {
             all.extend(std::fs::read(p)?);
         }
         std::fs::write(out, all)
+    }
+    /// The memory of the card, when there is one.
+    fn card(&self) -> Option<Card> {
+        None
     }
     /// PNG bytes of a frame.
     fn png(&self, img: &Image) -> Vec<u8> {

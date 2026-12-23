@@ -1460,6 +1460,7 @@ dependencies = [
  "kiln-skip",
  "kiln-track",
  "kiln-viewer",
+ "rustix 1.1.6",
  "serde_json",
 ]
 

@@ -1,11 +1,14 @@
 //! kiln patch k143: path-trace only some rectangles of a picture. A pixel's ray, random numbers and place in the
 //! output depend only on where it is in the whole picture, so a piece dispatched at its offset gets the very samples it
-//! has in the whole picture. The offset is Vulkan's dispatch base (Metal: a constant at buffer 30), which needs a
-//! pipeline of its own: made at the first use, so that nobody else waits for it and the whole-picture one stays as it is.
+//! has in the whole picture. The offset is Vulkan's dispatch base, which every path tracer there is built for. On
+//! Metal it is a constant at buffer 30, which needs a pipeline of its own: made at the first use, so that nobody else
+//! waits for it and the whole-picture one stays as it is.
 
 use super::kiln_mat::Pass;
 use super::{Arg, ComputePipeline, GpuContext};
-use std::cell::{Cell, OnceCell, RefCell};
+#[cfg(target_os = "macos")]
+use std::cell::OnceCell;
+use std::cell::{Cell, RefCell};
 
 /// `[x, y, w, h]` in pixels, or in dispatch positions.
 type Rect = [usize; 4];
@@ -24,8 +27,9 @@ pub(crate) struct Tiles {
     step: Cell<Option<(usize, usize)>>,
     /// Gets every raw picture of the path tracer.
     raw: RefCell<Option<RawHook>>,
-    /// Without and with `KILN_RICH`.
-    pso: [OnceCell<ComputePipeline>; 2],
+    /// One per `upload::BUILDS`.
+    #[cfg(target_os = "macos")]
+    pso: [OnceCell<ComputePipeline>; crate::upload::BUILDS.len()],
 }
 
 /// The workgroups that `want` touches in a dispatch of `w` x `h` positions with `step` pixels each, as rectangles that do
@@ -110,35 +114,27 @@ impl GpuContext {
         self.kiln_tiles.want.borrow().as_ref().map(|t| cover(t, step, w, h))
     }
 
-    /// The path tracer (`rich`: with `KILN_RICH`) that starts at an offset.
-    pub(crate) fn pso_tiled(&self, rich: bool) -> Result<&ComputePipeline, String> {
-        let slot = &self.kiln_tiles.pso[usize::from(rich)];
+    /// The path tracer (`build` of `upload::BUILDS`) that starts at an offset. On Vulkan every one does.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pso_tiled(&self, build: usize) -> Result<&ComputePipeline, String> {
+        let slot = &self.kiln_tiles.pso[build];
         if slot.get().is_none() {
-            #[cfg(target_os = "macos")]
-            let built = {
-                let source = if rich { "#define KILN_RICH 1\n" } else { "" }.to_string()
-                    + &crate::shader_preamble::generate()
-                    + &super::kiln_mat::with_offset(super::MSL_SOURCE);
-                let p = self.device.new_compute_pipeline(&self.device.new_library_with_source(&source)?, "kernel_pathtrace")?;
-                p.based.set(true);
-                p
-            };
-            #[cfg(not(target_os = "macos"))]
-            let built = {
-                let p = self.device.new_compute_pipeline(&self.lib, if rich { "kernel_pathtrace_rich" } else { "kernel_pathtrace" })?;
-                p.based.set(true);
-                p
-            };
-            let _ = slot.set(built);
+            let source = super::kiln_mat::build_defines(build)
+                + &crate::shader_preamble::generate()
+                + &super::kiln_mat::with_offset(super::MSL_SOURCE);
+            let p = self.device.new_compute_pipeline(&self.device.new_library_with_source(&source)?, "kernel_pathtrace")?;
+            p.based.set(true);
+            let _ = slot.set(p);
         }
         Ok(slot.get().expect("just set"))
     }
 
-    /// Have the driver compile the path tracer that `set_tiles` needs, without tracing: its first time takes minutes.
-    pub fn warm_tiles(&self, rich: bool) -> Result<(), String> {
-        let _p = self.pso_tiled(rich)?;
+    /// Have the driver compile the path tracer `build` that `set_tiles` needs, without tracing: its first time can take minutes.
+    pub fn warm_tiles(&self, build: usize) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        self.pso_tiled(build)?;
         #[cfg(not(target_os = "macos"))]
-        _p.handle()?;
+        self.pso_path(build)?.handle()?;
         Ok(())
     }
 

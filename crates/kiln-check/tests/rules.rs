@@ -459,7 +459,7 @@ fn every_rule_has_a_test() {
     let have: BTreeSet<&str> = cases()
         .iter()
         .map(|c| c.0)
-        .chain(["clipped", "sun-vs-sky", "simple-object", "bare-material"])
+        .chain(["clipped", "sun-vs-sky", "simple-object", "bare-material", "same-stone"])
         .collect();
     let all: BTreeSet<&str> = RULES.iter().map(|r| r.id).collect();
     assert_eq!(have, all);
@@ -1038,4 +1038,93 @@ fn a_mesh_finer_than_the_picture_is_slow() {
     assert!(name == "Ball" && line.contains(" million triangles") && r.text().contains("\n+ slow: Ball"), "{line}");
     assert_eq!(at("3840x2160", 1200).slow, None, "a third of a triangle for each pixel");
     assert_eq!(at("640x360", 64).slow, None);
+}
+
+/// A wall of grey stones with one orange stone in the photo: seen three times or more it is worth one hint. Many
+/// coloured stones, an even photo, one copy, and a wall that has the words already say nothing.
+#[test]
+fn one_orange_stone_in_every_copy() {
+    let dir = std::env::temp_dir().join(format!("kiln_same_stone_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 128 x 128, stones of 16 pixels with a joint; `orange` says which of the 64 are orange
+    let photo = |name: &str, orange: fn(usize) -> bool| {
+        let px: Vec<u8> = (0..128 * 128)
+            .flat_map(|i| {
+                let (x, y) = (i % 128, i / 128);
+                let grey = 110 + (x / 16 * 7 + y / 16 * 5) as u8 % 40;
+                match x % 16 == 0 || y % 16 == 0 {
+                    true => [60, 57, 54, 255],
+                    false if orange(y / 16 * 8 + x / 16) => [200, 95, 40, 255],
+                    false => [grey, grey - 4, grey - 10, 255],
+                }
+            })
+            .collect();
+        std::fs::write(dir.join(name), jolteon_cpu::encode::encode_png_rgba(128, 128, &px)).unwrap();
+    };
+    photo("one.png", |k| k == 27);
+    photo("many.png", |k| k % 3 == 0);
+    photo("none.png", |_| false);
+    let wall = |file: &str, metres: f32, words: &str| {
+        let mut t = scene(&format!("mat Wall base=1,1,1 rough=0.9 base_tex=\"{file}\"\nmesh side cube size=1\nobj Wall mesh=side mat=Wall pos=0,2,1.5 scale=9,0.2,3 uv=box,{metres}"));
+        if !words.is_empty() {
+            t = t.replace("mat Wall ", &format!("mat Wall {words} "));
+        }
+        let s = kiln_lang::parse(&t).unwrap_or_else(|e| panic!("{e:?}\n{t}"));
+        let r = check(&s, dir.to_str().unwrap());
+        (find(&r, "same-stone").cloned(), s)
+    };
+    let (f, s) = wall("one.png", 1.5, "");
+    let f = f.expect("the orange stone comes back");
+    assert_eq!(f.names, ["Wall"]);
+    assert!(f.fix[0].starts_with("mat Wall laid("), "{:?}", f.fix);
+    let r = check(&apply(&s, &f.fix).unwrap(), dir.to_str().unwrap());
+    assert!(find(&r, "same-stone").is_none(), "still fires after its fix");
+    for (file, metres, words) in [("many.png", 1.5, ""), ("none.png", 1.5, ""), ("one.png", 9.0, ""), ("one.png", 1.5, "loose()"), ("gone.png", 1.5, "")] {
+        assert_eq!(wall(file, metres, words).0, None, "{file} {metres} {words}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A mesh too big for the rays is a box to them: it is counted from its file and never built.
+#[test]
+fn a_huge_mesh_is_counted_and_not_built() {
+    let dir = std::env::temp_dir().join(format!("kiln-huge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let built = |tris: usize| {
+        let corners = [0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut bin: Vec<u8> = corners.iter().flat_map(|x| x.to_le_bytes()).collect();
+        for i in 0..tris * 3 {
+            bin.extend((i as u16 % 3).to_le_bytes());
+        }
+        let (all, idx) = (bin.len(), tris * 6);
+        let mut json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{all}}}],"bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":{idx}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":1,"componentType":5123,"count":{},"type":"SCALAR"}}],"meshes":[{{"name":"m","primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],"nodes":[{{"name":"Big","mesh":0}}]}}"#,
+            tris * 3
+        );
+        while json.len() % 4 != 0 {
+            json.push(' ');
+        }
+        let head = [
+            0x4654_6C67,
+            2,
+            (28 + json.len() + all) as u32,
+            json.len() as u32,
+            0x4E4F_534A,
+        ];
+        let mut b: Vec<u8> = head.iter().flat_map(|x| x.to_le_bytes()).collect();
+        b.extend(json.as_bytes());
+        b.extend((all as u32).to_le_bytes());
+        b.extend(0x004E_4942u32.to_le_bytes());
+        b.extend(&bin);
+        std::fs::write(dir.join("big.glb"), b).unwrap();
+        let s = scene("mesh big from big.glb#Big\nobj Big mesh=big mat=paint pos=-1.5,0,0.3 rot=90,0,0");
+        let s = kiln_lang::parse(&s).unwrap();
+        let mut cache = MeshCache::new(&dir);
+        Checker::default().check(&s, &mut cache, Opts::default());
+        let big = s.meshes.iter().find(|m| m.name == "big").unwrap();
+        assert_eq!(cache.count(big), Some(tris));
+        cache.len()
+    };
+    assert_eq!(built(500_000) + 1, built(20));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -164,7 +164,8 @@ pub const START: &str = "light Key area power=125 size=1.4 pos=-1.5,-2,3 rot=45,
 
 /// The start lamp as it was made?
 pub(crate) fn is_start(o: &Object) -> bool {
-    let start = kiln_lang::parse(&format!("kiln 1\nscene s\n{START}\n")).ok();
+    static LAMP: std::sync::OnceLock<Option<Scene>> = std::sync::OnceLock::new();
+    let start = LAMP.get_or_init(|| kiln_lang::parse(&format!("kiln 1\nscene s\n{START}\n")).ok());
     let own = start.as_ref().and_then(|s| s.objects.first());
     own.is_some_and(|k| k.name == o.name && Object { id: k.id, ..o.clone() } == *k)
 }

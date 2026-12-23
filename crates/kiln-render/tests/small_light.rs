@@ -40,3 +40,13 @@ fn a_small_glow_keeps_its_light_with_lens_blur() {
         assert!((blurred / sharp - 1.0).abs() < off, "{spp} samples: {blurred:.2}, without blur {sharp:.2}");
     }
 }
+
+/// k154: light met after the first bounce is direct light to the clamp, as in Cycles: a glint of 128 came out as 10.
+#[test]
+fn a_mirror_keeps_a_bright_glint() {
+    let Some(mut s) = session() else { return };
+    let v = draw(&mut s, 64, -8.0, "mat E emit=1,1,1 emit_strength=128 base=0,0,0\nmat M base=1,1,1 metal=1 rough=0\nobj e mesh=S mat=E scale=0.6 pos=0,-3,2\nobj m mesh=S mat=M pos=0,4,0\ncam C lens=50 sensor=36 pos=0,0,0 rot=90,0,0");
+    let most = v.iter().copied().fold(0.0, f64::max);
+    eprintln!("brightest {most:.3} of 0.5");
+    assert!(most > 0.4, "the glint shows {most:.3} of 0.5");
+}

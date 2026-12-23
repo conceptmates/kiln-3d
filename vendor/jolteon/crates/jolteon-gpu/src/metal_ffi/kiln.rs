@@ -384,6 +384,7 @@ impl MetalDevice {
             msg0_void(enc, sel("endEncoding"));
             msg0_void(cmd, sel("commit"));
             msg0_void(cmd, sel("waitUntilCompleted"));
+            queue.count(cmd, true); // kiln patch k165
             let err = msg0_id(cmd, sel("error"));
             if !err.is_null() {
                 return Err(format!("Metal HW-BVH resident BLAS/TLAS build failed: {}", nserror_to_string(err)));
@@ -466,6 +467,20 @@ impl MetalAccelerationStructure {
         let r = self.resident_mut()?;
         r.dirty = true;
         Ok((&r.inst_buf, r.inst_count))
+    }
+
+    /// kiln patch k136: the next `commit` has work.
+    pub(crate) fn touch(&mut self) {
+        self.resident.iter_mut().for_each(|r| r.dirty = true);
+    }
+
+    /// kiln patch k136: on Metal hidden bodies keep their structure (they are not bent either).
+    pub(crate) fn drop_blas(&mut self, _: u32) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    pub(crate) fn restore_blas(&mut self, _: u32) -> Result<(), String> {
+        Ok(())
     }
 
     /// kiln patch k90: build BLAS `b` anew from its first `tris` triangles whenever it is updated.
@@ -577,6 +592,7 @@ impl MetalCommandQueue {
             msg0_void(enc, sel("endEncoding"));
             msg0_void(cmd, sel("commit"));
             msg0_void(cmd, sel("waitUntilCompleted"));
+            self.count(cmd, true);
             let err = msg0_id(cmd, sel("error"));
             if !err.is_null() {
                 return Err(format!("Metal resident update failed: {}", nserror_to_string(err)));

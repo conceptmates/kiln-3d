@@ -64,7 +64,7 @@ fn json<T: serde::Serialize + ?Sized>(v: &T) -> String {
 struct P<'a> {
     s: &'a Scene,
     out: String,
-    names: HashMap<Id, &'a str>,
+    names: &'a HashMap<Id, &'a str>,
 }
 
 type Kv = Vec<(String, String)>;
@@ -144,6 +144,27 @@ macro_rules! nd {
 /// assert!(text.starts_with("kiln 1\nscene demo\ntimeline fps=30 frames=0..59\n"));
 /// ```
 pub fn print(s: &Scene) -> String {
+    // one edit prints the same big scene several times, to save it and to compare
+    static LAST: std::sync::Mutex<Vec<(Scene, String)>> = std::sync::Mutex::new(vec![]);
+    let lines = s.objects.len() + s.clips.iter().flat_map(|c| &c.tracks).map(|t| t.times.len()).sum::<usize>();
+    if lines < 1000 {
+        return written(s);
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = last.iter().position(|(k, _)| k == s) {
+        let hit = last.remove(i);
+        last.insert(0, hit);
+        return last[0].1.clone();
+    }
+    drop(last);
+    let t = written(s);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    last.insert(0, (s.clone(), t.clone()));
+    last.truncate(3);
+    t
+}
+
+fn written(s: &Scene) -> String {
     let mut names: HashMap<Id, &str> = HashMap::new();
     for k in Kind::ALL {
         names.extend(s.entities(k));
@@ -151,7 +172,7 @@ pub fn print(s: &Scene) -> String {
     let mut p = P {
         s,
         out: String::with_capacity(4096),
-        names,
+        names: &names,
     };
     let f = |v: &f32| fmt_f32(*v);
     p.out.push_str("kiln 1\n");
@@ -545,7 +566,162 @@ pub fn print(s: &Scene) -> String {
         p.emit("mesh", head, kv);
     }
 
+    for part in crate::many::parts(&s.objects, s.objects.len(), |list| {
+        let mut p = P {
+            s,
+            out: String::new(),
+            names: &names,
+        };
+        objects(&mut p, list);
+        p.out
+    }) {
+        p.out += &part;
+    }
+
+    for sk in &s.skins {
+        let mut head = format!("skin {}", name(&sk.name));
+        let mut kv: Kv = vec![];
+        match &sk.ibm {
+            Ibm::Ref(r) => head += &format!(" from {}", quote(&r.to_string())),
+            Ibm::Identity => kv.push(("ibm".into(), "identity".into())),
+            Ibm::Rest => {}
+        }
+        if let Some(r) = sk.root {
+            kv.push(("root".into(), p.n(r)));
+        }
+        kv.push((
+            "joints".into(),
+            sk.joints
+                .iter()
+                .map(|j| p.n(*j))
+                .collect::<Vec<_>>()
+                .join(","),
+        ));
+        p.emit("skin", head, kv);
+    }
+
+    for c in &s.clips {
+        let mut head = format!("clip {}", name(&c.name));
+        if let Some(r) = &c.src {
+            head += &format!(" from {}", quote(&r.to_string()));
+        }
+        let mut kv: Kv = vec![];
+        if !c.bind.is_empty() {
+            kv.push((
+                "bind".into(),
+                c.bind
+                    .iter()
+                    .map(|(a, id)| format!("{}:{}", name(a), p.n(*id)))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ));
+        }
+        if !c.extras.is_empty() {
+            kv.push(("x".into(), json(&c.extras)));
+        }
+        p.emit("clip", head, kv);
+        let keys = c.tracks.iter().map(|t| t.times.len()).sum();
+        let line = |t: &Track| {
+            let interp = format!("{:?}", t.interp).to_lowercase();
+            let lux = t.prop == Prop::Power
+                && matches!(s.object(t.target).map(|o| &o.kind), Some(ObjKind::Light(l)) if l.kind == LightKind::Sun);
+            let mut line = format!(
+                "track {} {}.{} {}",
+                name(&c.name),
+                p.n(t.target),
+                if lux { "strength" } else { t.prop.key() },
+                interp
+            );
+            let w = t.width();
+            let per = if t.interp == Interp::Cubic { 3 } else { 1 };
+            let vf = |v: &[f32]| {
+                if t.prop.is_angle() {
+                    degs(v)
+                } else if lux {
+                    v.iter().map(|x| fmt_sun(*x)).collect::<Vec<_>>().join(",")
+                } else {
+                    nums(v)
+                }
+            };
+            for (i, time) in t.times.iter().enumerate() {
+                let base = i * w * per;
+                let parts: Vec<String> = (0..per)
+                    .map(|k| vf(&t.values[base + k * w..base + (k + 1) * w]))
+                    .collect();
+                line += &format!(" {}:{}", fmt_f32(*time), parts.join("/"));
+            }
+            line.push('\n');
+            line
+        };
+        for part in crate::many::parts(&c.tracks, keys, |ts| ts.iter().map(line).collect::<String>()) {
+            p.out += &part;
+        }
+    }
+
+    for sh in &s.timeline.shots {
+        let mut kv: Kv = vec![("frames".into(), format!("{}..{}", sh.start, sh.end))];
+        if let Some(c) = sh.camera {
+            kv.push(("cam".into(), p.n(c)));
+        }
+        if let Some(e) = &sh.ext {
+            kv.push(("cam".into(), name(&e.camera)));
+            kv.push(("scene".into(), quote(&e.scene)));
+            kv.push(("src".into(), e.src.to_string()));
+        }
+        if !sh.extras.is_empty() {
+            kv.push(("x".into(), json(&sh.extras)));
+        }
+        p.emit("shot", format!("shot {}", name(&sh.name)), kv);
+    }
+
+    for la in &s.lineart {
+        let d = LineArt::new(la.id, &la.name);
+        let mut kv: Kv = vec![("source".into(), name(&la.source))];
+        nd!(kv, "color", la.color, d.color, col);
+        nd!(kv, "radius", la.radius, d.radius, f);
+        nd!(kv, "opacity", la.opacity, d.opacity, f);
+        nd!(kv, "crease", la.crease, d.crease, |v: &f32| fmt_deg(*v));
+        kv.push((
+            "edges".into(),
+            la.edges
+                .iter()
+                .map(|e| name(e))
+                .collect::<Vec<_>>()
+                .join(","),
+        ));
+        nd!(kv, "layer", la.layer, d.layer, |v: &String| name(v));
+        nd!(kv, "material", la.material, d.material, |v: &String| name(
+            v
+        ));
+        if !la.extras.is_empty() {
+            kv.push(("x".into(), json(&la.extras)));
+        }
+        p.emit("lineart", format!("lineart {}", name(&la.name)), kv);
+    }
     for o in &s.objects {
+        if let Some(g) = &o.geo {
+            p.out += &crate::geo::print(&o.name, g);
+        }
+    }
+    for o in &s.objects {
+        p.out += &crate::rig::print(o);
+    }
+    p.out += &crate::parse::moves::print(s);
+    p.out += &crate::parse::phys::print(s);
+    p.out += &crate::parse::strands::print(s);
+    p.out += &crate::parse::paint::print(s);
+    p.out += &crate::parse::particles::print(s);
+    p.out += &crate::parse::smoke::print(s);
+    p.out += &crate::parse::liquid::print(s);
+    p.out += &crate::code::print(s);
+    let _ = p.s;
+    p.out
+}
+
+/// The `obj`, `light` and `cam` lines of `list`.
+fn objects(p: &mut P, list: &[Object]) {
+    let f = |v: &f32| fmt_f32(*v);
+    for o in list {
         let mut kv: Kv = vec![];
         match &o.kind {
             ObjKind::Empty | ObjKind::Mesh(_) => {
@@ -772,141 +948,6 @@ pub fn print(s: &Scene) -> String {
             }
         }
     }
-
-    for sk in &s.skins {
-        let mut head = format!("skin {}", name(&sk.name));
-        let mut kv: Kv = vec![];
-        match &sk.ibm {
-            Ibm::Ref(r) => head += &format!(" from {}", quote(&r.to_string())),
-            Ibm::Identity => kv.push(("ibm".into(), "identity".into())),
-            Ibm::Rest => {}
-        }
-        if let Some(r) = sk.root {
-            kv.push(("root".into(), p.n(r)));
-        }
-        kv.push((
-            "joints".into(),
-            sk.joints
-                .iter()
-                .map(|j| p.n(*j))
-                .collect::<Vec<_>>()
-                .join(","),
-        ));
-        p.emit("skin", head, kv);
-    }
-
-    for c in &s.clips {
-        let mut head = format!("clip {}", name(&c.name));
-        if let Some(r) = &c.src {
-            head += &format!(" from {}", quote(&r.to_string()));
-        }
-        let mut kv: Kv = vec![];
-        if !c.bind.is_empty() {
-            kv.push((
-                "bind".into(),
-                c.bind
-                    .iter()
-                    .map(|(a, id)| format!("{}:{}", name(a), p.n(*id)))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ));
-        }
-        if !c.extras.is_empty() {
-            kv.push(("x".into(), json(&c.extras)));
-        }
-        p.emit("clip", head, kv);
-        for t in &c.tracks {
-            let interp = format!("{:?}", t.interp).to_lowercase();
-            let lux = t.prop == Prop::Power
-                && matches!(s.object(t.target).map(|o| &o.kind), Some(ObjKind::Light(l)) if l.kind == LightKind::Sun);
-            let mut line = format!(
-                "track {} {}.{} {}",
-                name(&c.name),
-                p.n(t.target),
-                if lux { "strength" } else { t.prop.key() },
-                interp
-            );
-            let w = t.width();
-            let per = if t.interp == Interp::Cubic { 3 } else { 1 };
-            let vf = |v: &[f32]| {
-                if t.prop.is_angle() {
-                    degs(v)
-                } else if lux {
-                    v.iter().map(|x| fmt_sun(*x)).collect::<Vec<_>>().join(",")
-                } else {
-                    nums(v)
-                }
-            };
-            for (i, time) in t.times.iter().enumerate() {
-                let base = i * w * per;
-                let parts: Vec<String> = (0..per)
-                    .map(|k| vf(&t.values[base + k * w..base + (k + 1) * w]))
-                    .collect();
-                line += &format!(" {}:{}", fmt_f32(*time), parts.join("/"));
-            }
-            p.out.push_str(&line);
-            p.out.push('\n');
-        }
-    }
-
-    for sh in &s.timeline.shots {
-        let mut kv: Kv = vec![("frames".into(), format!("{}..{}", sh.start, sh.end))];
-        if let Some(c) = sh.camera {
-            kv.push(("cam".into(), p.n(c)));
-        }
-        if let Some(e) = &sh.ext {
-            kv.push(("cam".into(), name(&e.camera)));
-            kv.push(("scene".into(), quote(&e.scene)));
-            kv.push(("src".into(), e.src.to_string()));
-        }
-        if !sh.extras.is_empty() {
-            kv.push(("x".into(), json(&sh.extras)));
-        }
-        p.emit("shot", format!("shot {}", name(&sh.name)), kv);
-    }
-
-    for la in &s.lineart {
-        let d = LineArt::new(la.id, &la.name);
-        let mut kv: Kv = vec![("source".into(), name(&la.source))];
-        nd!(kv, "color", la.color, d.color, col);
-        nd!(kv, "radius", la.radius, d.radius, f);
-        nd!(kv, "opacity", la.opacity, d.opacity, f);
-        nd!(kv, "crease", la.crease, d.crease, |v: &f32| fmt_deg(*v));
-        kv.push((
-            "edges".into(),
-            la.edges
-                .iter()
-                .map(|e| name(e))
-                .collect::<Vec<_>>()
-                .join(","),
-        ));
-        nd!(kv, "layer", la.layer, d.layer, |v: &String| name(v));
-        nd!(kv, "material", la.material, d.material, |v: &String| name(
-            v
-        ));
-        if !la.extras.is_empty() {
-            kv.push(("x".into(), json(&la.extras)));
-        }
-        p.emit("lineart", format!("lineart {}", name(&la.name)), kv);
-    }
-    for o in &s.objects {
-        if let Some(g) = &o.geo {
-            p.out += &crate::geo::print(&o.name, g);
-        }
-    }
-    for o in &s.objects {
-        p.out += &crate::rig::print(o);
-    }
-    p.out += &crate::parse::moves::print(s);
-    p.out += &crate::parse::phys::print(s);
-    p.out += &crate::parse::strands::print(s);
-    p.out += &crate::parse::paint::print(s);
-    p.out += &crate::parse::particles::print(s);
-    p.out += &crate::parse::smoke::print(s);
-    p.out += &crate::parse::liquid::print(s);
-    p.out += &crate::code::print(s);
-    let _ = p.s;
-    p.out
 }
 
 pub(crate) fn prim_vals(p: &Prim) -> Vec<f32> {

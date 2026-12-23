@@ -77,8 +77,8 @@ impl Kind {
     }
     fn sizes(self) -> (&'static [&'static str], &'static str) {
         match self {
-            Kind::Model => (&["1k", "2k"], "1k"),
-            Kind::Texture => (&["1k", "2k"], "2k"),
+            Kind::Model => (&["1k", "2k", "4k"], "1k"),
+            Kind::Texture => (&["1k", "2k", "4k"], "2k"),
             Kind::Hdri => (&["1k", "2k", "4k", "8k"], "2k"),
         }
     }
@@ -331,7 +331,7 @@ impl Lib {
     /// `inspect what=assets sel=...`.
     pub fn search(&self, q: &str) -> String {
         let q = q.trim();
-        let usage = "use: edit `add asset=<id> at=x,y on=Obj rot=0,0,90` (real size, bottom on the floor/on=), `mat M tex=<id> [tex_repeat=N]`, `world hdri=<id>`; <id>@2k picks a size. CC0; credits go to PROJECT.kiln.md";
+        let usage = "use: edit `add asset=<id> at=x,y on=Obj rot=0,0,90` (real size, bottom on the floor/on=), `mat M tex=<id> [tex_repeat=N]`, `world hdri=<id>`; <id>@4k picks a size. CC0; credits go to PROJECT.kiln.md";
         if q.is_empty() {
             return format!("Poly Haven CC0 library: inspect what=assets sel=<words> (sel=hdri sunset; sel=sofa,rug,lamp)\n{usage}");
         }

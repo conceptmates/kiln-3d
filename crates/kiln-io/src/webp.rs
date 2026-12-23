@@ -13,6 +13,12 @@ pub fn is_webp(b: &[u8]) -> bool {
     b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP"
 }
 
+/// Width and height, without decoding the picture.
+pub(crate) fn size(bytes: &[u8]) -> Option<[u32; 2]> {
+    let (w, h) = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?.dimensions();
+    Some([w, h])
+}
+
 /// Decode WebP bytes to `(width, height, rgba8)` (animated: the first frame).
 pub fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))

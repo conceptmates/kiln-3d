@@ -598,9 +598,13 @@ fn mistakes_keep_their_line() {
     ] {
         let (t, err) = s.call("edit", &json!({ "kiln": k }));
         assert!(
-            err && t.contains(" at 2:") && t.contains("bogus"),
+            err && t.starts_with("not in yet: 1 of 2 lines are good, held") && t.contains(" at 2:") && t.contains("bogus"),
             "{k}: {t}"
         );
+        assert!(!read(&dir).contains("bogus"), "{k}");
+        let (t, err) = s.call("edit", &json!({"kiln": "undo"}));
+        assert!(!err && read(&dir) == FLAT, "{k}: {t}");
+        list(&mut s);
     }
     assert_eq!(read(&dir), FLAT);
     std::fs::remove_dir_all(&dir).unwrap();

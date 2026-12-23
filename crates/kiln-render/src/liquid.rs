@@ -17,6 +17,11 @@ pub(crate) struct Bound {
 }
 
 impl Bound {
+    /// Whether the surface on the GPU is the one of `f`.
+    pub fn is(&self, f: &Flow) -> bool {
+        self.flow.same(f)
+    }
+
     /// The object of the scene that holds its surface.
     pub fn surface(&self) -> kiln_ir::Id {
         self.flow.object

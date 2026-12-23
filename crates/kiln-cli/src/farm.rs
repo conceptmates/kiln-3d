@@ -847,7 +847,7 @@ fn part(a: &[String]) -> Result<(), String> {
     let text = std::fs::read_to_string(scene).map_err(|e| format!("{scene}: {e}"))?;
     let doc = kiln_lang::seq::parse_doc(&text).map_err(|e| format!("{scene}:{}", e[0]))?;
     let dir = Path::new(scene).parent().unwrap_or(Path::new("."));
-    let locks = kiln_mcp::jobs::GpuLocks::from_env();
+    let mut turn = Turn { locks: kiln_mcp::jobs::GpuLocks::from_env(), held: None, done: 0 };
     if let Some(m) = mode.strip_prefix("edit") {
         let o = kiln_seq::Options {
             mode: match m {
@@ -860,13 +860,18 @@ fn part(a: &[String]) -> Result<(), String> {
             res: Some([w, h]),
             ..Default::default()
         };
-        // `stills` holds its pictures in memory
-        for c in fr.chunks(24) {
-            for s in locks.hold(|| kiln_seq::stills(&doc, dir, c, &o, &mut kiln_mcp::gpu::EditScenes::default())).map_err(|e| e.to_string())? {
-                let px: Vec<u8> =
-                    s.rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
-                save(out, s.frame, &kiln_render::encode_png(s.w, s.h, &px).map_err(|e| e.to_string())?)?;
-            }
+        while turn.done < fr.len() {
+            let rest = &fr[turn.done..];
+            turn.wait();
+            // goes with the scenes in it before the next wait
+            let mut scenes = kiln_mcp::gpu::EditScenes::default();
+            let mut take = |s: kiln_seq::Still| {
+                let px: Vec<u8> = s.rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+                let png = kiln_render::encode_png(s.w, s.h, &px).map_err(|e| e.to_string());
+                png.and_then(|p| save(out, s.frame, &p)).map_err(|e| kiln_seq::Error::new("E_FILE", e, ""))?;
+                Ok(turn.next())
+            };
+            kiln_seq::each_still(&doc, dir, rest, &o, &mut scenes, &mut take).map_err(|e| e.to_string())?;
         }
         return Ok(());
     }
@@ -883,15 +888,59 @@ fn part(a: &[String]) -> Result<(), String> {
         denoise: kiln_ir::Denoise::parse(denoise).ok_or("bad denoise")?,
     };
     let be = |e: kiln_mcp::backend::BackendError| format!("{}: {} ({})", e.code, e.msg, e.hint);
-    locks.hold(|| {
+    while turn.done < fr.len() {
+        let rest = &fr[turn.done..];
+        turn.wait();
         let mut b = (kiln_mcp::Config::from_env().render)().map_err(be)?;
         b.sync(&s, dir).map_err(be)?;
-        for f in fr {
+        for &f in rest {
             let img = b.frame(f, &req).map_err(be)?;
             save(out, f, &b.png(&img))?;
+            match turn.next() {
+                kiln_seq::Next::On => {}
+                kiln_seq::Next::Afresh => b.afresh(),
+                kiln_seq::Next::Stop => break,
+            }
         }
-        Ok(())
-    })
+    }
+    Ok(())
+}
+
+/// After so many pictures of a piece others may have the card.
+const TURN: usize = 24;
+
+/// The turns of a piece at the card: whoever wants one picture does not wait for the end of a film.
+struct Turn {
+    locks: kiln_mcp::jobs::GpuLocks,
+    held: Option<kiln_mcp::jobs::Held>,
+    /// Pictures made.
+    done: usize,
+}
+
+impl Turn {
+    fn wait(&mut self) {
+        if self.held.is_none() {
+            self.held = self.locks.acquire(None);
+        }
+    }
+
+    /// After every picture. `Stop`: somebody else has the card now; let go of the scenes, then [`Turn::wait`]. The first
+    /// picture of a turn starts afresh whether the card was away or not, so a piece is the same to the byte.
+    fn next(&mut self) -> kiln_seq::Next {
+        self.done += 1;
+        if self.done % TURN != 0 {
+            return kiln_seq::Next::On;
+        }
+        if !self.locks.0.is_empty() {
+            self.held = None;
+            std::thread::sleep(Duration::from_millis(100));
+            self.held = self.locks.acquire(Some(Duration::ZERO));
+            if self.held.is_none() {
+                return kiln_seq::Next::Stop;
+            }
+        }
+        kiln_seq::Next::Afresh
+    }
 }
 
 #[cfg(test)]

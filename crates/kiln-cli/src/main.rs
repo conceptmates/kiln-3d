@@ -9,6 +9,8 @@ mod farm;
 #[cfg(all(feature = "render", feature = "seq"))]
 #[cfg(all(feature = "render", feature = "seq"))]
 mod farm_plan;
+#[cfg(unix)]
+mod keep;
 mod limits;
 mod render;
 mod warm;
@@ -31,6 +33,7 @@ const USAGE: &str = "usage:
   kiln sel <scene.kiln> <selector>
   kiln render <scene.kiln> [--mode fast|pt|blender] [--frames 0..59] [-o out.png|out.mp4] ...
   kiln render <film.kiln> --hosts local,mini [-o out.mp4]   one film on several machines (ssh + rsync)
+  kiln render <scene.kiln> --keep ...    keep the scene loaded for the next render; kiln keep [stop]: what is held
   kiln sim <scene.kiln> [--json]        bake rigid bodies and cloth, report contacts, rest and overlap
   kiln cam <scene.kiln> [Cam] [check|places|sheet|use N]   what a camera shows, what goes wrong, better places
   kiln look <real.jpg|mp4> [at=s] [vs=mine.png] [depth=f]   what a real picture shows, what yours does otherwise (kiln look --help)
@@ -43,7 +46,7 @@ const USAGE: &str = "usage:
   kiln blender import <f.blend> -o <s.kiln>     a .blend as .kiln (+ .glb), drops listed
   kiln guide [word]                     start here: what you want and the line that does it; a word explained
   kiln mcp [--project scene.kiln]       stdio MCP server for agents (docs/MCP setup in README)
-  kiln warm [--graphs]                  compile the GPU kernels now (once per machine and driver, takes minutes)
+  kiln warm [scene.kiln | --graphs]     compile the GPU kernels now (once per machine and driver, takes minutes; a scene: only its own)
   kiln doctor [--json]                  what works here: GPU, Blender, Cycles, ffmpeg, Python, KILN_HOME
   kiln --version";
 
@@ -65,6 +68,8 @@ fn delegate(cmd: &str, rest: &[String]) -> Option<ExitCode> {
         #[cfg(all(feature = "render", feature = "seq"))]
         "farm-part" => farm::run_part(&rest),
         "render" => render::run(&rest),
+        #[cfg(unix)]
+        "keep" => keep::run(&rest),
         "doctor" => doctor::run(&rest),
         "warm" => warm::run(&rest),
         "sim" => sim::run(&rest),

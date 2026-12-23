@@ -6,7 +6,7 @@ use kiln_ir::math::{self, Mat4};
 use kiln_ir::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// Apply a row-major affine matrix to a point.
 ///
@@ -72,6 +72,9 @@ pub fn inverse(m: &Mat4) -> Mat4 {
     r
 }
 
+/// Vertices in a box of [`MeshGeo::bounds`].
+const BLOCK: usize = 32;
+
 /// Triangles of one mesh (mesh-local space) with a BVH and the primitive (material slot) of each
 /// triangle.
 #[derive(Debug, Default)]
@@ -83,7 +86,10 @@ pub struct MeshGeo {
     pub verts: Vec<V3>,
     /// Vertices that no triangle has.
     pub loose: Vec<u32>,
-    pub bvh: Bvh,
+    /// Made when the first ray or box asks for it ([`MeshGeo::bvh`]): most meshes of a big scene are never asked.
+    bvh: OnceLock<Bvh>,
+    /// Boxes of the vertices, [`BLOCK`] at a time, and of these boxes, [`BLOCK`] at a time ([`MeshGeo::bounds`]).
+    blocks: OnceLock<[Vec<Aabb>; 2]>,
     pub bb: Aabb,
     /// Joints and weights per vertex of `verts` (skinned meshes only).
     pub skin: Option<SkinWeights>,
@@ -137,12 +143,94 @@ impl MeshGeo {
         g.idx.iter().flatten().for_each(|&i| used[i as usize] = true);
         g.loose = (0..used.len() as u32).filter(|&i| !used[i as usize]).collect();
         g.bb = Aabb::of(&g.verts);
-        let bounds: Vec<Aabb> = g.tris.iter().map(|t| Aabb::of(t)).collect();
-        g.bvh = Bvh::build(&bounds);
         if skinned {
             g.skin = Some((joints, weights));
         }
         g
+    }
+
+    /// The search tree over the triangles.
+    pub fn bvh(&self) -> &Bvh {
+        self.bvh.get_or_init(|| Bvh::build(&self.tris.iter().map(|t| Aabb::of(t)).collect::<Vec<_>>()))
+    }
+
+    /// The exact box of all vertices placed by `m`: the same as of every [`xform`] of them. Only the vertices that can
+    /// reach its sides are looked at.
+    ///
+    /// ```
+    /// use kiln_oracle::{geo::xform, Aabb, MeshGeo};
+    /// let g = MeshGeo::from_data(&kiln_io::prim::build(&kiln_ir::Prim::Sphere { r: 1.0, seg: 64, rings: 32 }));
+    /// let m = kiln_ir::math::trs_to_mat4([1.0, 2.0, 3.0], [0.1, 0.7, 0.1, 0.7], [1.0, 2.0, 0.5]);
+    /// let all: Vec<_> = g.verts.iter().map(|v| xform(&m, *v)).collect();
+    /// assert_eq!(g.bounds(&m), Aabb::of(&all));
+    /// ```
+    pub fn bounds(&self, m: &Mat4) -> Aabb {
+        let [blocks, groups] = self.blocks();
+        // the furthest each block can reach along the three axes, rounded outwards
+        let reach = |b: &Aabb| {
+            let mut r = Aabb::EMPTY;
+            for i in 0..3 {
+                let (mut mid, mut half, mut size) = (m[i][3], 0.0, m[i][3].abs());
+                for k in 0..3 {
+                    let (lo, hi) = (f64::from(b.min[k]), f64::from(b.max[k]));
+                    mid += m[i][k] * (lo + hi) * 0.5;
+                    half += m[i][k].abs() * (hi - lo) * 0.5;
+                    size += m[i][k].abs() * lo.abs().max(hi.abs());
+                }
+                half += size * 1e-12;
+                (r.min[i], r.max[i]) = ((mid - half) as f32, (mid + half) as f32);
+            }
+            r
+        };
+        let mut bb = Aabb::EMPTY;
+        let take = |i: usize, bb: &mut Aabb| {
+            self.verts[i * BLOCK..].iter().take(BLOCK).for_each(|v| bb.grow(xform(m, *v)));
+        };
+        if blocks.len() < 4 {
+            (0..blocks.len()).for_each(|i| take(i, &mut bb));
+            return bb;
+        }
+        // not a number: looked at
+        let inside = |f: &Aabb, bb: &Aabb| (0..3).all(|k| f.min[k] >= bb.min[k] && f.max[k] <= bb.max[k]);
+        let end = |far: &[Aabb], side: usize| {
+            let k = side / 2;
+            let by = |a: &usize, b: &usize| match side % 2 {
+                0 => far[*a].min[k].total_cmp(&far[*b].min[k]),
+                _ => far[*b].max[k].total_cmp(&far[*a].max[k]),
+            };
+            (0..far.len()).min_by(by).unwrap_or(0)
+        };
+        let far: Vec<Aabb> = groups.iter().map(reach).collect();
+        let mut part: Vec<Aabb> = Vec::with_capacity(BLOCK);
+        // first those that reach furthest: few others are left then
+        for side in 0..6 {
+            let g = end(&far, side) * BLOCK;
+            part.clear();
+            part.extend(blocks[g..].iter().take(BLOCK).map(reach));
+            take(g + end(&part, side), &mut bb);
+        }
+        for (g, _) in far.iter().enumerate().filter(|(_, f)| !inside(f, &bb)).collect::<Vec<_>>() {
+            for (i, b) in blocks.iter().enumerate().skip(g * BLOCK).take(BLOCK) {
+                if !inside(&reach(b), &bb) {
+                    take(i, &mut bb);
+                }
+            }
+        }
+        bb
+    }
+
+    fn blocks(&self) -> &[Vec<Aabb>; 2] {
+        self.blocks.get_or_init(|| {
+            let small: Vec<Aabb> = self.verts.chunks(BLOCK).map(Aabb::of).collect();
+            let around = |all: &[Aabb]| {
+                all.iter().fold(Aabb::EMPTY, |a, b| Aabb {
+                    min: std::array::from_fn(|k| a.min[k].min(b.min[k])),
+                    max: std::array::from_fn(|k| a.max[k].max(b.max[k])),
+                })
+            };
+            let big = small.chunks(BLOCK).map(around).collect();
+            [small, big]
+        })
     }
 
     /// Closest triangle hit in mesh space.
@@ -154,7 +242,7 @@ impl MeshGeo {
     /// ```
     pub fn ray(&self, o: V3, d: V3, tmax: f32) -> Option<(usize, f32)> {
         let tris = &self.tris;
-        self.bvh
+        self.bvh()
             .ray(o, d, tmax, &mut |i, tm| ray_tri(o, d, &tris[i], tm))
     }
 }
@@ -169,14 +257,10 @@ fn world_boxes(insts: &mut [Inst], last: &mut HashMap<Id, (Weak<MeshGeo>, Mat4, 
             _ => todo.push(i),
         }
     }
-    let measure = |i: &mut Inst| {
-        for v in &i.mesh.verts {
-            i.bb.grow(xform(&i.m, *v));
-        }
-    };
+    let measure = |i: &mut Inst| i.bb = i.mesh.bounds(&i.m);
     let verts: usize = todo.iter().map(|i| i.mesh.verts.len()).sum();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    if verts < 1_000_000 || cores < 2 {
+    if verts < 4_000_000 || cores < 2 {
         todo.into_iter().for_each(measure);
     } else {
         let next = std::sync::Mutex::new(todo.into_iter());
@@ -202,6 +286,7 @@ pub struct MeshCache {
     map: HashMap<String, Arc<MeshGeo>>,
     /// The box of every object in the last [`Geo::build`], with the mesh and the place it is of.
     boxes: HashMap<Id, (Weak<MeshGeo>, Mat4, Aabb)>,
+    counts: HashMap<String, Option<usize>>,
 }
 
 impl MeshCache {
@@ -216,6 +301,7 @@ impl MeshCache {
             assets: Assets::new(dir),
             map: HashMap::new(),
             boxes: HashMap::new(),
+            counts: HashMap::new(),
         }
     }
 
@@ -227,6 +313,73 @@ impl MeshCache {
     /// Is the cache empty?
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+
+    /// Load the meshes of files at the same time, so that [`MeshCache::get`] has them. What cannot be read is left to
+    /// `get`, which says why.
+    fn ready<'a>(&mut self, all: impl Iterator<Item = &'a Mesh>) {
+        let mut todo: Vec<(String, &AssetRef)> = vec![];
+        for m in all {
+            let MeshSrc::Ref(r) = &m.src else { continue };
+            let key = r.to_string();
+            if !self.map.contains_key(&key) && !todo.iter().any(|t| t.0 == key) {
+                todo.push((key, r));
+            }
+        }
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(todo.len());
+        if cores < 2 {
+            return;
+        }
+        self.assets.open(&todo.iter().map(|t| t.1.file.as_str()).collect::<Vec<_>>());
+        let jobs: Vec<_> = todo.into_iter().filter_map(|(k, r)| Some((k, self.assets.held(&r.file)?, r))).collect();
+        let next = std::sync::Mutex::new(jobs.into_iter());
+        let one = || {
+            let mut got = vec![];
+            loop {
+                let Some((k, a, r)) = next.lock().unwrap_or_else(|e| e.into_inner()).next() else { break got };
+                if let Ok(d) = kiln_io::load::mesh_shape(a, r) {
+                    let g = MeshGeo::from_data(&d);
+                    g.blocks();
+                    got.push((k, Arc::new(g)));
+                }
+            }
+        };
+        let got: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..cores).map(|_| s.spawn(one)).collect();
+            all.into_iter().flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        });
+        self.map.extend(got);
+    }
+
+    /// Triangles of a mesh from a file, as the file states them: asked before [`MeshCache::get`] builds a big one in vain.
+    ///
+    /// ```
+    /// let m = kiln_ir::Mesh { id: kiln_ir::Id(1), name: "b".into(), src: kiln_ir::MeshSrc::Prim(kiln_ir::Prim::Cube { size: 1.0 }), mats: vec![], targets: vec![], extras: Default::default() };
+    /// assert_eq!(kiln_oracle::MeshCache::new(".").count(&m), None);
+    /// ```
+    pub fn count(&mut self, m: &Mesh) -> Option<usize> {
+        let MeshSrc::Ref(r) = &m.src else { return None };
+        let assets = &mut self.assets;
+        let read = || kiln_io::load::mesh_tris(assets, r).ok().flatten();
+        *self.counts.entry(r.to_string()).or_insert_with(read)
+    }
+
+    /// Closes the files of a scene whose meshes are all here: only those that move something or bind a skin are asked for
+    /// again. A wood of six trees has half a gigabyte of them.
+    ///
+    /// ```
+    /// let mut c = kiln_oracle::MeshCache::new(".");
+    /// c.settle(&kiln_ir::Scene::new("s"));
+    /// assert!(c.is_empty());
+    /// ```
+    pub fn settle(&mut self, s: &Scene) {
+        let clips = s.clips.iter().filter_map(|c| c.src.as_ref());
+        let skins = s.skins.iter().filter_map(|k| match &k.ibm {
+            Ibm::Ref(r) => Some(r),
+            _ => None,
+        });
+        self.assets
+            .keep(clips.chain(skins).map(|r| r.file.as_str()));
     }
 
     /// Geometry of a mesh entity (loaded once per source).
@@ -424,8 +577,9 @@ impl Anim {
         }
         let mut world: HashMap<Id, Mat4> = HashMap::with_capacity(s.objects.len());
         // objects are in hierarchy (DFS) order after canonicalisation, but do not rely on it
+        let parents: HashMap<Id, Id> = s.objects.iter().filter_map(|o| Some((o.id, o.parent?))).collect();
         fn go(
-            s: &Scene,
+            parents: &HashMap<Id, Id>,
             id: Id,
             local: &HashMap<Id, Mat4>,
             world: &mut HashMap<Id, Mat4>,
@@ -435,15 +589,15 @@ impl Anim {
                 return *m;
             }
             let l = local.get(&id).copied().unwrap_or(math::IDENTITY);
-            let m = match s.object(id).and_then(|o| o.parent) {
-                Some(p) if depth < 1000 => math::mat4_mul(&go(s, p, local, world, depth + 1), &l),
+            let m = match parents.get(&id) {
+                Some(p) if depth < 1000 => math::mat4_mul(&go(parents, *p, local, world, depth + 1), &l),
                 _ => l,
             };
             world.insert(id, m);
             m
         }
         for o in &s.objects {
-            go(s, o.id, &local, &mut world, 0);
+            go(&parents, o.id, &local, &mut world, 0);
         }
         world
     }
@@ -536,7 +690,7 @@ impl Inst {
             (here.min[k], here.max[k]) = (here.min[k] - more, here.max[k] + more);
         }
         let mut at = self.mesh.loose.clone();
-        self.mesh.bvh.query(&here, &mut |t| at.extend(self.mesh.idx[t]));
+        self.mesh.bvh().query(&here, &mut |t| at.extend(self.mesh.idx[t]));
         at.sort_unstable();
         at.dedup();
         at.iter().map(|&i| xform(&self.m, self.mesh.verts[i as usize])).collect()
@@ -562,7 +716,7 @@ impl Inst {
         let clear = &self.clear;
         let flip = self.flip;
         self.mesh
-            .bvh
+            .bvh()
             .ray(lo, ld, tmax, &mut |i, tm| {
                 if opts.opaque_only && clear.get(prim[i] as usize).copied().unwrap_or(false) {
                     return None;
@@ -607,14 +761,14 @@ impl Geo {
         let mut insts = vec![];
         let mut warnings = vec![];
         let mats: HashMap<Id, &Material> = s.materials.iter().map(|m| (m.id, m)).collect();
-        for o in &s.objects {
-            let ObjKind::Mesh(mi) = &o.kind else { continue };
-            if !o.shown(anim.value(o.id, Prop::Vis, frame as f32)) {
-                continue;
-            }
-            let Some(mesh) = s.mesh(mi.mesh) else {
-                continue;
-            };
+        let shown = s.objects.iter().filter_map(|o| {
+            let ObjKind::Mesh(mi) = &o.kind else { return None };
+            o.shown(anim.value(o.id, Prop::Vis, frame as f32)).then_some((o, mi, s.mesh(mi.mesh)?))
+        });
+        let shown: Vec<_> = shown.collect();
+        let mut kinds = std::collections::HashSet::new();
+        cache.ready(shown.iter().map(|x| x.2).filter(|m| kinds.insert(m.id)));
+        for (o, mi, mesh) in shown {
             let g = match cache.get(mesh) {
                 Ok(g) => g,
                 Err(e) => {
@@ -657,6 +811,7 @@ impl Geo {
             });
         }
         world_boxes(&mut insts, &mut cache.boxes);
+        cache.settle(s);
         let top = Bvh::build(&insts.iter().map(|i| i.bb).collect::<Vec<_>>());
         Geo {
             frame,
@@ -754,9 +909,9 @@ fn skinned(
         });
     }
     let tris: Vec<[V3; 3]> = g.idx.iter().map(|k| k.map(|i| verts[i as usize])).collect();
-    let bounds: Vec<Aabb> = tris.iter().map(|t| Aabb::of(t)).collect();
     Ok(MeshGeo {
-        bvh: Bvh::build(&bounds),
+        bvh: OnceLock::new(),
+        blocks: OnceLock::new(),
         bb: Aabb::of(&verts),
         prim: g.prim.clone(),
         idx: g.idx.clone(),

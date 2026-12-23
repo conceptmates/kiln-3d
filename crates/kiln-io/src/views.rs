@@ -1,5 +1,5 @@
 //! What a camera shows, in one line for an agent ([`report`]), and what goes wrong while it plays ([`check`]).
-use crate::shots::{add, bounds, dot, halves, len, mul, places, sub, Solved, World, V};
+use crate::shots::{add, bounds, dot, evenly, halves, len, mul, places, sub, Solved, World, V};
 use crate::stage::Film;
 use crate::{glb::Assets, Error};
 use kiln_ir::{math, moves::MoveKind, shot::*, Camera, Id, Mode, ObjKind, Proj, Prop, Scene, Track};
@@ -12,8 +12,9 @@ pub struct Look {
     pub of: Vec<Id>,
     /// Left, right, bottom, top of the subject in the picture, -1..1.
     pub edges: [f64; 4],
-    /// The part of it that is in front of the camera and not hidden.
+    /// The part of its surface in the picture that nothing else hides.
     pub visible: f64,
+    /// What hides the most of it, also behind something else that does.
     pub blocker: Option<Id>,
     /// Metres along the view to its middle.
     pub dist: f64,
@@ -124,11 +125,44 @@ fn subject(w: &World<'_>, id: Id, c: &Camera, e: &Eye) -> Vec<Id> {
     vec![id]
 }
 
-fn look(w: &World<'_>, of: &[Id], part: Option<&Shot>, e: &Eye) -> Option<Look> {
+/// Places on a subject that are looked at, and on one that is hidden in part when its number is said: there it has to be right.
+const SPOTS: usize = 64;
+const MORE: usize = 256;
+
+/// How much of these spots (each with the area it stands for) the camera sees, 0..1, and what hides the most of the rest.
+fn shown(w: &World<'_>, spots: &[(V, f64)], own: &dyn Fn(Id) -> bool, e: &Eye, flat: bool) -> (f64, Option<Id>) {
+    // nothing nearer than the near plane is in the picture: clip= can cut a wall away
+    let near = f64::from(e.cam.near(w.s.render.mode));
+    let (mut seen, mut all) = (0.0, 0.0);
+    let mut by: Vec<(Id, f64)> = vec![];
+    for (p, area) in spots {
+        all += area;
+        let d = sub(*p, e.p);
+        let z = dot(d, e.f);
+        if z <= near || z > f64::from(e.cam.clip[1]) {
+            continue;
+        }
+        let from = if flat { sub(*p, mul(e.f, z - near)) } else { add(e.p, mul(d, near / z)) };
+        let to = add(from, mul(sub(*p, from), 0.998));
+        // everything in the way, not only the first
+        let mut way: Vec<Id> = vec![];
+        while let Some((_, id)) = w.sees(from, to, &|i| own(i) || way.contains(&i)).filter(|_| way.len() < 8) {
+            way.push(id);
+            match by.iter_mut().find(|b| b.0 == id) {
+                Some(b) => b.1 += area,
+                None => by.push((id, *area)),
+            }
+        }
+        seen += if way.is_empty() { *area } else { 0.0 };
+    }
+    (if all > 0.0 { seen / all } else { 0.0 }, by.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))).map(|b| b.0))
+}
+
+fn look(w: &World<'_>, of: &[Id], part: Option<&Shot>, e: &Eye, most: usize) -> Option<Look> {
     let part = part.filter(|s| s.recipe != Some(Recipe::Pov));
-    let points = match part.and_then(|s| crate::shots::want(w, s)) {
-        Some(p) => p.points,
-        None => of.iter().flat_map(|o| w.cloud(*o)).collect(),
+    let (points, parts) = match part.and_then(|s| crate::shots::want(w, s)) {
+        Some(p) => (p.points, p.parts),
+        None => (of.iter().flat_map(|o| w.cloud(*o)).collect(), vec![(w.family(of), f64::MIN)]),
     };
     if points.is_empty() {
         return None;
@@ -139,42 +173,35 @@ fn look(w: &World<'_>, of: &[Id], part: Option<&Shot>, e: &Eye) -> Option<Look> 
     let long = res[0].max(res[1]);
     let shift = [2.0 * f64::from(c.shift[0]) * long / res[0], 2.0 * f64::from(c.shift[1]) * long / res[1]];
     let mut edges = [f64::MAX, f64::MIN, f64::MAX, f64::MIN];
-    let (mut seen, mut all) = (0usize, 0usize);
-    let mut by: Vec<(Id, usize)> = vec![];
-    let step = (points.len() / 48).max(1);
-    let own = w.of(of);
     let mut deepest = 0.0f64;
-    for (i, p) in points.iter().enumerate() {
+    // its place in the picture, and how deep
+    let place = |p: &V| {
         let d = sub(*p, e.p);
         let z = dot(d, e.f);
         let s = if flat { [0.5 * f64::from(c.ortho_scale), 0.5 * f64::from(c.ortho_scale) * half[1] / half[0]] } else { half.map(|h| h * z) };
-        let at = (z > 1e-4).then(|| [dot(d, e.r) / s[0] - shift[0], dot(d, e.u) / s[1] - shift[1]]);
+        ((z > 1e-4).then(|| [dot(d, e.r) / s[0] - shift[0], dot(d, e.u) / s[1] - shift[1]]), z)
+    };
+    for p in &points {
+        let (at, z) = place(p);
         if let Some(q) = at {
             edges = [edges[0].min(q[0]), edges[1].max(q[0]), edges[2].min(q[1]), edges[3].max(q[1])];
         }
         deepest = deepest.max(z);
-        if i % step != 0 {
-            continue;
-        }
-        let inside = at.is_some_and(|q| q[0].abs() <= 1.0 && q[1].abs() <= 1.0);
-        // what a closeup leaves out on purpose is not missing
-        all += usize::from(inside || part.is_none());
-        if !inside {
-            continue;
-        }
-        // nothing nearer than the near plane is in the picture: clip= can cut a wall away
-        let near = f64::from(c.near(w.s.render.mode));
-        if z <= near || z > f64::from(c.clip[1]) {
-            continue;
-        }
-        let from = if flat { sub(*p, mul(e.f, z - near)) } else { add(e.p, mul(d, near / z)) };
-        match w.sees(from, add(from, mul(sub(*p, from), 0.998)), &own) {
-            None => seen += 1,
-            Some((_, id)) => match by.iter_mut().find(|b| b.0 == id) {
-                Some(b) => b.1 += 1,
-                None => by.push((id, 1)),
-            },
-        }
+    }
+    // of what is in the picture: a part outside of it is cut, not hidden
+    let inside = |p: &V| place(p).0.is_some_and(|q| q[0].abs() <= 1.0 && q[1].abs() <= 1.0);
+    let mut spots = w.surface(&parts);
+    spots.retain(|s| inside(&s.p));
+    let mut some = evenly(&spots, SPOTS);
+    if some.is_empty() {
+        // no faces (hair, a wire): its points
+        let own: Vec<V> = points.iter().filter(|p| inside(p)).copied().collect();
+        some = own.iter().step_by(own.len().div_ceil(SPOTS).max(1)).map(|p| (*p, 1.0)).collect();
+    }
+    let own = w.of(of);
+    let (mut seen, mut by) = shown(w, &some, &own, e, flat);
+    if by.is_some() && seen > 0.0 && most > SPOTS && spots.len() > some.len() {
+        (seen, by) = shown(w, &evenly(&spots, most), &own, e, flat);
     }
     let (lo, hi) = bounds(&points);
     let dist = dot(sub(mul(add(lo, hi), 0.5), e.p), e.f);
@@ -189,10 +216,9 @@ fn look(w: &World<'_>, of: &[Id], part: Option<&Shot>, e: &Eye) -> Option<Look> 
     for d in [e.f, e.r, e.u, mul(e.r, -1.0), mul(e.u, -1.0), mul(e.f, -1.0)] {
         tight = tight.or(w.hit(e.p, add(e.p, mul(d, near)), &|_| false).map(|h| h.1));
     }
-    let blocker = by.iter().max_by_key(|b| b.1).map(|b| b.0);
     let beyond = (deepest > f64::from(c.clip[1])).then_some(deepest);
     let inside = (0..3).all(|k| (lo[k]..=hi[k]).contains(&e.p[k]));
-    Some(Look { of: of.to_vec(), edges, visible: seen as f64 / all.max(1) as f64, blocker, dist, blur, tight, beyond, inside })
+    Some(Look { of: of.to_vec(), edges, visible: seen, blocker: by, dist, blur, tight, beyond, inside })
 }
 
 /// Which side of a thing a camera sees; its front is its own -Y.
@@ -517,7 +543,7 @@ pub fn report_on(film: &Film, cam: Option<Id>, assets: &mut Assets) -> Result<Ve
         let went = film.solved.iter().find(|v| v.cam == o.id);
         let Some(e) = eye(&w, o.id, &as_is(c, went), &film.all, f) else { continue };
         let of = subject(&w, o.id, c, &e);
-        if let Some(l) = look(&w, &of, c.shot.as_ref(), &e) {
+        if let Some(l) = look(&w, &of, c.shot.as_ref(), &e, MORE) {
             out.push(line(&w, o.id, c, &l, &e, went.map(|v| (v.moved, v.cost >= 3.0))));
         }
     }
@@ -704,7 +730,7 @@ pub fn check_on(film: &Film, cam: Option<Id>, most: usize, assets: &mut Assets) 
             let Some(e) = eye(&w, o.id, &own, tracks, f64::from(f)) else { continue };
             let of = of.get_or_insert_with(|| subject(&w, o.id, c, &e));
             let who = of.iter().map(|i| name(*i)).collect::<Vec<_>>().join("/");
-            if let Some(l) = look(&w, of, c.shot.as_ref(), &e) {
+            if let Some(l) = look(&w, of, c.shot.as_ref(), &e, SPOTS) {
                 if l.lost() {
                     bad.push((format!("{who} is not in the picture"), f, 0.0));
                 } else {
@@ -782,4 +808,148 @@ pub fn check_on(film: &Film, cam: Option<Id>, most: usize, assets: &mut Assets) 
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiln_ir::{MeshData, MeshSrc};
+
+    /// The scene with every primitive as a list of corners; `turned`: corners and faces in another order.
+    fn scene(body: &str, turned: bool) -> Scene {
+        let mut s = kiln_lang::parse(&format!("kiln 1\nscene t\nrender res=1280x720\n{body}")).unwrap();
+        for m in &mut s.meshes {
+            let MeshSrc::Prim(p) = &m.src else { continue };
+            let mut d = crate::prim::build(p);
+            if m.name == "wall" {
+                // 4 x 3 m, with a window of 1.6 x 1.2 m
+                let (x, z) = ([-2.0, -0.8, 0.8, 2.0], [0.0, 1.0, 2.2, 3.0]);
+                let p = &mut d.prims[0];
+                p.positions = (0..16).map(|i| [x[i % 4], 0.0, z[i / 4]]).collect();
+                p.indices = (0..9).filter(|q| *q != 4).flat_map(|q| { let a = q / 3 * 4 + q % 3; [a, a + 1, a + 5, a, a + 5, a + 4] }).collect();
+                (p.normals, p.tangents, p.uv0) = (vec![], vec![], vec![]);
+            }
+            if turned {
+                turn(&mut d);
+            }
+            m.src = MeshSrc::Inline(Box::new(d));
+        }
+        s
+    }
+    fn turn(d: &mut MeshData) {
+        for p in &mut d.prims {
+            let n = p.positions.len() as u32;
+            p.positions.reverse();
+            p.normals.reverse();
+            p.tangents.reverse();
+            p.uv0.reverse();
+            p.indices = p.indices.as_chunks::<3>().0.iter().rev().flat_map(|t| [t[1], t[2], t[0]].map(|i| n - 1 - i)).collect();
+        }
+    }
+    /// What the line about the camera says of `of`: how much is seen, and what hides it.
+    fn said(s: &Scene, of: &str) -> (f64, String) {
+        with(s, of, |w, e, of| {
+            let l = look(w, &[of], None, e, MORE).unwrap();
+            (l.visible, l.blocker.map_or(String::new(), |b| s.object(b).unwrap().name.clone()))
+        })
+    }
+    /// The same for a fine grid of places on it.
+    fn counted(s: &Scene, of: &str, grid: &[V]) -> f64 {
+        with(s, of, |w, e, of| {
+            let half = halves(&e.cam, s.render.res);
+            let on = |p: &&V| { let d = sub(**p, e.p); (dot(d, e.r) / half[0]).abs().max((dot(d, e.u) / half[1]).abs()) <= dot(d, e.f) };
+            let free = |p: &&V| w.sees(e.p, add(e.p, mul(sub(**p, e.p), 0.998)), &|i| i == of).is_none();
+            grid.iter().filter(on).filter(free).count() as f64 / grid.iter().filter(on).count() as f64
+        })
+    }
+    fn with<T>(s: &Scene, of: &str, f: impl Fn(&World<'_>, &Eye, Id) -> T) -> T {
+        let w = World::new(s, &[], 1.0, &mut Assets::new(".")).unwrap();
+        let id = |n: &str| s.objects.iter().find(|o| o.name == n).unwrap().id;
+        let ObjKind::Camera(c) = &s.object(id("C")).unwrap().kind else { panic!() };
+        f(&w, &eye(&w, id("C"), c, &[], 1.0).unwrap(), id(of))
+    }
+    const LAMP: &str = "mesh pole cylinder r=0.02 depth=1.6\nmesh foot cylinder r=0.2 depth=0.3\nmesh hood cone r1=0.3 r2=0.15 depth=0.4\n\
+        obj Pole mesh=pole pos=0,0,0.8\nobj Foot mesh=foot pos=0,0,0.15\nobj Hood mesh=hood pos=0,0,1.5\n";
+
+    fn pole() -> Vec<V> {
+        let at = |i: usize| { let a = (i % 20) as f64 * std::f64::consts::TAU / 20.0; [0.02 * a.cos(), 0.02 * a.sin(), 1.6 * ((i / 20) as f64 + 0.5) / 100.0] };
+        (0..2000).map(at).collect()
+    }
+
+    /// A thin pole between the foot and the shade of a lamp, the case that said 22% and then 61% of the same picture.
+    #[test]
+    fn a_pole_between_foot_and_shade() {
+        let mut worst = 0.0f64;
+        for cam in ["pos=0.3,-4,1.2 rot=80,0,0 lens=28", "pos=0,-3,0.6 rot=90,0,0 lens=20", "pos=0,-3,2.4 rot=65,0,0 lens=24", "pos=0,-4,1.3 rot=90,0,0 lens=50"] {
+            for hood in 0..12 {
+                let s = scene(&format!("{}cam C {cam}", LAMP.replace("0,0,1.5", &format!("0,0,{}", 0.7 + 0.07 * hood as f32))), false);
+                let (is, (seen, by)) = (counted(&s, "Pole", &pole()), said(&s, "Pole"));
+                worst = worst.max((seen - is).abs());
+                assert!((0.3..0.9).contains(&is) && (seen - is).abs() <= 0.05, "{cam} {hood}: {seen:.3} of {is:.3}");
+                assert_eq!(by, "Hood", "{cam} {hood}");
+            }
+        }
+        println!("pole: at most {worst:.3} off");
+    }
+
+    /// A wall with a window, and a post before one half of it: the hole is no part of it.
+    #[test]
+    fn a_wall_with_a_window() {
+        let at = |i: usize| [-2.0 + 4.0 * ((i % 60) as f64 + 0.5) / 60.0, 0.0, 3.0 * ((i / 60) as f64 + 0.5) / 45.0];
+        let grid: Vec<V> = (0..2700).map(at).filter(|p| !(p[0].abs() < 0.8 && (1.0..2.2).contains(&p[2]))).collect();
+        assert!(grid.len() > 2000);
+        let mut worst = 0.0f64;
+        let posts = (0..18).flat_map(|i| [0.5, 1.0, 1.6].map(|w| format!("pos={},-2,1.5 scale={w},0.1,4", 0.17 * i as f32 - 1.4)));
+        for post in posts.chain((0..9).map(|i| format!("pos=0,-2,{} scale=9,0.1,0.7", 0.25 * i as f32 + 0.4))) {
+            let s = scene(&format!("mesh wall plane\nmesh box cube size=1\nobj Wall mesh=wall\nobj Post mesh=box {post}\ncam C pos=0,-8,1.5 rot=90,0,0 lens=35"), false);
+            let (is, (seen, by)) = (counted(&s, "Wall", &grid), said(&s, "Wall"));
+            worst = worst.max((seen - is).abs());
+            assert!(is < 0.95 && (seen - is).abs() <= 0.05, "{post}: {seen:.3} of {is:.3}");
+            assert_eq!(by, "Post", "{post}");
+        }
+        println!("wall: at most {worst:.3} off");
+    }
+
+    /// How the corners and faces are numbered is nothing that a picture shows.
+    #[test]
+    fn the_order_of_corners_does_not_count() {
+        for (body, of) in [(LAMP, "Pole"), (LAMP, "Foot"), ("mesh ball sphere r=0.5\nmesh box cube size=0.6\nobj Ball mesh=ball pos=0,0,1\nobj Box mesh=box pos=0.2,-1,1\n", "Ball")] {
+            let body = format!("{body}cam C pos=0.3,-4,1.2 rot=85,0,2");
+            assert_eq!(said(&scene(&body, false), of), said(&scene(&body, true), of), "{of}");
+        }
+    }
+
+    /// The nearer thing hides a third, the one behind it nearly all: that one is in the way.
+    #[test]
+    fn what_hides_the_most_is_named() {
+        let body = "mesh box cube size=1\nobj Man mesh=box pos=0,0,0.9 scale=0.5,0.3,1.8\nobj Near mesh=box pos=0,-3,0.4 scale=2,0.1,0.9\n\
+            obj Far mesh=box pos=0,-1,0.8 scale=2,0.1,1.5\ncam C pos=0,-6,1 rot=90,0,0";
+        let (seen, by) = said(&scene(body, false), "Man");
+        assert!(by == "Far" && seen < 0.4, "{by} {seen}");
+    }
+
+    /// What is outside the picture is cut, not hidden.
+    #[test]
+    fn outside_the_picture_is_not_hidden() {
+        let body = "mesh box cube size=1\nobj Man mesh=box pos=0,0,0.9 scale=0.5,0.3,1.8\ncam C pos=0,-1.5,1.6 rot=90,0,0 lens=50 focus_obj=Man fstop=8";
+        let s = scene(body, false);
+        assert_eq!(said(&s, "Man"), (1.0, String::new()));
+        let l = report(&s, None, &mut Assets::new(".")).unwrap().join("\n");
+        assert!(l.contains("100% seen") && l.contains("cut bottom") && !l.contains("hides"), "{l}");
+    }
+
+    /// Of a thing with thin parts each part is looked at along its length, and it still counts for its own area only.
+    #[test]
+    fn thin_parts_are_looked_at() {
+        let s = scene(&format!("{}cam C pos=0,-4,1 rot=90,0,0", LAMP.replace("obj Pole", "obj Lamp\nobj Pole").replace(" pos=", " parent=Lamp pos=")), false);
+        with(&s, "Lamp", |w, _, of| {
+            let all = w.surface(&[(w.family(&[of]), f64::MIN)]);
+            let some = evenly(&all, SPOTS);
+            let sum = |v: f64, s: f64| assert!((v - s).abs() < 0.02 * s, "{v} {s}");
+            sum(some.iter().map(|s| s.1).sum(), all.iter().map(|s| s.area).sum());
+            let on: Vec<f64> = some.iter().filter(|s| s.0[0].hypot(s.0[1]) < 0.021 && s.0[2] < 1.6).map(|s| s.0[2]).collect();
+            assert!((3..8).contains(&on.len()) && [0.0, 0.55, 1.05].iter().all(|z| on.iter().any(|p| (*z..z + 0.55).contains(p))), "{on:?}");
+            assert!((60..76).contains(&some.len()), "{}", some.len());
+        });
+    }
 }

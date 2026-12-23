@@ -94,10 +94,11 @@ fn the_library_waits_for_the_scene() {
     let r = run(&a, &lib, &[
         open(),
         edit("mesh Box cube size=1\nobj Pot mesh=Box"),
-        edit("save lib=pot obj=Pot\nobj Lid mesh=Nothing"),
+        edit("save lib=pot obj=Pot\nobj Lid mesh=Nothing\nmat Clay rough=0.8"),
         edit("save lib=pot obj=Pot\nsave lib=pot obj=Pot"),
         ("edit", json!({ "try": both })),
     ]);
+    assert!(r[2].starts_with("not in yet: 2 of 3 lines are good, held"), "{}", r[2]);
     assert!(!r[1].contains("E_") && r[2].contains("E_") && r[3].contains("twice"), "{r:#?}");
     assert!(!r[4].contains("saved lib="), "{}", r[4]);
     assert_eq!(left(), 0, "{r:#?}");

@@ -159,6 +159,24 @@ pub fn canon_key(kw: &str, key: &str) -> Option<String> {
     sc.ty(k).map(|_| k.to_string())
 }
 
+/// Is the value of this key always a word: a name, a file, one of a few, or the text of a title?
+///
+/// ```
+/// use kiln_lang::edit::is_word;
+/// assert!(is_word("obj", "mesh") && is_word("world", "hdri") && is_word("strip", "text"));
+/// assert!(!is_word("obj", "pos") && !is_word("strip", "pos") && !is_word("obj", "foo"));
+/// ```
+pub fn is_word(kw: &str, key: &str) -> bool {
+    use crate::schema::T;
+    /// Strips have no table.
+    const STRIP: &[&str] = &["scene", "cam", "image", "images", "movie", "text", "font", "blend", "file"];
+    let of = |s: &crate::schema::Schema| s.ty(s.canon(key));
+    match keyword(kw).and_then(schema).and_then(of) {
+        Some(t) => matches!(t, T::Name | T::Names | T::Str | T::Enum(_)),
+        None => kw == "strip" && STRIP.contains(&key),
+    }
+}
+
 /// A name as it stands in a line: in quotes when it is not one plain word.
 ///
 /// ```
@@ -220,6 +238,8 @@ fn clash(kw: &str, old: &[Tok]) -> String {
 /// assert_eq!(patch_line(old, "obj Bottle location=0,0,1").unwrap(), "obj Bottle mesh=Bottle rot=0,0,25 pos=0,0,1");
 /// assert!(patch_line(old, "obj Bottle lens+=1").is_err());
 /// assert!(patch_line(old, "light Bottle area").unwrap_err().contains("Bottle is an object"));
+/// // a bare word is not lost
+/// assert_eq!(patch_line("render mode=fast", "render pt spp=128").unwrap(), "render pt mode=fast spp=128");
 /// ```
 pub fn patch_line(old: &str, edit: &str) -> Result<String, String> {
     let o = tokens(old);
@@ -250,7 +270,9 @@ pub fn patch_line(old: &str, edit: &str) -> Result<String, String> {
     };
     let (opos, okv) = split(&o);
     let (epos, ekv) = split(&e);
-    let pos = if epos.len() > 1 { epos } else { opos };
+    // these have no name, so one bare word is one too many: the parser refuses it as in a file
+    let bare = !epos.is_empty() && matches!(kw.as_str(), "render" | "world" | "timeline" | "bloom");
+    let pos = if bare || epos.len() > 1 { epos } else { opos };
     let mut out_kv: Vec<(String, String)> = okv;
     for (k, v) in ekv {
         if let Some(base) = k.strip_suffix('+') {

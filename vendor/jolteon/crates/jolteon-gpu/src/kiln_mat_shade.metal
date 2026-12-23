@@ -155,7 +155,13 @@ KM_FN float km_alpha(GpuMaterial m, GpuInstance inst, uint inst_id, uint prim_id
     KmOut o;
     o.mask = 0u;
     o.alpha = alpha;
+#ifndef KM_APART
+    KmTurns tn;
+    tn.n = 1u; tn.pc = 0u; tn.count = 0u;
+    km_run(words, off + words[off + 1u], cnt, c, o, tn, tex_descs, tex_pixels);
+#else
     km_run(words, off + words[off + 1u], cnt, c, o, tex_descs, tex_pixels);
+#endif
     alpha = saturate(o.alpha) * seen;
     }
     return alpha;
@@ -201,10 +207,17 @@ KM_FN float3 km_surface(GpuMaterial m, GpuInstance inst, uint inst_id, uint prim
     float3 e1 = t.e1, e2 = t.e2;
     float a = dot(e1, e1), b = dot(e1, e2), g = dot(e2, e2);
     float det2 = a * g - b * b;
-    float h[3];
-    // the surface, then the height at the point and at two points beside it: one call site, and a loop drivers must not
-    // unroll, since they inline the interpreter
+    // the surface, then the height at the point and at two points beside it: where each of them reads, then one run for all.
+    // With KM_APART (see km_noise_tex) a run for each: one call site, and a loop drivers must not unroll, since they inline
+    // the interpreter.
     uint turns = bc == 0u ? 1u : 4u;
+#ifdef KM_APART
+    float h[3];
+#else
+    KmCtx first = c;
+    KmTurns tn;
+    tn.n = turns; tn.pc = off + words[off + 3u]; tn.count = bc;
+#endif
     KM_LOOP for (uint i = 0u; i < turns; ++i) {
         KmCtx s = c;
         float2 at = bary;
@@ -219,17 +232,36 @@ KM_FN float3 km_surface(GpuMaterial m, GpuInstance inst, uint inst_id, uint prim
             at += float2(u, v);
         }
         if (words[off + 7u] != 0u) km_own(s, m, inst, prim_id, at, verts, tri_indices, tex_descs, tex_pixels);
+#ifndef KM_APART
+        if (i == 0u) {
+            first = s;
+        } else {
+            KmPlace q;
+            q.pos = s.pos; q.lpos = s.lpos; q.gen = s.gen; q.uv = s.uv;
+            q.base = s.base; q.metal = s.metal; q.rough = s.rough; q.alpha = s.alpha; q.emit = s.emit;
+            tn.at[i - 1u] = q;
+        }
+#else
         o.bump = 0.0f;
         km_run(words, off + words[off + (i == 0u ? 6u : 3u)], i == 0u ? words[off] : bc, s, o, tex_descs, tex_pixels);
         if (i > 0u) h[i - 1u] = o.bump;
+#endif
     }
+#ifndef KM_APART
+    o.bump = 0.0f;
+    km_run(words, off + words[off + 6u], words[off], first, o, tn, tex_descs, tex_pixels);
+#endif
     n = o.normal;
     float nl = length(n);
     n = nl > 1e-6f ? n / nl : c.n;
     if (bc > 0u) {
         float3 rx = cross(dy, n), ry = cross(n, dx);
         float det = dot(dx, rx);
+#ifndef KM_APART
+        float3 grad = (tn.h[1] - tn.h[0]) * rx + (tn.h[2] - tn.h[0]) * ry;
+#else
         float3 grad = (h[1] - h[0]) * rx + (h[2] - h[0]) * ry;
+#endif
         float3 nn = 0.1f * abs(det) * n - (det < 0.0f ? -1.0f : 1.0f) * grad;
         float l = length(nn);
         if (l > 0.0f) n = nn / l;

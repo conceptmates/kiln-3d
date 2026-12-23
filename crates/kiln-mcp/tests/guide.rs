@@ -421,28 +421,23 @@ fn plain_words_find_their_row() {
 #[test]
 fn first_guesses_get_the_right_word() {
     let (mut s, dir) = start("guesses");
+    ask(&mut s, "edit", json!({"kiln": "mesh postShape cube size=0.1\nobj Post mesh=postShape pos=9,9,0"})).unwrap();
     for (l, hint) in [
         (
             "sphere Ball r=0.5",
-            "`mesh ball sphere`, then `obj Ball mesh=ball",
+            "`mesh BallMesh sphere r=0.5; obj Ball mesh=BallMesh`",
         ),
-        ("obj Ball mesh=sphere", "`mesh ball sphere`, then mesh=ball"),
-        (
-            "obj Ball mesh=sphere",
-            "`add part=sphere name=Ball at=0,0,1`",
-        ),
+        ("obj Ball mesh=sphere", "`mesh BallMesh sphere; obj Ball mesh=BallMesh`"),
         ("track Cam target=Mug", "move Cam look of=Ball"),
-        ("box Crate", "`mesh ball cube`"),
-        ("fog density=0.1", "world fog=0.05"),
+        ("box Crate", "`mesh CrateMesh cube; obj Crate mesh=CrateMesh"),
+        ("fog thick", "world fog=0.05"),
         ("background color=0,0,0", "world color="),
         ("text Title \"Hello\"", "strip Title text="),
         ("animate Ball pos=0,0,1", "track Go Ball.pos"),
         ("light L point intensity=100", "power= in W"),
-        ("cam Cam dof=2", "fstop=2.8"),
-        ("mesh C cylinder r=0.2 height=1", "hint: h="),
-        ("obj Cam2 color=1,0,0", "mat Red base="),
+        ("cam Cam dof=2", "fstop= blurs, 2.8 much"),
+        ("obj Post color=1,0,0", "`mat PostMat base=1,0,0; obj Post mat=PostMat`"),
         ("timeline fps=24 duration=4", "frames=1..96"),
-        ("mat Red base=red", "#rrggbb"),
         ("render shutter=180", "shutter=0.5 is 180 degrees"),
         ("render look=moody", "cinematic"),
         ("add sphere at=0,0,1", "add part=sphere"),
@@ -450,6 +445,15 @@ fn first_guesses_get_the_right_word() {
     ] {
         let t = ask(&mut s, "edit", json!({"kiln": l})).unwrap_err();
         assert!(t.contains(hint), "{l}: {t}");
+    }
+    // these can mean only one thing: taken, and said
+    for (l, said) in [
+        ("mat Red base=red", "read base=red as base=#ff0000"),
+        ("fog density=0.1", "read fog density=0.1 as world fog=0.1"),
+        ("mesh C cylinder r=0.2 height=1", "read height as depth"),
+    ] {
+        let t = ask(&mut s, "edit", json!({"kiln": l})).unwrap();
+        assert!(t.contains(said), "{l}: {t}");
     }
     // the one line for a shape works for each of them
     let mut n = 0;
@@ -459,17 +463,17 @@ fn first_guesses_get_the_right_word() {
         let l = format!("obj Ball mesh={shape}");
         let t = ask(&mut s, "edit", json!({"kiln": l})).unwrap_err();
         let one = t
-            .split("in one: `")
+            .split("a shape and a thing: `")
             .nth(1)
             .and_then(|x| x.split('`').next());
         if let Some(l) = one {
             n += 1;
             let r = ask(&mut s, "edit", json!({"kiln": l}));
             assert!(r.is_ok(), "{l}: {r:?}");
-            ask(&mut s, "edit", json!({"kiln": "rm Ball"})).unwrap();
+            ask(&mut s, "edit", json!({"kiln": "rm Ball BallMesh"})).unwrap();
         }
     }
-    assert!(n == 7, "{n}");
+    assert!(n == 10, "{n}");
     // these are understood as they are
     ask(&mut s, "edit", json!({"kiln": "cam Cam lookat=0,0,1"})).unwrap();
     ask(

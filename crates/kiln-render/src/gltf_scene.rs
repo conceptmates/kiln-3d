@@ -12,6 +12,7 @@ use crate::lamps::AreaNode;
 use crate::source::{DeformSpec, FrameDeltas, LightState, SceneSnapshot, SceneSource, Timeline};
 use gltf::animation::util::ReadOutputs;
 use gltf::animation::Interpolation;
+use jolteon_cpu::loaders::JVal;
 use jolteon_gpu::DeformMesh;
 use jolteon_ir::{Camera, Mat4, Scene, Vec3};
 use serde_json::Value;
@@ -99,6 +100,18 @@ fn interp(i: Interpolation) -> Interp {
     }
 }
 
+/// A JSON value as Jolteon's loader has it.
+fn jval(v: &Value) -> JVal {
+    match v {
+        Value::Null => JVal::Null,
+        Value::Bool(b) => JVal::Bool(*b),
+        Value::Number(n) => JVal::Num(n.as_f64().unwrap_or(0.0)),
+        Value::String(s) => JVal::Str(s.clone()),
+        Value::Array(a) => JVal::Arr(a.iter().map(jval).collect()),
+        Value::Object(o) => JVal::Obj(o.iter().map(|(k, v)| (k.clone(), jval(v))).collect()),
+    }
+}
+
 /// Resolve `path` (scene dir with `scene.glb`, or a `.glb`) to the `.glb` and its `extras.json`.
 pub fn scene_files(path: &Path, extras_path: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
     let glb = if path.is_dir() {
@@ -159,16 +172,27 @@ impl GltfScene {
 
     /// Load from `.glb` bytes and parsed `extras.json` (`Value::Null` when there is none).
     pub fn from_bytes(name: &str, bytes: &[u8], ex: &Value, opts: &GltfOptions) -> Result<Self> {
+        // the meshes stay where they are: a big scene in memory once, not once for each reader
+        let (json, bin) = Glb::split(bytes)?;
+        let bufs = if bin.is_empty() { vec![] } else { vec![bin] };
+        Self::from_parts(name, json, &bufs, ex, opts)
+    }
+
+    /// Load from a glTF document in memory with its buffers, as [`kiln_io::export::parts`] makes it: a buffer without a
+    /// `uri` is the one of its number, pictures with one are read from that file.
+    pub fn from_parts(name: &str, mut root: Value, bufs: &[impl AsRef<[u8]>], ex: &Value, opts: &GltfOptions) -> Result<Self> {
         // WebP images (`EXT_texture_webp`) decode with kiln-io's decoder (jolteon k60).
         jolteon_cpu::loaders::kiln_set_webp_decoder(kiln_io::webp::decode);
+        jolteon_cpu::loaders::kiln_set_jpeg_decoder(kiln_io::photo::read_jpeg);
+        jolteon_cpu::loaders::kiln_set_png_decoder(kiln_io::photo::read_png);
         // Jolteon's loader reads meshes and materials (and knows their extensions); this pass only needs nodes,
         // skins and animations, so required material/texture extensions must not reject the file here.
-        let g = gltf::Gltf::from_slice_without_validation(bytes)
-            .map_err(|e| load_err(format!("glTF: {e}")))?;
-        let doc = &g.document;
-        let blob = g.blob.as_deref();
+        let t = kiln_io::times::step("document");
+        let doc: gltf::json::Root = serde_json::from_value(root.clone()).map_err(|e| load_err(format!("glTF: {e}")))?;
+        let doc = &gltf::Document::from_json_without_validation(doc);
+        drop(t);
         let get = |b: gltf::Buffer<'_>| match b.source() {
-            gltf::buffer::Source::Bin => blob,
+            gltf::buffer::Source::Bin => bufs.get(b.index()).map(AsRef::as_ref),
             gltf::buffer::Source::Uri(_) => None,
         };
         let mut warnings = Vec::new();
@@ -285,17 +309,16 @@ impl GltfScene {
         };
 
         // Static scene through Jolteon's loader, with Phase 0 extras mapped into its glTF extras schema.
-        let mut glb = Glb::parse(bytes)?;
         if !ex.is_null() {
-            extras::inject(&mut glb.json, ex, &opts.extras, &|nm| {
+            extras::inject(&mut root, ex, &opts.extras, &|nm| {
                 node_by_name(nm).map(|ni| extras::zup_translation(&world0[ni].cols))
             });
         }
-        warnings.append(&mut extras::tint_glass(&mut glb.json));
+        warnings.append(&mut extras::tint_glass(&mut root));
         let mut scene = Scene { kiln_no_edges: true, ..Scene::default() };
         let t = kiln_io::times::step("jolteon loader");
-        let (_, mut map) = jolteon_cpu::loaders::load_glb_mapped(&mut scene, &glb.to_bytes(), name)
-            .map_err(load_err)?;
+        let bufs: Vec<&[u8]> = bufs.iter().map(AsRef::as_ref).collect();
+        let (_, mut map) = jolteon_cpu::loaders::kiln_load_parts(&mut scene, &jval(&root), &bufs, name).map_err(load_err)?;
         drop(t);
         // Blender's glTF importer parks `occlusionTexture` in an unconnected "glTF Material Output" group, so
         // EEVEE and Cycles render without it; Jolteon would multiply it into the world light.
@@ -635,6 +658,28 @@ impl GltfScene {
         self.camera_all.map(|(ni, _)| ni)
     }
 
+    /// The lights and the camera as they were read. `t` is another scene with the same nodes.
+    pub(crate) fn same_look(&self, t: &GltfScene) -> bool {
+        let (a, b) = (&self.snap.scene.lights, &t.snap.scene.lights);
+        // the renderer's numbers have no equality; printed they are the same only when every bit is
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| format!("{a:?}") == format!("{:?}", like(b, a)))
+            && format!("{:?}", self.camera_all) == format!("{:?}", t.camera_all)
+    }
+
+    /// Take the lights and the camera of `t`, which has the same nodes and as many lights.
+    pub(crate) fn take_look(&mut self, t: GltfScene) {
+        for (a, b) in self.snap.scene.lights.iter_mut().zip(&t.snap.scene.lights) {
+            *a = like(b, a);
+        }
+        if t.camera_all.is_some() {
+            self.snap.scene.camera = t.snap.scene.camera;
+        }
+        (self.camera, self.camera_all, self.focus) = (t.camera, t.camera_all, t.focus);
+        (self.lights, self.lights_all) = (t.lights, t.lights_all);
+        (self.area, self.area_all) = (t.area, t.area_all);
+    }
+
     /// Rest (un-animated) local transform of a node.
     pub fn rest_local(&self, node: usize) -> Option<NodeLocal> {
         self.rest_local.get(node).copied()
@@ -711,6 +756,11 @@ impl GltfScene {
     pub fn channel_count(&self) -> usize {
         self.channels.len()
     }
+}
+
+/// Light `b` with what `a` has from the things of the scene: whom it is for, and the group it casts shadows with.
+fn like(b: &jolteon_ir::Light, a: &jolteon_ir::Light) -> jolteon_ir::Light {
+    jolteon_ir::Light { only: a.only, shadow_group: a.shadow_group, ..b.clone() }
 }
 
 /// Objects hidden in renders (extras `hidden_in_scene`: kiln-io writes `obj ... hide=true`, Blender's

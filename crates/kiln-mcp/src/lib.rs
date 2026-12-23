@@ -6,7 +6,7 @@
 //! | tool | does |
 //! |---|---|
 //! | `scene` | read canonical `.kiln` text (`open=`, `since=` diff, `sel=`, paging); `open` adds one `!` line per look a mode drops, and says once when Blender is missing |
-//! | `edit` | `.kiln` lines as one transaction; returns `ok rev N` + new problems only; `check=fast` fuses a fast render + oracles (`check=image` adds its JPEG); `add part=<name> k=v at=x,y,z` adds a kiln-parts catalog part |
+//! | `edit` | `.kiln` lines as one step; bad lines are left out and named, the others go in; returns `ok rev N` + new problems only; `check=fast` fuses a fast render + oracles (`check=image` adds its JPEG); `add part=<name> k=v at=x,y,z` adds a kiln-parts catalog part |
 //! | `inspect` | bbox, contacts, framing, occlusion, exposure, animation (evaluated poses per frame), rendered vs material colour as numbers; `what=parts` is the parts catalog, `what=help` the field guide |
 //! | `render` | `fast` / `pt` / `blender` to PNG or MP4 (+ `stills` from the same pass); long renders are jobs (`wait=true` blocks); `inline=true` adds a small JPEG; a `!` line names what the mode drops |
 //! | `wait` | one blocking wait on jobs |
@@ -25,7 +25,7 @@
 //! let (t, _) = s.call("scene", &serde_json::json!({"open": "a.kiln"}));
 //! assert!(t.starts_with("@rev 0 a.kiln"));
 //! let (t, _) = s.call("edit", &serde_json::json!({"kiln": "obj Box pos+=0,0,0.1"}));
-//! assert_eq!(t, "ok rev 1: xf Box\n! Box floats 0.1 above Floor");
+//! assert_eq!(t, "ok rev 1: xf Box\n! Box floats 0.1 above Floor\nnot seen yet");
 //! assert_eq!(s.call("scene", &serde_json::json!({"since": 1})).0, "unchanged @rev 1");
 //! std::fs::remove_dir_all(&dir).unwrap();
 //! ```
@@ -60,12 +60,15 @@ pub mod lightrig;
 pub mod likeness;
 pub mod look;
 pub mod mp4;
+pub mod near;
 pub mod odd;
 pub mod out;
+pub mod held;
 pub mod parts;
 pub mod meter;
 pub mod pattern;
 pub mod place;
+pub mod plain;
 pub mod plugins;
 pub mod presets;
 pub mod preview;
@@ -94,8 +97,10 @@ pub mod text;
 pub mod tools;
 pub mod topics;
 pub mod tries;
+pub mod unseen;
 pub mod view;
 pub mod web;
 pub mod views;
+pub mod words;
 
 pub use tools::{Config, Server};

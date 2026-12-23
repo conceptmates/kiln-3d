@@ -119,7 +119,7 @@ fn geo_lines_scatter_merge_and_drop() {
     s.ok("scene", json!({"open": "scene.kiln"}));
     let line = "geo Trees scatter on=Ground inst=Pine density=0.5 seed=3 scale=0.8..1.2 rot_z=rand";
     let t = s.ok("edit", json!({ "kiln": line }));
-    assert!(t.contains(" instances ("), "{t}");
+    assert!(t.contains(" instances") && !t.contains(" ms"), "{t}");
     let n = count(&t, "Trees");
     // 400 m² at 0.5/m²: ~200 points
     assert!((150..250).contains(&n), "{t}");
@@ -152,7 +152,7 @@ fn geo_lines_scatter_merge_and_drop() {
         "edit",
         json!({"kiln": "geo Row g=line count=5 offset=2,0,0\ngeo Row i=instance points=g inst=p"}),
     );
-    assert!(err && t.contains("'p'"), "{t}");
+    assert!(err && t.starts_with("not in yet: 1 of 2 lines are good, held") && t.contains("no node 'p'"), "{t}");
     let t = s.ok(
         "edit",
         json!({"kiln": "geo Row g=line count=5 offset=2,0,0\ngeo Row t=object obj=Pine\ngeo Row i=instance points=g inst=t rot=0,0,90"}),
@@ -205,4 +205,27 @@ fn code_objects_are_seen() {
         let (t, err) = s.call("edit", json!({ "kiln": e }));
         assert!(err && t.contains(by), "{e}: {t}");
     }
+}
+
+/// How busy the machine is and what was kept does not show: the same edit has the same reply, letter for letter.
+#[test]
+fn the_same_edit_gives_the_same_reply() {
+    let d = dir("code_same");
+    // over 100 ms: a bake that is kept
+    let block = "code Fly frame {\n  let x = 0;\n  for i in 0..60000 { x += sin(i + time) }\n  Pine.pos.z += time\n  log(\"up\", 1)\n}\ngeo Ground scatter on=Ground inst=Pine density=0.05 seed=2";
+    let reply = || {
+        std::fs::write(d.join("scene.kiln"), SCENE).unwrap();
+        let mut s = Srv::start(&d);
+        s.ok("scene", json!({"open": "scene.kiln"}));
+        let a = s.ok("edit", json!({"kiln": block}));
+        // an edit about something else does not say it again
+        let b = s.ok("edit", json!({"kiln": "obj Ground rot=0,0,1"}));
+        assert!(!b.contains("code Fly"), "{b}");
+        // the folder is the same, and its revisions count on
+        let same = |t: &str| t.split_once(": ").map(|t| t.1.to_string()).unwrap();
+        (same(&a), same(&b))
+    };
+    let (cold, warm) = (reply(), reply());
+    assert!(cold.0.contains("code Fly: ") && cold.0.contains(" frames") && !cold.0.contains(" ms"), "{}", cold.0);
+    assert_eq!(cold, warm);
 }

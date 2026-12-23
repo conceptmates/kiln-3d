@@ -195,9 +195,10 @@ pub fn detect_lod_level(name: &str) -> u8 {
 /// Auto-detect and decode PNG or baseline JPEG bytes into `(width, height, rgba8)`.
 pub fn decode_image_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-        decode_png_rgba(bytes)
+        KILN_PNG_DECODER.get().map_or_else(|| decode_png_rgba(bytes), |decode| decode(bytes))
     } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        decode_jpeg_rgba(bytes)
+        // kiln patch k168: the own decoder reads no progressive files, and repeats coarse colour in blocks
+        KILN_JPEG_DECODER.get().map_or_else(|| decode_jpeg_rgba(bytes), |decode| decode(bytes))
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         match KILN_WEBP_DECODER.get() {
             Some(decode) => decode(bytes),
@@ -218,6 +219,21 @@ static KILN_WEBP_DECODER: std::sync::OnceLock<KilnImageDecoder> = std::sync::Onc
 /// extension's `source` when the texture has no plain `source`. Later calls keep the first decoder.
 pub fn kiln_set_webp_decoder(decode: KilnImageDecoder) {
     let _ = KILN_WEBP_DECODER.set(decode);
+}
+
+static KILN_JPEG_DECODER: std::sync::OnceLock<KilnImageDecoder> = std::sync::OnceLock::new();
+
+/// kiln patch k168: JPEG images decode through a decoder the embedding application registers once per process. Later calls keep
+/// the first one; without one the decoder here reads baseline files.
+pub fn kiln_set_jpeg_decoder(decode: KilnImageDecoder) {
+    let _ = KILN_JPEG_DECODER.set(decode);
+}
+
+static KILN_PNG_DECODER: std::sync::OnceLock<KilnImageDecoder> = std::sync::OnceLock::new();
+
+/// kiln patch k170: and PNG images: the decoder here reads 8 bits a channel, not interlaced, no see-through palettes.
+pub fn kiln_set_png_decoder(decode: KilnImageDecoder) {
+    let _ = KILN_PNG_DECODER.set(decode);
 }
 
 /// Dispatch loader by extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`, `.blend`).
@@ -353,7 +369,10 @@ fn j_str(b: &[u8], i: &mut usize) -> Result<String, String> {
                 _ => s.push(e as char),
             }
         } else {
-            s.push(c as char);
+            // kiln patch k172: whole characters, not each byte of them (a name with an umlaut was another name)
+            let from = *i - 1;
+            while *i < b.len() && !matches!(b[*i], b'"' | b'\\') { *i += 1; }
+            s.push_str(&String::from_utf8_lossy(&b[from..*i]));
         }
     }
     Err("json: unterminated string".into())
@@ -634,6 +653,15 @@ pub fn load_glb_mapped(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<(
     result.map(|objects| (objects, map))
 }
 
+/// kiln patch k172: the same for a document in memory with its buffers, so nobody has to pack a `.glb` to have it read.
+/// Pictures with a `uri` are read from that file.
+pub fn kiln_load_parts(scene: &mut Scene, root: &JVal, buffers: &[&[u8]], alias: &str) -> Result<(Vec<usize>, GltfNodeMap), String> {
+    NODE_MAP.with(|m| *m.borrow_mut() = Some(GltfNodeMap::default()));
+    let result = load_gltf_core(scene, root, &BinSource::Slices(buffers), None, None, alias);
+    let map = NODE_MAP.with(|m| m.borrow_mut().take()).unwrap_or_default();
+    result.map(|objects| (objects, map))
+}
+
 pub fn load_glb(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usize>, String> {
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
         return Err("glb: invalid magic header".into());
@@ -661,6 +689,13 @@ pub fn load_glb(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usiz
     let root = parse_json(json_str)?;
     let slices = [bin_slice];
     load_gltf_core(scene, &root, &BinSource::Slices(&slices), None, None, alias)
+}
+
+/// kiln patch k60: the picture of a glTF texture: `EXT_texture_webp.source` when it has no plain (PNG/JPEG fallback) `source`.
+fn kiln_image_of(texture: &JVal) -> Option<usize> {
+    texture.get("source").and_then(|v| v.as_usize()).or_else(|| {
+        texture.get("extensions")?.get("EXT_texture_webp")?.get("source")?.as_usize()
+    })
 }
 
 fn load_gltf_core<'a>(
@@ -719,36 +754,6 @@ fn load_gltf_core<'a>(
     #[cfg(target_arch = "wasm32")]
     let _ = base_dir;
 
-    // Decode images in bounded batches (max 2 concurrent) + box-filter cap >1024px to keep peak RSS low!
-    fn downscale_rgba_cap(mut w: u32, mut h: u32, mut rgba: Vec<u8>, max_dim: u32) -> (u32, u32, Vec<u8>) {
-        while w > max_dim || h > max_dim {
-            let nw = (w / 2).max(1);
-            let nh = (h / 2).max(1);
-            let mut out = vec![0u8; (nw * nh * 4) as usize];
-            for y in 0..nh {
-                let sy0 = (y * 2).min(h - 1) as usize;
-                let sy1 = (y * 2 + 1).min(h - 1) as usize;
-                for x in 0..nw {
-                    let sx0 = (x * 2).min(w - 1) as usize;
-                    let sx1 = (x * 2 + 1).min(w - 1) as usize;
-                    let i00 = (sy0 * w as usize + sx0) * 4;
-                    let i10 = (sy0 * w as usize + sx1) * 4;
-                    let i01 = (sy1 * w as usize + sx0) * 4;
-                    let i11 = (sy1 * w as usize + sx1) * 4;
-                    let o = (y * nw + x) as usize * 4;
-                    for c in 0..4 {
-                        let sum = rgba[i00 + c] as u32 + rgba[i10 + c] as u32 + rgba[i01 + c] as u32 + rgba[i11 + c] as u32;
-                        out[o + c] = ((sum + 2) >> 2) as u8;
-                    }
-                }
-            }
-            w = nw;
-            h = nh;
-            rgba = out;
-        }
-        (w, h, rgba)
-    }
-
     // kiln patch k130: a material that says `extras.kiln_full` keeps its base picture at full size (a 360 picture around the
     // camera has 1024 pixels for 45 degrees, not for all of them).
     let full: std::collections::HashSet<usize> = root
@@ -760,20 +765,34 @@ fn load_gltf_core<'a>(
         .filter_map(|m| m.get("pbrMetallicRoughness")?.get("baseColorTexture")?.get("index")?.as_usize())
         .filter_map(|t| textures_j.get(t)?.get("source")?.as_usize())
         .collect();
+    // kiln patch k163: what each picture is for says how it is made smaller
+    let source = |t: usize| textures_j.get(t).and_then(kiln_image_of);
+    let materials_j = root.get("materials").and_then(|v| v.as_arr()).unwrap_or(&[]);
+    let uses = crate::kiln_shrink::uses(materials_j, images.len(), source);
+    // kiln patch k171: and the material how small
+    let sizes = crate::kiln_shrink::most(materials_j, images.len(), source);
+    // Decode images in bounded batches + a cap at 1024px to keep peak RSS low!
     let mut decoded_images: Vec<Option<(u32, u32, std::sync::Arc<Vec<u8>>)>> = vec![None; images.len()];
     let dec_ptr = decoded_images.as_mut_ptr() as usize;
+    // kiln patch k168: what could not be read is told
+    let unread = std::sync::Mutex::new(std::collections::BTreeMap::new());
     let decode_one = |img_i: usize| {
         let dec = match &img_sources[img_i] {
-            ImgSource::BufRange(bi, off, len) => {
-                bin_src.read_range(*bi, *off, *len).and_then(|b| decode_image_rgba(&b).ok())
-            }
-            ImgSource::Owned(v) => decode_image_rgba(v).ok(),
+            ImgSource::BufRange(bi, off, len) => bin_src
+                .read_range(*bi, *off, *len)
+                .ok_or_else(|| "its bytes are not in the file".to_string())
+                .and_then(|b| decode_image_rgba(&b)),
+            ImgSource::Owned(v) => decode_image_rgba(v),
             #[cfg(not(target_arch = "wasm32"))]
-            ImgSource::File(p) => std::fs::read(p).ok().and_then(|b| decode_image_rgba(&b).ok()),
-            ImgSource::None => None,
+            ImgSource::File(p) => {
+                std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())).and_then(|b| decode_image_rgba(&b))
+            }
+            ImgSource::None => Err("its bytes are not in the file".into()),
         };
-        if let Some((w, h, rgba)) = dec {
-            let (cw, ch, crgba) = downscale_rgba_cap(w, h, rgba, if full.contains(&img_i) { 16384 } else { 1024 });
+        let dec = dec.map_err(|e| unread.lock().unwrap_or_else(|p| p.into_inner()).insert(img_i, e));
+        if let Ok((w, h, rgba)) = dec {
+            let most = if full.contains(&img_i) { 16384 } else { sizes[img_i] };
+            let (cw, ch, crgba) = crate::kiln_shrink::shrink(w, h, rgba, most, uses[img_i]);
             // SAFETY: each index `img_i` exclusively writes `decoded_images[img_i]`.
             unsafe {
                 *(dec_ptr as *mut Option<(u32, u32, std::sync::Arc<Vec<u8>>)>).add(img_i) =
@@ -810,6 +829,14 @@ fn load_gltf_core<'a>(
             }
         }
     }
+    for (i, why) in unread.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        // one that no texture takes is missed by nobody (a second format beside the one that is read)
+        if textures_j.iter().any(|t| kiln_image_of(t) == Some(i)) {
+            let name = ["name", "uri"].iter().find_map(|k| images[i].get(k)?.as_str()).filter(|n| !n.starts_with("data:"));
+            let name = name.map_or_else(|| format!("number {i}"), |n| format!("\"{n}\""));
+            scene.warnings.push(format!("the picture {name} cannot be read, its material is drawn without it: {why}"));
+        }
+    }
     // Drop raw owned image buffers immediately now that decode is complete.
     drop(img_sources);
 
@@ -817,11 +844,8 @@ fn load_gltf_core<'a>(
     // Deduplicate textures by `(src_image_idx, is_srgb, sampler)` and share `Arc<Vec<u8>>` with 0 copies!
     let mut src_to_scene: std::collections::HashMap<(usize, bool, u32), u32> = std::collections::HashMap::new();
     let mut register_tex = |scene: &mut Scene, tex_idx: usize, is_srgb: bool| -> Option<u32> {
-        // kiln patch k60: `EXT_texture_webp.source` when the texture has no plain (PNG/JPEG fallback) `source`.
         let tex_j = textures_j.get(tex_idx)?;
-        let src_i = tex_j.get("source").and_then(|v| v.as_usize()).or_else(|| {
-            tex_j.get("extensions")?.get("EXT_texture_webp")?.get("source")?.as_usize()
-        })?;
+        let src_i = kiln_image_of(tex_j)?;
         let sampler = tex_j.get("sampler").and_then(|v| v.as_usize()).and_then(|i| samplers_j.get(i)).map_or(0, kiln_sampler);
         if let Some(&existing) = src_to_scene.get(&(src_i, is_srgb, sampler)) {
             if tex_idx < gltf_tex_to_scene.len() {
@@ -1326,6 +1350,7 @@ fn load_gltf_core<'a>(
         }
         if mesh.normals.len() != mesh.positions.len() { mesh.normals.clear(); }
         if mesh.tangents.len() != mesh.positions.len() { mesh.tangents.clear(); }
+        crate::kiln_twins::turn_twins(&mut mesh); // kiln patch k174
         // kiln patch k59: a mesh with no TEXCOORD_0 reads Blender's UV (0,0), i.e. glTF (0,1), at every vertex. A
         // missing UV map is a missing attribute, which Blender reads as zero (Cycles `svm_node_attr_init` ->
         // `attribute_not_found()`, intern/cycles/kernel/svm/attribute.h, Apache-2.0; EEVEE the same), so an image

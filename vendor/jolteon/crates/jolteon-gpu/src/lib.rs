@@ -111,6 +111,8 @@ mod imp {
     pub use kiln::{DeformInput, DeformMesh, KilnRoom, MeshCopy, ResidentScene, StrandView};
     mod kiln_linear; // kiln patch e01: src/imp/kiln_linear.rs
     pub use kiln_linear::{LinearFrame, LinearHook};
+    mod kiln_smear; // kiln patch k135: src/imp/kiln_smear.rs
+    pub use kiln_smear::{smear_asked, smear_poses};
     pub use kiln_linear::{CardFrame, CardHook};
 
     #[cfg(target_os = "macos")]
@@ -184,9 +186,14 @@ mod imp {
         pso_realtime: OnceCell<ComputePipeline>,
         #[cfg(target_os = "macos")]
         lib_rich: OnceCell<Library>,
-        pso_rich: [OnceCell<ComputePipeline>; 2],
+        pso_rich: OnceCell<ComputePipeline>,
+        /// `kernel_pathtrace`, one per [`crate::upload::BUILDS`].
+        pso_path: [OnceCell<ComputePipeline>; crate::upload::BUILDS.len()],
+        /// The build of the path tracer (kiln patch k160) for the scene that `path_tracer` was last asked about.
+        pub kiln_build: std::cell::Cell<usize>,
+        /// Path trace with the whole kernel where a smaller one would do, to compare them; `KILN_PT_WHOLE=1`.
+        pub kiln_whole: std::cell::Cell<bool>,
         pso_shadow_denoise: OnceCell<ComputePipeline>,
-        pso_pathtrace: OnceCell<ComputePipeline>,
         pso_tonemap_cas: OnceCell<ComputePipeline>,
         pso_sr_analysis: OnceCell<ComputePipeline>,
         pso_sr_resolve: OnceCell<ComputePipeline>,
@@ -215,6 +222,8 @@ mod imp {
         /// kiln patch k57: the path tracer's buffers from the last call, reused at the same resolution. kiln patch k143:
         /// and those of a much smaller picture, see `take_pt_buffers`.
         pt_buffers: std::cell::RefCell<Vec<PtBuffers>>,
+        /// kiln patch k135: the kernels of `KILN_PT_SMEAR`.
+        smear: OnceCell<kiln_smear::Kernels>,
     }
 
     /// kiln patch k57: the path tracer's per-call buffers, kept on the context between calls: allocating them cost
@@ -346,15 +355,17 @@ mod imp {
                 lib,
                 pso_realtime: OnceCell::new(),
                 #[cfg(target_os = "macos")]
-                lib_rich: OnceCell::new(),
+                lib_rich: Default::default(),
                 pso_rich: Default::default(),
+                pso_path: Default::default(),
+                kiln_build: Default::default(),
+                kiln_whole: std::env::var("KILN_PT_WHOLE").is_ok_and(|v| v == "1").into(),
                 pso_shadow_denoise: OnceCell::new(),
                 #[cfg(target_os = "macos")]
                 lib_mat: Default::default(),
                 kiln_fast: Default::default(),
                 kiln_paths: OnceCell::new(),
                 kiln_tiles: Default::default(),
-                pso_pathtrace: OnceCell::new(),
                 pso_tonemap_cas: OnceCell::new(),
                 pso_sr_analysis: OnceCell::new(),
                 pso_sr_resolve: OnceCell::new(),
@@ -375,6 +386,7 @@ mod imp {
                 stages: Default::default(),
                 no_audit: Default::default(),
                 pt_buffers: std::cell::RefCell::new(Vec::new()),
+                smear: OnceCell::new(),
             })
         }
 
@@ -390,9 +402,9 @@ mod imp {
             Ok(slot.get_or_init(|| built))
         }
 
-        /// kiln patch k84: `kernel_realtime` / `kernel_pathtrace` with the rarely used features (`KILN_RICH`).
-        fn pso_rich(&self, slot: usize) -> Result<&ComputePipeline, String> {
-            if let Some(p) = self.pso_rich[slot].get() {
+        /// kiln patch k84: `kernel_realtime` with the rarely used features (`KILN_RICH`).
+        fn pso_rich(&self) -> Result<&ComputePipeline, String> {
+            if let Some(p) = self.pso_rich.get() {
                 return Ok(p);
             }
             #[cfg(target_os = "macos")]
@@ -401,30 +413,38 @@ mod imp {
                     let source = "#define KILN_RICH 1\n".to_string() + &crate::shader_preamble::generate() + MSL_SOURCE;
                     let _ = self.lib_rich.set(self.device.new_library_with_source(&source)?);
                 }
-                let lib = self.lib_rich.get().ok_or("no rich library")?;
-                self.device.new_compute_pipeline(lib, ["kernel_realtime", "kernel_pathtrace"][slot])?
+                self.device.new_compute_pipeline(self.lib_rich.get().ok_or("no library")?, "kernel_realtime")?
             };
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            let built = self.device.new_compute_pipeline(&self.lib, ["kernel_realtime_rich", "kernel_pathtrace_rich"][slot])?;
-            Ok(self.pso_rich[slot].get_or_init(|| built))
+            let built = self.device.new_compute_pipeline(&self.lib, "kernel_realtime_rich")?;
+            Ok(self.pso_rich.get_or_init(|| built))
         }
 
         fn pso_realtime_for(&self, scene: &Scene) -> Result<&ComputePipeline, String> {
-            if crate::upload::kiln_rich(scene) { self.pso_rich(0) } else { self.pso_realtime() }
+            if crate::upload::kiln_rich(scene) { self.pso_rich() } else { self.pso_realtime() }
         }
 
-        fn pso_pathtrace_for(&self, gpu: &GpuUploadedScene, scene: &Scene) -> Result<&ComputePipeline, String> {
-            // kiln patch k89: Vulkan's plain kernel has no particles
-            let rich = crate::upload::kiln_rich(scene) || (cfg!(not(target_os = "macos")) && gpu.kiln_particles);
-            if self.tiles_on() {
-                return self.pso_tiled(rich);
+        /// kiln patch k160: the path tracer `build` of [`crate::upload::BUILDS`].
+        fn pso_path(&self, build: usize) -> Result<&ComputePipeline, String> {
+            if let Some(p) = self.pso_path[build].get() {
+                return Ok(p);
             }
-            if rich { self.pso_rich(1) } else { self.pso_pathtrace() }
+            let built = self.path_pipeline(build)?;
+            Ok(self.pso_path[build].get_or_init(|| built))
+        }
+
+        fn path_pipeline(&self, build: usize) -> Result<ComputePipeline, String> {
+            #[cfg(target_os = "macos")]
+            {
+                let source = kiln_mat::build_defines(build) + &crate::shader_preamble::generate() + MSL_SOURCE;
+                self.device.new_compute_pipeline(&self.device.new_library_with_source(&source)?, "kernel_pathtrace")
+            }
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            self.device.new_path_tracer("kernel_pathtrace", build)
         }
 
         fn pso_realtime(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_realtime, "kernel_realtime") }
         fn pso_shadow_denoise(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_shadow_denoise, "kernel_shadow_denoise") }
-        fn pso_pathtrace(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_pathtrace, "kernel_pathtrace") }
         fn pso_tonemap_cas(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_tonemap_cas, "kernel_tonemap_cas") }
         fn pso_sr_analysis(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_sr_analysis, "kernel_sr_analysis") }
         fn pso_sr_resolve(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_sr_resolve, "kernel_sr_resolve") }
@@ -492,10 +512,14 @@ mod imp {
         }
 
         /// kiln patch k95: where the time since the last call went, in ms per named stage (wall time; `gpu_*` = GPU
-        /// timestamps: every submission, and inside scene updates the deform passes, BLAS refits and TLAS builds).
+        /// timestamps: every submission, and inside scene updates the deform passes, BLAS refits and TLAS builds; Metal has
+        /// none inside a command buffer, so only every one and those of scene updates: kiln patch k165).
         pub fn take_stages(&self) -> Vec<(&'static str, f64)> {
             #[cfg(not(target_os = "macos"))]
-            for (n, ms) in ["gpu_all", "gpu_deform", "gpu_blas", "gpu_tlas"].into_iter().zip(self.queue.take_gpu_ms()) {
+            let names = ["gpu_all", "gpu_deform", "gpu_blas", "gpu_tlas"];
+            #[cfg(target_os = "macos")]
+            let names = ["gpu_all", "gpu_update"];
+            for (n, ms) in names.into_iter().zip(self.queue.take_gpu_ms()) {
                 self.stage(n, ms);
             }
             std::mem::take(&mut *self.stages.borrow_mut())
@@ -513,10 +537,11 @@ mod imp {
 
         /// Pre-warm the exact compute pipelines needed for `cfg` (safe to call on the background
         /// startup thread while scene loading runs on the main thread).
-        pub fn warm_pipelines(&self, cfg: &RenderConfig) {
+        /// `scene` (kiln patch k160): path tracing it takes one build of six, which is compiled; without one, what most scenes take.
+        pub fn warm_pipelines(&self, cfg: &RenderConfig, scene: Option<(&GpuUploadedScene, &Scene)>) {
             match cfg.engine {
                 RenderEngineKind::Path => {
-                    let _ = self.pso_pathtrace();
+                    let _ = self.warm_path(scene);
                     if cfg.denoise != DenoiseMode::Off {
                         let _ = self.pso_rr_sharc_pre();
                         let _ = self.pso_rr_kpcn_diffuse();
@@ -1851,10 +1876,38 @@ mod imp {
         let pso = ctx.path_tracer(first, first_scene)?;
         let fp_buf = ctx.device.new_buffer_empty(std::mem::size_of::<GpuFrameParams>())?;
         let mut fp_buf = fp_buf;
+        // kiln patch k135: few poses, each smeared over its slice of the shutter
+        let mut smear = None;
+        if kiln_smear::smear_asked().is_some_and(|n| n > 1) && r == 1 && poses > 1 {
+            if ctx.smear.get().is_none() {
+                let _ = ctx.smear.set(kiln_smear::Kernels::new(ctx)?);
+            }
+            let k = ctx.smear.get().expect("just set");
+            smear = Some(kiln_smear::Smear::new(ctx, k, cfg.width, cfg.height, poses)?);
+        }
+        // every pose reads and writes all pixels: in card memory (if there is room), the processor gets
+        // them once at the end; not for a few rectangles (k143), the rest of the picture has to stay
+        #[cfg(not(target_os = "macos"))]
+        let near = ctx.device.new_device_buffer(n * std::mem::size_of::<GpuPixelOut>()).ok().filter(|_| poses > 1 && !ctx.tiles_on());
+        #[cfg(target_os = "macos")]
+        let near: Option<Buffer> = None;
+        let mut t_smear = 0.0f64;
         let (mut t_pose, mut t_trace) = (0.0f64, 0.0f64);
+        let (card0, mut c_pose) = (ctx.queue.card_ms(), 0.0f64);
         for p in 0..poses {
             let t = Instant::now();
+            if smear.is_some() {
+                if p == 0 {
+                    motion.pose(ctx, -1)?;
+                }
+                let t = Instant::now();
+                motion.remember(ctx)?;
+                ctx.stage("remember", t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let prev_cam = motion.view().1.camera;
+            let c = ctx.queue.card_ms();
             motion.pose(ctx, p as i32)?;
+            c_pose += ctx.queue.card_ms() - c;
             t_pose += t.elapsed().as_secs_f64() * 1000.0;
             let t = Instant::now();
             let (gpu_scene, scene) = motion.view();
@@ -1863,8 +1916,9 @@ mod imp {
             let (s0, s1) = if r > 1 { (p / r, p / r + 1) } else { (p * spp / poses, (p + 1) * spp / poses) };
             fp.kiln_mb = [s0, s1, r | ((p % r) << 16), 1 | (u32::from(s1 == spp) << 1)];
             fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
+            let pix = near.as_ref().unwrap_or(&bufs.out_buf);
             let out = [
-                &bufs.out_buf,
+                pix,
                 &bufs.rr_diff_a,
                 &bufs.rr_spec_a,
                 &bufs.rr_diff_alb,
@@ -1872,15 +1926,44 @@ mod imp {
                 &bufs.rr_wpos,
                 &bufs.rr_emit,
             ];
+            let args = pt_args(gpu_scene, &fp_buf, &out);
             ctx.tile_step(Some((tx, ty)));
-            let traced = ctx.trace(pso, scene, &pt_args(gpu_scene, &fp_buf, &out), w.div_ceil(tx), h.div_ceil(ty));
+            let traced = ctx.trace(pso, scene, &args, w.div_ceil(tx), h.div_ceil(ty));
             ctx.tile_step(None);
             traced?;
             t_trace += t.elapsed().as_secs_f64() * 1000.0;
+            if let Some(s) = smear.as_mut() {
+                let t = Instant::now();
+                let prev = gpu_scene.kiln_prev.as_ref().ok_or("smear: no pose to compare with")?;
+                let fp = pt_frame_params(gpu_scene, scene, cfg);
+                s.add(ctx, args.first_chunk().expect("23 arguments"), prev, (fp, &prev_cam), pix, p, (s0, s1))?;
+                t_smear += t.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        if let Some(s) = smear {
+            let t = Instant::now();
+            s.finish(ctx, near.as_ref().unwrap_or(&bufs.out_buf))?;
+            t_smear += t.elapsed().as_secs_f64() * 1000.0;
+            ctx.stage("smear", t_smear);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Some(b) = &near {
+            let t = Instant::now();
+            ctx.queue.copy_buffer_sync(b, &bufs.out_buf, n * std::mem::size_of::<GpuPixelOut>())?;
+            t_trace += t.elapsed().as_secs_f64() * 1000.0;
+        }
+        drop(near);
+        // `KILN_PT_DUMP=<prefix>`: every blurred frame's pixels (GpuPixelOut) before the denoiser, for experiments
+        if let Some(p) = std::env::var_os("KILN_PT_DUMP") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let i = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = format!("{}_{i:04}.px", p.to_string_lossy());
+            std::fs::write(&path, bufs.out_buf.as_slice::<u8>(n * std::mem::size_of::<GpuPixelOut>())).map_err(|e| format!("write {path}: {e}"))?;
         }
         let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
         if prof {
-            eprintln!("PROFILE[gpu_motion]: poses={poses} interleave={r} pose={t_pose:.1}ms trace={t_trace:.1}ms");
+            let c_all = ctx.queue.card_ms() - card0;
+            eprintln!("PROFILE[gpu_motion]: poses={poses} interleave={r} pose={t_pose:.1}ms trace={t_trace:.1}ms smear={t_smear:.1}ms (card: poses={c_pose:.1} all={c_all:.1})");
         }
         ctx.stage("trace", t_trace);
         let (gpu_scene, scene) = motion.view();
@@ -1986,6 +2069,7 @@ mod imp {
         // kiln patch k40: split of the path-tracing fixed cost for JOLTEON_PROFILE (buffer setup, CPU unpack).
         let mut t_alloc = 0.0f64;
         let mut t_gpu = 0.0f64;
+        let mut t_card = 0.0f64; // kiln patch k165: `t_gpu` is the processor waiting, this the card working
         let mut t_unpack = 0.0f64;
 
         let mut gpu_rr_applied = false;
@@ -2028,6 +2112,7 @@ mod imp {
                 let fp = pt_frame_params(gpu_scene, scene, cfg);
                 let fp_buf = ctx.device.new_buffer_from_slice(&[fp])?;
                 t_alloc = t_kern0.elapsed().as_secs_f64() * 1000.0;
+                t_card = ctx.queue.card_ms();
                 let pt_out = [
                     &out_buf, &rr_diff_a, &rr_spec_a, &rr_diff_alb, &rr_spec_alb, &rr_wpos, &rr_emit,
                 ];
@@ -2352,6 +2437,7 @@ mod imp {
 
                 let t_up0 = Instant::now();
                 t_gpu = t_kern0.elapsed().as_secs_f64() * 1000.0 - t_alloc;
+                t_card = ctx.queue.card_ms() - t_card;
                 let mut rb = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
                 unpack_gpu_pixels(out_buf.as_slice::<GpuPixelOut>(n), &mut rb, cfg.width, cfg.height, scene.lights.len());
                 t_unpack = t_up0.elapsed().as_secs_f64() * 1000.0;
@@ -2829,7 +2915,7 @@ mod imp {
         }
         if prof {
             eprintln!(
-                "PROFILE[gpu]: env={t_env:.1}ms upload={t_upload:.1}ms kern+unpack={t_kern:.1}ms (alloc={t_alloc:.1} gpu={t_gpu:.1} unpack={t_unpack:.1}) oidn={t_den:.1}ms postfx={t_post:.1}ms (glare={t_glare:.1} resolve={t_resolve:.1}) audit={:.1}ms total={:.1}ms",
+                "PROFILE[gpu]: env={t_env:.1}ms upload={t_upload:.1}ms kern+unpack={t_kern:.1}ms (alloc={t_alloc:.1} gpu={t_gpu:.1} card={t_card:.1} unpack={t_unpack:.1}) oidn={t_den:.1}ms postfx={t_post:.1}ms (glare={t_glare:.1} resolve={t_resolve:.1}) audit={:.1}ms total={:.1}ms",
                 t_aud0.elapsed().as_secs_f64() * 1000.0,
                 t0.elapsed().as_secs_f64() * 1000.0
             );
@@ -3851,6 +3937,7 @@ pub use imp::{
 };
 // kiln patch k80: motion blur.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub use imp::{smear_asked, smear_poses};
 pub use imp::{kiln_motion_split, RawHook, render_realtime_motion_gpu, render_scene_gpu_motion, GlareHook, KilnMotion};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use imp::{CardFrame, CardHook};

@@ -158,6 +158,8 @@ picture is left out. `relief=0` turns it off, `normal_scale=` makes both stronge
 - It ends at the edges where something else stands or touches: pieces of a wall stay closed, and a post has the ground at its
   foot. Things that clips move do not count.
 - Physics, checks and exports see the flat surface.
+- Relief of more than 50,000 triangles is kept in `.kiln-cache/relief` (512 MB, those not used for the longest time go) and
+  made again when the mesh, the picture, a number, the camera or what touches the surface is another one.
 
 Level ground of a material with `loose()` also lies up to 4 cm higher at what stands in it (never more than its relief is deep):
 earth at the foot of a wall, over the border of a path in places. Grass, leaves and other strewn things do not count.

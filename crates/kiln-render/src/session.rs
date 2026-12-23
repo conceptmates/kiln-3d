@@ -12,9 +12,9 @@ use crate::still::{self, Ground, Grid, Raw, StillStats, Tile, Tiny};
 use crate::source::{FrameDeltas, LightState, SceneSource, Timeline};
 use crate::video::{Mp4Writer, VideoOptions, VideoReport};
 use jolteon_cpu::env::{BakedEnv, KilnWorldSun};
-use jolteon_gpu::upload::{pack_fog, pack_lights, pack_materials};
+use jolteon_gpu::upload::{pack_fog, pack_fog_again, pack_lights, pack_materials, MeshMaterials};
 use jolteon_gpu::{
-    kiln_motion_split, render_realtime_motion_gpu, render_realtime_step_gpu, render_scene_gpu_motion,
+    kiln_motion_split, render_realtime_motion_gpu, render_realtime_step_gpu, render_scene_gpu_motion, smear_asked, smear_poses,
     render_scene_gpu_uploaded, render_scene_gpu_uploaded_glare, GlareHook, GpuContext, GpuRealtimeSession,
     GpuUploadedScene, KilnMotion, ResidentScene,
 };
@@ -352,6 +352,8 @@ struct Shot {
     reel_at: Option<usize>,
     /// A motion-blurred frame left the GPU at some moment of its shutter: re-pose before a render without blur.
     off_pose: bool,
+    /// k153: which materials each mesh has.
+    seen: MeshMaterials,
     /// k132: the light of the rooms this shot was in; `None`: it does not want any (`world room_light=false`).
     rooms: Option<Rooms>,
     /// How the materials look on the GPU while a picture layer is drawn.
@@ -439,6 +441,7 @@ impl Shot {
     /// Poses for a frame of `req` blurred over `shutter` frames; `None` when it needs no blur (shutter closed, a
     /// one-sample preview, an audit, or nothing moves).
     fn plan_motion(&mut self, req: &RenderRequest, shutter: f64, camera: Option<&Camera>, tiny: bool) -> Result<Option<MotionPlan>> {
+        self.resident.set_awake(vec![]);
         if shutter.is_nan() || shutter <= 0.0 || req.audit || (req.mode == Mode::Fast && req.spp < 2) {
             return Ok(None);
         }
@@ -450,6 +453,10 @@ impl Shot {
             self.source.get_mut().sample_shutter(centre, t, d);
         }
         let [a, b, c] = &d;
+        // hidden at one moment of the shutter and seen at another: bent all the way through
+        let seen = |d: &FrameDeltas, v: bool| d.visibility.iter().filter(|x| x.1 == v).map(|x| x.0 as usize).collect::<Vec<_>>();
+        let hidden: Vec<usize> = d.iter().flat_map(|d| seen(d, false)).collect();
+        self.resident.set_awake(d.iter().flat_map(|d| seen(d, true)).filter(|o| hidden.contains(o)).collect());
         let own_camera = camera.is_none();
         let paths = crate::particles::paths(self.source.clouds(), centre, len, 4096)?;
         // the tiny picture of `still` always, or its random numbers would not be those of the frames that move
@@ -462,7 +469,8 @@ impl Shot {
         let n = match req.mode {
             Mode::Fast => req.spp,
             Mode::Pt if tiny => req.spp,
-            Mode::Pt => kiln_motion_split(req.spp, motion::poses_for(px)).0,
+            Mode::Pt => smear_poses(smear_asked(), req.spp, px)
+                .unwrap_or_else(|| kiln_motion_split(req.spp, motion::poses_for(px)).0),
         };
         let lit = [a, c].iter().any(|d| d.lights != b.lights || d.materials != b.materials || d.visibility != b.visibility);
         // A shadow can cross the picture without its object, a rotor turn far between two of these moments, and fog has no
@@ -499,7 +507,7 @@ impl Shot {
             height,
         )?;
         if crate::particles::fill(self.source.clouds(), &mut self.resident, &mut self.scene.kiln_fog, time)? {
-            self.resident.write_fog(&pack_fog(&self.scene));
+            self.resident.write_fog(&pack_fog_again(&self.scene, &mut self.seen));
         }
         let t = Instant::now();
         self.resident.commit(ctx).map_err(gpu_err)?;
@@ -678,7 +686,7 @@ impl Shot {
         // k115: with the spheres around what glows, which follow the objects and their materials
         let foggy = self.scene.volume.density > 0.0 || !self.scene.kiln_fog.bodies.is_empty();
         if fog_moved || foggy && !(d.transforms.is_empty() && d.visibility.is_empty() && d.materials.is_empty()) {
-            self.resident.write_fog(&pack_fog(&self.scene));
+            self.resident.write_fog(&pack_fog_again(&self.scene, &mut self.seen));
         }
         ctx.stage("write", ms(t));
         let t = Instant::now();
@@ -914,6 +922,8 @@ impl Session {
     /// Open the GPU (Vulkan with ray queries). Fails with `E_NO_GPU` when there is no usable GPU or the only
     /// device is a CPU rasterizer.
     pub fn new() -> Result<Self> {
+        // a scene that `kiln render --keep` left on the card makes room first
+        kiln_io::keep::let_go();
         let ctx = GpuContext::new().map_err(|e| {
             RenderError::new(
                 ErrorKind::NoGpu,
@@ -1138,6 +1148,7 @@ impl Session {
 
     fn upload(&self, source: Src) -> Result<Shot> {
         let t0 = Instant::now();
+        self.ctx.kiln_build.set(0); // k160: each scene starts with the smallest path tracer
         let snap = source.get().snapshot();
         let mut scene = snap.scene.clone();
         let smoke: Vec<usize> = crate::particles::smoke(source.clouds()).collect();
@@ -1174,6 +1185,7 @@ impl Session {
         let clouds = source.clouds();
         let mut deform = snap.deform_mask();
         crate::particles::quads(clouds).for_each(|o| deform[o] = true);
+        let room = source.room_light().then(|| crate::room::Room::world(env, scene.kiln_world_reflect, crate::room::ROWS));
         source.liquid().iter().for_each(|b| deform[b.object] = true);
         let t = kiln_io::times::step("to the card");
         let mut resident = ResidentScene::upload_with_pool(
@@ -1185,14 +1197,11 @@ impl Session {
             &snap.dynamic,
             &deform,
             crate::particles::pool(clouds),
+            if room.is_some() { crate::room::ROWS } else { 0 },
         )
         .map_err(|e| RenderError::new(ErrorKind::Gpu, format!("upload '{}': {e}", snap.name)))?;
         drop(t);
         crate::particles::prepare(clouds, &mut resident, &mut scene).map_err(gpu_err)?;
-        let room = source.room_light().then(|| crate::room::Room::world(&env, scene.kiln_world_reflect, crate::room::ROWS));
-        if room.is_some() {
-            resident.reserve_room(&self.ctx, crate::room::ROWS).map_err(gpu_err)?;
-        }
         if !snap.deform.is_empty() {
             resident
                 .attach_deform(&self.ctx, &snap.deform.as_input())
@@ -1227,14 +1236,15 @@ impl Session {
             films: None,
             reel_at: None,
             off_pose: false,
+            seen: MeshMaterials::default(),
             rooms: room.map(|w| Rooms { world: Some(Rc::new(w)), seen: vec![] }),
             look: None,
         })
     }
 
     /// Apply a kiln-ir edit to the active shot. `scene` is the scene after the edit (`cs` turned the shot's
-    /// previous scene into it). Moves, visibility and base colour / metal / rough edits update the resident
-    /// scene in place; anything else re-exports and re-uploads this shot (same [`ShotId`], history reset).
+    /// previous scene into it). Moves, visibility, base colour / metal / rough / glow and what lights and cameras are set
+    /// to update the resident scene in place; anything else re-exports and re-uploads this shot (same [`ShotId`], history reset).
     pub fn apply(
         &mut self,
         scene: &kiln_ir::Scene,
@@ -1254,11 +1264,35 @@ impl Session {
         match plan {
             Ok(mut e) => {
                 src.set_ir(scene, e.plain.take());
+                src.set_glow(&e.deltas.materials);
+                let look = e.look.take().map(|l| {
+                    let lights = src.relight(l);
+                    let s = &src.snapshot().scene;
+                    e.deltas.camera = Some(s.camera);
+                    e.deltas.rays = s.kiln_rays.clone();
+                    lights
+                });
                 if !self.keep_rooms {
                     self.shot_mut(i)?.rooms.iter_mut().for_each(|r| r.seen.clear());
                 }
+                let seen = look.is_some();
+                if let Some(all) = look {
+                    // as they were loaded; the frame's own state comes after it
+                    let sh = self.shot_mut(i)?;
+                    for (k, was, mut l) in all {
+                        let held = &mut sh.scene.lights[k];
+                        if held.falloff_smooth != was.falloff_smooth {
+                            l.falloff_smooth = held.falloff_smooth; // the lamp of a flame
+                        }
+                        e.deltas.lights.push((k as u32, LightState::of(&l)));
+                        *held = l;
+                    }
+                    if let Some(rt) = self.rt.as_mut() {
+                        rt.mark_scene_changed();
+                    }
+                }
                 self.apply_deltas(&e.deltas)?;
-                if !e.locals.is_empty() {
+                if !e.locals.is_empty() || seen {
                     let t = match self.shot(i)?.time {
                         Some(t) => t,
                         None => self.timeline()?.time_of(self.timeline()?.start),
@@ -1379,8 +1413,8 @@ impl Session {
     }
 
     #[doc(hidden)]
-    pub fn warm_tiles(&self, rich: bool) -> Result<()> {
-        self.ctx.warm_tiles(rich).map_err(gpu_err)
+    pub fn warm_tiles(&self, build: usize) -> Result<()> {
+        self.ctx.warm_tiles(build).map_err(gpu_err)
     }
 
     #[doc(hidden)]
@@ -1520,13 +1554,14 @@ impl Session {
         }
     }
 
-    /// Create the pipelines and frame buffers `req` needs, so the first frame does not pay for them.
-    /// Returns the wall time spent.
+    /// Create the pipelines and frame buffers `req` needs, so the first frame does not pay for them: of the path tracer only
+    /// the build that the active shot takes, or without a shot the one that most scenes take. Returns the wall time spent.
     pub fn warm(&mut self, req: &RenderRequest) -> Result<f64> {
         req.validate()?;
         let t0 = Instant::now();
         let cfg = req.config(&Scene::default());
-        self.ctx.warm_pipelines(&cfg);
+        let shot = self.active_index().ok().and_then(|i| self.shots[i].as_ref());
+        self.ctx.warm_pipelines(&cfg, shot.map(|s| (s.resident.gpu(), &s.scene)));
         if req.mode == Mode::Fast && self.rt.is_none() {
             self.rt = Some(
                 GpuRealtimeSession::new(&self.ctx, req.width, req.height, 0).map_err(gpu_err)?,
@@ -1574,6 +1609,17 @@ impl Session {
         (self.ground, self.last_still) = (None, None);
     }
 
+    /// The build of the path tracer that the last `pt` picture came from: `lean`, `fur`, `film`, `sparks`, `plain` or `whole`.
+    pub fn path_tracer(&self) -> &'static str {
+        jolteon_gpu::upload::BUILDS[self.ctx.kiln_build.get()].0
+    }
+
+    /// While `on`, `pt` takes the whole path tracer also for scenes that a smaller build can draw. For tests that compare the two.
+    pub fn whole_path_tracer(&mut self, on: bool) {
+        self.ctx.kiln_whole.set(on);
+        self.ctx.kiln_build.set(0);
+    }
+
     /// While `on`, [`Session::apply`] and [`Session::reload_ir_with`] pose the scene of a film for its next frame (rigs
     /// that are bent outside this crate). Otherwise they are edits, after which the clean picture of
     /// [`Session::set_still`] is made anew.
@@ -1615,7 +1661,8 @@ impl Session {
 
     /// Why `req` cannot be joined from parts.
     fn no_still(&self, req: &RenderRequest) -> Option<&'static str> {
-        let clouds = self.active_index().ok().and_then(|i| self.shots[i].as_ref()).is_some_and(|s| !s.source.clouds().is_empty());
+        let i = self.active_index().ok();
+        let clouds = i.and_then(|i| self.shots[i].as_ref()).is_some_and(|s| !s.source.clouds().is_empty());
         if req.mode != Mode::Pt || req.audit {
             return Some("only pt pictures without an audit");
         }
@@ -1625,6 +1672,7 @@ impl Session {
             _ => Some("Kiln's own denoiser needs the whole frame"),
         }
         .or(clouds.then_some("particles are everywhere"))
+        .or(i.is_some_and(|i| !self.wanted_layers(i).is_empty()).then_some("layers need the whole frame"))
     }
 
     /// Trace the blocks `on`, the others are those of `ground`, which goes back into the session.
@@ -2308,6 +2356,11 @@ impl Session {
             allocated_bytes,
             peak_bytes,
         }
+    }
+
+    /// Free memory of the card in MB, other programs counted; `None` where it is shared with the rest (Metal).
+    pub fn free_memory_mb(&self) -> Option<u64> {
+        self.ctx.free_memory_mb()
     }
 
     /// Restart peak tracking at the current allocation.

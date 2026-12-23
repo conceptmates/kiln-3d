@@ -193,6 +193,13 @@ struct St {
 
 type Names = HashMap<(Kind, String), Id>;
 
+/// The names of a kind in the order of the alphabet: the same mistake gets the same answer every time.
+fn known(names: &Names, kind: Kind) -> Vec<&str> {
+    let mut v: Vec<&str> = names.keys().filter(|(k, _)| *k == kind).map(|(_, n)| n.as_str()).collect();
+    v.sort_unstable();
+    v
+}
+
 fn p_num(t: &Tok, no: usize) -> Result<f32, Error> {
     match t.text.parse::<f32>() {
         Ok(v) if v.is_finite() => Ok(v),
@@ -499,7 +506,7 @@ impl<'a> C<'a> {
             })
         })
     }
-    /// `<key>=none` is no `<key>`, unless a `kind` has that name.
+    /// `<key>=none` is no `<key>`, unless a thing of this kind has that name.
     fn off(&mut self, key: &str, kind: Kind) {
         let none = |t: &Tok| t.text.eq_ignore_ascii_case("none") && C::resolve(self.names, t, self.no, kind, "").is_err();
         if self.kv.get(key).is_some_and(none) {
@@ -509,11 +516,7 @@ impl<'a> C<'a> {
     fn resolve(names: &Names, t: &Tok, no: usize, kind: Kind, kw: &str) -> Result<Id, Error> {
         let n = unquote(t, no)?;
         names.get(&(kind, n.clone())).copied().ok_or_else(|| {
-            let opts: Vec<&str> = names
-                .keys()
-                .filter(|(k, _)| *k == kind)
-                .map(|(_, n)| n.as_str())
-                .collect();
+            let opts = known(names, kind);
             let prim = kind == Kind::Mesh && crate::schema::PRIM_KEYS.iter().any(|p| p.0 == n);
             let hint = if prim {
                 // drawn outlines are no parts
@@ -522,7 +525,7 @@ impl<'a> C<'a> {
                     _ => format!("; in an edit also in one: `add part={n} name=Ball at=0,0,1`"),
                 };
                 format!(
-                    "a shape gets a line of its own first: `mesh ball {n}`, then mesh=ball{one}"
+                    "a shape gets a line of its own first: `mesh {n}Mesh {n}`, then mesh={n}Mesh{one}"
                 )
             } else if opts.is_empty() {
                 format!("declare it first, e.g. `{kw} {n} ...`")
@@ -586,6 +589,7 @@ impl<'a> C<'a> {
         })
     }
     fn xf(&mut self) -> (Option<Id>, Transform, bool, Vec<String>) {
+        self.off("parent", Kind::Object);
         let parent = self.rf("parent", Kind::Object);
         let d = Transform::default();
         let xf = Transform {
@@ -711,7 +715,7 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     no,
                     k.col,
                     format!("line starts with '{}='", k.text),
-                    "start each line with a keyword, e.g. `obj Name pos=0,0,1`",
+                    "start each line with a keyword, e.g. `obj NAME pos=x,y,z`",
                 ));
                 continue;
             }
@@ -736,7 +740,11 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                         g.to_string()
                     } else if st_is_shape(&kw) && !kwt.text.contains('(') {
                         let n = if kw == "box" { "cube" } else { &kw };
-                        format!("a shape and a thing: `mesh ball {n}`, then `obj Ball mesh=ball pos=0,0,1`; many of them: calls in a code block")
+                        // the name it was given
+                        let to = at.next().and_then(|a| if let Atom::Pos(t) = a { unquote(&t, no).ok() } else { None });
+                        let to = to.unwrap_or("Ball".into());
+                        let (mesh, to) = (crate::edit::name(&format!("{to}Mesh")), crate::edit::name(&to));
+                        format!("a shape and a thing: `mesh {mesh} {n}; obj {to} mesh={mesh} pos=0,0,1`; many of them: calls in a code block")
                     } else if kwt.text.contains('(') || st_is_shape(&kw) {
                         let n = kwt.text.split('(').next().unwrap_or_default();
                         format!("calls belong in a code block: code Make {{ {n}(...) }}")
@@ -1494,6 +1502,7 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     &mut *c.errs,
                     "mesh <name> from \"file.glb#Node\" | <prim> key=value ... mat=a,b",
                 );
+                c.off("mat", Kind::Material);
                 let mats = c.rfs("mat", Kind::Material).unwrap_or_default();
                 let targets = c.words("targets").unwrap_or_default();
                 let extras = c.json("x").unwrap_or_default();
@@ -1560,6 +1569,7 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 };
                 extra_pos(st, if lkind.is_some() { 2 } else { 1 }, &mut errs, hint);
                 let mut c = C::new(st, &names, &mut errs);
+                let meshed = c.has("mesh");
                 match (st.kw.as_str(), lkind) {
                     ("light", Some(k)) => {
                         let mut l = Light::new(k);
@@ -1746,8 +1756,10 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 (o.parent, o.xf, o.visible, o.tags) = (parent, xf, vis, tags);
                 o.src = c.text("src").map(|s| AssetRef::parse(&s));
                 if st.kw == "obj" && matches!(o.kind, ObjKind::Mesh(_) | ObjKind::Empty) {
+                    c.off("mat", Kind::Material);
                     o.mats = c.rfs("mat", Kind::Material).unwrap_or_default();
-                    if o.kind == ObjKind::Empty && !o.mats.is_empty() {
+                    // a mesh= nobody knows is said by itself
+                    if o.kind == ObjKind::Empty && !o.mats.is_empty() && !meshed {
                         bare.push((o.id, st.no));
                     }
                 }
@@ -1818,6 +1830,10 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     ibm = if i == 0 { Ibm::Identity } else { Ibm::Rest };
                 }
                 let root = c.rf("root", Kind::Object);
+                if !c.has("joints") {
+                    let hint = format!("skin {} joints=Hips,Spine,Head", crate::edit::name(&name));
+                    c.errs.push(Error::new(c.no, 1, "a skin needs joints=, the objects that move it", hint));
+                }
                 let joints = c.rfs("joints", Kind::Object).unwrap_or_default();
                 c.done("");
                 s.skins.push(Skin {
@@ -2287,15 +2303,12 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
         for (no, col, o) in &acc.objs {
             // what `code` makes is there before the graph runs
             if !names.contains_key(&(Kind::Object, o.clone())) && !s.code.iter().any(|c| c.makes(o)) {
-                let objs = names
-                    .keys()
-                    .filter(|(k, _)| *k == Kind::Object)
-                    .map(|(_, n)| n.as_str());
+                let objs = known(&names, Kind::Object);
                 errs.push(Error::new(
                     *no,
                     *col,
                     format!("no object '{o}'"),
-                    suggest(o, objs),
+                    suggest(o, objs.iter().copied()),
                 ));
             }
         }

@@ -292,7 +292,7 @@ fn a_preset_comes_in_by_name() {
         "edit",
         &json!({"kiln": "add preset=embers\nobj Ground\nobj Ground wat=1"}),
     );
-    assert!(err && t.contains("at 3:"), "{t}");
+    assert!(err && t.starts_with("not in yet: 2 of 3 lines are good, held") && t.contains("at 3:"), "{t}");
     // fire is there, and the help leads to it
     for w in ["fire", "flames", "campfire", "vdb"] {
         let t = help(&mut s, w);
@@ -542,7 +542,7 @@ con Eye track_to target=Mark"}),
         &json!({"kiln": "body Empty passive\nadd preset=embers"}),
     );
     assert!(
-        err && t.contains("cannot be simulated") && t.contains("no visible mesh"),
+        err && t.starts_with("not in yet: 1 of 2 lines are good, held") && t.contains("cannot be simulated") && t.contains("no visible mesh"),
         "{t}"
     );
     std::fs::remove_dir_all(&dir).unwrap();
@@ -577,7 +577,7 @@ body Ground passive friction=0.9"}),
     );
     // a wrong line is named, not the preset
     let (t, err) = s.call("edit", &json!({"kiln": "obj Floor wat=1\nadd preset=rain"}));
-    assert!(err && t.contains("at 1:"), "{t}");
+    assert!(err && t.starts_with("not in yet: 1 of 2 lines are good, held") && t.contains("at 1:"), "{t}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

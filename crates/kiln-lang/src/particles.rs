@@ -181,6 +181,8 @@ fn system(st: &St, names: &Names, made: Option<&mut Object>, errs: &mut Vec<Erro
     const M: f32 = f32::MAX;
     let d = Particles::default();
     let mut c = C::new(st, names, errs);
+    c.off("parent", Kind::Object);
+    c.off("mat", Kind::Material);
     let place = (c.v3("pos"), c.ang3("rot"), c.rf("parent", Kind::Object));
     match made {
         Some(o) => {

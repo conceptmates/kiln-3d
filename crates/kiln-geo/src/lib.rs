@@ -31,8 +31,10 @@ pub mod place;
 pub mod polyfill;
 pub mod prim;
 pub mod recipe;
+pub mod quick;
 pub mod relief;
 pub mod subsurf;
+mod store;
 pub mod terrain;
 pub mod uv;
 

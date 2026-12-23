@@ -397,29 +397,14 @@ impl GpuContext {
         {
             // the fast mode's kernels are built with KM_HOOK (kiln patch m03), the path tracer's two with KM_PATH (m15)
             let fast = matches!(name, "kernel_kiln_mat_hits" | "kernel_kiln_mat_surf" | "kernel_kiln_mat_rays");
-            let (pause, path) = (name == "kernel_pathtrace_pause", matches!(name, "kernel_kiln_mat_path" | "kernel_kiln_mat_trace"));
-            let name = if pause { "kernel_pathtrace" } else { name };
-            let slot = &self.lib_mat[if pause { 4 } else if path { 5 + alpha as usize } else { alpha as usize + 2 * fast as usize }];
+            let path = matches!(name, "kernel_kiln_mat_path" | "kernel_kiln_mat_trace");
+            let slot = &self.lib_mat[if path { 4 + alpha as usize } else { alpha as usize + 2 * fast as usize }];
             if slot.get().is_none() {
-                let mut src = crate::shader_preamble::generate();
-                src += "#define KILN_RICH 1\n";
-                src += if pause { "" } else { "#define KILN_MAT 1\n#define KM_FN __attribute__((noinline))\n#define KM_LOOP\n" };
-                src += if pause || path { "#define KM_PATH 1\n" } else { "" };
-                src += if alpha { "#define KM_ALPHA 1\n" } else { "" };
-                src += if fast { "#define KM_HOOK 1\n" } else { "" };
-                for line in super::MSL_SOURCE.lines() {
-                    src += match line.strip_prefix("//@include ") {
-                        Some("kiln_mat.metal") => include_str!("../kiln_mat.metal"),
-                        Some("kiln_mat_shade.metal") => include_str!("../kiln_mat_shade.metal"),
-                        Some("kiln_mat_eval.metal") if !pause => include_str!("../kiln_mat_eval.metal"),
-                        Some("kiln_mat_hits.metal") if !pause => include_str!("../kiln_mat_hits.metal"),
-                        Some("kiln_mat_path.metal") => include_str!("../kiln_mat_path.metal"),
-                        _ => line,
-                    };
-                    src.push('\n');
-                }
-                // every kernel starts at a tile offset (Vulkan has vkCmdDispatchBase, Metal nothing alike)
-                src = with_offset(&src);
+                let mut defines = String::from("#define KILN_RICH 1\n#define KILN_MAT 1\n#define KM_FN __attribute__((noinline))\n#define KM_LOOP\n");
+                defines += if path { "#define KM_PATH 1\n" } else { "" };
+                defines += if alpha { "#define KM_ALPHA 1\n" } else { "" };
+                defines += if fast { "#define KM_HOOK 1\n" } else { "" };
+                let src = graph_source(&defines, false);
                 let lib = self.device.new_library_with_source(&src)?;
                 let _ = slot.set(lib);
             }
@@ -477,7 +462,8 @@ const MOST_ROUNDS: usize = 200_000;
 
 /// The path tracer in two kernels: it stops in front of a graph, the graph runs, it goes on.
 pub(crate) struct Paths {
-    pause: ComputePipeline,
+    /// Whole and lean (kiln patch k159).
+    pause: [std::cell::OnceCell<ComputePipeline>; crate::upload::BUILDS.len()],
     graph: ComputePipeline,
     state: Buffer,
     channels: Buffer,
@@ -499,10 +485,76 @@ pub(crate) fn with_offset(source: &str) -> String {
     )
 }
 
+/// The source with the graph interpreter; `pause` = of the path tracer that stops at every graph.
+#[cfg(target_os = "macos")]
+fn graph_source(defines: &str, pause: bool) -> String {
+    let mut src = crate::shader_preamble::generate() + defines;
+    for line in super::MSL_SOURCE.lines() {
+        src += match line.strip_prefix("//@include ") {
+            Some("kiln_mat.metal") => include_str!("../kiln_mat.metal"),
+            Some("kiln_mat_shade.metal") => include_str!("../kiln_mat_shade.metal"),
+            Some("kiln_mat_eval.metal") if !pause => include_str!("../kiln_mat_eval.metal"),
+            Some("kiln_mat_hits.metal") if !pause => include_str!("../kiln_mat_hits.metal"),
+            Some("kiln_mat_path.metal") => include_str!("../kiln_mat_path.metal"),
+            _ => line,
+        };
+        src.push('\n');
+    }
+    // every kernel starts at a tile offset (Vulkan has vkCmdDispatchBase, Metal nothing alike)
+    with_offset(&src)
+}
+
+/// kiln patch k160: what makes the source the path tracer `build` of `BUILDS`.
+#[cfg(target_os = "macos")]
+pub(crate) fn build_defines(build: usize) -> String {
+    format!("#define KILN_RICH 1\n#define KILN_PARTS {}u\n", crate::upload::BUILDS[build].1)
+}
+
 impl GpuContext {
+    /// The path tracer `build` that stops at every material graph.
+    pub(crate) fn pause_pipeline(&self, build: usize) -> Result<ComputePipeline, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let src = graph_source(&(build_defines(build) + "#define KM_PATH 1\n"), true);
+            let p = self.device.new_compute_pipeline(&self.device.new_library_with_source(&src)?, "kernel_pathtrace")?;
+            p.based.set(true);
+            Ok(p)
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.device.new_path_tracer("kernel_pathtrace_pause", build)
+    }
+
     /// The path tracer for `scene`; `None` = the kernels of `trace_graphs`.
     pub(crate) fn path_tracer(&self, gpu: &super::GpuUploadedScene, scene: &Scene) -> Result<Option<&ComputePipeline>, String> {
-        if has_graphs(scene) { Ok(None) } else { self.pso_pathtrace_for(gpu, scene).map(Some) }
+        use crate::upload::{kiln_build, kiln_parts, kiln_trial, BUILDS, PARTS};
+        // one build for all pictures of a scene: what an earlier one needed stays (`Session::load` starts anew)
+        let need = kiln_parts(scene, gpu.kiln_particles, kiln_trial(|k| std::env::var_os(k).is_some())) | BUILDS[self.kiln_build.get()].1;
+        let build = if self.kiln_whole.get() { BUILDS.len() - 1 } else { kiln_build(need) };
+        if std::env::var_os("JOLTEON_PROFILE").is_some() && (build != self.kiln_build.get() || build == 0) {
+            let parts: Vec<&str> = PARTS.iter().enumerate().filter(|(i, _)| need >> i & 1 == 1).map(|(_, p)| p.0).collect();
+            eprintln!("path tracer: {}, the scene needs [{}]", BUILDS[build].0, parts.join(", "));
+        }
+        self.kiln_build.set(build);
+        if has_graphs(scene) {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        if self.tiles_on() {
+            return self.pso_tiled(build).map(Some);
+        }
+        self.pso_path(build).map(Some)
+    }
+
+    /// Compile the path tracer that `scene` takes, or the one that most scenes take, and nothing else.
+    pub(crate) fn warm_path(&self, scene: Option<(&super::GpuUploadedScene, &Scene)>) -> Result<(), String> {
+        let Some((gpu, scene)) = scene else { return self.pso_path(0)?.ready() };
+        match self.path_tracer(gpu, scene)? {
+            Some(p) => p.ready(),
+            None => {
+                let (p, pause, holes) = self.graph_tracers(scene)?;
+                [pause, &p.graph].into_iter().chain(holes.map(|h| &h.0)).try_for_each(ComputePipeline::ready)
+            }
+        }
     }
 
     /// Path-trace `w` x `h` pixels with what `path_tracer` chose.
@@ -519,7 +571,7 @@ impl GpuContext {
             let words = |n: usize| self.device.new_device_buffer(SIDE * SIDE * n * 16);
             let row = |cut: u32| (0..=ROUNDS as u32).map(|i| self.device.new_buffer_from_slice(&[i, cut, 0, 0])).collect::<Result<Vec<_>, _>>();
             let p = Paths {
-                pause: self.mat_pipeline("kernel_pathtrace_pause", false)?,
+                pause: Default::default(),
                 graph: self.mat_pipeline("kernel_kiln_mat_path", false)?,
                 state: words(STATE)?,
                 channels: words(CHAN)?,
@@ -533,16 +585,28 @@ impl GpuContext {
         Ok(self.kiln_paths.get().expect("just set"))
     }
 
-    /// `kernel_pathtrace` with the arguments `args` over `w` x `h` pixels of a scene with graphs: every tile runs until no
-    /// path waits for a graph. A submission stays near `SUBMIT_SECONDS`.
-    pub(crate) fn trace_graphs(&self, scene: &Scene, args: &[Arg<'_>], w: usize, h: usize) -> Result<(), String> {
+    /// What a scene with graphs is traced with: the build that `path_tracer` chose, and the way through cut-outs by graph.
+    #[allow(clippy::type_complexity)]
+    fn graph_tracers(&self, scene: &Scene) -> Result<(&Paths, &ComputePipeline, Option<&(ComputePipeline, Buffer)>), String> {
         let (p, cut) = (self.kiln_paths()?, has_alpha(scene));
         if cut && p.holes.get().is_none() {
             let _ = p.holes.set((self.mat_pipeline("kernel_kiln_mat_trace", true)?, self.device.new_device_buffer(SIDE * SIDE * RAYS * 16)?));
         }
-        let holes = p.holes.get().filter(|_| cut);
+        let build = self.kiln_build.get();
+        let slot = &p.pause[build];
+        if slot.get().is_none() {
+            let _ = slot.set(self.pause_pipeline(build)?);
+        }
+        Ok((p, slot.get().expect("just set"), p.holes.get().filter(|_| cut)))
+    }
+
+    /// `kernel_pathtrace` with the arguments `args` over `w` x `h` pixels of a scene with graphs: every tile runs until no
+    /// path waits for a graph. A submission stays near `SUBMIT_SECONDS`.
+    pub(crate) fn trace_graphs(&self, scene: &Scene, args: &[Arg<'_>], w: usize, h: usize) -> Result<(), String> {
+        let (p, pause_run, holes) = self.graph_tracers(scene)?;
+        let cut = holes.is_some();
         #[cfg(not(target_os = "macos"))]
-        for k in [&p.pause, &p.graph].into_iter().chain(holes.map(|h| &h.0)) {
+        for k in [pause_run, &p.graph].into_iter().chain(holes.map(|h| &h.0)) {
             k.handle()?; // the pace is about the GPU, not about compiling
         }
         // with holes: up to six light rays and the way to the next surface, each through a few layers
@@ -568,7 +632,7 @@ impl GpuContext {
                 if graph && r > 0 {
                     chain.extend(&graph_passes);
                 }
-                chain.push((&p.pause, a, w, h));
+                chain.push((pause_run, a, w, h));
             }
             if chain.is_empty() {
                 chain.extend(&graph_passes);
@@ -593,7 +657,7 @@ impl GpuContext {
             if part.is_empty() {
                 continue;
             }
-            p.pause.tiles.replace(part);
+            pause_run.tiles.replace(part);
             let (mut waits, mut first, mut done) = (true, 0, 0);
             while waits {
                 let most = pace.units.get();

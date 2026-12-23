@@ -114,6 +114,11 @@ plain colour of the world shows: make it larger, turn the camera, or give the wo
 
 The subject is what `of=`, `focus_obj=` or a move names, else the thing nearest to the middle of the picture.
 
+`62% seen` is the part of the subject's surface in the picture that nothing else hides, front and back alike, by area. It is counted on 64
+places spread evenly over the surface, on 256 when something hides a part of it: a few points of 100 off at most in the tests (a lamp's
+pole, a wall with a window). Always the same places, so the same picture gives the same number. What is outside the picture is `cut`, not
+hidden. The thing in brackets hides the most of it, also when something else stands before it.
+
 ## Moves
 
 A film with moves is drawn with a shutter of 0.5 frames (motion blur) unless the scene has its own `render shutter=`; `shutter=0` turns it off.
@@ -195,7 +200,7 @@ move Bird flap frames=0..60
 ```
 
 The beats go with the span (5 a second at 1 m), at most a quarter of the frame rate; `speed=2` is twice as fast, `amount=` how far. Outside its
-`frames=` it glides. A bird that walks has its wings folded.
+`frames=` it glides. The beat begins with the line: birds with the same start frame and speed beat as one, so give a flock different ones. A bird that walks has its wings folded.
 
 Tails, braids and straps swing with what carries them:
 

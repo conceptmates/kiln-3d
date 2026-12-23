@@ -14,6 +14,7 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 | `kiln sel <scene.kiln> <selector>` | kiln-ir | what a selector picks |
 | `kiln render <scene.kiln> [--mode fast\|pt\|blender] [--engine cycles\|eevee\|kiln-cycles] [--frames 0..59\|0,30] [--res WxH\|N%] [-o out.png\|out.mp4] [--stills 0,30] [--layers all\|depth,object,...] [--layers-as exr\|png\|exr,png] [--denoise oidn\|kiln\|off]` | kiln-mcp backends: kiln-render, kiln-bridge, kiln-cycles | one PNG per still, an MP4 for several frames; waits and prints the result line |
 | `kiln render <film.kiln> --hosts local,mini [--mode fast\|pt] [--frames a..b] [--res ..] [--spp N] [-o out.mp4]` | kiln-cli | one film on several machines ([below](#one-film-on-several-machines)) |
+| `kiln render <scene.kiln> --keep ...`, `kiln keep [stop]` | kiln-cli | the scene stays loaded for the next render ([below](#keep-the-scene-loaded)); what is held, and let go of it |
 | `kiln cam <scene.kiln> [Cam] [check\|places\|sheet\|use N]` | kiln-io | what a camera shows and one fix; problems over time; other places for a shot ([CAMERAS.md](CAMERAS.md)) |
 | `kiln sim <scene.kiln> [--json] [--fresh] [--all]` | kiln-phys | bakes rigid bodies and cloth; contacts, rest, overlap, stretch, time ([PHYSICS.md](PHYSICS.md)) |
 | `kiln track <clip.mp4> [-o clip.kiln] [--floor ..] [--size ..\|--height m] [--lens mm] [--frames a..b] [--look look.png]` | kiln-track | the camera and the lens of a real clip as a scene with keys, or `cannot solve, because ...` ([TRACK.md](TRACK.md)) |
@@ -29,7 +30,7 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 | `kiln inspect <scene.kiln> what=<topic>[,..] [sel=<names>] [frame=N]` | kiln-mcp | the MCP tool `inspect` from a shell; `what=help` lists the topics |
 | `kiln guide [word]` | kiln-mcp | start here: one card with what you want and the line that does it, common mistakes, all words; `kiln guide cloth` explains one with lines that run. The same text as the MCP call `inspect what=help sel=<word>` |
 | `kiln mcp [--project scene.kiln]` | kiln-mcp | stdio MCP server (setup in [START.md](START.md#4-let-an-agent-do-it)) |
-| `kiln warm [--graphs]` | kiln-render | compiles the GPU kernels ahead (`--graphs` = also material graphs on blended surfaces); they stay in `~/.cache/jolteon` (macOS `~/Library/Caches/jolteon`) or `JOLTEON_SHADER_CACHE_DIR`, some 40 MB per version and driver, safe to delete |
+| `kiln warm [scene.kiln \| --graphs]` | kiln-render | compiles the GPU kernels ahead, first those that most scenes need (a scene = only what that one needs; `--graphs` = also material graphs on blended surfaces); they stay in `~/.cache/jolteon` (macOS `~/Library/Caches/jolteon`) or `JOLTEON_SHADER_CACHE_DIR`, some 40 MB per version and driver, safe to delete |
 | `kiln doctor [--json]` | kiln-cli | what works on this machine, with fixes |
 | `kiln --version` | kiln-cli | version and built-in features |
 
@@ -69,7 +70,24 @@ kiln inspect a.kiln what=frame,contacts sel=Desk frame=48
 kiln edit a.kiln undo
 ```
 
-The reply goes to stdout. A refused edit changes nothing, says why on stderr and ends with exit code 1; a wrong call with 2.
+The reply goes to stdout. An edit goes in whole or not at all: with a mistake in it nothing changes, stderr says why and
+the exit code is 1; a wrong call ends with 2. A list of several lines is then held next to the scene (`.kiln/`):
+`not in yet: 59 of 60 lines are good, held.`, then each wrong line with its number. Send only the corrected ones and the
+whole list goes in, in its own order:
+
+```sh
+kiln edit a.kiln 'fix 12: obj Mug mesh=mug'  # line 12 of the list; several: one `fix N:` line each
+kiln edit a.kiln 'fix 12: -'                 # without line 12
+kiln edit a.kiln fix                         # without all wrong lines and what hangs on them; the reply names them
+```
+
+N is the line of the list, or the number of the statement when `;` puts several on one line. One number is one statement:
+`fix 12: mesh mug cylinder; obj Mug mesh=mug` puts both in that place, the second as 12.1, and the reply names the new
+numbers. Only wrong lines and those that hang on them can be put right. A line in the reply was tried together with the rest of the
+list, and says what was sent about the same thing; where Kiln is not certain of that it answers in words.
+
+Until the list is in, every edit and picture says that it still waits. `undo` drops it. The same list sent again takes its
+place. Another list goes in when it is right, and the first one waits on; with a mistake it is refused and not held.
 Every call is a process of its own, so what the next one needs is kept in `.kiln/`: the last 20 revisions for `undo` (at most
 2 MB) and the versions of the last `try`. All calls from a shell count as one caller: `undo` takes back the last edit made
 there and leaves what an MCP session or a person wrote. A new MCP session can go back to earlier revisions with
@@ -109,6 +127,25 @@ arguments or a scene that does not parse.
 out of GPU memory it tries again with less scratch memory, then the render fails), `kiln` =
 Kiln's own, `off` = none. The result line names the one that ran (`jolteon-vulkan+oidn-cuda`, `+kiln`, `+off`).
 
+### Keep the scene loaded
+
+Every `kiln render` is a program of its own and loads the scene again. With `--keep` (or `--keep=10m`, or `KILN_KEEP=5m` in the
+environment for all of them) a program stays behind that holds the scene, on macOS and Linux. The next `kiln render --keep` of
+the same file hands its job to it, and only what changed in the file since is loaded, whoever changed it. Picture, reply and
+exit code are those of a render without it. Ctrl-C stops the render, not the program behind it.
+
+- `kiln keep` says what is held: the scene, the memory on the card and beside it, idle since when. `kiln keep stop` ends it.
+- It ends by itself after 5 minutes without a render, when `kiln` was updated, when less than 512 MB of the card are free, and
+  when macOS says that memory runs short.
+- It gives way: any other Kiln program that opens the card (a render without `--keep`, `kiln view`, an MCP server) lets it end
+  first. So does `--keep` with another scene or other settings (`KILN_...` and the like). It holds one scene, and there is one
+  for each `KILN_HOME`.
+- Renders of the same scene that come at once wait for each other; one of another scene meanwhile is drawn without it. If it
+  ends in the middle, the command renders by itself.
+- It listens on `$KILN_HOME/keep.sock` (else `~/.kiln/`), a file only you can open; nothing goes over the network.
+- Blender mode does not use it. A render that loaded for more than 3 seconds without `--keep` says once for each scene that it
+  could be kept.
+
 ### Files from other programs
 
 `kiln import chair.fbx -o chair.kiln`, `scene open=chair.fbx`, or in an edit `import "chair.fbx" at=1,0,0`.
@@ -144,6 +181,8 @@ the same Kiln on every machine: a `kiln` built from other sources is refused, be
 - **Ranges, not turns:** every machine gets whole stretches of frames, because two GPUs differ in the last digits of a
   colour. A stretch ends where the film cuts when there is a cut in reach. When a machine has to go on inside a shot of
   another one, the command names the frame at the end.
+- **Others at the card:** where `KILN_MCP_LOCKS` names a lock, a piece lets go of it for a moment after every 24
+  pictures. If somebody waits, the piece gives its scene back, waits for its turn and loads it again.
 - **How much each one gets:** `--hosts local,mini=2` says `mini` is twice as fast. Without a number all start with the same
   share. The time of the finished ranges then decides how much a machine that is done takes over from the slowest one.
 - **What is copied:** the scene and the files it names (glTF buffers and textures, image sequences, scenes in the edit,

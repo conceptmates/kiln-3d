@@ -4,14 +4,14 @@ use kiln_geo::displace::{Eye, Grey, Height};
 use kiln_ir::math::{
     euler_to_quat, mat4_affine_inverse, mat4_mul, mat4_point, trs_to_mat4, Mat4, IDENTITY,
 };
-use kiln_ir::{Id, MatGraph, MeshData, MeshSrc, ObjKind, Proj, Prop, Scene, SensorFit, Track};
+use kiln_ir::{Id, MatGraph, MeshData, MeshSrc, ObjKind, Object, Proj, Prop, Scene, SensorFit, Track};
 
 /// Camera places looked at in a shot.
 const LOOKS: i32 = 48;
 
 /// [`kiln_geo::Source`] over a project's files.
 pub struct Src<'a> {
-    assets: &'a mut Assets,
+    pub(crate) assets: &'a mut Assets,
     tracks: Option<Vec<Track>>,
 }
 
@@ -24,7 +24,7 @@ impl Src<'_> {
         }
     }
 
-    fn tracks(&mut self, s: &Scene) -> &[Track] {
+    pub(crate) fn tracks(&mut self, s: &Scene) -> &[Track] {
         self.tracks.get_or_insert_with(|| {
             let mut t = vec![];
             for c in &s.clips {
@@ -40,6 +40,10 @@ impl Src<'_> {
 }
 
 impl kiln_geo::Source for Src<'_> {
+    fn store(&self) -> Option<std::path::PathBuf> {
+        Some(self.assets.base.join(".kiln-cache").join("relief"))
+    }
+
     fn mesh(&mut self, m: &kiln_ir::Mesh) -> Option<MeshData> {
         match &m.src {
             MeshSrc::Ref(r) => crate::load::mesh_data(self.assets, r).ok(),
@@ -85,7 +89,7 @@ impl kiln_geo::Source for Src<'_> {
     }
 
     fn boxes(&mut self, s: &Scene) -> Vec<(Id, [[f32; 3]; 2])> {
-        let b = crate::bounds::bounds_with(s, self.assets, &s.world_matrices());
+        let b = crate::bounds::bounds_list(s, self.assets, &s.world_matrices());
         b.into_iter().map(|(k, b)| (k, b.map(|p| p.map(|x| x as f32)))).collect()
     }
 
@@ -94,11 +98,35 @@ impl kiln_geo::Source for Src<'_> {
     }
 
     fn eyes(&mut self, s: &Scene, on: Id) -> Vec<Eye> {
+        let all = self.cameras(s);
+        let tracks = self.tracks(s);
+        let rest = world(s, &[], on, 0.0);
+        let mut o: Vec<Eye> = vec![];
+        for (f, at, c, lens) in all {
+            // the camera as the object sees it, put back at the object's place at rest
+            let back = mat4_affine_inverse(&world(s, tracks, on, f)).unwrap_or(IDENTITY);
+            let m = mat4_mul(&rest, &mat4_mul(&back, &at));
+            let e = Eye {
+                pos: [m[0][3] as f32, m[1][3] as f32, m[2][3] as f32],
+                px: pixels(s, c, lens),
+                look: kiln_geo::geom::norm([-m[0][2] as f32, -m[1][2] as f32, -m[2][2] as f32]),
+                wide: wide(s, c, lens),
+            };
+            if o.last() != Some(&e) {
+                o.push(e);
+            }
+        }
+        o
+    }
+}
+
+impl Src<'_> {
+    /// The active camera over the whole timeline: frame, place in the world, and its lens in mm.
+    pub(crate) fn cameras<'s>(&mut self, s: &'s Scene) -> Vec<(f32, Mat4, &'s kiln_ir::Camera, f32)> {
         let tracks = self.tracks(s);
         let (a, b) = (s.timeline.start, s.timeline.end.max(s.timeline.start));
         let step = ((b - a) / LOOKS).max(1);
-        let rest = world(s, &[], on, 0.0);
-        let mut o: Vec<Eye> = vec![];
+        let mut o = vec![];
         for f in (a..=b).step_by(step as usize) {
             let Some(cam) = s.active_camera(f) else {
                 continue;
@@ -110,19 +138,7 @@ impl kiln_geo::Source for Src<'_> {
                 .iter()
                 .rfind(|t| t.target == cam && t.prop == Prop::Lens);
             let lens = zoom.map_or(c.lens, |t| crate::extras::sample(t, f as f32)[0]);
-            // the camera as the object sees it, put back at the object's place at rest
-            let at = world(s, tracks, cam, f as f32);
-            let back = mat4_affine_inverse(&world(s, tracks, on, f as f32)).unwrap_or(IDENTITY);
-            let m = mat4_mul(&rest, &mat4_mul(&back, &at));
-            let e = Eye {
-                pos: [m[0][3] as f32, m[1][3] as f32, m[2][3] as f32],
-                px: pixels(s, c, lens),
-                look: kiln_geo::geom::norm([-m[0][2] as f32, -m[1][2] as f32, -m[2][2] as f32]),
-                wide: wide(s, c, lens),
-            };
-            if o.last() != Some(&e) {
-                o.push(e);
-            }
+            o.push((f as f32, world(s, tracks, cam, f as f32), c, lens));
         }
         o
     }
@@ -222,7 +238,7 @@ fn wide(s: &Scene, c: &kiln_ir::Camera, lens: f32) -> f32 {
 
 /// Pixels per metre at one metre; orthographic: minus pixels per metre. Where a wide lens stretches the picture, its
 /// middle counts.
-fn pixels(s: &Scene, c: &kiln_ir::Camera, lens: f32) -> f32 {
+pub(crate) fn pixels(s: &Scene, c: &kiln_ir::Camera, lens: f32) -> f32 {
     use kiln_ir::camera::Pano;
     let [w, h] = s.render.res.map(|x| x as f32 * s.render.pct as f32 / 100.0);
     let (px, sensor) = match c.fit {
@@ -251,20 +267,24 @@ fn pixels(s: &Scene, c: &kiln_ir::Camera, lens: f32) -> f32 {
 
 /// World matrix of an object at `frame`, by its keys and parents.
 pub(crate) fn world(s: &Scene, tracks: &[Track], id: Id, frame: f32) -> Mat4 {
+    placed(id, frame, s.timeline.fps, |i| s.object(i), |i, each| tracks.iter().filter(|t| t.target == i).for_each(each))
+}
+
+/// [`world`] where `object` finds an object and `of` goes through the tracks of one: for many objects.
+pub(crate) fn placed<'a>(id: Id, frame: f32, fps: f32, object: impl Fn(Id) -> Option<&'a Object>, of: impl Fn(Id, &mut dyn FnMut(&Track))) -> Mat4 {
     let mut m = IDENTITY;
-    let fps = s.timeline.fps;
     let mut next = Some(id);
     for _ in 0..64 {
-        let Some(o) = next.and_then(|i| s.object(i)) else {
+        let Some(o) = next.and_then(&object) else {
             break;
         };
         let mut pos = o.xf.pos.map(f64::from);
         let mut rot = euler_to_quat(o.xf.rot.map(f64::from));
         let mut scale = o.xf.scale.map(f64::from);
-        for t in tracks.iter().filter(|t| t.target == o.id) {
+        of(o.id, &mut |t| {
             if let Some(q) = crate::extras::turn_at(t, frame) {
                 rot = q;
-                continue;
+                return;
             }
             let all = crate::extras::sample_at(t, frame, fps);
             let v = |n: usize| f64::from(all.get(n).copied().unwrap_or(0.0));
@@ -279,7 +299,7 @@ pub(crate) fn world(s: &Scene, tracks: &[Track], id: Id, frame: f32) -> Mat4 {
                 }
                 _ => {}
             }
-        }
+        });
         m = mat4_mul(&trs_to_mat4(pos, rot, scale), &m);
         next = o.parent;
     }

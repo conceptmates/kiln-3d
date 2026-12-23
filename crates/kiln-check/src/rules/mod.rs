@@ -88,6 +88,7 @@ rules! {
     "strong-finish" 35.0 ["graphic" "toon"] finish::strong, "bloom, vignette, grain or fringing you notice first";
     "long-blur" 30.0 [] finish::long_blur, "a shutter longer than a real camera's";
     "tex-scale" 45.0 ["graphic"] surface::tex_scale, "a texture stretched over a large surface";
+    "same-stone" 40.0 ["graphic" "toon" "clay"] surface::same_stone, "one odd stone of a photo comes back in every copy";
     "simple-object" 95.0 ["graphic" "toon" "clay"] things::simple_object, "a big thing built from a few plain shapes";
     "bare-material" 75.0 ["graphic" "toon" "clay"] things::bare_material, "leather, wood, cloth or glaze by name, one flat value by content";
     "dark-leaves" 45.0 ["graphic" "toon" "clay"] surface::leaves, "leaves that let no light through";
@@ -138,6 +139,8 @@ pub fn slow(v: &View) -> Option<(String, String)> {
 pub struct Facts {
     /// Mesh source -> length share of hard convex edges, and points on them.
     hard: HashMap<String, (f32, std::sync::Arc<[V3]>)>,
+    /// Picture file -> the one spot whose colour is far off the rest, if it has one: its area share, more colourful or not.
+    spot: HashMap<std::path::PathBuf, Option<(f32, bool)>>,
 }
 
 /// What a rule works with.

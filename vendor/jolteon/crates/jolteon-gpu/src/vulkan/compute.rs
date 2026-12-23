@@ -14,6 +14,8 @@ pub(crate) struct ComputePipeline {
     ctx: Rc<Context>,
     raw: Cell<vk::Pipeline>,
     code: &'static [u8],
+    /// kiln patch k160: the parts it has, for the path tracers.
+    parts: Option<u32>,
     name: &'static str,
     layout: vk::PipelineLayout,
     bindings: vk::DescriptorSetLayout,
@@ -22,8 +24,6 @@ pub(crate) struct ComputePipeline {
     /// kiln patch m02: work units per pixel, and the first workgroup of the next dispatch.
     pub(crate) load: Cell<f64>,
     pub(crate) tiles: std::cell::RefCell<Vec<[usize; 4]>>,
-    /// kiln patch k143: made to start at an offset, whatever its name.
-    pub(crate) based: Cell<bool>,
     /// kiln patch m03: `kernel_realtime` only, see `kiln_mat::with_graphs`.
     pub(crate) before: std::cell::RefCell<Option<crate::imp::kiln_mat::Before>>,
 }
@@ -34,7 +34,20 @@ mod kernels;
 #[path = "../../vulkan/kiln/spv/kiln_kernels.rs"]
 mod kiln_kernels;
 
+/// The code of a kernel, as it is in the repository.
+#[cfg(test)]
+pub(super) fn code(name: &str) -> &'static [u8] {
+    kernels::lookup(name).expect("a kernel").0
+}
+
 impl Device {
+    /// kiln patch k160: the path tracer `name` as `build` of `upload::BUILDS`.
+    pub(crate) fn new_path_tracer(&self, name: &'static str, build: usize) -> Result<ComputePipeline, String> {
+        let mut p = self.new_compute_pipeline(&Library, name)?;
+        p.parts = Some(crate::upload::BUILDS[build].1);
+        Ok(p)
+    }
+
     pub(crate) fn new_compute_pipeline(
         &self,
         _: &Library,
@@ -69,6 +82,7 @@ impl Device {
             ctx: self.0.clone(),
             raw: Cell::new(vk::Pipeline::null()),
             code,
+            parts: None,
             name,
             layout: vk::PipelineLayout::null(),
             bindings: set,
@@ -76,7 +90,6 @@ impl Device {
             rays,
             load: Cell::new(0.0),
             tiles: Default::default(),
-            based: Default::default(),
             before: Default::default(),
         };
         let layouts = [set];
@@ -119,6 +132,11 @@ impl ComputePipeline {
         self.build(vk::PipelineCreateFlags::empty())
     }
 
+    /// kiln patch k160: compile now what is not compiled yet.
+    pub(crate) fn ready(&self) -> Result<(), String> {
+        self.handle().map(|_| ())
+    }
+
     /// kiln patch m02: compile now instead of at the first dispatch; `quick` asks the driver not to optimise.
     pub(crate) fn warm(&self, quick: bool) -> Result<(), String> {
         let flag = if quick { vk::PipelineCreateFlags::DISABLE_OPTIMIZATION } else { vk::PipelineCreateFlags::empty() };
@@ -130,10 +148,9 @@ impl ComputePipeline {
         if pipeline != vk::Pipeline::null() {
             return Ok(pipeline);
         }
-        let extra = if self.based.get() { extra | vk::PipelineCreateFlags::DISPATCH_BASE } else { extra };
         // Compile only kernels used by this process. The Rc-owned device and
         // its command queue are confined to one thread.
-        let pipeline = crate::imp::kiln_warm::noticed(|| compile(self.ctx.shared, self.layout, self.code, self.name, extra))?;
+        let pipeline = crate::imp::kiln_warm::noticed(|| compile(self.ctx.shared, self.layout, self.code, self.parts, self.name, extra))?;
         self.raw.set(pipeline);
         Ok(pipeline)
     }
@@ -141,7 +158,7 @@ impl ComputePipeline {
 
 /// kiln patch m04: compile many pipelines on a few threads (the driver uses one per pipeline).
 pub(crate) fn compile_all(jobs: &[ComputePipeline], progress: &mut dyn FnMut(usize, usize, &str, f32)) -> Result<(), String> {
-    let todo: Vec<_> = jobs.iter().map(|j| (j.ctx.shared, j.layout, j.code, j.name)).collect();
+    let todo: Vec<_> = jobs.iter().map(|j| (j.ctx.shared, j.layout, j.code, j.parts, j.name)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 6));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -150,9 +167,9 @@ pub(crate) fn compile_all(jobs: &[ComputePipeline], progress: &mut dyn FnMut(usi
         for _ in 0..threads {
             let (tx, todo, next) = (tx.clone(), &todo, &next);
             s.spawn(move || {
-                while let Some((gpu, layout, code, name)) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                while let Some((gpu, layout, code, parts, name)) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                     let t = std::time::Instant::now();
-                    let made = compile(gpu, *layout, code, name, vk::PipelineCreateFlags::empty());
+                    let made = compile(gpu, *layout, code, *parts, name, vk::PipelineCreateFlags::empty());
                     // SAFETY: nothing else has seen the pipeline; `Kept` has the result on disk
                     let made = made.map(|p| unsafe { gpu.raw.destroy_pipeline(p, None) });
                     let _ = tx.send((*name, t.elapsed().as_secs_f32(), made));
@@ -205,10 +222,12 @@ fn compile(
     gpu: &super::Shared,
     layout: vk::PipelineLayout,
     code: &'static [u8],
+    parts: Option<u32>,
     name: &str,
     extra: vk::PipelineCreateFlags,
 ) -> Result<vk::Pipeline, String> {
         let dev = &gpu.raw;
+        let code = &*parts.map_or(std::borrow::Cow::Borrowed(code), |p| super::kiln_fold::for_parts(code, p).into());
         // kernels that run in tiles
         let base = name.starts_with("kernel_pathtrace");
         let flags = extra | if base || name.contains("_mat") || name.ends_with("_pause") { vk::PipelineCreateFlags::DISPATCH_BASE } else { vk::PipelineCreateFlags::empty() };
@@ -366,6 +385,11 @@ impl CommandQueue {
     /// passes, the BLAS refits and the TLAS build.
     pub(crate) fn take_gpu_ms(&self) -> [f64; 4] {
         self.gpu_ms.take()
+    }
+
+    /// kiln patch k165: the time of every submission since then, read without a new start.
+    pub(crate) fn card_ms(&self) -> f64 {
+        self.gpu_ms.get()[0]
     }
 
     /// kiln-phase0 patch 10: one DMA copy of a GPU-only buffer into a host-cached readback buffer.

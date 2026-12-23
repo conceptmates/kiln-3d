@@ -24,7 +24,8 @@ impl Drop for Structure {
 pub struct AccelerationStructure {
     top: Structure,
     // Traversal through the TLAS still references all BLASes after the build completes.
-    _bottoms: Vec<Structure>,
+    // kiln patch k136: `None` = given back while nobody sees its object.
+    _bottoms: Vec<Option<Structure>>,
     // kiln patch k02: what per-frame BLAS refits and TLAS rebuilds need (None = one-shot build).
     resident: Option<Resident>,
 }
@@ -237,7 +238,7 @@ impl Device {
         )?;
         Ok(AccelerationStructure {
             top,
-            _bottoms: bottoms,
+            _bottoms: bottoms.into_iter().map(Some).collect(),
             resident: None,
         })
     }
@@ -271,6 +272,8 @@ struct Resident {
     pool_live: usize,
     build_scratch: Option<Buffer>,
     dirty: bool,
+    /// kiln patch k136: BLASes given back, with the instances that used them.
+    dropped: std::collections::HashMap<u32, Vec<usize>>,
 }
 
 fn triangles_geometry(g: &BlasGeo) -> vk::AccelerationStructureGeometryKHR<'static> {
@@ -413,7 +416,7 @@ impl Device {
         let masks = instances.iter().map(|i| i.mask as u8).collect();
         Ok(AccelerationStructure {
             top,
-            _bottoms: bottoms,
+            _bottoms: bottoms.into_iter().map(Some).collect(),
             resident: Some(Resident {
                 geos,
                 blas_scratch,
@@ -425,6 +428,7 @@ impl Device {
                 pool_live: 0,
                 build_scratch: None,
                 dirty: false,
+                dropped: Default::default(),
             }),
         })
     }
@@ -495,6 +499,71 @@ impl AccelerationStructure {
         Ok((&r.inst_buf, r.instances.len()))
     }
 
+    /// kiln patch k136: the next `commit` has work.
+    pub(crate) fn touch(&mut self) {
+        self.resident.iter_mut().for_each(|r| r.dirty = true);
+    }
+
+    /// kiln patch k136: give the memory of BLAS `b` back; its instances, all hidden, point at nothing until
+    /// [`Self::restore_blas`]. False (and nothing done) for one so small that it is not worth it. No GPU work may be in flight.
+    pub(crate) fn drop_blas(&mut self, b: u32) -> Result<bool, String> {
+        const WORTH: usize = 4 << 20;
+        let ctx = self.top.backing.ctx.clone();
+        let slot = self._bottoms.get_mut(b as usize).ok_or("BLAS index out of range")?;
+        let Some(s) = slot.take_if(|s| s.backing.byte_len() >= WORTH) else { return Ok(false) };
+        // SAFETY: `s` is alive until the end of this function.
+        let address = unsafe { ctx.accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(s.raw)) };
+        let r = self.resident_mut()?;
+        let mut users = Vec::new();
+        for (i, inst) in r.instances.iter_mut().enumerate() {
+            // SAFETY: Kiln fills this union with device addresses only.
+            if unsafe { inst.acceleration_structure_reference.device_handle } == address {
+                inst.acceleration_structure_reference = vk::AccelerationStructureReferenceKHR { device_handle: 0 };
+                users.push(i);
+            }
+        }
+        r.dropped.insert(b, users);
+        r.dirty = true;
+        Ok(true)
+    }
+
+    /// kiln patch k136: memory for a BLAS given back by [`Self::drop_blas`]; the next `encode_refit` must build it anew.
+    pub(crate) fn restore_blas(&mut self, b: u32) -> Result<(), String> {
+        let ctx = self.top.backing.ctx.clone();
+        let r = self.resident_mut()?;
+        let Some(users) = r.dropped.remove(&b) else { return Ok(()) };
+        let g = [triangles_geometry(&r.geos[b as usize])];
+        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE)
+            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+            .geometries(&g);
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        let kind = vk::AccelerationStructureBuildTypeKHR::DEVICE;
+        // SAFETY: plain size query on this live device.
+        unsafe { ctx.accel.get_acceleration_structure_build_sizes(kind, &info, &[r.geos[b as usize].tri_count], &mut sizes) };
+        let backing = Device(ctx.clone()).allocate(
+            usize::try_from(sizes.acceleration_structure_size).map_err(|e| e.to_string())?,
+            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            MemoryAccess::Device,
+        )?;
+        let create = vk::AccelerationStructureCreateInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+            .buffer(backing.raw)
+            .size(sizes.acceleration_structure_size);
+        // SAFETY: `backing` has the size asked for and lives as long as the structure.
+        let raw = unsafe { ctx.accel.create_acceleration_structure(&create, None) }.map_err(|e| e.to_string())?;
+        let s = Structure { raw, backing };
+        // SAFETY: just made on this device.
+        let device_handle = unsafe { ctx.accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(s.raw)) };
+        for i in users {
+            r.instances[i].acceleration_structure_reference = vk::AccelerationStructureReferenceKHR { device_handle };
+        }
+        r.dirty = true;
+        self._bottoms[b as usize] = Some(s);
+        Ok(())
+    }
+
     /// kiln patch k90: build BLAS `b` anew from its first `tris` triangles whenever it is updated.
     pub(crate) fn set_blas_triangles(&mut self, b: u32, tris: u32) -> Result<(), String> {
         let g = self.resident_mut()?.geos.get_mut(b as usize).ok_or("BLAS index out of range")?;
@@ -509,7 +578,7 @@ impl AccelerationStructure {
         let top_raw = self.top.raw;
         let bottoms: Vec<vk::AccelerationStructureKHR> = refit
             .iter()
-            .map(|&b| self._bottoms.get(b as usize).map(|s| s.raw).ok_or("BLAS index out of range"))
+            .map(|&b| self._bottoms.get(b as usize).and_then(|s| s.as_ref()).map(|s| s.raw).ok_or("no such BLAS"))
             .collect::<Result<_, _>>()?;
         let align = ctx.scratch_alignment.max(1);
         let r = self.resident_mut()?;

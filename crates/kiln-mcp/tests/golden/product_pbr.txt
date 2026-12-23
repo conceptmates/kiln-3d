@@ -63,6 +63,7 @@ motion f0..59: Camera travels 0.99 m swings 9°
 Camera (cam) anim pos,quat,focus keys 0..59 (60) moves 0..59 path=0.995 span=0.7,0.7,0.1 turns 9 rot z=3..12
 >>> edit {"kiln":"obj Bottle pos+=-0.1,0,0\nmat red_plastic base=0.05,0.15,0.8"}
 ok rev 1: mat red_plastic, xf Bottle
+not seen yet: mat red_plastic, Bottle 1.9% middle
 >>> inspect {"sel":"Bottle,PlasticBlock"}
 @rev 1 f0 cam Camera 50mm focus=4.34 1920x1080 right=0.98,0.21,0 fwd=-0.21,0.97,-0.1
 subject Bottle,PlasticBlock: c=52,41 off=+2,-9% fill=12% cut=- pitch=-6° horizon=24%
@@ -71,11 +72,13 @@ PlasticBlock bb=0.44,0.59,0.9..0.66,0.81,1.08 size=0.219,0.219,0.18 | on TableTo
 >>> edit {"kiln":"obj Bottle pos+=0,0,-0.02"}
 ok rev 2: xf Bottle
 ! Bottle sunk 0.02 into TableTop
+not seen yet: Bottle 1.8% middle, mat red_plastic
 >>> edit {"kiln":"import \"scene.glb\" at=0,0,3"}
 ok rev 3: +mat brushed_metal.001, +mat wood_floor.001, +mat glass.001, +mat red_plastic.001, +mat table_paint.001, +mat wall_plaster.001, +mesh Bottle.001, +mesh Plane.001, +24 more
 ! Floor.001 floats 3 above Floor
 ! 10 new objects cut or outside the frame: Bottle.001 Glass.001 PlasticBlock.001 TableLeg0.001 TableLeg1.001 TableLeg2.001 +4 (fine if meant; inspect what=frame)
-Camera.001: TableTop 18% high 87% wide, 100% seen from its front; 50mm 4.33m
+Camera.001: TableTop 18% high 87% wide, 91% seen from its front (Bottle hides it); 50mm 4.33m
 Camera.001 f24..28: TableTop is cut left
+not seen yet: Bottle 1.8% middle, mat red_plastic
 >>> scene {"since":3}
 unchanged @rev 3

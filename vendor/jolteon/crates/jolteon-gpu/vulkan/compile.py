@@ -19,9 +19,9 @@ MAT_KERNELS = [*FAST, *PATH, "kernel_kiln_mat_surf", "kernel_kiln_transparent", 
 MAT_FILES = ["kiln_mat.metal", "kiln_mat_shade.metal", "kiln_mat_eval.metal", "kiln_mat_hits.metal", "kiln_mat_path.metal"]
 # kiln patch k84: kernels built a second time with rarely used features (KILN_RICH: subsurface scattering), so that
 # plain scenes keep small, quickly compiled ones. The graph kernels always have them.
-RICH_KERNELS = ["kernel_pathtrace", "kernel_realtime"]
-# kiln patch k89: kernels built without particles (KILN_PARTICLES); scenes that have some take the `_rich` one.
-NO_PARTICLES = ["kernel_pathtrace"]
+RICH_KERNELS = ["kernel_realtime"]
+# kiln patch k160: the path tracers have every part, and a switch for each that kiln_fold.rs sets before the driver compiles.
+PARTS = "#define KILN_PARTS kiln_parts\n[[vk::constant_id(20)]] const uint kiln_parts = 0xffffffffu;\n"
 ARG = re.compile(r"(.*?)\s+(\w+)\s+\[\[buffer\((\d+)\)\]\]")
 
 
@@ -99,7 +99,7 @@ def compile_all(compiler, output):
                 locals_ = []
                 tail = "#define KV_NO_TAIL 1\n"
                 words = ""
-                if mat != "_pause":  # kiln patch m15
+                if not mat == "_pause":  # kiln patch m15
                     params = re.sub(r"^#ifdef KM_PAUSE\n.*?^#endif\n", "", params, flags=re.S | re.M)
                 for line in params.splitlines():
                     line = line.split("//")[0].strip().rstrip(",")
@@ -128,8 +128,9 @@ def compile_all(compiler, output):
                     if len(re.findall(r"\breturn\b", re.sub(r"//.*", "", re.search(rf"\b{f}\([^{{;]*\{{.*?^\}}", common, re.S | re.M)[0]))) != 1:
                         raise SystemExit(f"{f}: one return only, see k148 in KILN_PATCHES.md")
                 shader = Path(tmp) / f"{name}.slang"
+                # kiln patch k148: KM_APART, a loop for each octave and each turn of a graph, see km_noise_tex
                 # kiln patch m03: kernels that read what the graph pass left instead of running graphs
-                defs = mat_defs + "#define KM_PATH 1\n" * (name in PATH) + "#define KILN_PARTICLES 1\n" * (name not in NO_PARTICLES) + "#define KM_HOOK 1\n" * (match.group(1) in ["kernel_realtime", "kernel_kiln_mat_surf", *FAST])
+                defs = mat_defs + "#define KM_APART 1\n" * (graph and match.group(1) == "kernel_kiln_transparent") + "#define KM_PATH 1\n" * (name in PATH) + "#define KILN_PARTICLES 1\n" + ("#define KILN_RICH 1\n" * (mat == "") + PARTS) * (match.group(1) == "kernel_pathtrace") + "#define KM_HOOK 1\n" * (match.group(1) in ["kernel_realtime", "kernel_kiln_mat_surf", *FAST])
                 shader.write_text("\n".join([prelude + defs + tail + words, constants, common, *globals_,
                     "[shader(\"compute\")] [numthreads(8,8,1)] void main(uint3 tid : SV_DispatchThreadID) {",
                     "uint2 gid = tid.xy;", *locals_, slang_types(body), "}"]), encoding="utf-8")

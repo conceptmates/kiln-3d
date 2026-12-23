@@ -345,8 +345,10 @@ fn a_360_photo_is_cleaned_and_keeps_its_size() {
         assert!(!has(&p), "{}", p.display());
         ask(&mut s, "edit", json!({"kiln": "world pano=none"}));
     }
-    let (t, bad) = s.call("edit", &json!({"kiln": "world pano=place.jpg px=1024"}));
-    assert!(bad, "px= is for surfaces: {t}");
+    // px= is for surfaces
+    let (t, e) = s.call("edit", &json!({"kiln": "world pano=place.jpg px=1024"}));
+    assert!(e && t.contains("unknown key 'px' for world"), "{t}");
+    assert!(!std::fs::read_to_string(d.join("a.kiln")).unwrap().contains("px="));
     std::fs::remove_dir_all(d).unwrap();
 }
 

@@ -91,7 +91,7 @@ kiln parts add scene.kiln stone size=0.9 sharp=0.8 flat=0.5        # sharp 0 = r
   With `mat.leaf=Mine` a plain material gets the picture in a copy (`Mine_oak_leaf`); one that has a picture is used as it is and
   has to cut out leaves itself.
 - `leaves=0` is bare wood; `autumn=` 0 green to 1 red. Triangles of a 13 m tree: about 80k at `near`, 600k to 1 million at `mid`, 55k to 90k at `far`; higher ones have more leaves.
-  Copies cost no memory, different trees do: a scene needs about 0.8 GB more while it loads for each million triangles, 1.5 GB on a Mac (one memory for all). So take one or
+  Copies cost no memory, different trees do: a scene needs about 0.35 GB more while it loads for each million triangles, and the card its own copy (on a Mac both come out of one memory). So take one or
   two different trees at `mid` and place many copies (`inst=OakA,BirchA`), and more kinds at `near` or `far`.
 - Needles and summer leaves have measured colours; half of the light goes through them, and the gloss comes on top. Red, green
   and blue in %: Norway spruce 7, 11, 1; oak (bushes too) 8, 14, 0.4; birch 14, 21, 2. Read from figures, only the numbers are used:

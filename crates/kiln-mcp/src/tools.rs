@@ -27,17 +27,17 @@ pub const NAMES: [&str; 6] = ["scene", "edit", "inspect", "render", "wait", "run
 /// prompt cache).
 pub const TOOLS_JSON: &str = concat!(
     r#"{"tools":["#,
-    r#"{"name":"scene","description":"Read the scene as .kiln text, one entity per line, stamped @rev N. open=<file.kiln|.glb|.fbx|.blend> opens a project first (a new .kiln name starts a scene). since=N: only lines changed after rev N. sel: names, globs, type=/tag=/mat=.","inputSchema":{"type":"object","properties":{"open":{"type":"string"},"sel":{"type":"string"},"since":{"type":"integer"},"cursor":{"type":"integer"}}}},"#,
-    r#"{"name":"edit","description":"Apply .kiln lines (newline or ; separated) as one transaction. An existing name changes only the keys given (`obj Bottle pos=0,0,1`); a new name adds one. `pos+=dx,dy,dz` (also rot in degrees, scale). `rm Name`; `import \"x.glb|fbx|obj|bvh\" at=x,y,z`; `add part=<name> k=v at=x,y,z` (what=parts); `add asset=polyhaven:<id> at=x,y`, `mat M tex=polyhaven:<id>`, `world hdri=polyhaven:<id>`: CC0 models, textures, skies (what=assets); `fix=1,3` (what=realism); `add look=<name>` (what=looks); `undo [N]` alone; `key Obj frame=N pos= rot= scale= vis=off interp=cubic` sets keyframes (also lens, power, color). Replies `ok rev N` and `!` lines for new problems. check=fast: preview exposure, framing, support (frames=: which); image: plus its JPEG; blender: Blender render at 50% (frames=0,30,59: one sheet).","inputSchema":{"type":"object","properties":{"kiln":{"type":"string"},"check":{"type":"string","enum":["fast","image","blender"]},"frames":{"type":"string"}},"required":["kiln"]}},"#,
+    r#"{"name":"scene","description":"Read the scene as .kiln lines, stamped @rev N. open=<file.kiln|.glb|.fbx|.blend> opens a project first (a new .kiln name starts a scene). since=N: only lines changed after rev N. sel: names, globs, type=/tag=/mat=.","inputSchema":{"type":"object","properties":{"open":{"type":"string"},"sel":{"type":"string"},"since":{"type":"integer"},"cursor":{"type":"integer"}}}},"#,
+    r#"{"name":"edit","description":"Apply .kiln lines (newline or ; separated), all or none; after a mistake send only `fix N: <line>`. A name that exists changes only the keys given (`obj Bottle pos=0,0,1`). `pos+=dx,dy,dz` (also rot in degrees, scale). `rm Name`; `import \"x.glb|fbx|obj|bvh\" at=x,y,z`; `add part=<name> k=v at=x,y,z` (what=parts); `add asset=polyhaven:<id> at=x,y`, `mat M tex=polyhaven:<id>`, `world hdri=polyhaven:<id>`: CC0 models, textures, skies (what=assets); `fix=1,3` (what=realism); `add look=<name>` (what=looks); `undo [N]` alone; `key Obj frame=N pos= rot= scale= vis=off interp=cubic` sets keys (also lens, power, color). Replies `ok rev N`, `!` for new problems. check=fast: preview exposure, framing, support (frames=: which); image: plus its JPEG; blender: Blender render at 50% (frames=0,30,59: one sheet).","inputSchema":{"type":"object","properties":{"kiln":{"type":"string"},"check":{"type":"string","enum":["fast","image","blender"]},"frames":{"type":"string"}},"required":["kiln"]}},"#,
     r#"{"name":"inspect","description":"One line per object. what, comma-separated: bbox, contacts (support, gaps, hits), frame (framing, cut edges, occluder), exposure, anim, color (rendered vs material), render (settings), all, realism (what looks fake + its fix), looks, parts, assets (catalogs; sel=words), help. Default bbox,contacts,frame. frames=0,30,59: world pos/rot per frame. image=true adds a small JPEG.","inputSchema":{"type":"object","properties":{"sel":{"type":"string"},"what":{"type":"string"},"frame":{"type":"integer"},"frames":{"type":"string"},"image":{"type":"boolean"},"cursor":{"type":"integer"}}}},"#,
     r#"{"name":"render","description":"To renders/. mode: fast (EEVEE-like), pt (Cycles-like), blender. Default: the scene's, else fast/pt if they keep all. frames: `12`, `0..59` or `0,30` (default first). A range: MP4, else PNGs. res: WxH or N%. pt/blender: a job id for wait (wait=true: the result). inline=true: JPEG. stills=0,30: also PNGs. finish=a.kiln: its comp lines on an edit.","inputSchema":{"type":"object","properties":{"mode":{"enum":["fast","pt","blender"]},"engine":{"enum":["cycles","eevee"]},"denoise":{"enum":["oidn","kiln","off"]},"frames":{"type":"string"},"res":{"type":"string"},"out":{"type":"string"},"inline":{"type":"boolean"},"stills":{"type":"string"},"layers":{"type":"string"},"spp":{"type":"integer"},"finish":{"type":"string"},"wait":{"type":"boolean"}}}},"#,
     r#"{"name":"wait","description":"Wait for jobs `2,3` (default all), timeout s (600). stop=true ends them; the same render goes on.","inputSchema":{"type":"object","properties":{"jobs":{"type":"string"},"timeout":{"type":"integer"},"stop":{"type":"boolean"}}}},"#,
-    r#"{"name":"run","description":"code: a bpy snippet run in warm headless Blender with the scene loaded, print() what you need; changes last until the next render. Or code=`plugin:<name>[.<op>] {json args}`: a plugin from scene open's list (args.sel = selector).","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"check":{"type":"string","enum":["fast","image"]}},"required":["code"]}}"#,
+    r#"{"name":"run","description":"code: a bpy snippet run in headless Blender with the scene loaded, print() what you need; changes last until the next render. Or code=`plugin:<name>[.<op>] {json args}`: a plugin from scene open's list (args.sel = selector).","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"check":{"type":"string","enum":["fast","image"]}},"required":["code"]}}"#,
     r#"]}"#
 );
 
 /// Server instructions (sent once at `initialize`).
-pub const INSTRUCTIONS: &str = "Kiln builds 3D scenes and videos as text. New to it: inspect what=help sel=guide (one card: what you want, the line that does it). Loop: scene open=<file> (read once) -> edit .kiln lines -> render frames=N inline=true, look at it -> inspect for numbers, what=realism for what looks fake -> render for finals (no mode = the scene's) -> wait. New scenes render fast: work and deliver so, no question about it; the user asks for best quality: render mode=pt (light bounces, slower). Z up, metres, degrees. Colour numbers are linear, #rrggbb is sRGB; view AgX (default) turns bright saturated colour pastel, render view=Standard keeps it vivid. After context compaction read PROJECT.kiln.md next to the scene, then scene since=<rev>. Video edits (shots, titles, images, music): strip/sound lines, inspect what=seq.";
+pub const INSTRUCTIONS: &str = "Kiln builds 3D scenes and videos as text. New to it: inspect what=help sel=guide (one card: what you want, the line that does it). Loop: scene open=<file> (read once) -> edit, 20-60 .kiln lines at once, with check=image: a draft picture and what is wrong come in the same reply; look at it -> inspect for numbers, what=realism for what looks fake -> render for finals (no mode = the scene's; it runs on while you go on) -> wait. Real things before building by hand: search the web for a photo (mat M tex=<link>, 360 degrees: world pano=<link>), then parts and models (what=parts, assets). Say done only for what you saw in a picture. New scenes render fast: work and deliver so, no question about it; the user asks for best quality: render mode=pt (light bounces, slower). Z up, metres, degrees. Colour numbers are linear, #rrggbb is sRGB; view AgX (default) turns bright saturated colour pastel, render view=Standard keeps it vivid. After context compaction read PROJECT.kiln.md next to the scene, then scene since=<rev>. Video edits (shots, titles, images, music): strip/sound lines, inspect what=seq.";
 
 /// Samples per pixel of a `render mode=fast` final (`RenderRequest::fast_final`). We
 /// measured fast vs EEVEE at 32: toon .985, motion .993, character .988 (1 sample: .954-.989).
@@ -412,6 +412,12 @@ pub struct Server {
     cwd: PathBuf,
     looks: bool,
     shell: bool,
+    /// The reply about a list that is held now ([`crate::held`]).
+    not_in: Option<String>,
+    /// Foreign words that were read as Kiln's: each is said once.
+    heard: std::collections::BTreeSet<String>,
+    /// Changed since the last picture ([`crate::unseen`]).
+    unseen: Vec<String>,
     sim_wait: Duration,
     assets: Arc<crate::assets::Lib>,
     /// Inline JPEGs for the current tool result (`render inline=true`), taken by the transport.
@@ -446,6 +452,11 @@ pub(crate) struct Pending {
 }
 
 type R = Result<String, Vec<ToolError>>;
+
+/// What changed since the last picture, for the next call from a shell.
+pub(crate) fn unseen_file(scene: &Path) -> Option<PathBuf> {
+    kiln_lang::filetext::beside(scene, ".unseen").ok()
+}
 
 fn tries_file(scene: &Path) -> Option<PathBuf> {
     kiln_lang::filetext::beside(scene, ".tries").ok()
@@ -602,14 +613,42 @@ pub fn thumb(s: &Scene) -> (u32, u32) {
     (w, h + h % 2)
 }
 
+/// The renderer of a server that has ended, with the scene it has loaded.
+pub struct Kept {
+    render: Lazy<NativeWork>,
+    jobs: Arc<Jobs>,
+}
+
 impl Server {
     /// New server.
-    pub fn new(c: Config) -> Server {
+    pub fn new(mut c: Config) -> Server {
         let jobs = Arc::new(Jobs::default());
+        let none: RenderFactory = Box::new(|| Err(BackendError::new("E_RENDER", "no backend", "")));
+        let render = render_worker(std::mem::replace(&mut c.render, none), jobs.clone());
+        Server::with(c, Kept { render, jobs })
+    }
+
+    /// The end of this server; the renderer stays, unless it still has a job before it after five seconds.
+    pub fn leave(self) -> Option<Kept> {
+        let (render, jobs) = (self.render, self.jobs);
+        jobs.forget(std::time::Duration::from_secs(5)).then_some(Kept { render, jobs })
+    }
+
+    /// A new server that draws with the renderer of an earlier one instead of `c`'s. It knows nothing of what the earlier
+    /// one did; only what is loaded already is not loaded again.
+    ///
+    /// ```
+    /// use kiln_mcp::{Config, Server};
+    /// let one = Server::new(Config::stub(".".into(), 0));
+    /// let two = Server::with(Config::stub(".".into(), 0), one.leave().unwrap());
+    /// assert!(two.proj.is_none() && two.jobs.get(&[]).is_empty());
+    /// ```
+    pub fn with(c: Config, kept: Kept) -> Server {
+        let Kept { render, jobs } = kept;
         let native = c.blender.is_err();
         Server {
             proj: None,
-            render: render_worker(c.render, jobs.clone()),
+            render,
             bridge: bridge_worker(c.bridge, jobs.clone()),
             jobs,
             render_name: c.render_name,
@@ -620,6 +659,9 @@ impl Server {
             cwd: c.cwd,
             looks: c.looks,
             shell: c.shell,
+            not_in: None,
+            heard: Default::default(),
+            unseen: vec![],
             sim_wait: c.sim_wait,
             assets: Arc::new(c.assets),
             tries: Default::default(),
@@ -692,6 +734,9 @@ impl Server {
             "render" => {
                 self.first = None;
                 let r = self.t_render(a);
+                if r.is_ok() {
+                    self.unseen.clear();
+                }
                 let first = match (&mut self.pending, self.first.take()) {
                     (Some(p), m) => {
                         p.first = m;
@@ -715,8 +760,13 @@ impl Server {
             Ok(t) if self.pending.is_some() => (t, false),
             Ok(t) if matches!(tool, "edit" | "render" | "wait") => (self.digested(&t), false),
             Ok(t) => (t, false),
-            Err(e) => (out::errors(&e), true),
+            Err(e) => (self.not_in.take().unwrap_or_else(|| out::errors(&e)), true),
         };
+        // whoever looks at the scene knows what is not in it
+        if matches!(tool, "edit" | "render") || tool == "inspect" && a.get("image").is_some() || tool == "scene" && a.get("open").is_some() {
+            let held = self.proj.as_ref().and_then(|p| crate::held::note(&p.path)).filter(|_| !t.starts_with("not in yet"));
+            t += &held.map_or(String::new(), |l| format!("\n{l}"));
+        }
         for l in self.proj.iter_mut().flat_map(Project::take_said) {
             t += "\n";
             t += &l;
@@ -825,12 +875,20 @@ impl Server {
         let sheet = self.shell.then(|| std::fs::read_to_string(tries_file(&pr.path)?).ok()).flatten();
         let sheet = sheet.and_then(|t| crate::tries::Tries::read(&serde_json::from_str(&t).ok()?));
         self.tries = sheet.unwrap_or_default();
+        let names = self.shell.then(|| std::fs::read_to_string(unseen_file(&pr.path)?).ok()).flatten();
+        self.unseen = names.map_or(vec![], |t| t.lines().map(String::from).collect());
         self.proj = Some(pr);
         Ok(note)
     }
 
     /// For the next call from a shell: the versions of the last sheet.
     pub(crate) fn keep_tries(&self) {
+        if let Some(f) = self.proj.as_ref().and_then(|p| unseen_file(&p.path)) {
+            let _ = match self.unseen.is_empty() {
+                true => std::fs::remove_file(f),
+                false => std::fs::write(f, self.unseen.join("\n")),
+            };
+        }
         let file = self.proj.as_ref().and_then(|p| tries_file(&p.path));
         if let (Some(f), false) = (file, self.tries.all.is_empty()) {
             // without it `use N` says that there is no sheet
@@ -972,7 +1030,14 @@ impl Server {
             look_frames.filter(|_| check)
         };
         // `try ..` versions and `use N`
-        let ask = crate::tries::parse(&src, &self.proj.as_ref().ok_or_else(no_project)?.scene).map_err(|e| vec![e])?;
+        let file = self.proj.as_ref().and_then(|p| crate::held::file(&p.path));
+        let old = file.as_deref().and_then(crate::held::List::load);
+        let fixes = crate::held::asked(&src, old.is_some()).map(|f| f.map_err(|e| vec![e]));
+        let is_fix = fixes.is_some();
+        let ask = match is_fix {
+            true => None,
+            false => crate::tries::parse(&src, &self.proj.as_ref().ok_or_else(no_project)?.scene).map_err(|e| vec![e])?,
+        };
         let (src, taken) = match ask {
             None => (src, None),
             Some(crate::tries::Ask::Show(v)) => return self.show_versions(v, look_frames.as_deref()),
@@ -982,31 +1047,214 @@ impl Server {
                 (t.0, Some((t.1, t.2, rev)))
             }
         };
-        // `comp Match grade like=real.jpg`: the grade it stands for
-        let (src, graded) = self.grade_like(src)?;
         let jobs = self.job_lines();
         let pr = self.proj.as_mut().ok_or_else(no_project)?;
         let was = pr.scene.rev;
         // `fix=2,5`, `ignore=1`, `add look=clay`, `add preset=rain`: the lines they stand for. A `use` that fails leaves
         // the scene as it was: `apply` takes the way back to it, too
-        let st = self.real.expand(pr, crate::text::statements(&src));
-        let st = st.and_then(|(st, real)| Ok((crate::presets::expand(pr, st)?, real)));
-        let ((st, brought), real) = match st {
-            Ok(st) => st,
-            Err(e) => {
-                pr.drop_unsaved();
-                return Err(vec![e]);
+        // a line that stands for nothing is left out like any other wrong one
+        let drop_list = || file.iter().for_each(|f| _ = std::fs::remove_file(f));
+        let things = pr.things();
+        // `ends`: with this edit the held list is done; `free`: no other list is held, so this one can be
+        let (mut ends, mut free, mut out) = (is_fix, true, String::new());
+        // corrected lines of the held list came by themselves
+        let mut waits = None;
+        let mut new = vec![];
+        let (mut list, rest) = match fixes {
+            Some(f) => {
+                let mut f = f?;
+                let mut l = old.ok_or_else(|| e1("E_FIX", "no list is held for this scene", "send the lines themselves"))?;
+                let around: Vec<crate::text::Stmt> = l.lines.iter().map(|l| (0, l.1.clone())).collect();
+                let mut said = vec![];
+                for (nos, st) in &mut f.put {
+                    // each is one statement already
+                    let r = crate::words::read_each(st.iter().map(|s| (0, s.clone())).collect(), &things.with(&around));
+                    *st = r.0.into_iter().map(|s| s.1).collect();
+                    said.extend(r.1.into_iter().filter_map(|s| Some((*nos.first()?, s.1))));
+                }
+                new = l.fix(&f).map_err(|e| vec![e])?;
+                l.said.extend(said);
+                (l, f.rest)
+            }
+            None => {
+                let (st, said) = crate::words::read_each(crate::text::statements(&src), &things);
+                // nothing of the list was in, so the scene stays; what was done before it stays, too
+                if let (Some(l), [(_, one)]) = (&old, &st[..]) {
+                    let one = one.to_lowercase();
+                    if one.starts_with("undo ") {
+                        out = format!("\nthe held list of {} lines is gone, too", l.lines.len());
+                        ends = true;
+                    } else if one == "undo" {
+                        drop_list();
+                        return Ok(format!("the held list of {} lines is gone; nothing of it was in the scene (rev {}). `undo` again takes back the last edit", l.lines.len(), pr.scene.rev));
+                    }
+                }
+                if let Some(o) = old.as_ref().filter(|_| !ends) {
+                    let a = o.again(&st);
+                    let of = |v: &[crate::held::No]| v.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+                    (ends, free) = (a.same, a.same);
+                    if a.same {
+                        out = "\nin place of the held list".into();
+                        if !a.missing.is_empty() {
+                            out += &format!("; not in this one:\n{}", o.show(&a.missing));
+                        }
+                    } else {
+                        if !a.right.is_empty() {
+                            out = format!("\nin the held list, too: {}; `fix` would do them again", of(&a.right));
+                        }
+                        if !a.wrong.is_empty() {
+                            waits = Some(o.rest(&a));
+                        }
+                    }
+                }
+                let mut l = crate::held::List::new(st);
+                l.said = said.into_iter().map(|(i, s)| (l.lines[i].0, s)).collect();
+                (l, false)
             }
         };
-        let kinds = crate::guide::kinds(&crate::text::statements(&src));
-        let said = format!("{real}{graded}");
-        if st.is_empty() && !said.is_empty() && taken.is_none() {
-            return Ok(format!("unchanged @rev {}{said}", pr.scene.rev));
+        // the lines alone, or a list: an edit of one line, `undo` and `use N` are not held
+        let several = is_fix || list.lines.len() > 1;
+        let holds = taken.is_none() && several && !list.lines.iter().any(|l| l.1.to_lowercase().starts_with("undo"));
+        let mut all = list.numbered();
+        // what is to be removed and is not there: done, and said
+        if taken.is_none() {
+            let none = crate::held::gone(&mut all, &pr.text(), &mut || pr.made_names());
+            if !none.is_empty() {
+                out += &format!("\n! rm {}: nothing has that name", none.join(", "));
+            }
+            if all.is_empty() && !none.is_empty() {
+                if ends {
+                    drop_list();
+                }
+                return Ok(format!("unchanged @rev {}{out}", pr.scene.rev));
+            }
         }
-        let done = pr.apply(st.clone(), &jobs).map_err(|mut e| {
-            self.real.blame(&mut e);
-            e
-        })?;
+        let real = &mut self.real;
+        let expand = |real: &mut crate::realism::State, pr: &mut Project, st: Vec<crate::text::Stmt>| -> Result<_, Vec<ToolError>> {
+            // `comp Match grade like=real.jpg` is measured when all the rest is right
+            let st = crate::likeness::take(&st).map_err(|e| vec![e])?.map_or(st, |g| g.1);
+            // a word that means something else in Kiln is a mistake, too
+            let odd = crate::words::doubts(&st, &things);
+            if !odd.is_empty() {
+                return Err(odd);
+            }
+            real.expand(pr, st).and_then(|(l, real)| Ok((crate::presets::expand(pr, l)?, real))).map_err(|mut e| {
+                crate::near::name(&mut e, &|k| pr.names_of(k));
+                vec![e]
+            })
+        };
+        let wrong = |real: &mut crate::realism::State, pr: &mut Project, st: Vec<crate::text::Stmt>| match expand(real, pr, st) {
+            Ok(((st, _), _)) => pr.mistakes(st),
+            Err(e) => e,
+        };
+        let mut left = std::collections::BTreeSet::new();
+        let (done, kept) = loop {
+            let r = expand(real, pr, all.clone()).and_then(|((l, brought), said)| match crate::likeness::take(&all) {
+                Ok(Some((like, _))) => grade_like(real, &mut self.render, pr, &like, l).map(|(l, graded)| (l, brought, graded + &said, true)),
+                _ => Ok((l, brought, said, false)),
+            });
+            let first = match r {
+                Ok((l, brought, said, graded)) => {
+                    if l.is_empty() && !said.is_empty() && taken.is_none() {
+                        if ends {
+                            drop_list();
+                        }
+                        return Ok(format!("unchanged @rev {}{said}", pr.scene.rev));
+                    }
+                    let there = pr.names_of("obj");
+                    match pr.apply(l.clone(), &jobs) {
+                        Ok(d) => break (d, (l, brought, said, there, graded)),
+                        Err(e) => e,
+                    }
+                }
+                Err(e) => {
+                    pr.drop_unsaved();
+                    e
+                }
+            };
+            let there: Vec<Vec<String>> = ["obj", "mesh", "mat"].iter().map(|k| pr.names_of(k).into_iter().map(|n| n.0).collect()).collect();
+            let there = |sp: &str, n: &str| there[["", "mesh", "mat"].iter().position(|s| *s == sp).unwrap_or(0)].iter().any(|x| x == n);
+            let mut found = crate::held::find(&all, first.clone(), &things.with(&all), &there, &mut |st| wrong(real, pr, st));
+            if let Some(f) = found.as_ref().filter(|_| rest) {
+                let leave = f.leave(&all);
+                all.retain(|s| !leave.contains(&s.0));
+                left.extend(leave);
+                if all.is_empty() {
+                    return Err(e1("E_FIX", "nothing would be left of the list", "send the right lines, or `undo` to drop the list"));
+                }
+                continue;
+            }
+            // a line that is printed was tried, together with the rest of the list
+            let mut scene = |st: Vec<crate::text::Stmt>| {
+                if st.is_empty() {
+                    return Some(kiln_lang::print(&pr.scene));
+                }
+                let st = st.into_iter().map(|(no, l)| (no, crate::plain::unfetched(&l))).collect();
+                let ((l, _), _) = expand(real, pr, st).ok()?;
+                let r = pr.tried(&l).map(|s| kiln_lang::print(&s));
+                pr.drop_unsaved();
+                // a constraint to nothing goes in and does nothing
+                let things = r.as_deref().filter(|_| l.iter().any(|l| ["con ", "ik "].iter().any(|k| l.1.starts_with(k)))).map(|t| {
+                    let names = crate::words::Things::new(t.into());
+                    ["obj", "light", "cam"].iter().flat_map(|k| names.names(k)).map(|n| (n, String::new())).collect::<Vec<_>>()
+                });
+                let dead = things.is_some_and(|t| crate::near::missing(&l, &pr.dir, &t).iter().any(|m| m.starts_with("! con ") || m.starts_with("! ik ")));
+                r.filter(|_| !dead)
+            };
+            if let Some(f) = &mut found {
+                f.prove(&all, &things.with(&all), &mut scene);
+            }
+            let mut e: Vec<ToolError> = match &found {
+                Some(f) => f.errors(&list),
+                None => {
+                    // nobody knows what it is about, so no line is known to answer it
+                    let alone = |mut e: ToolError| {
+                        e.hint = crate::held::proven(&e.hint, &mut |_| None);
+                        list.to_line(e)
+                    };
+                    first.into_iter().map(alone).collect()
+                }
+            };
+            if holds && !free {
+                // the list that waits is not lost for another one with a mistake
+                real.blame(&mut e);
+                self.not_in = Some(format!("{}\nnothing of this edit is in, and it is not held: another list is", out::errors(&e)));
+                return Err(e);
+            }
+            if let Some(f) = found.filter(|_| holds) {
+                (list.bad, list.hang) = (f.numbers(&list), f.hanging(&list));
+                // the numbers of `fix=2` are those of the last list of findings, and there may be another one by then
+                list.lines.iter_mut().for_each(|l| l.1 = real.pinned(&l.1));
+                // without a place for it nothing is held, and the reply does not say so
+                if file.as_ref().is_some_and(|p| std::fs::write(p, list.json()).is_ok()) {
+                    self.not_in = Some(f.text(&list, &new) + &out);
+                }
+            }
+            real.blame(&mut e);
+            return Err(e);
+        };
+        if !left.is_empty() {
+            out += "
+left out, send again what is still wanted:";
+            let off: Vec<crate::held::No> = list.numbered().iter().zip(&list.lines).filter(|(s, _)| left.contains(&s.0)).map(|x| x.1 .0).collect();
+            list.said.retain(|s| !off.contains(&s.0));
+            for (_, l) in list.numbered().iter().zip(&list.lines).filter(|(s, _)| left.contains(&s.0)) {
+                out += &format!("
+{}: {}", l.0, crate::out::clip(&l.1, 90));
+            }
+        }
+        let (st, brought, real, there, graded) = kept;
+        let kinds = crate::guide::kinds(&all);
+        let text_of = |st: &[crate::text::Stmt]| st.iter().map(|l| kiln_lang::code::unfold(&l.1)).collect::<Vec<_>>().join("\n");
+        let src = match (graded, is_fix) {
+            // the numbers that were measured, not the picture
+            (true, _) => text_of(&st),
+            (_, true) => text_of(&all),
+            _ => src,
+        };
+        if ends {
+            drop_list();
+        }
         match &taken {
             Some((_, u, _)) => self.tries.set(pr.scene.rev, Some(u.clone())),
             // more than one: somebody else changed the file too, and that is no edit of a version
@@ -1016,6 +1264,7 @@ impl Server {
             },
             None => {}
         }
+        let (done_some, pictures) = (done.is_some(), self.images.len());
         let (mut text, touched) = match done {
             // a version that is the scene as it was: the one taken before it is undone
             None if taken.as_ref().is_some_and(|t| t.2 != was) => {
@@ -1074,7 +1323,7 @@ impl Server {
                     let (_, st) = crate::geolower::lowered(&pr.scene, &pr.dir);
                     let st: Vec<kiln_geo::Stat> =
                         st.into_iter().filter(|x| hosts.contains(&x.obj)).collect();
-                    t += &crate::geolower::stat_lines(&st);
+                    t += &crate::geolower::untimed(&crate::geolower::stat_lines(&st));
                 }
                 for n in &c.notes {
                     t += "\n";
@@ -1121,10 +1370,56 @@ impl Server {
                 (t, c.touched)
             }
         };
-        text += &graded;
         text += &real;
         if let Some((say, ..)) = taken {
             text = format!("{say}{text}");
+        }
+        for l in crate::near::slips(&st, &there) {
+            // a part of the same edit may have given it a shape
+            let empty = |o: &kiln_ir::Object| matches!(o.kind, kiln_ir::ObjKind::Empty) && l.starts_with(&format!("! {} ", o.name));
+            if l.contains(" is one more lamp;") || self.proj.as_ref().is_some_and(|p| p.scene.objects.iter().any(empty)) {
+                text += &format!("\n{l}");
+            }
+        }
+        if let Some(p) = &self.proj {
+            let asks = |l: &crate::text::Stmt| ["_tex=", "hdri=", "disp=", "displace", "scene=", "target=", "pole="].iter().any(|k| l.1.contains(k));
+            if st.iter().any(asks) {
+                let made = crate::geolower::lowered(&p.scene, &p.dir).0;
+                let things: Vec<(String, String)> = made.objects.iter().map(|o| (o.name.clone(), String::new())).collect();
+                for l in crate::near::missing(&st, &p.dir, &things) {
+                    text += &format!("\n{l}");
+                }
+            }
+        }
+        let mut read: Vec<String> = list.said.iter().map(|s| s.1.clone()).collect();
+        read.retain(|w| self.heard.insert(w.clone()));
+        if !read.is_empty() {
+            text += &format!("\nread {}", read.join("; "));
+        }
+        text += &out;
+        if let (Some(r), Some(pr)) = (waits, self.proj.as_mut()) {
+            let real = &mut self.real;
+            let mut goes = |st: &[crate::text::Stmt]| {
+                if st.is_empty() {
+                    return Some(kiln_lang::print(&pr.scene));
+                }
+                let ((l, _), _) = expand(real, pr, st.to_vec()).ok()?;
+                // no trial scene: a mistake, or nothing would change
+                let same = |pr: &mut Project| pr.mistakes(l.clone()).is_empty().then(|| kiln_lang::print(&pr.scene));
+                let rev = pr.scene.rev;
+                pr.tried(&l).map(|s| kiln_lang::print(&kiln_ir::Scene { rev, ..s })).or_else(|| same(pr))
+            };
+            // what is in already is done again by every way on: only when that changes nothing
+            let now = goes(&[]);
+            let how = if !r.alone.is_empty() && goes(&r.right) == now && goes(&r.alone).is_some() {
+                ": `fix` alone puts in the rest, without the wrong lines".into()
+            } else if !r.whole.is_empty() && goes(&r.right) == now && goes(&r.put) == now && goes(&r.whole).is_some() {
+                format!(": with the rest `{}`", r.line)
+            } else {
+                String::new()
+            };
+            let n = r.wrong.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+            text += &format!("\nline {n} of the held list seems to be in this edit{how}");
         }
         if check {
             // the check frame: the middle of frames= when given, else the middle of the timeline
@@ -1143,59 +1438,27 @@ impl Server {
             text += "\n";
             text += &self.blender_check(look_frames);
         }
-        Ok(text)
-    }
-
-    /// The edit with a `comp .. grade like=` replaced by the grade that fits the scene as the rest of the edit makes it, and what to
-    /// say. Measured on small pictures in the scene's own mode, up to three of a film; one set of numbers for all of it.
-    fn grade_like(&mut self, src: String) -> Result<(String, String), Vec<ToolError>> {
-        let st = crate::text::statements(&src);
-        let Some((like, rest)) = crate::likeness::take(&st).map_err(|e| vec![e])? else {
-            return Ok((src, String::new()));
-        };
-        let bad = |m: String| vec![ToolError::new("E_LIKE", m, "comp Match grade like=<picture or film>").at(like.no, 1)];
-        let pr = self.proj.as_mut().ok_or_else(no_project)?;
-        let (rest, _) = self.real.expand(pr, rest).map_err(|e| vec![e])?;
-        let lines: Vec<String> = rest.iter().map(|l| kiln_lang::code::unfold(&l.1)).collect();
-        let was = if rest.is_empty() { pr.scene.clone() } else { pr.trial(&lines.join("\n"))?.0 };
-        let mut s = Arc::new(crate::likeness::without(&was, &like.name));
-        let dir = pr.dir.clone();
-        // a scene without an exposure gets one from the camera: that one is kept, or the graded picture would get another
-        let auto = self.real.probe(pr, &s, None);
-        if let Some(p) = &auto {
-            let (tx, rx) = channel();
-            self.render.send(measure(&s, &dir, p.clone(), tx));
-            let _ = inline_reply(&rx);
-        }
-        let mut lines = lines;
-        if let Some(crate::expose::Auto::Ev(ev)) = auto.and_then(|p| p.known()) {
-            Arc::make_mut(&mut s).render.exposure = ev;
-            lines.push(format!("render exposure={ev}"));
-        }
-        let mut at = if like.frames.is_empty() { crate::expose::moments(&s, !s.clips.is_empty()) } else { like.frames.clone() };
-        while at.len() > 3 {
-            // the start, the middle and the end
-            at.remove(if at.len() % 2 == 0 { 1 } else { at.len() - 2 });
-        }
-        let [w, h] = s.render.res;
-        let small = |n: u32| ((n * 480).div_ceil(w.max(h).max(1)).max(16) + 1) & !1;
-        // Blender's own modes run the same `comp` lines; pt is nearest to what they show
-        let (mode, spp) = if s.render.mode == kiln_ir::Mode::Fast { (NativeMode::Fast, 24) } else { (NativeMode::Pt, 48) };
-        let mut mine = vec![];
-        for f in at {
-            let req = FrameReq { mode, w: small(w), h: small(h), spp, denoise: s.render.denoise };
-            let d = native_inline(&mut self.render, &s, &dir, vec![f], req, None).map_err(|e| bad(format!("no picture of the scene to measure: {}", e.msg)))?;
-            if let Some(i) = d.image {
-                let px = i.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
-                mine.push(kiln_io::seen::Shown { w: i.w as usize, h: i.h as usize, px });
+        if done_some {
+            for n in crate::unseen::of(&st) {
+                self.unseen.retain(|x| *x != n);
+                self.unseen.push(n);
             }
         }
-        if mine.is_empty() {
-            return Err(bad("no picture of the scene to measure".into()));
+        if jpeg && self.images.len() > pictures || look {
+            self.unseen.clear();
         }
-        let (new, said) = crate::likeness::grade(&like, &dir, &was, &mine, s.render.exposure).map_err(bad)?;
-        lines.extend(new.into_iter().map(|l| l.1));
-        Ok((lines.join("\n"), said))
+        if let (true, Some(pr)) = (done_some && !self.unseen.is_empty(), self.proj.as_mut()) {
+            let sc = pr.scene.clone();
+            let (geo, f) = (pr.geo(&sc, sc.timeline.start), sc.timeline.start);
+            let cam = pr.camera(&sc, &geo, f);
+            // what was removed since needs no look
+            let there = |n: &String| n.contains(' ') || matches!(n.as_str(), "world" | "bloom" | "comp") || sc.objects.iter().any(|o| &o.name == n);
+            self.unseen.retain(there);
+            if let Some(l) = crate::unseen::line(&self.unseen, &sc, &geo, cam.as_ref()) {
+                text += &format!("\n{l}");
+            }
+        }
+        Ok(text)
     }
 
     /// `try ...`: every version small on one numbered sheet, and what an edit with it would say.
@@ -1211,7 +1474,8 @@ impl Server {
         let mut made = vec![];
         for v in &mut all {
             // `add look=clay`, `fix=2`: the version is the lines they stand for
-            let st = self.real.expand(pr, crate::text::statements(&v.lines));
+            let (l, _) = crate::words::read(crate::text::statements(&v.lines), &pr.things());
+            let st = self.real.expand(pr, l);
             made.push(st.map_err(|e| vec![e]).and_then(|(st, _)| {
                 let l: Vec<String> = st.iter().map(|l| kiln_lang::code::unfold(&l.1)).collect();
                 v.lines = l.join("\n");
@@ -2745,8 +3009,8 @@ impl Server {
                     ));
                 }
                 let what = format!(
-                    "pt {} ({}) {n}f {size}",
-                    self.render_engine, self.render_name
+                    "pt {} ({}) {n}f {size} {}spp",
+                    self.render_engine, self.render_name, native(NativeMode::Pt).spp
                 );
                 let id = self.jobs.add(what.clone(), n);
                 let timed = !still && n >= crate::jobs::FILM_MIN;
@@ -3252,6 +3516,66 @@ fn age(s: u64) -> String {
         7200..=172_799 => format!("{} h", s / 3600),
         _ => format!("{} d", s / 86400),
     }
+}
+
+/// The lines of an edit (`rest`, without its `comp .. grade like=`) with the grade that fits the scene as they make it, and what to
+/// say. Measured on small pictures in the scene's own mode, up to three of a film; one set of numbers for all of it.
+fn grade_like(
+    real: &mut crate::realism::State,
+    render: &mut Lazy<NativeWork>,
+    pr: &mut Project,
+    like: &crate::likeness::Like,
+    rest: Vec<crate::text::Stmt>,
+) -> Result<(Vec<crate::text::Stmt>, String), Vec<ToolError>> {
+    let bad = |m: String| vec![ToolError::new("E_LIKE", m, "comp Match grade like=<picture or film>").at(like.no, 1)];
+    let was = match pr.tried(&rest) {
+        Some(mut s) => {
+            s.rev = pr.scene.rev + u64::from(!rest.is_empty());
+            s
+        }
+        None => match pr.mistakes(rest.clone()) {
+            e if e.is_empty() => pr.scene.clone(),
+            e => return Err(e),
+        },
+    };
+    let mut lines = rest;
+    let mut s = Arc::new(crate::likeness::without(&was, &like.name));
+    let dir = pr.dir.clone();
+    // a scene without an exposure gets one from the camera: that one is kept, or the graded picture would get another
+    let auto = real.probe(pr, &s, None);
+    if let Some(p) = &auto {
+        let (tx, rx) = channel();
+        render.send(measure(&s, &dir, p.clone(), tx));
+        let _ = inline_reply(&rx);
+    }
+    if let Some(crate::expose::Auto::Ev(ev)) = auto.and_then(|p| p.known()) {
+        Arc::make_mut(&mut s).render.exposure = ev;
+        lines.push((like.no, format!("render exposure={ev}")));
+    }
+    let mut at = if like.frames.is_empty() { crate::expose::moments(&s, !s.clips.is_empty()) } else { like.frames.clone() };
+    while at.len() > 3 {
+        // the start, the middle and the end
+        at.remove(if at.len() % 2 == 0 { 1 } else { at.len() - 2 });
+    }
+    let [w, h] = s.render.res;
+    let small = |n: u32| ((n * 480).div_ceil(w.max(h).max(1)).max(16) + 1) & !1;
+    // Blender's own modes run the same `comp` lines; pt is nearest to what they show
+    let (mode, spp) = if s.render.mode == kiln_ir::Mode::Fast { (NativeMode::Fast, 24) } else { (NativeMode::Pt, 48) };
+    let mut mine = vec![];
+    for f in at {
+        let req = FrameReq { mode, w: small(w), h: small(h), spp, denoise: s.render.denoise };
+        let d = native_inline(render, &s, &dir, vec![f], req, None).map_err(|e| bad(format!("no picture of the scene to measure: {}", e.msg)))?;
+        if let Some(i) = d.image {
+            let px = i.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
+            mine.push(kiln_io::seen::Shown { w: i.w as usize, h: i.h as usize, px });
+        }
+    }
+    if mine.is_empty() {
+        return Err(bad("no picture of the scene to measure".into()));
+    }
+    let (new, said) = crate::likeness::grade(like, &dir, &was, &mine, s.render.exposure).map_err(bad)?;
+    lines.extend(new);
+    Ok((lines, said))
 }
 
 fn native_inline(

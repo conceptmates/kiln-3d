@@ -302,10 +302,10 @@ pub fn razor(cx: &mut Cx, r: &Rule) {
         let (hard, edges) = match cx.facts.hard.get(&id) {
             Some(h) => h.clone(),
             None => {
-                let h = cx
-                    .cache
-                    .get(me)
-                    .ok()
+                let big = cx.cache.count(me).is_some_and(|n| n > 50_000);
+                let h = (!big)
+                    .then(|| cx.cache.get(me).ok())
+                    .flatten()
                     .filter(|g| g.tris.len() <= 50_000)
                     .map(|g| hard_edges(&g))
                     .unwrap_or_default();

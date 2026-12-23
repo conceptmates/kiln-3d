@@ -58,7 +58,7 @@ pub(crate) fn flap(s: &Scene, o: &Object, k: f64, tilt: Quat, walks: bool) -> Re
             ends * f64::from(m.amount.unwrap_or(1.0)).clamp(0.0, 2.0)
         });
         at.push((turn, part));
-        turn += m.or(lines.first().copied()).map_or(0.0, rate) / fps;
+        turn += m.map_or(0.0, rate) / fps;
     }
     // 0 at the top, PI at the bottom
     let beat = |turn: f64, late: f64| {

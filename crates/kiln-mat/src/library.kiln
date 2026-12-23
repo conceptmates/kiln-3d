@@ -1,29 +1,36 @@
 # Kiln starter materials. `mat Trunk bark()`: scale=1 is the size of the real thing (docs/MATERIALS.md lists them), 2 is half of it.
 
-shader bark(scale=1, dark=#120b07, light=#8a705a) {
-  p = mapping(obj, scale=(25,25,4.5)*scale)
-  w = (noise(p, scale=0.8, detail=3).color-0.5)*1.1
-  c = voronoi(p+w, scale=1, feature=edge)
-  f = noise(mapping(obj, scale=(93,93,14)*scale), scale=1, detail=6, rough=0.7)
-  crack = map(c+(f-0.5)*0.12, 0.015, 0.2, type=smooth)
-  flake = snap(noise(p+w, scale=1.7, detail=2)*4+f, 0.5)*0.12
-  h = crack*(0.75+flake*0.6)+f*0.18
-  base = mix(dark, ramp(f, 0.25:#3d2a1d, 0.5:#6b5140, 0.75:light), crack)
+shader bark(scale=1, dark=#3a2e22, light=#a39888) {
+  w = (noise(mapping(obj, scale=(9,9,3.5)*scale), scale=1, detail=2, rough=0.6).color-0.5)*(0.045,0.045,0)/scale
+  q = obj+w
+  fine = noise(mapping(q, scale=(110,110,18)*scale), scale=1, detail=3, rough=0.65)
+  deep = noise(mapping(q, scale=(14,14,4)*scale), scale=1, detail=0)
+  c = voronoi(mapping(q, scale=(44,44,3.6)*scale), scale=1, feature=edge)+(fine-0.5)*0.26
+  h = map(c, 0, 0.05+0.2*deep, type=smooth)
+  round = 1-pow(1-map(c, 0, 0.45), 2)
+  patch = noise(mapping(obj, scale=(4,4,1.7)*scale), scale=1, detail=3, rough=0.6)
+  tint = ramp(patch, 0.32:#5c4b3a, 0.5:#80715e, 0.62:light)
+  base = mix(dark*(0.5+fine), tint*(0.6+0.55*fine+0.25*round), map(h, 0, 0.45))
   rough = 0.95
-  specular = 0.3
-  bump = h*0.0125/scale
+  specular = 0.25
+  bump = (h*0.008+round*0.022+fine*0.012)/scale
 }
 
-shader moss(scale=1, dark=#0c1804, light=#8fa62c) {
-  n = noise(obj, scale=10*scale, detail=3, rough=0.55)
-  tuft = 1-voronoi(obj+(noise(obj, scale=27*scale).color-0.5)*0.027/scale, scale=33*scale, feature=smooth, smooth=0.4)
-  leaf = 0.6-voronoi(obj, scale=180*scale, feature=smooth, smooth=0.5)
-  fine = noise(obj, scale=420*scale, detail=3, rough=0.7)
-  t = clamp((n-0.35)*0.9+(tuft-0.35)*0.7+leaf*0.35+(fine-0.5)*0.35)
-  base = ramp(t, 0.05:dark, 0.4:#2c4a0c, 0.7:#5b7d17, 1:light)
+shader moss(scale=1, dark=#1c2609, light=#a3ad52) {
+  big = noise(obj, scale=2.2*scale, detail=5, rough=0.6)
+  w = (noise(obj, scale=20*scale, detail=2).color-0.5)*0.04/scale
+  dome = 1-voronoi(obj+w, scale=8*scale, feature=smooth, smooth=0.6)
+  small = noise(obj+w, scale=45*scale, detail=2, rough=0.6)
+  tip = 1-voronoi(obj+w*0.2, scale=130*scale)
+  fine = noise(obj, scale=520*scale, detail=2, rough=0.7)
+  t = clamp(0.42+(dome-0.6)*0.45+(small-0.5)*0.7+(tip-0.45)*0.55+(fine-0.5)*0.5)
+  young = ramp(t, 0.05:dark, 0.45:#566423, 1:light)
+  old = ramp(t, 0.05:#18200c, 0.45:#3a4a1d, 1:#73863f)
+  dry = ramp(t, 0.05:#241c0c, 0.45:#5e5227, 1:#a08c4e)
+  base = mix(mix(old, young, map(big, 0.4, 0.6, type=smooth)), dry, map(noise(obj+(7,2,5), scale=3.5*scale, detail=4, rough=0.65), 0.58, 0.72, type=smooth)*0.8)
   rough = 1
-  specular = 0.2
-  bump = (n*0.053+tuft*0.015+leaf*0.0033+fine*0.0013)/scale
+  specular = 0.15
+  bump = (dome*0.045+small*0.018+tip*0.006+fine*0.002)/scale
 }
 
 shader marble(scale=1, base_color=#ece9e3, vein=#33373f) {
@@ -93,12 +100,16 @@ shader brushed(scale=1, tint=#c9cbd0) {
 }
 
 shader weave(scale=1, warp=#27405f, weft=#8fa3b8) {
-  q = uv*60*scale
-  over = checker(vec(q.x, q.y), #fff, #000, scale=1).fac
-  fx = sin(fract(q.x)*pi)
-  fy = sin(fract(q.y)*pi)
+  // threads out of waves and used softly, so that they fade to their mean where a pixel is wider than a thread
+  x = 2*wave(uv, scale=9.424778*scale, phase=1.570796, dir=x)-1
+  y = 2*wave(uv, scale=9.424778*scale, phase=1.570796, dir=y)-1
+  over = map(x*y, -0.4, 0.4)
+  a = wave(uv, scale=18.849556*scale, dir=x, profile=tri)
+  b = wave(uv, scale=18.849556*scale, dir=y, profile=tri)
+  fx = a*(1.55-0.55*a)
+  fy = b*(1.55-0.55*b)
   h = mix(fx*(0.45+0.55*fy), fy*(0.45+0.55*fx), over)
-  s = noise(mapping(q, scale=(1,14,1)), scale=1, detail=2)
+  s = noise(mapping(uv*60*scale, scale=(1,14,1)), scale=1, detail=2)
   base = mix(warp, weft, over)*(0.35+0.65*h)*(0.75+0.5*s)
   rough = 0.95
   specular = 0.4

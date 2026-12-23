@@ -282,7 +282,8 @@ impl State {
             };
             if let Some((k, _)) = picks.named.iter().find(|(k, one)| *one && hid(k)) {
                 let m = format!("{k} is in fix= and in ignore=");
-                return Err(ToolError::new("E_ARG", m, "name it in one of them").at(no, 1));
+                // two lines that contradict each other: no line of the two is the wrong one
+                return Err(ToolError::new("E_ARG", m, "name it in one of them"));
             }
             picks.named.retain(|(k, _)| !hid(k));
             let (lines, said) = self.fix(pr, &picks, &hid);
@@ -376,6 +377,19 @@ impl State {
             let n = n.map(|n| format!("fix={}, ", n + 1)).unwrap_or_default();
             e.msg += &format!(" (asked for by {n}{k}; nothing was changed)");
         }
+    }
+
+    /// `fix=2` as `fix=<rule>:<object>`: what a number stands for changes with every list.
+    pub fn pinned(&self, l: &str) -> String {
+        let Some((k, v)) = op(l).filter(|o| o.0 != "look") else {
+            return l.into();
+        };
+        let mut keys: Vec<String> = self.keys(&v).unwrap_or_default().into_iter().map(|k| k.0).collect();
+        if keys.is_empty() || keys.iter().any(|k| k.contains([' ', ','])) {
+            return l.into();
+        }
+        keys.extend(v.split(',').filter(|w| *w == "all").map(String::from));
+        format!("{k}={}", keys.join(","))
     }
 
     /// `2,5` or rule ids as finding keys, and whether the word means one finding only; `all` is left out.

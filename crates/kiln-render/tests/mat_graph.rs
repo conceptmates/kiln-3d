@@ -43,7 +43,7 @@ fn modes() -> Vec<RenderRequest> {
 
 fn shot(s: &mut Session, mat: &str, frame: i64, req: &RenderRequest) -> Vec<u8> {
     let id = s.load(&scene(mat), &mut Assets::new(".")).expect("load");
-    let f = s.render_frame(frame, req).expect("render").rgba;
+    let f = s.render_frame(frame, req).unwrap_or_else(|e| panic!("{e:?}: {mat}")).rgba;
     s.unload(id).expect("unload");
     f
 }
@@ -63,6 +63,15 @@ fn constant_graph_is_the_plain_material() {
     for req in modes() {
         let a = shot(&mut s, "mat m base=0.8,0.2,0.1 rough=0.4 metal=0.3", 0, &req);
         let b = shot(&mut s, "mat m { base = vec(0.8,0.2,0.1)+obj*0; rough = 0.4+obj.x*0; metal = 0.3+obj.x*0 }", 0, &req);
+        assert!(diff(&a, &b) < 0.05, "{:?}: {}", req.mode, diff(&a, &b));
+        if req.mode != pt().mode {
+            continue; // round highlights only there, as EEVEE has them (kiln patch k38)
+        }
+        // the long highlight of brushed metal: the path tracer lost a graph's (kiln patch k162)
+        let ball = "rough=0.4 metal=1\nmesh b sphere r=0.4 seg=48 rings=24 mat=m\nobj Ball mesh=b pos=0,-0.7,0.6\n";
+        let [round, a, b] = [("", ""), ("aniso=0.8", ""), ("", "{ aniso = 0.8+obj.x*0 }")]
+            .map(|(plain, graph)| shot(&mut s, &format!("mat m {graph} base=0.8,0.7,0.6 {plain} {ball}"), 0, &req));
+        assert!(diff(&a, &round) > 0.3, "{:?}: no long highlight, {}", req.mode, diff(&a, &round));
         assert!(diff(&a, &b) < 0.05, "{:?}: {}", req.mode, diff(&a, &b));
     }
 }
@@ -371,6 +380,49 @@ fn every_texture_ends_in_the_kernels_that_render() {
             }
         }
     }
+}
+
+/// Every loop of the textures through every kernel that runs graphs, against a clock, each texture alone and all in one graph.
+/// NVIDIA's compiler (driver 595) made code without an end of these loops four times, each time after a change elsewhere: the card
+/// stops for everybody, and the driver takes the device away after seconds or never.
+#[test]
+fn textures_end_in_every_kernel_in_time() {
+    if session().is_none() {
+        return;
+    }
+    let one = ["voronoi(obj, 3", "voronoi(obj, 3, feature=f2", "voronoi(obj, 3, feature=smooth", "voronoi(obj, 3, feature=edge", "voronoi(obj, 3, feature=radius", "noise(obj, 3, distort=1", "noise(obj, 3, type=ridged", "noise(obj, 3, type=hybrid", "wave(obj, 3, distort=2"];
+    let graph = |all: &[&str]| {
+        let t: String = all.iter().enumerate().map(|(i, t)| format!("t{i} = {t}, detail=1.4); ")).collect();
+        let sum: Vec<String> = (0..all.len()).map(|i| format!("vec3(t{i})")).collect();
+        format!("{t}t = t0; base = ({})/{}", sum.join("+"), all.len())
+    };
+    let graphs: Vec<(&str, String)> = one.iter().map(|t| (*t, graph(&[*t]))).chain([("all in one", graph(&one[..7]))]).collect();
+    let (say, heard) = std::sync::mpsc::channel();
+    let work = std::thread::spawn(move || {
+        let mut s = session().expect("there was one just now");
+        let mirror = "mat mir base=0.9,0.9,0.9 metal=1 rough=0.02\nmesh back cube size=1 mat=mir\nobj Back mesh=back pos=0,0.7,0.6 rot=0,0,20 scale=2,0.05,1.2";
+        // opaque; holes; a see-through material with a graph for its colour; one with a graph for its alpha too
+        for (out, own) in [("bump = t*0.01", ""), ("alpha = t > 0.3", "alpha=mask"), ("rough = 0.5", "base=0.8,0.8,0.8,0.5 alpha=blend"), ("alpha = 0.3 + 0.5*t", "alpha=blend")] {
+            for (name, graph) in &graphs {
+                let mat = format!("mat m {{ {graph}; {out} }} {own}\n{mirror}");
+                for req in [RenderRequest::fast(64, 64), RenderRequest { denoise: kiln_ir::Denoise::Off, ..RenderRequest::pt(64, 64, 1) }] {
+                    say.send(format!("{name} {own} {:?}", req.mode)).expect("the test listens");
+                    shot(&mut s, &mat, 0, &req);
+                }
+            }
+        }
+    });
+    let (mut now, mut since) = (String::new(), std::time::Instant::now());
+    loop {
+        match heard.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(next) => (now, since) = (next, std::time::Instant::now()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            // what the driver needs to compile a kernel does not count
+            Err(_) if kiln_render::preparing().is_some() => since = std::time::Instant::now(),
+            Err(_) => assert!(since.elapsed().as_secs() < 30, "no picture after 30 s: {now}"),
+        }
+    }
+    assert!(work.join().is_ok(), "stopped at {now}");
 }
 
 /// Programs that try to break the interpreter, one small dispatch each: it must answer, quickly, with finite numbers.

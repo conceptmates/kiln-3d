@@ -246,3 +246,42 @@ fn a_call_that_cannot_work_changes_nothing_and_says_so() {
     let (code, out, _) = kiln_in(&["inspect", "what=help", "sel=light"], "");
     assert!(code == 0 && out.contains("temp"), "{out}");
 }
+
+/// A list with a mistake is held from call to call, and the corrected line alone puts it in.
+#[test]
+fn a_list_is_held_between_calls() {
+    let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("shell-held");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("a.kiln");
+    let f = f.to_str().unwrap();
+    let ok = |k: &str| {
+        let (code, out, err) = kiln_in(&["edit", f, k], "");
+        assert_eq!(code, 0, "{out}{err}");
+        out
+    };
+    ok("mesh m cube size=1; obj Box mesh=m");
+    let was = std::fs::read_to_string(f).unwrap();
+    let (code, out, err) = kiln_in(&["edit", f, "rm Box; obj Box mesh=nothing; obj Lid mesh=m pos=0,0,1"], "");
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.is_empty() && err.starts_with("not in yet: 2 of 3 lines are good, held") && err.contains(" at 2:"), "{out}{err}");
+    assert_eq!(std::fs::read_to_string(f).unwrap(), was);
+    assert!(ok("obj Box pos=1,0,0").contains("still held, not in the scene: a list of 3 lines, wrong: 2"));
+    let out = ok("fix 2: obj Box mesh=m pos=0,0,2");
+    assert!(out.contains("ok rev") && !out.contains("held"), "{out}");
+    let now = std::fs::read_to_string(f).unwrap();
+    assert!(now.contains("obj Box mesh=m pos=0,0,2") && now.contains("obj Lid"), "{now}");
+    ok("undo 2");
+    assert_eq!(std::fs::read_to_string(f).unwrap(), was);
+}
+
+/// What is in no picture yet goes from call to call, until a picture is drawn.
+#[test]
+fn the_shell_says_what_nobody_has_looked_at() {
+    let f = scene("unseen");
+    assert!(edit(&f, "mat Blue base=0,0,1").trim_end().ends_with("\nnot seen yet"));
+    let t = edit(&f, "obj Box pos=1,0,0.5");
+    assert!(t.contains("\nnot seen yet: Box ") && t.trim_end().ends_with(", mat Blue"), "{t}");
+    kiln_mcp::cli::seen(&f);
+    assert!(edit(&f, "obj Box pos=0,0,0.5").trim_end().ends_with("\nnot seen yet"));
+}

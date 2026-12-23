@@ -90,6 +90,26 @@ pub fn splat_info(assets: &mut Assets, r: &AssetRef) -> Result<Option<serde_json
     Ok(x.get("kiln_splats").cloned())
 }
 
+/// Triangles of a referenced mesh as its file states them, without reading one; `None` where only its data can tell (strips, fans).
+///
+/// ```
+/// let r = kiln_ir::AssetRef::parse("no.glb#Cube");
+/// assert!(kiln_io::load::mesh_tris(&mut kiln_io::glb::Assets::new("."), &r).is_err());
+/// ```
+pub fn mesh_tris(assets: &mut Assets, r: &AssetRef) -> Result<Option<usize>, Error> {
+    let (a, f) = asset_and(assets, r)?;
+    let mesh = match f {
+        Frag::Node(i) => a.doc.nodes().nth(i).and_then(|n| n.mesh()),
+        Frag::Mesh(i) => a.doc.meshes().nth(i),
+        _ => None,
+    };
+    let one = |p: gltf::Primitive| {
+        let all = p.indices().or_else(|| p.get(&gltf::Semantic::Positions)).map_or(0, |a| a.count());
+        (p.mode() == gltf::mesh::Mode::Triangles).then_some(all / 3)
+    };
+    Ok(mesh.and_then(|m| m.primitives().map(one).sum()))
+}
+
 /// Mesh data of a reference (`file#Node` = that node's mesh, or `file#mesh:Name`), converted to Z-up.
 ///
 /// ```no_run
@@ -98,8 +118,16 @@ pub fn splat_info(assets: &mut Assets, r: &AssetRef) -> Result<Option<serde_json
 /// println!("{} primitives", m.prims.len());
 /// ```
 pub fn mesh_data(assets: &mut Assets, r: &AssetRef) -> Result<MeshData, Error> {
-    let (a, f) = asset_and(assets, r)?;
-    let mesh = match f {
+    mesh_in(assets.get(&r.file)?, r, true)
+}
+
+/// [`mesh_data`] of an asset that is loaded, only what gives its shape: positions, triangles, joints and weights.
+pub fn mesh_shape(a: &Asset, r: &AssetRef) -> Result<MeshData, Error> {
+    mesh_in(a, r, false)
+}
+
+fn mesh_in(a: &Asset, r: &AssetRef, all: bool) -> Result<MeshData, Error> {
+    let mesh = match resolve(&a.doc, &r.frag)? {
         Frag::Node(i) => a.doc.nodes().nth(i).and_then(|n| n.mesh()),
         Frag::Mesh(i) => a.doc.meshes().nth(i),
         _ => None,
@@ -116,6 +144,22 @@ pub fn mesh_data(assets: &mut Assets, r: &AssetRef) -> Result<MeshData, Error> {
             .read_positions()
             .map(|it| it.map(conv::pos_g2b).collect())
             .unwrap_or_default();
+        pd.joints = rd
+            .read_joints(0)
+            .map(|it| it.into_u16().collect())
+            .unwrap_or_default();
+        pd.weights = rd
+            .read_weights(0)
+            .map(|it| it.into_f32().collect())
+            .unwrap_or_default();
+        pd.indices = rd
+            .read_indices()
+            .map(|it| it.into_u32().collect())
+            .unwrap_or_default();
+        if !all {
+            out.prims.push(pd);
+            continue;
+        }
         pd.normals = rd
             .read_normals()
             .map(|it| it.map(conv::pos_g2b).collect())
@@ -162,18 +206,6 @@ pub fn mesh_data(assets: &mut Assets, r: &AssetRef) -> Result<MeshData, Error> {
                 _ => {}
             }
         }
-        pd.joints = rd
-            .read_joints(0)
-            .map(|it| it.into_u16().collect())
-            .unwrap_or_default();
-        pd.weights = rd
-            .read_weights(0)
-            .map(|it| it.into_f32().collect())
-            .unwrap_or_default();
-        pd.indices = rd
-            .read_indices()
-            .map(|it| it.into_u32().collect())
-            .unwrap_or_default();
         for (pos, nor, tan) in rd.read_morph_targets() {
             pd.targets.push(MorphData {
                 positions: pos

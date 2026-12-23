@@ -76,12 +76,23 @@ struct Shape {
     own: usize,
     tris: Rc<Vec<[u32; 3]>>,
     solid: Rc<OnceCell<Option<Solid>>>,
+    /// Places spread over its faces, made when the first one asks.
+    picks: Rc<OnceCell<Vec<Pick>>>,
 }
 
 impl Shape {
     fn new(d: &MeshData) -> Shape {
         let (p, t) = kiln_phys::setup::soup(d);
-        Shape { on: Rc::new(over(&p, &t)), own: p.len(), tris: Rc::new(t), solid: Default::default() }
+        Shape { on: Rc::new(over(&p, &t)), own: p.len(), tris: Rc::new(t), solid: Default::default(), picks: Default::default() }
+    }
+    /// The same mesh bent: the places on its faces stay where they are on them.
+    fn bent(&self, d: &MeshData) -> Shape {
+        let new = Shape::new(d);
+        let same = new.own == self.own && new.tris.len() == self.tris.len();
+        Shape { picks: if same { self.picks.clone() } else { Default::default() }, ..new }
+    }
+    fn picks(&self) -> &[Pick] {
+        self.picks.get_or_init(|| picks(&self.on[..self.own], &self.tris))
     }
     fn solid(&self) -> Option<&Solid> {
         self.solid.get_or_init(|| Solid::new(&self.on[..self.own], (*self.tris).clone())).as_ref()
@@ -208,6 +219,131 @@ fn over(p: &[[f32; 3]], t: &[[u32; 3]]) -> Vec<[f32; 3]> {
     out
 }
 
+/// Places on the faces of a mesh, and how many are laid out to take them from.
+const PICKS: usize = 512;
+const LAID: usize = 8 * PICKS;
+/// A place on a face of a mesh.
+struct Pick {
+    /// The face, its corners in the order of where they are, and how much of each.
+    of: [u32; 3],
+    at: [f64; 3],
+    /// How much of the surface it stands for, per area of its face.
+    part: f64,
+}
+
+/// A place in a box as one number, near ones mostly near each other (Z-order).
+fn cell(p: V, lo: V, size: f64) -> u64 {
+    (0..3).fold(0, |c, k| {
+        let mut x = ((p[k] - lo[k]) / size * 1_048_575.0).clamp(0.0, 1_048_575.0) as u64;
+        x = (x | x << 32) & 0x1f_0000_0000_ffff;
+        x = (x | x << 16) & 0x1f_0000_ff00_00ff;
+        x = (x | x << 8) & 0x100f_00f0_0f00_f00f;
+        x = (x | x << 4) & 0x10c3_0c30_c30c_30c3;
+        x = (x | x << 2) & 0x1249_2492_4924_9249;
+        c | x << k
+    })
+}
+
+/// [`PICKS`] places on the faces, each for the same area, in an order that goes through space: every n-th is spread evenly, too.
+/// Always the same ones, however the corners and faces are numbered.
+fn picks(p: &[[f32; 3]], t: &[[u32; 3]]) -> Vec<Pick> {
+    let at = |i: u32| p[i as usize].map(f64::from);
+    let order = |a: &u32, b: &u32| (0..3).map(|k| p[*a as usize][k].total_cmp(&p[*b as usize][k])).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal);
+    let (lo, hi) = t.iter().flatten().fold(([f64::MAX; 3], [f64::MIN; 3]), |(lo, hi), i| {
+        let q = at(*i);
+        (std::array::from_fn(|k| lo[k].min(q[k])), std::array::from_fn(|k| hi[k].max(q[k])))
+    });
+    let size = (0..3).map(|k| hi[k] - lo[k]).fold(1e-12, f64::max);
+    let mut faces: Vec<(u64, [u32; 3], f64)> = t
+        .iter()
+        .filter_map(|t| {
+            let mut t = *t;
+            t.sort_unstable_by(order);
+            let area = area(t.map(at));
+            let mid = mul(t.map(at).into_iter().fold([0.0; 3], add), 1.0 / 3.0);
+            (area > 0.0 && area.is_finite()).then(|| (cell(mid, lo, size), t, area))
+        })
+        .collect();
+    faces.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| (0..3).map(|k| order(&a.1[k], &b.1[k])).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)));
+    let each = faces.iter().map(|f| f.2).sum::<f64>() / LAID as f64;
+    let (mut i, mut done) = (0, 0.0);
+    let mut out = Vec::with_capacity(LAID);
+    for k in 0..if faces.is_empty() { 0 } else { LAID } {
+        while i + 1 < faces.len() && done + faces[i].2 < (k as f64 + 0.5) * each {
+            done += faces[i].2;
+            i += 1;
+        }
+        // evenly spread (golden ratios)
+        let n = k as f64 + 0.5;
+        let (mut u, mut v) = ((n * 0.754_877_666_246_692_7).fract(), (n * 0.569_840_290_998_053_2).fract());
+        if u + v > 1.0 {
+            (u, v) = (1.0 - u, 1.0 - v);
+        }
+        let new = Pick { of: faces[i].1, at: [1.0 - u - v, u, v], part: (LAID / PICKS) as f64 * each / faces[i].2 };
+        out.push((cell(new.on(new.of.map(at)), lo, size), new));
+    }
+    out.sort_by_key(|p| p.0);
+    out.into_iter().skip(LAID / PICKS / 2).step_by(LAID / PICKS).map(|p| p.1).collect()
+}
+
+fn area([a, b, c]: [V; 3]) -> f64 {
+    0.5 * len(cross(sub(b, a), sub(c, a)))
+}
+
+impl Pick {
+    fn on(&self, c: [V; 3]) -> V {
+        std::array::from_fn(|k| (0..3).map(|i| self.at[i] * c[i][k]).sum())
+    }
+}
+
+/// A place on the surface of a thing.
+pub(crate) struct Spot {
+    pub p: V,
+    /// The area it stands for, m².
+    pub area: f64,
+    /// Its mesh, as a place in the list of bodies.
+    of: usize,
+    /// How far along the longest side of a thin one, m.
+    along: Option<f64>,
+}
+
+/// About `n` of these spots with the area each stands for, spread as evenly as they are; a thin one among others has at least
+/// three along its length.
+pub(crate) fn evenly(spots: &[Spot], n: usize) -> Vec<(V, f64)> {
+    if spots.len() <= n {
+        return spots.iter().map(|s| (s.p, s.area)).collect();
+    }
+    let all: f64 = spots.iter().map(|s| s.area).sum();
+    let (mut out, mut rest) = (vec![], vec![]);
+    let mut thin = 0;
+    for own in spots.chunk_by(|a, b| a.of == b.of) {
+        let area: f64 = own.iter().map(|s| s.area).sum();
+        if own[0].along.is_none() || own.len() < 3 || n as f64 * area >= 3.0 * all || thin == 16 {
+            rest.extend(own);
+            continue;
+        }
+        thin += 1;
+        let mut own: Vec<&Spot> = own.iter().collect();
+        own.sort_by(|a, b| a.along.unwrap_or(0.0).total_cmp(&b.along.unwrap_or(0.0)));
+        nth(&own, 3, area, &mut out);
+    }
+    nth(&rest, n, rest.iter().map(|s| s.area).sum(), &mut out);
+    out
+}
+
+/// `n` of them, each for the same part of `area`.
+fn nth(of: &[&Spot], n: usize, area: f64, out: &mut Vec<(V, f64)>) {
+    let each = area / n as f64;
+    let (mut done, mut k) = (0.0, 0);
+    for s in of {
+        done += s.area;
+        while k < n && done > (k as f64 + 0.5) * each {
+            out.push((s.p, each));
+            k += 1;
+        }
+    }
+}
+
 /// Rays per candidate.
 const RAYS: usize = 48;
 
@@ -316,7 +452,7 @@ impl<'a> World<'a> {
                     _ => None,
                 });
                 if let Some(MeshSrc::Inline(d)) = low.map(|m| &m.src) {
-                    b.shape = Shape::new(d);
+                    b.shape = b.shape.bent(d);
                 } else {
                     let ObjKind::Mesh(mi) = &o.kind else { continue };
                     let mut d = (**d).clone();
@@ -324,7 +460,7 @@ impl<'a> World<'a> {
                     if self.skin(&mut d, mi.skin) {
                         m = math::IDENTITY;
                     }
-                    b.shape = Shape::new(&d);
+                    b.shape = b.shape.bent(&d);
                 }
             } else if b.on && b.at == Some(m) {
                 continue;
@@ -478,6 +614,41 @@ impl<'a> World<'a> {
         self.points.get(&id).map_or(&[], Vec::as_slice)
     }
 
+    /// Places all over the surface of these meshes, evenly by area, of each one what is above its height.
+    pub(crate) fn surface(&self, of: &[(Vec<Id>, f64)]) -> Vec<Spot> {
+        let mut from: HashMap<Id, f64> = HashMap::new();
+        for (i, cut) in of.iter().flat_map(|(ids, cut)| ids.iter().map(move |i| (*i, *cut))) {
+            from.entry(i).and_modify(|c| *c = c.min(cut)).or_insert(cut);
+        }
+        let own = || self.bodies.iter().enumerate().filter(|b| b.1.on && b.1.lo[0] <= b.1.hi[0]).filter_map(|(n, b)| Some((n, b, *from.get(&b.id)?)));
+        // of very many things fewer places each
+        let step = own().count().div_ceil(32).next_power_of_two().min(PICKS / 8);
+        let mut out = vec![];
+        for (of, b, cut) in own() {
+            let Some(m) = &b.at else { continue };
+            let start = out.len();
+            for q in b.shape.picks().iter().skip(step / 2).step_by(step) {
+                let c = q.of.map(|i| math::mat4_point(m, b.shape.on[i as usize].map(f64::from)));
+                out.push(Spot { p: q.on(c), area: q.part * step as f64 * area(c), of, along: None });
+            }
+            // its size along its own axes
+            let axes = [0, 1, 2].map(|k| unit([m[0][k], m[1][k], m[2][k]], [0.0; 3]));
+            let size = axes.map(|x| {
+                let r = out[start..].iter().fold([f64::MAX, f64::MIN], |r, s: &Spot| [r[0].min(dot(s.p, x)), r[1].max(dot(s.p, x))]);
+                r[1] - r[0]
+            });
+            let long = (0..3).max_by(|a, b| size[*a].total_cmp(&size[*b])).unwrap_or(0);
+            if (0..3).all(|k| k == long || 4.0 * size[k] < size[long]) {
+                out[start..].iter_mut().for_each(|s| s.along = Some(dot(s.p, axes[long])));
+            }
+            if cut > f64::MIN {
+                let mut n = 0;
+                out.retain(|s| { n += 1; n <= start || s.p[2] >= cut });
+            }
+        }
+        out
+    }
+
     /// Whether it is as tall as a figure that stands.
     pub(crate) fn stands(&self, id: Id) -> bool {
         tall(bounds(&self.cloud(id)))
@@ -553,6 +724,8 @@ pub(crate) fn halves(c: &Camera, res: [u32; 2]) -> [f64; 2] {
 /// The part of the subjects that is shown, and how it should lie in the picture.
 pub(crate) struct Want {
     pub points: Vec<V>,
+    /// The meshes they are of, and from which height on, for each subject.
+    pub parts: Vec<(Vec<Id>, f64)>,
     /// Part of the width or height it takes, whichever is met first.
     fill: [f64; 2],
     /// Top of it below the top of the picture (part of the height); `None`: it is centred.
@@ -575,25 +748,31 @@ pub(crate) fn bounds(p: &[V]) -> (V, V) {
     })
 }
 
+/// Some meshes and their points.
+type Cloud = (Vec<Id>, Vec<V>);
+
 pub(crate) fn want(w: &World<'_>, shot: &Shot) -> Option<Want> {
     let whole = shot.recipe.and_then(Recipe::whole);
-    let (own, clouds): (Vec<Id>, Vec<Vec<V>>) = if shot.of.is_empty() {
+    let (own, clouds): (Vec<Id>, Vec<Cloud>) = if shot.of.is_empty() {
         let all = w.content();
         let points = w.framed(&all, 4000);
-        (all, vec![points])
+        (all.clone(), vec![(all, points)])
     } else {
-        (shot.of.clone(), shot.of.iter().map(|i| w.framed(&w.family(&[*i]), 20_000)).filter(|c| !c.is_empty()).collect())
+        (shot.of.clone(), shot.of.iter().map(|i| { let f = w.family(&[*i]); let c = w.framed(&f, 20_000); (f, c) }).filter(|c| !c.1.is_empty()).collect())
     };
+    let (names, clouds): (Vec<Vec<Id>>, Vec<Vec<V>>) = clouds.into_iter().unzip();
     if clouds.iter().all(Vec::is_empty) {
         return None;
     }
     let mut points = vec![];
+    let mut parts = vec![];
     let mut stands = true;
-    for c in &clouds {
+    for (c, ids) in clouds.iter().zip(names) {
         let (lo, hi) = bounds(c);
         let tall = whole.is_none() && tall((lo, hi));
         stands &= tall;
         let cut = if tall { hi[2] - shot.size.figure()[0] * (hi[2] - lo[2]) } else { f64::MIN };
+        parts.push((ids, cut));
         let kept = points.len();
         points.extend(c.iter().filter(|p| p[2] >= cut).copied());
         // the cut goes through a body whose own points may lie far apart
@@ -631,7 +810,7 @@ pub(crate) fn want(w: &World<'_>, shot: &Shot) -> Option<Want> {
         [whole.unwrap_or(shot.size.thing()); 2]
     };
     let head = (stands && tall < 0.95 && shot.size as usize >= Size::Full as usize).then_some((1.0 - tall) * 0.6);
-    Some(Want { points, fill, head, front, middle: mul(add(lo, hi), 0.5), aside: 14.0, own: Rc::new(w.family(&own).into_iter().collect()) })
+    Some(Want { points, parts, fill, head, front, middle: mul(add(lo, hi), 0.5), aside: 14.0, own: Rc::new(w.family(&own).into_iter().collect()) })
 }
 
 /// The view axes of a camera that looks along `f`: right, up.
@@ -836,7 +1015,7 @@ pub fn places(w: &World<'_>, cam: Id, n: usize) -> Vec<Solved> {
         // the one in front takes about a quarter of the width, from the edge
         let half = halves(c, w.s.render.res)[0];
         let far = |aside: f64| {
-            let v = solve_one(w, cam, c, shot, &Want { aside, points: want.points.clone(), own: want.own.clone(), ..want }, w.s.render.res, [0.0; 2]);
+            let v = solve_one(w, cam, c, shot, &Want { aside, points: want.points.clone(), parts: vec![], own: want.own.clone(), ..want }, w.s.render.res, [0.0; 2]);
             let m = math::quat_to_mat3(v.quat);
             let to = |k: usize, d: V| m[0][k] * d[0] + m[1][k] * d[1] + m[2][k] * d[2];
             let xs = p.iter().map(|p| sub(*p, v.pos)).filter(|d| to(2, *d) < -1e-3).map(|d| to(0, d) / (-to(2, d) * half));

@@ -27,6 +27,19 @@ impl Glb {
     /// assert_eq!(back.bin[..3], [1, 2, 3]);
     /// ```
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let (json, bin) = Self::split(bytes)?;
+        Ok(Self { json, bin: bin.to_vec() })
+    }
+
+    /// [`Glb::parse`] that leaves the binary chunk where it is.
+    ///
+    /// ```
+    /// use kiln_render::extras::Glb;
+    /// let file = Glb { json: serde_json::json!({"asset": {"version": "2.0"}}), bin: vec![1, 2, 3, 4] }.to_bytes();
+    /// let (json, bin) = Glb::split(&file).unwrap();
+    /// assert!(json["asset"]["version"] == "2.0" && bin == [1, 2, 3, 4] && file.as_ptr_range().contains(&bin.as_ptr()));
+    /// ```
+    pub fn split(bytes: &[u8]) -> Result<(Value, &[u8])> {
         let u32_at = |o: usize| {
             bytes
                 .get(o..o + 4)
@@ -36,7 +49,7 @@ impl Glb {
             return Err(load_err("not a .glb (bad magic)"));
         }
         let mut pos = 12usize;
-        let (mut json, mut bin) = (None, Vec::new());
+        let (mut json, mut bin) = (None, &[][..]);
         while let (Some(len), Some(kind)) = (u32_at(pos), u32_at(pos + 4)) {
             let (start, end) = (pos + 8, pos + 8 + len as usize);
             let data = bytes
@@ -49,15 +62,12 @@ impl Glb {
                             .map_err(|e| load_err(format!("glb JSON: {e}")))?,
                     )
                 }
-                CHUNK_BIN => bin = data.to_vec(),
+                CHUNK_BIN => bin = data,
                 _ => {}
             }
             pos = end;
         }
-        Ok(Self {
-            json: json.ok_or_else(|| load_err(".glb has no JSON chunk"))?,
-            bin,
-        })
+        Ok((json.ok_or_else(|| load_err(".glb has no JSON chunk"))?, bin))
     }
 
     /// Serialize back to a `.glb` (chunks padded to 4 bytes).
@@ -66,11 +76,8 @@ impl Glb {
         while !js.len().is_multiple_of(4) {
             js.push(b' ');
         }
-        let mut bin = self.bin.clone();
-        while !bin.len().is_multiple_of(4) {
-            bin.push(0);
-        }
-        let total = 12 + 8 + js.len() + if bin.is_empty() { 0 } else { 8 + bin.len() };
+        let len = self.bin.len().next_multiple_of(4);
+        let total = 12 + 8 + js.len() + if len == 0 { 0 } else { 8 + len };
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
         out.extend_from_slice(&2u32.to_le_bytes());
@@ -78,10 +85,11 @@ impl Glb {
         out.extend_from_slice(&(js.len() as u32).to_le_bytes());
         out.extend_from_slice(&CHUNK_JSON.to_le_bytes());
         out.extend_from_slice(&js);
-        if !bin.is_empty() {
-            out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        if len > 0 {
+            out.extend_from_slice(&(len as u32).to_le_bytes());
             out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
-            out.extend_from_slice(&bin);
+            out.extend_from_slice(&self.bin);
+            out.resize(total, 0);
         }
         out
     }

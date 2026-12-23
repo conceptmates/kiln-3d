@@ -30,6 +30,7 @@ mod lex;
 pub mod looks;
 pub mod num;
 mod parse;
+mod many;
 mod print;
 pub mod rig;
 mod schema;

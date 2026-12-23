@@ -310,6 +310,18 @@ impl Session {
         &self.lay.done
     }
 
+    /// The layers that are asked for or used by the `comp` lines; none when the picture itself is the only one.
+    pub(super) fn wanted_layers(&self, i: usize) -> Vec<String> {
+        let mut want = self.lay.want.clone();
+        if let Some(g) = self.shots[i].as_ref().and_then(|s| s.source.comp()) {
+            want.extend(g.layers().into_iter().filter(|n| !self.lay.want.contains(n)));
+        }
+        if want.iter().all(|n| n == "picture") {
+            want.clear();
+        }
+        want
+    }
+
     /// Before the picture: draw its layers.
     pub(super) fn make_layers(&mut self, req: &RenderRequest) -> Result<()> {
         if self.lay.making {
@@ -318,11 +330,8 @@ impl Session {
         self.lay.done.clear();
         self.lay.parts = None;
         let i = self.active_index()?;
-        let mut want = self.lay.want.clone();
-        if let Some(g) = self.shots[i].as_ref().and_then(|s| s.source.comp()) {
-            want.extend(g.layers().into_iter().filter(|n| !self.lay.want.contains(n)));
-        }
-        if want.iter().all(|n| n == "picture") || req.audit {
+        let want = self.wanted_layers(i);
+        if want.is_empty() || req.audit {
             return Ok(());
         }
         let t = Instant::now();

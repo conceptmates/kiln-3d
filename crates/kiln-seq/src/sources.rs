@@ -785,6 +785,16 @@ impl Sources {
         Ok(())
     }
 
+    /// The next picture is made as if it were the first.
+    pub fn afresh(&mut self) {
+        self.last_shot = None;
+        for s in &mut self.srcs {
+            if let Source::Scene { cur, .. } = s {
+                *cur = None;
+            }
+        }
+    }
+
     /// Drawing operations for the frame's layers (after [`Sources::prepare`]).
     pub fn ops<'a>(&'a self, gpu: &Gpu, q: &Sequence, layers: &[Layer]) -> Vec<Op<'a>> {
         let (fw, fh) = (gpu.w as f32, gpu.h as f32);

@@ -257,7 +257,7 @@ fn a_film_runs_on_through_an_edit() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Bodies that fall, particles, smoke and things made by code: an edit they do not feel stays on the card, any other is
+/// Bodies that fall, particles, smoke, liquids and things made by code: an edit they do not feel stays on the card, any other is
 /// what a fresh load draws.
 #[test]
 fn what_is_simulated_stays_when_the_edit_does_not_touch_it() {
@@ -278,6 +278,8 @@ fn what_is_simulated_stays_when_the_edit_does_not_touch_it() {
     let chips = "obj Chip mesh=box mat=Red pos=0,0,-5 scale=0.1,0.1,0.1\n\
         particles Bits pos=0.8,0,1 from=box area=1,1,1 rate=100 warm=0.5 life=1 vel=0,0,0.5 draw=inst inst=Chip size=1\n";
     let fire = "smoke Fire pos=0.8,0,0 fire=1 radius=0.25 detail=24 size=1,1,1.5 warm=0.5\n";
+    let water = "mat Glass transmission=1 rough=0 ior=1.45\nobj Ball mesh=ball mat=Glass pos=0.9,0,0.4\n\
+        liquid Milk pos=0.9,0,1.1 what=milk mat=Red pour=30 time=0,0.3 radius=0.12 drops=1500\n";
     let code = "code Set n=2 {\n  box(size=[0.3*n, 0.5, 1], pos=[0.9, 0, 0.5])\n}\n";
     let mut wrong = vec![];
     for (name, more, edits) in [
@@ -285,6 +287,7 @@ fn what_is_simulated_stays_when_the_edit_does_not_touch_it() {
         ("rain", rain, &[("move Far", Some(true)), ("move Rain", Some(false))]),
         ("chips", chips, &[("move Far", Some(true)), ("move Bits", None)]),
         ("fire", fire, &[("move Far", Some(true)), ("move Fire", None), ("move C", None)]),
+        ("water", water, &[("move Far", Some(true)), ("paint Red", Some(true)), ("move Ball", Some(false)), ("move Milk", None), ("move C", None)]),
         ("code", code, &[("move Far", Some(true)), ("turn Sun", Some(true))]),
     ] {
         let base = kiln_lang::parse(&format!("{head}{more}")).unwrap();
@@ -394,6 +397,102 @@ fn the_light_of_a_room_follows_the_edit() {
         if !same(&there, &fresh, req.mode) {
             let off = there.iter().zip(&fresh).filter(|(a, b)| a != b).count();
             wrong.push(format!("{how}: {off} values, up to {:?}", there.iter().zip(&fresh).map(|(a, b)| a.abs_diff(*b)).max()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Light, focus, lens and glow, one edit after the other in one session: nothing is loaded again, and after each edit the
+/// picture is that of a fresh start.
+#[test]
+fn light_focus_and_glow_are_edited_in_place() {
+    let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("{e}"),
+        Err(e) => return kiln_skip::skip(e),
+    };
+    let first = SCENE.replace("light Lamp point power=60 pos=1,-1,2", "light Lamp point power=60 radius=0.1 pos=1,-1,2 parent=Hub\nlight Beam spot power=80 cone=50 pos=-1,-1,2.5\n\
+        light Panel area power=40 size=0.8 pos=-0.5,-1.5,2 rot=30,0,0\nlight Pulse point power=20 pos=1.5,1,1.5")
+        .replace("obj Hub", "mat Ember base=0.02,0.02,0.02 emit=#ff8844 emit_strength=2\nobj Coal mesh=ball mat=Ember pos=-0.5,-0.9,0.3 scale=0.6,0.6,0.6\nobj Hub")
+        .replace("lens=35", "lens=35 fstop=0.4 focus=5")
+        + "clip c\ntrack c Pulse.power linear 1:20 5:60\ntrack c Hub.pos linear 1:0.2,0,0.4 5:0.5,0,0.4\n";
+    let foggy = first.replace("strength=0.35", "strength=0.35 fog=0.05");
+    let chain = [
+        ("power", "power=60 radius", "power=150 radius"),
+        ("colour and radius", "power=150 radius=0.1", "power=150 color=#88ccff radius=0.3"),
+        ("place and size", "size=0.8 pos=-0.5,-1.5,2", "size=1.6 pos=-0.8,-1.2,2.4"),
+        ("sun", "strength=5 angle=2 rot=50,0,-60", "strength=3 angle=6 rot=40,0,-20"),
+        ("cone", "cone=50", "cone=30 blend=0.6"),
+        ("focus", "focus=5", "focus=3.6"),
+        ("f-stop", "fstop=0.4", "fstop=1.2"),
+        ("glow", "emit=#ff8844 emit_strength=2", "emit=#44ff88 emit_strength=5"),
+        ("lens", "lens=35", "lens=50"),
+        ("shift", "lens=50", "lens=50 shift=0.05,0.02"),
+        ("camera", "pos=0,-5,1.8 rot=76,0,0", "pos=0.6,-5,2 rot=74,0,6"),
+        ("no shadow", "cone=30", "cone=30 shadow=false"),
+        ("a move of the hub", "obj Hub pos=0.2,0,0.4", "obj Hub pos=0.2,0,0.6"),
+        ("the lamp with keys", "power=20 pos=1.5,1,1.5", "power=20 pos=1.2,0.6,1.8 color=#ffaa88"),
+        ("no shift", " shift=0.05,0.02", ""),
+    ];
+    let mut wrong = vec![];
+    for (name, text) in [("clear", &first), ("fog", &foggy)] {
+        for req in [RenderRequest::pt(96, 64, 4), RenderRequest::fast_final(96, 64, 4)] {
+            let draw = |s: &mut Session, f: i64| {
+                s.set_frame(f).unwrap();
+                s.reset_history();
+                s.render(&req).unwrap().rgba
+            };
+            let mut text = text.clone();
+            let mut at = kiln_lang::parse(&text).unwrap();
+            let mut assets = Assets::new(".");
+            let id = s.load(&at, &mut assets).unwrap();
+            let mut was = draw(&mut s, 3);
+            for (how, a, b) in chain {
+                assert_eq!(text.matches(a).count(), 1, "{how}");
+                text = text.replace(a, b);
+                let to = kiln_lang::parse(&text).unwrap();
+                s.activate(id).unwrap();
+                let r = s.apply(&to, &kiln_ir::diff(&at, &to), &mut assets).unwrap();
+                at = to;
+                if r.reloaded {
+                    wrong.push(format!("{name}, {how}: {r:?}"));
+                }
+                let there = [3, 5].map(|f| draw(&mut s, f));
+                let new = s.load(&at, &mut Assets::new(".")).unwrap();
+                let fresh = [3, 5].map(|f| draw(&mut s, f));
+                s.unload(new).unwrap();
+                if same(&was, &there[0], req.mode) && how != "a move of the hub" {
+                    wrong.push(format!("{:?}, {name}, {how}: does not show", req.mode));
+                }
+                for (f, (a, b)) in there.iter().zip(&fresh).enumerate() {
+                    if !same(a, b, req.mode) {
+                        let off = a.iter().zip(b).filter(|(a, b)| a != b).count();
+                        let most = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+                        wrong.push(format!("{:?}, {name}, {how}, picture {f}: {off} values, up to {most:?}", req.mode));
+                    }
+                }
+                was = there[0].clone();
+            }
+            s.unload(id).unwrap();
+        }
+    }
+    // these are loaded again
+    let cut = first.replace("mesh=ground mat=Grey", "mesh=ground mat=Grey disp=bump").replace("mat Grey base=0.4,0.4,0.42 rough=0.6", "mat Grey { rough = 0.6; bump = noise(obj, 3)*0.05 }");
+    for (how, text, a, b) in [
+        ("a light goes out", &first, "power=60 radius", "power=0 radius"),
+        ("another kind of light", &first, "light Beam spot power=80 cone=50", "light Beam point power=80"),
+        ("the glow goes out", &first, "emit_strength=2", "emit_strength=0"),
+        ("the lens of a scene with relief", &cut, "lens=35", "lens=60"),
+        ("its camera moves", &cut, "pos=0,-5,1.8", "pos=0,-4,1.8"),
+    ] {
+        let (at, to) = (kiln_lang::parse(text).unwrap(), kiln_lang::parse(&text.replace(a, b)).unwrap());
+        let mut assets = Assets::new(".");
+        let id = s.load(&at, &mut assets).unwrap();
+        let r = s.apply(&to, &kiln_ir::diff(&at, &to), &mut assets).unwrap();
+        s.unload(id).unwrap();
+        if !r.reloaded {
+            wrong.push(format!("{how}: {r:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

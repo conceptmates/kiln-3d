@@ -62,6 +62,26 @@ struct KmOut {
     float translucent; // reserved: the render worker's translucency lobe reads this slot
 };
 
+// Where a run reads after its first turn: the bump's height, at the point and at two points beside it.
+struct KmPlace {
+    float3 pos;
+    float3 lpos;
+    float3 gen;
+    float2 uv;
+    float3 base;
+    float metal;
+    float rough;
+    float alpha;
+    float3 emit;
+};
+struct KmTurns {
+    uint n; // turns, 1 = the program and nothing else
+    uint pc;
+    uint count;
+    KmPlace at[3];
+    float h[3]; // out: the heights
+};
+
 inline float3 km_zup(float3 v) { return float3(v.x, -v.z, v.y); }
 
 // ---- hashes (util/hash.h) ----
@@ -91,56 +111,57 @@ KM_FN uint km_hash(uint4 k, uint n) {
         a += k.w;
     } else {
         a += k.x;
-        if (n > 1u) b += k.y;
-        if (n > 2u) c += k.z;
+        b += n > 1u ? k.y : 0u;
+        c += n > 2u ? k.z : 0u;
     }
     return km_final(a, b, c);
 }
 inline float km_hashf(float4 k, uint n) {
     return float(km_hash(uint4(as_type<uint>(k.x), as_type<uint>(k.y), as_type<uint>(k.z), as_type<uint>(k.w)), n)) / 4294967295.0f;
 }
+// what the 2nd and 3rd channel (i = 1, 2) hash: the vector with a 1 / 2 behind it (4D: shuffled)
+inline float4 km_behind(float4 k, uint n, uint i) {
+    float e = float(i);
+    float4 a = i == 1u ? float4(k.z, k.x, k.w, k.y) : float4(k.w, k.z, k.y, k.x);
+    a = n == 3u ? float4(k.xyz, e) : a;
+    a = n == 2u ? float4(k.xy, e, 0.0f) : a;
+    return n == 1u ? float4(k.x, e, 0.0f, 0.0f) : a;
+}
 inline float3 km_hash3(float4 k, uint n) {
-    float3 r = float3(0.0f);
-    for (uint i = 0u; i < 3u; ++i) {
-        // the 2nd and 3rd channel hash the vector with a 1 / 2 behind it (4D: shuffled)
-        float4 a = k;
-        float e = float(i);
-        if (i > 0u) {
-            if (n == 1u) a = float4(k.x, e, 0.0f, 0.0f);
-            else if (n == 2u) a = float4(k.xy, e, 0.0f);
-            else if (n == 3u) a = float4(k.xyz, e);
-            else a = i == 1u ? float4(k.z, k.x, k.w, k.y) : float4(k.w, k.z, k.y, k.x);
-        }
-        float h = km_hashf(a, i > 0u ? min(n + 1u, 4u) : n);
-        r += h * float3(i == 0u ? 1.0f : 0.0f, i == 1u ? 1.0f : 0.0f, i == 2u ? 1.0f : 0.0f);
-    }
-    return r;
+    uint m = min(n + 1u, 4u);
+    return float3(km_hashf(k, n), km_hashf(km_behind(k, n, 1u), m), km_hashf(km_behind(k, n, 2u), m));
 }
 // integer cell hash of Voronoi: pcg2d / pcg3d / pcg4d; `color` = the float3 variant (2D hashes (x, y, 0) in 3D)
 inline float4 km_cell(int4 v, uint dim, bool color) {
     float s = 1.0f / 2147483647.0f;
     float4 o = float4(0.0f);
     uint4 u = uint4(v) * 1664525u + 1013904223u;
-    if (dim == 1u) {
-        float4 k = float4(float(v.x), 0.0f, 0.0f, 0.0f);
-        if (color) o.xyz = km_hash3(k, 1u);
-        else o.x = km_hashf(k, 1u);
-    } else if (dim == 4u) {
-        u.x += u.y * u.w; u.y += u.z * u.x; u.z += u.x * u.y; u.w += u.y * u.z;
-        u = uint4(int4(u) ^ (int4(u) >> 16));
-        u.x += u.y * u.w; u.y += u.z * u.x; u.z += u.x * u.y; u.w += u.y * u.z;
-        o = float4(u & 0x7FFFFFFFu) * s;
-    } else if (dim == 3u || color) {
-        if (dim == 2u) u.z = 1013904223u;
-        u.x += u.y * u.z; u.y += u.z * u.x; u.z += u.x * u.y;
-        u = uint4(int4(u) ^ (int4(u) >> 16));
-        u.x += u.y * u.z; u.y += u.z * u.x; u.z += u.x * u.y;
-        o.xyz = float3(u.xyz & 0x7FFFFFFFu) * s;
-    } else {
-        u.x += u.y * 1664525u; u.y += u.x * 1664525u;
-        u = uint4(int4(u) ^ (int4(u) >> 16));
-        u.x += u.y * 1664525u; u.y += u.x * 1664525u;
-        o.xy = float2(u.xy & 0x7FFFFFFFu) * s;
+    switch ((dim == 2u) & color ? 3u : dim) {
+        case 1u: {
+            float4 k = float4(float(v.x), 0.0f, 0.0f, 0.0f);
+            o.x = km_hashf(k, 1u);
+            if (color) o.yz = float2(km_hashf(km_behind(k, 1u, 1u), 2u), km_hashf(km_behind(k, 1u, 2u), 2u));
+            break;
+        }
+        case 2u:
+            u.x += u.y * 1664525u; u.y += u.x * 1664525u;
+            u = uint4(int4(u) ^ (int4(u) >> 16));
+            u.x += u.y * 1664525u; u.y += u.x * 1664525u;
+            o.xy = float2(u.xy & 0x7FFFFFFFu) * s;
+            break;
+        case 4u:
+            u.x += u.y * u.w; u.y += u.z * u.x; u.z += u.x * u.y; u.w += u.y * u.z;
+            u = uint4(int4(u) ^ (int4(u) >> 16));
+            u.x += u.y * u.w; u.y += u.z * u.x; u.z += u.x * u.y; u.w += u.y * u.z;
+            o = float4(u & 0x7FFFFFFFu) * s;
+            break;
+        default:
+            u.z = dim == 2u ? 1013904223u : u.z;
+            u.x += u.y * u.z; u.y += u.z * u.x; u.z += u.x * u.y;
+            u = uint4(int4(u) ^ (int4(u) >> 16));
+            u.x += u.y * u.z; u.y += u.z * u.x; u.z += u.x * u.y;
+            o.xyz = float3(u.xyz & 0x7FFFFFFFu) * s;
+            break;
     }
     return o;
 }
@@ -149,43 +170,27 @@ inline float4 km_cell(int4 v, uint dim, bool color) {
 inline float km_neg(float v, uint c) { return c != 0u ? -v : v; }
 inline float km_grad(uint h, float4 p, uint dim) {
     float r;
-    if (dim == 3u) {
-        h &= 15u;
-        float vt = (h == 12u || h == 14u) ? p.x : p.z;
-        r = km_neg(h < 8u ? p.x : p.y, h & 1u) + km_neg(h < 4u ? p.y : vt, h & 2u);
-    } else if (dim == 2u) {
-        h &= 7u;
-        r = km_neg(h < 4u ? p.x : p.y, h & 1u) + km_neg(2.0f * (h < 4u ? p.y : p.x), h & 2u);
-    } else if (dim == 4u) {
-        h &= 31u;
-        r = km_neg(h < 24u ? p.x : p.y, h & 1u) + km_neg(h < 16u ? p.y : p.z, h & 2u) + km_neg(h < 8u ? p.z : p.w, h & 4u);
-    } else {
-        h &= 15u;
-        r = km_neg(1.0f + float(h & 7u), h & 8u) * p.x;
+    switch (dim) {
+        case 1u:
+            h &= 15u;
+            r = km_neg(1.0f + float(h & 7u), h & 8u) * p.x;
+            break;
+        case 2u:
+            h &= 7u;
+            r = km_neg(h < 4u ? p.x : p.y, h & 1u) + km_neg(2.0f * (h < 4u ? p.y : p.x), h & 2u);
+            break;
+        case 4u:
+            h &= 31u;
+            r = km_neg(h < 24u ? p.x : p.y, h & 1u) + km_neg(h < 16u ? p.y : p.z, h & 2u) + km_neg(h < 8u ? p.z : p.w, h & 4u);
+            break;
+        default: {
+            h &= 15u;
+            float vt = (h == 12u) | (h == 14u) ? p.x : p.z;
+            r = km_neg(h < 8u ? p.x : p.y, h & 1u) + km_neg(h < 4u ? p.y : vt, h & 2u);
+            break;
+        }
     }
     return r;
-}
-KM_FN float km_snoise(float4 p, uint dim) {
-    float4 pc = float4(abs(p.x) >= 1000000.0f ? 0.5f : 0.0f, abs(p.y) >= 1000000.0f ? 0.5f : 0.0f,
-                       abs(p.z) >= 1000000.0f ? 0.5f : 0.0f, abs(p.w) >= 1000000.0f ? 0.5f : 0.0f);
-    p = fmod(p, float4(100000.0f)) + pc;
-    float4 fl = floor(p);
-    uint4 c = uint4(int4(fl));
-    float4 f = p - fl;
-    float4 t = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
-    float r = 0.0f;
-    uint corners = 1u << dim;
-    for (uint i = 0u; i < 16u; ++i) {
-        if (i >= corners) break;
-        uint4 o = uint4(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u, (i >> 3u) & 1u);
-        float4 fo = float4(o);
-        float w = o.x != 0u ? t.x : 1.0f - t.x;
-        if (dim > 1u) w *= o.y != 0u ? t.y : 1.0f - t.y;
-        if (dim > 2u) w *= o.z != 0u ? t.z : 1.0f - t.z;
-        if (dim > 3u) w *= o.w != 0u ? t.w : 1.0f - t.w;
-        r += w * km_grad(km_hash(c + o, dim), f - fo, dim);
-    }
-    return r * (dim == 3u ? 0.9820f : dim == 2u ? 0.6616f : dim == 4u ? 0.8344f : 0.2500f);
 }
 // svm/fractal_noise.h; type 0 fbm, 1 multifractal, 2 hybrid, 3 ridged, 4 hetero terrain
 // How much of a noise to keep where a pixel is `px.x` of its cells wide, `px.y` times as long, and gets `px.z` samples:
@@ -195,41 +200,86 @@ inline float km_fade(float3 px, float f) {
     float a = px.x * f, b = a * px.y, one = exp(-0.5f * a * a) / sqrt(1.0f + 0.5f * b * b);
     return px.x > 0.0f ? one / (one + (1.0f - one) / px.z) : 1.0f;
 }
+inline float4 km_axis(uint i) {
+    return float4(i == 0u ? 1.0f : 0.0f, i == 1u ? 1.0f : 0.0f, i == 2u ? 1.0f : 0.0f, i == 3u ? 1.0f : 0.0f);
+}
+inline float4 km_noise_off(float seed, uint dim) {
+    uint n = dim == 1u ? 1u : 2u;
+    float4 h = float4(km_hashf(float4(seed, 0.0f, 0.0f, 0.0f), n), km_hashf(float4(seed, 1.0f, 0.0f, 0.0f), n),
+                      km_hashf(float4(seed, 2.0f, 0.0f, 0.0f), n), km_hashf(float4(seed, 3.0f, 0.0f, 0.0f), n));
+    h = 100.0f + h * 100.0f;
+    return float4(h.x, dim > 1u ? h.y : 0.0f, dim > 2u ? h.z : 0.0f, dim > 3u ? h.w : 0.0f);
+}
+// svm/noisetex.h: w = fac, xyz = colour (only computed when `color`).
+// Written twice (kiln patch k148). NVIDIA's compiler (driver 595) makes code that never ends of loops inside loops in here, so
+// the kernels have all of it in ONE loop with one exit: first the distortion, one noise per dimension; then the channels, each
+// a sum of octaves, each octave the corners of a cell. On the see-through kernels the same compiler then needs more than 7 GB
+// and does not get done; they are fine with a loop for each (KM_APART, set in vulkan/compile.py). The results are the same.
+#ifdef KM_APART
+KM_FN float km_snoise(float4 p, uint dim) {
+    float4 pc = float4(abs(p.x) >= 1000000.0f ? 0.5f : 0.0f, abs(p.y) >= 1000000.0f ? 0.5f : 0.0f,
+                       abs(p.z) >= 1000000.0f ? 0.5f : 0.0f, abs(p.w) >= 1000000.0f ? 0.5f : 0.0f);
+    p = fmod(p, float4(100000.0f)) + pc;
+    float4 fl = floor(p);
+    uint4 c = uint4(int4(fl));
+    float4 f = p - fl;
+    float4 t = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    float r = 0.0f;
+    uint corners = 1u << min(dim, 4u);
+    for (uint i = 0u; i < corners; ++i) {
+        uint4 o = uint4(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u, (i >> 3u) & 1u);
+        float4 fo = float4(o);
+        float w = o.x != 0u ? t.x : 1.0f - t.x;
+        float3 more = float3(o.y != 0u ? t.y : 1.0f - t.y, o.z != 0u ? t.z : 1.0f - t.z, o.w != 0u ? t.w : 1.0f - t.w);
+        w *= dim > 1u ? more.x : 1.0f;
+        w *= dim > 2u ? more.y : 1.0f;
+        w *= dim > 3u ? more.z : 1.0f;
+        r += w * km_grad(km_hash(c + o, dim), f - fo, dim);
+    }
+    return r * (dim == 3u ? 0.9820f : dim == 2u ? 0.6616f : dim == 4u ? 0.8344f : 0.2500f);
+}
 KM_FN float km_fractal(float4 p, uint dim, uint type, bool norm, float detail, float rough, float lac, float offset, float gain, float3 px) {
     int oct = clamp(int(detail), 0, 15);
     float rmd = detail - floor(detail);
     // one loop and one noise call for all five types: the drivers inline every call, and this one sits in every kernel
-    int turns = oct + (rmd != 0.0f && type != 3u ? 2 : 1);
+    int turns = oct + ((rmd != 0.0f) & (type != 3u) ? 2 : 1);
     float4 p0 = p;
     float value = type == 1u ? 1.0f : 0.0f, pwr = 1.0f, maxamp = 0.0f, weight = 1.0f, fscale = 1.0f;
-    for (int i = 0; i < 17; ++i) {
-        if (i >= turns) break;
-        float k = i > oct ? rmd : 1.0f; // the last turn counts by the fraction of `detail`
+    for (int i = 0; i < turns; ++i) {
+        bool part = i > oct;
+        float k = part ? rmd : 1.0f; // the last turn counts by the fraction of `detail`
         float fade = km_fade(px, fscale), n = 0.0f;
         if (fade > 0.004f) n = km_snoise(p, dim) * fade;
-        if (type == 0u) {
-            float sum = value + n * pwr, m = maxamp + pwr;
-            if (i > oct) {
-                value = norm ? mix(0.5f * value / maxamp + 0.5f, 0.5f * sum / m + 0.5f, rmd) : mix(value, sum, rmd);
-            } else {
-                value = norm && i == turns - 1 ? 0.5f * sum / m + 0.5f : sum;
-                maxamp = m;
+        switch (type) {
+            case 0u: {
+                float sum = value + n * pwr, m = maxamp + pwr, unit = 0.5f * sum / m + 0.5f;
+                float some = norm ? mix(0.5f * value / maxamp + 0.5f, unit, rmd) : mix(value, sum, rmd);
+                float all = norm & (i == turns - 1) ? unit : sum;
+                value = part ? some : all;
+                maxamp = part ? maxamp : m;
+                break;
             }
-        } else if (type == 1u) {
-            value *= k * pwr * n + 1.0f;
-        } else if (type == 2u) {
-            weight = weight > 0.001f ? min(weight, 1.0f) : 0.0f;
-            float signal = (n + offset) * pwr;
-            value += k * weight * signal;
-            weight *= gain * signal;
-        } else if (type == 3u) {
-            float signal = offset - (abs(n) + 0.2f * (1.0f - fade)); // the mean of |n| is not 0
-            signal *= signal;
-            signal *= weight;
-            value += signal * pwr;
-            weight = saturate(signal * gain);
-        } else {
-            value = i == 0 ? offset + n : value + k * ((n + offset) * pwr * value);
+            case 1u:
+                value *= k * pwr * n + 1.0f;
+                break;
+            case 2u: {
+                weight = weight > 0.001f ? min(weight, 1.0f) : 0.0f;
+                float signal = (n + offset) * pwr;
+                value += k * weight * signal;
+                weight *= gain * signal;
+                break;
+            }
+            case 3u: {
+                float signal = offset - (abs(n) + 0.2f * (1.0f - fade)); // the mean of |n| is not 0
+                signal *= signal;
+                signal *= weight;
+                value += signal * pwr;
+                weight = saturate(signal * gain);
+                break;
+            }
+            default:
+                value = i == 0 ? offset + n : value + k * ((n + offset) * pwr * value);
+                break;
         }
         pwr *= rough;
         fscale *= lac;
@@ -237,24 +287,11 @@ KM_FN float km_fractal(float4 p, uint dim, uint type, bool norm, float detail, f
     }
     return value;
 }
-inline float4 km_axis(uint i) {
-    return float4(i == 0u ? 1.0f : 0.0f, i == 1u ? 1.0f : 0.0f, i == 2u ? 1.0f : 0.0f, i == 3u ? 1.0f : 0.0f);
-}
-inline float4 km_noise_off(float seed, uint dim) {
-    float4 o = float4(0.0f);
-    for (uint i = 0u; i < 4u; ++i) {
-        if (i >= dim) break;
-        o += (100.0f + km_hashf(float4(seed, float(i), 0.0f, 0.0f), dim == 1u ? 1u : 2u) * 100.0f) * km_axis(i);
-    }
-    return o;
-}
-// svm/noisetex.h: w = fac, xyz = colour (only computed when `color`)
 KM_FN float4 km_noise_tex(float4 p, uint dim, uint type, bool norm, bool color, float detail, float rough, float lac,
                           float distort, float offset, float gain, float3 px) {
     if (distort != 0.0f) {
         float4 d = float4(0.0f);
-        for (uint i = 0u; i < 4u; ++i) {
-            if (i >= dim) break;
+        for (uint i = 0u; i < min(dim, 4u); ++i) {
             d += km_snoise(p + km_noise_off(float(i), dim), dim) * km_axis(i);
         }
         p += d * (distort * km_fade(px, 1.0f));
@@ -266,97 +303,129 @@ KM_FN float4 km_noise_tex(float4 p, uint dim, uint type, bool norm, bool color, 
     for (int i = 0; i < n; ++i) {
         float4 q = i == 0 ? p : p + km_noise_off(s0 + float(i), dim);
         float v = km_fractal(q, dim, type, norm, detail, rough, lac, offset, gain, px);
-        if (i == 0) { r.x = v; r.w = v; } else if (i == 1) r.y = v; else r.z = v;
+        r = float4(i == 0 ? v : r.x, i == 1 ? v : r.y, i == 2 ? v : r.z, i == 0 ? v : r.w);
     }
     return r;
 }
+#else
+KM_FN float4 km_noise_tex(float4 p, uint dim, uint type, bool norm, bool color, float detail, float rough, float lac,
+                          float distort, float offset, float gain, float3 px) {
+    int oct = clamp(int(detail), 0, 15);
+    float rmd = detail - floor(detail);
+    uint bits = min(dim, 4u), corners = 1u << bits, warps = distort != 0.0f ? bits : 0u;
+    uint turns = uint(oct) + ((rmd != 0.0f) & (type != 3u) ? 2u : 1u);
+    uint steps = (warps + (color ? 3u : 1u) * turns) << bits;
+    float size = dim == 3u ? 0.9820f : dim == 2u ? 0.6616f : dim == 4u ? 0.8344f : 0.2500f;
+    // the colour's offsets: seeds 1..2 in 1D, else after the distortion seeds (dim, dim + 1)
+    float s0 = dim == 1u ? 0.0f : float(dim) - 1.0f;
+    float4 r = float4(0.0f), bend = float4(0.0f), start = p, at = p;
+    float value = 0.0f, pwr = 1.0f, maxamp = 0.0f, weight = 1.0f, fscale = 1.0f; // of a channel
+    float4 f = float4(0.0f), t = float4(0.0f);                                   // of a cell
+    uint4 c = uint4(0u);
+    float fade = 1.0f, sum = 0.0f;
+    uint go = 1u;
+    for (uint j = 0u; j < steps; j += go) {
+        uint place = j >> bits, corner = j & (corners - 1u), k = place - warps;
+        bool warp = place < warps;
+        uint i = k % turns, channel = k / turns;
+        if (corner == 0u) {
+            bool begins = !warp & (i == 0u);
+            float4 off = float4(0.0f);
+            if (warp | (begins & (channel > 0u))) off = km_noise_off(warp ? float(place) : s0 + float(channel), dim);
+            start = begins ? (channel > 0u ? p + off : p) : start;
+            at = begins ? start : at;
+            value = begins ? (type == 1u ? 1.0f : 0.0f) : value;
+            pwr = begins ? 1.0f : pwr;
+            maxamp = begins ? 0.0f : maxamp;
+            weight = begins ? 1.0f : weight;
+            fscale = begins ? 1.0f : fscale;
+            fade = warp ? 1.0f : km_fade(px, fscale);
+            float4 q = warp ? p + off : at;
+            float4 pc = float4(abs(q.x) >= 1000000.0f ? 0.5f : 0.0f, abs(q.y) >= 1000000.0f ? 0.5f : 0.0f,
+                               abs(q.z) >= 1000000.0f ? 0.5f : 0.0f, abs(q.w) >= 1000000.0f ? 0.5f : 0.0f);
+            q = fmod(q, float4(100000.0f)) + pc;
+            float4 fl = floor(q);
+            c = uint4(int4(fl));
+            f = q - fl;
+            t = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+            sum = 0.0f;
+        }
+        bool live = fade > 0.004f; // else the whole octave is left out
+        if (live) {
+            uint4 o = uint4(corner & 1u, (corner >> 1u) & 1u, (corner >> 2u) & 1u, (corner >> 3u) & 1u);
+            float4 w = float4(o.x != 0u ? t.x : 1.0f - t.x, o.y != 0u ? t.y : 1.0f - t.y, o.z != 0u ? t.z : 1.0f - t.z, o.w != 0u ? t.w : 1.0f - t.w);
+            w.x *= dim > 1u ? w.y : 1.0f;
+            w.x *= dim > 2u ? w.z : 1.0f;
+            w.x *= dim > 3u ? w.w : 1.0f;
+            sum += w.x * km_grad(km_hash(c + o, dim), f - float4(o), dim);
+        }
+        go = live ? 1u : corners;
+        if (!live | (corner == corners - 1u)) { // the octave is done
+            float whole = sum * size, n = live ? whole * fade : 0.0f;
+            bend += warp ? whole * km_axis(place) : float4(0.0f);
+            p = warp & (place + 1u == warps) ? p + bend * (distort * km_fade(px, 1.0f)) : p;
+            bool part = int(i) > oct, last = i == turns - 1u;
+            float share = part ? rmd : 1.0f; // the last turn counts by the fraction of `detail`
+            switch (type) {
+                case 0u: {
+                    float upto = value + n * pwr, m = maxamp + pwr, unit = 0.5f * upto / m + 0.5f;
+                    float some = norm ? mix(0.5f * value / maxamp + 0.5f, unit, rmd) : mix(value, upto, rmd);
+                    value = part ? some : norm & last ? unit : upto;
+                    maxamp = part ? maxamp : m;
+                    break;
+                }
+                case 1u:
+                    value *= share * pwr * n + 1.0f;
+                    break;
+                case 2u: {
+                    weight = weight > 0.001f ? min(weight, 1.0f) : 0.0f;
+                    float signal = (n + offset) * pwr;
+                    value += share * weight * signal;
+                    weight *= gain * signal;
+                    break;
+                }
+                case 3u: {
+                    float signal = offset - (abs(n) + 0.2f * (1.0f - fade)); // the mean of |n| is not 0
+                    signal *= signal;
+                    signal *= weight;
+                    value += signal * pwr;
+                    weight = saturate(signal * gain);
+                    break;
+                }
+                default:
+                    value = i == 0u ? offset + n : value + share * ((n + offset) * pwr * value);
+                    break;
+            }
+            pwr *= rough;
+            fscale *= lac;
+            at = type == 0u ? start * fscale : at * lac; // as Cycles rounds each of them
+            bool out = !warp & last;
+            r = float4(out & (channel == 0u) ? value : r.x, out & (channel == 1u) ? value : r.y, out & (channel == 2u) ? value : r.z, out & (channel == 0u) ? value : r.w);
+        }
+    }
+    return r;
+}
+#endif
 
 // ---- Voronoi (svm/voronoi.h), dimension 1..4 ----
 struct KmVoro { float dist; float3 color; float4 pos; };
 inline float km_vdist(float4 a, float4 b, uint metric, float e, bool bound) {
     float4 d = abs(a - b);
-    float s;
-    if (metric == 0u) {
-        s = dot(d, d);
-        if (!bound) s = sqrt(s);
-    } else if (metric == 1u) {
-        s = d.x + d.y + d.z + d.w;
-    } else if (metric == 2u) {
-        s = max(max(d.x, d.y), max(d.z, d.w));
-    } else {
+    float s = metric == 1u ? d.x + d.y + d.z + d.w : max(max(d.x, d.y), max(d.z, d.w));
+    if (metric == 3u) {
         s = pow(d.x, e) + pow(d.y, e) + pow(d.z, e) + pow(d.w, e);
-        if (!bound) s = pow(s, 1.0f / e);
+        s = bound ? s : pow(s, 1.0f / e);
     }
-    return s;
+    float q = dot(d, d);
+    q = bound ? q : sqrt(q);
+    return metric == 0u ? q : s;
 }
 inline int4 km_cell_off(int i, int r, uint dim) {
     int w = 2 * r + 1;
-    int4 o = int4(i % w - r, 0, 0, 0);
-    if (dim > 1u) o.y = (i / w) % w - r;
-    if (dim > 2u) o.z = (i / (w * w)) % w - r;
-    if (dim > 3u) o.w = (i / (w * w * w)) % w - r;
-    return o;
+    int4 o = int4(i % w, (i / w) % w, (i / (w * w)) % w, (i / (w * w * w)) % w) - r;
+    return int4(o.x, dim > 1u ? o.y : 0, dim > 2u ? o.z : 0, dim > 3u ? o.w : 0);
 }
 // feature 0 F1, 1 F2, 2 smooth F1, 3 distance to edge, 4 n-sphere radius
-KM_FN KmVoro km_voro_octave(float4 co, uint dim, uint feature, uint metric, float smth, float e, float rnd) {
-    float4 cf = floor(co);
-    float4 lp = co - cf;
-    int4 c = int4(cf);
-    bool soft = feature == 2u;
-    int r = soft ? 2 : 1;
-    int w = 2 * r + 1;
-    int cells = dim == 1u ? w : dim == 2u ? w * w : dim == 3u ? w * w * w : w * w * w * w;
-    // Edge and radius look at the cells a second time. One loop with one exit for all five features: with a loop each,
-    // NVIDIA's compiler (driver 595) locked the GPU up on smooth F1 in the surface kernel, not in the parity one.
-    int turns = feature >= 3u ? 2 * cells : cells;
-    KmVoro o;
-    o.dist = 0.0f; o.color = float3(0.0f); o.pos = float4(0.0f);
-    float d1 = 3.402823466e+38f, d2 = 3.402823466e+38f, md = 3.402823466e+38f;
-    int4 o1 = int4(0), o2 = int4(0);
-    float4 p1 = float4(0.0f), p2 = float4(0.0f);
-    float corr2 = 1.0f + 3.0f * smth;
-    for (int i = 0; i < turns; ++i) {
-        bool again = i >= cells;
-        int4 off = km_cell_off(again ? i - cells : i, r, dim);
-        int4 at = again && feature == 4u ? off + o1 : off;
-        float4 pp = float4(at) + km_cell(c + at, dim, false) * rnd;
-        float dp = km_vdist(pp, lp, feature >= 3u ? 0u : metric, e, feature != 1u && !soft);
-        if (soft) {
-            float hx = saturate(0.5f + 0.5f * (o.dist - dp) / smth);
-            float h = i == 0 ? 1.0f : hx * hx * (3.0f - 2.0f * hx);
-            float k = smth * h * (1.0f - h);
-            o.dist = mix(o.dist, dp, h) - k;
-            k /= corr2;
-            o.color = mix(o.color, km_cell(c + off, dim, true).xyz, h) - k;
-            o.pos = mix(o.pos, pp, h) - k;
-        } else if (!again) {
-            if (dp < d1) {
-                d2 = d1; o2 = o1; p2 = p1;
-                d1 = dp; o1 = off; p1 = pp;
-            } else if (dp < d2) {
-                d2 = dp; o2 = off; p2 = pp;
-            }
-        } else if (feature == 3u) {
-            float4 vp = pp - lp;
-            float4 vc = p1 - lp;
-            float4 pe = vp - vc;
-            float l2 = dot(pe, pe);
-            if (l2 > 0.0001f) md = min(md, dot((vc + vp) * 0.5f, pe / sqrt(l2)));
-        } else if (any(off != int4(0))) {
-            md = min(md, dot(p1 - pp, p1 - pp));
-        }
-    }
-    if (feature <= 1u) {
-        bool f2 = feature == 1u;
-        o.dist = f2 ? d2 : km_vdist(p1, lp, metric, e, false);
-        o.color = km_cell(c + (f2 ? o2 : o1), dim, true).xyz;
-        o.pos = f2 ? p2 : p1;
-    } else if (feature >= 3u) {
-        o.dist = feature == 3u ? md : sqrt(md) * 0.5f;
-    }
-    if (feature <= 2u) o.pos += cf;
-    return o;
-}
 // w = distance / radius; xyz = colour, or position when `want_pos`
 KM_FN float4 km_voronoi(float4 p, uint dim, uint feature, uint metric, bool norm, bool want_pos, float scale, float detail,
                         float rough, float lac, float smth, float e, float rnd) {
@@ -373,27 +442,76 @@ KM_FN float4 km_voronoi(float4 p, uint dim, uint feature, uint metric, bool norm
     float maxa = feature == 3u ? maxd : 0.0f;
     KmVoro o;
     o.dist = feature == 3u ? 8.0f : 0.0f; o.color = float3(0.0f); o.pos = float4(0.0f);
-    bool zero = detail == 0.0f || rough == 0.0f;
-    // Octaves: every turn does the same work and moves `s` and `amp` on; the last one counts by the fraction of
-    // `detail`. Cycles skips that step with an `if` on the float; NVIDIA's compiler locked the GPU up on that loop.
-    float rem = detail - floor(detail);
+    bool zero = (detail == 0.0f) | (rough == 0.0f);
+    float rem = detail - floor(detail); // the last octave counts by the fraction of `detail`
     int n = zero ? 1 : clamp(int(floor(detail)), 0, 15) + 1;
-    int turns = !zero && rem > 0.0f ? n + 1 : n;
-    for (int i = 0; i < 17; ++i) {
-        if (i >= turns) break;
-        KmVoro v = km_voro_octave(p * s, dim, feature, metric, smth, e, rnd);
-        float k = i < n ? 1.0f : rem;
-        if (feature == 3u) {
-            maxa = mix(maxa, mix(maxa, maxd / s, amp), k);
-            o.dist = mix(o.dist, min(o.dist, mix(o.dist, min(o.dist, v.dist / s), amp)), k);
-        } else {
-            maxa += amp * k;
-            o.dist += v.dist * amp * k;
-            o.color += v.color * amp * k;
-            o.pos = mix(o.pos, mix(o.pos, v.pos / s, amp), k);
+    int turns = min(!zero & (rem > 0.0f) ? n + 1 : n, 17);
+    bool soft = feature == 2u, f2 = feature == 1u, nearest = feature <= 1u, edge = feature == 3u;
+    int r = soft ? 2 : 1, w = 2 * r + 1;
+    int cells = w * (dim > 1u ? w : 1) * (dim > 2u ? w : 1) * (dim > 3u ? w : 1);
+    int per = feature >= 3u ? 2 * cells : cells; // edge and radius look at the cells a second time
+    float corr2 = 1.0f + 3.0f * smth;
+    // one octave: its place, the two nearest points so far, its result
+    float4 cf = float4(0.0f), lp = float4(0.0f), p1 = float4(0.0f), p2 = float4(0.0f);
+    int4 cell = int4(0), o1 = int4(0), o2 = int4(0);
+    float d1 = 0.0f, d2 = 0.0f, md = 0.0f;
+    KmVoro v;
+    v.dist = 0.0f; v.color = float3(0.0f); v.pos = float4(0.0f);
+    // Octaves and cells in ONE loop with one exit, and values chosen instead of ways taken: NVIDIA's compiler (driver 595) made
+    // code that never ends of a loop in a loop here, and of ten nested branches, depending on the code around it (kiln patch k148).
+    int steps = turns * per;
+    for (int j = 0; j < steps; ++j) {
+        int i = j % per;
+        bool first = i == 0, last = i == per - 1, again = i >= cells;
+        if (first) {
+            float4 co = p * s;
+            cf = floor(co);
+            lp = co - cf;
+            cell = int4(cf);
+            d1 = 3.402823466e+38f; d2 = d1; md = d1;
+            o1 = int4(0); o2 = int4(0);
+            p1 = float4(0.0f); p2 = float4(0.0f);
+            v.dist = 0.0f; v.color = float3(0.0f); v.pos = float4(0.0f);
         }
-        s *= lac;
-        amp *= rough;
+        int4 off = km_cell_off(again ? i - cells : i, r, dim);
+        int4 at = again & (feature == 4u) ? off + o1 : off;
+        float4 pp = float4(at) + km_cell(cell + at, dim, false) * rnd;
+        float dp = km_vdist(pp, lp, feature >= 3u ? 0u : metric, e, !f2 & !soft);
+        // the two nearest points
+        bool look = !soft & !again, one = look & (dp < d1), two = look & !one & (dp < d2);
+        d2 = one ? d1 : two ? dp : d2; o2 = one ? o1 : two ? off : o2; p2 = one ? p1 : two ? pp : p2;
+        d1 = one ? dp : d1; o1 = one ? off : o1; p1 = one ? pp : p1;
+        // the second time: the border to a neighbour of the nearest point, or how far it is from that point
+        float4 vp = pp - lp, vc = p1 - lp, pe = vp - vc;
+        float l2 = dot(pe, pe), side = dot((vc + vp) * 0.5f, pe / sqrt(max(l2, 0.0001f))), apart = dot(p1 - pp, p1 - pp);
+        bool counts = again & (edge ? l2 > 0.0001f : any(off != int4(0)));
+        md = counts ? min(md, edge ? side : apart) : md;
+        float3 tint = float3(0.0f);
+        if (soft | (last & nearest)) tint = km_cell(cell + (soft ? off : f2 ? o2 : o1), dim, true).xyz;
+        if (soft) {
+            float hx = saturate(0.5f + 0.5f * (v.dist - dp) / smth);
+            float h = first ? 1.0f : hx * hx * (3.0f - 2.0f * hx);
+            float k = smth * h * (1.0f - h);
+            v.dist = mix(v.dist, dp, h) - k;
+            k /= corr2;
+            v.color = mix(v.color, tint, h) - k;
+            v.pos = mix(v.pos, pp, h) - k;
+        }
+        if (last) { // the octave is done
+            float far = km_vdist(p1, lp, metric, e, false);
+            v.dist = soft ? v.dist : nearest ? (f2 ? d2 : far) : edge ? md : sqrt(md) * 0.5f;
+            v.color = nearest ? tint : v.color;
+            v.pos = nearest ? (f2 ? p2 : p1) : v.pos;
+            v.pos = feature <= 2u ? v.pos + cf : v.pos;
+            float k = j / per < n ? 1.0f : rem;
+            float near = min(o.dist, mix(o.dist, min(o.dist, v.dist / s), amp));
+            maxa = edge ? mix(maxa, mix(maxa, maxd / s, amp), k) : maxa + amp * k;
+            o.dist = edge ? mix(o.dist, near, k) : o.dist + v.dist * amp * k;
+            o.color += v.color * amp * k;
+            o.pos = edge ? o.pos : mix(o.pos, mix(o.pos, v.pos / s, amp), k);
+            s *= lac;
+            amp *= rough;
+        }
     }
     if (norm && !ball) {
         if (feature == 3u) o.dist /= maxa;
@@ -416,7 +534,11 @@ KM_FN float km_wave(float3 p, uint type, uint dir, uint profile, float distort, 
     }
     n += phase;
     if (distort != 0.0f) {
+#ifdef KM_APART
         n += distort * (km_fractal(float4(p * dscale, 0.0f), 3u, 0u, true, clamp(detail, 0.0f, 15.0f), drough, 2.0f, 0.0f, 0.0f, px * float3(dscale, 1.0f, 1.0f)) * 2.0f - 1.0f);
+#else
+        n += distort * (km_noise_tex(float4(p * dscale, 0.0f), 3u, 0u, true, false, clamp(detail, 0.0f, 15.0f), drough, 2.0f, 0.0f, 0.0f, 0.0f, px * float3(dscale, 1.0f, 1.0f)).w * 2.0f - 1.0f);
+#endif
     }
     float t = n / 6.283185307179586f;
     float v = profile == 0u ? 0.5f + 0.5f * sin(n - 1.5707963267948966f) : profile == 1u ? t - floor(t) : abs(t - floor(t + 0.5f)) * 2.0f;
@@ -738,14 +860,37 @@ inline float3 km_wide(thread const KmCtx& cx, float k, float src) {
     return float3(abs(k) * (src < 0.5f ? cx.px.x : src < 1.5f ? cx.px.y : src < 2.5f ? cx.px.z : cx.px.w), cx.slant, cx.many);
 }
 
-// Run `count` instructions at `prog[pc]`. Bounded: no jumps, every loop inside an op has a fixed limit; a non-finite
-// result becomes 0.
+// Run `count` instructions at `prog[pc]`, then `tn.count` at `tn.pc` for each further turn (the bump's height at three points),
+// all in one loop; with KM_APART (see km_noise_tex) the caller runs each turn. Bounded: no jumps, every loop inside an op has a
+// fixed limit; a non-finite result becomes 0.
+#ifdef KM_APART
 KM_FN void km_run(device const uint* prog, uint pc, uint count, thread const KmCtx& cx, thread KmOut& ko,
+#else
+KM_FN void km_run(device const uint* prog, uint pc, uint count, thread KmCtx& cx, thread KmOut& ko, thread KmTurns& tn,
+#endif
                   device const GpuTexDesc* tex_descs, device const uchar* tex_pixels) {
     float4 r[KM_REGS];
     uint base = pc;
+#ifdef KM_APART
     count = min(count, KM_MAX_OPS);
     for (uint n = 0u; n < count; ++n) {
+#else
+    uint left = min(count, KM_MAX_OPS), each = min(tn.count, KM_MAX_OPS), turn = 0u;
+    uint total = left + (tn.n - 1u) * each;
+    for (uint n = 0u; n < total; ++n) {
+        if (left == 0u) { // the next turn
+            tn.h[max(turn, 1u) - 1u] = ko.bump;
+            KmPlace q = tn.at[min(turn, 2u)];
+            cx.pos = q.pos; cx.lpos = q.lpos; cx.gen = q.gen; cx.uv = q.uv;
+            cx.base = q.base; cx.metal = q.metal; cx.rough = q.rough; cx.alpha = q.alpha; cx.emit = q.emit;
+            ko.bump = 0.0f;
+            pc = tn.pc;
+            base = pc;
+            left = each;
+            ++turn;
+        }
+        --left;
+#endif
         uint w0 = prog[pc], imm = prog[pc + 1u];
         uint op = w0 & 255u, dst = min((w0 >> 8u) & 255u, uint(KM_REGS - 1)), mode = (w0 >> 16u) & 255u, na = w0 >> 24u;
         uint ap = pc + 2u;
@@ -996,4 +1141,7 @@ KM_FN void km_run(device const uint* prog, uint pc, uint count, thread const KmC
         if (keep) r[dst] = float4(isfinite(v.x) ? v.x : 0.0f, isfinite(v.y) ? v.y : 0.0f, isfinite(v.z) ? v.z : 0.0f, isfinite(v.w) ? v.w : 0.0f);
         }
     }
+#ifndef KM_APART
+    tn.h[max(turn, 1u) - 1u] = ko.bump;
+#endif
 }

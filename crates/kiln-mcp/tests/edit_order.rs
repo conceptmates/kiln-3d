@@ -61,19 +61,25 @@ fn an_obj_line_reaches_a_part_of_the_same_edit() {
 #[test]
 fn a_mistake_in_such_a_line_names_its_line_and_keeps_the_scene() {
     let (mut s, d) = open("bad");
-    let before = std::fs::read_to_string(d.join("s.kiln")).unwrap();
     let (t, e) = s.call(
         "edit",
-        &json!({"kiln": "add part=cube name=Box\nobj Box mat=nothere"}),
+        &json!({"kiln": "obj Box mat=nothere\nadd part=cube name=Box mat=nothere"}),
     );
     assert!(e && t.contains(" at 2:") && t.contains("nothere"), "{t}");
+    // only that line is wrong, and the list waits for it; the one before is dropped, a second one would not be held
+    edit(&mut s, "undo");
+    let (t, e) = s.call("edit", &json!({"kiln": "add part=cube name=Block\nobj Block mat=nothere"}));
+    assert!(e && t.starts_with("not in yet: 1 of 2 lines are good, held"), "{t}");
+    assert!(t.contains(" at 2:") && t.contains("nothere"), "{t}");
+    edit(&mut s, "fix 2: obj Block mat=old");
+    assert!(line(&d, "obj Block ").contains("mat=old"));
     // an object with its own mesh and a part of the same name stay a clash
     let (t, e) = s.call(
         "edit",
         &json!({"kiln": "mesh m cube size=1\nobj Box mesh=m\nadd part=cube name=Box"}),
     );
-    assert!(e && t.contains("name_taken"), "{t}");
-    assert_eq!(before, std::fs::read_to_string(d.join("s.kiln")).unwrap());
+    assert!(e && t.starts_with("not in yet: 2 of 3 lines are good, held") && t.contains("name_taken"), "{t}");
+    assert!(!std::fs::read_to_string(d.join("s.kiln")).unwrap().contains("obj Box"));
 }
 
 #[test]
@@ -141,4 +147,40 @@ fn a_name_of_another_kind_is_an_error_and_not_a_replacement() {
     // a material of the same name is something else
     edit(&mut s, "mat Top base=1,0,0");
     line(&d, "light Top ");
+}
+
+/// What an edit adds is there for all of its lines, whichever comes first.
+#[test]
+fn lines_about_a_thing_the_edit_adds_wait_for_it() {
+    let (mut s, d) = open("waits");
+    edit(&mut s, "cam Cam pos=0,-5,1 rot=80,0,0\nmesh ball sphere r=0.3\nobj Hero mesh=ball pos=0,2,0.3\nlight Lamp area power=50 pos=1,-2,3\nclip Go\nobj Old mesh=ball pos=4,0,0");
+    let was = std::fs::read_to_string(d.join("s.kiln")).unwrap();
+    for l in [
+        "cam Cam focus_obj=Mug fstop=2.8",
+        "light Lamp only=Mug",
+        "light New area power=5 pos=1,0,2 only=Mug\ntrack Go New.power linear 1:5 9:0",
+        "obj Hero parent=Mug",
+        "body Mug active",
+        "body Hero passive\nbody Mug active\njoint Mug fixed to=Hero",
+        "track Go Mug.pos linear 1:0,0,0 9:0,0,1",
+        "strands Mug count=10 length=0.02",
+        "geo Old scatter on=Old inst=Mug density=2",
+        "cloth Mug silk",
+        "con Hero track_to target=Mug",
+        "obj Hero parent=Mug\nobj Hero parent=Old",
+    ] {
+        let add = "add part=mug name=Mug at=0,0,0";
+        let mut got = vec![];
+        for t in [format!("{l}\n{add}"), format!("{add}\n{l}")] {
+            let (r, e) = s.call("edit", &json!({ "kiln": t }));
+            assert!(!e, "{t}\n{r}");
+            got.push(std::fs::read_to_string(d.join("s.kiln")).unwrap());
+            edit(&mut s, "undo");
+            assert_eq!(std::fs::read_to_string(d.join("s.kiln")).unwrap(), was, "{t}: one edit, one undo");
+        }
+        assert_eq!(got[0], got[1], "{l}: either order makes the same scene");
+    }
+    // a mistake in such a line is that line's
+    let (r, e) = s.call("edit", &json!({"kiln": "add part=mug name=Mug\nbody Mug active mas=3\ncam Cam focus_obj=Mug"}));
+    assert!(e && r.starts_with("not in yet: 2 of 3 lines are good, held") && r.contains(" at 2:"), "{r}");
 }

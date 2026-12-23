@@ -1547,7 +1547,7 @@ fn slot_at(
     let (lo, ld) = (xform(&k.inv, o), xdir(&k.inv, d));
     let tris = &k.mesh.tris;
     k.mesh
-        .bvh
+        .bvh()
         .ray(lo, ld, f32::MAX, &mut |i, tm| {
             if skip(k.mesh.prim[i] as usize) {
                 return None;

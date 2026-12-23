@@ -472,6 +472,7 @@ impl MetalDevice {
             let overlapped = on_gpu_busy();
 
             msg0_void(cmd, sel("waitUntilCompleted"));
+            queue.count(cmd, true);
             let err = msg0_id(cmd, sel("error"));
             if !err.is_null() {
                 let msg = nserror_to_string(err);
@@ -499,7 +500,7 @@ impl MetalDevice {
     pub fn new_command_queue(&self) -> Result<MetalCommandQueue, String> {
         let q = unsafe { msg0_id(self.raw, sel("newCommandQueue")) };
         if q.is_null() { return Err("Metal: newCommandQueue failed".into()); }
-        Ok(MetalCommandQueue { raw: q, pace: Default::default(), pending: Default::default() })
+        Ok(MetalCommandQueue { raw: q, pace: Default::default(), pending: Default::default(), gpu_ms: Default::default(), gpu_end: Default::default() })
     }
 
     /// kiln-phase0 patch 09: GPU-only scratch; unified memory on Apple, so same as new_buffer_empty.
@@ -702,6 +703,13 @@ impl Drop for MetalLibrary {
     fn drop(&mut self) { unsafe { msg0_void(self.raw, sel("release")); } }
 }
 
+impl MetalComputePipeline {
+    /// kiln patch k160: as on Vulkan, where a pipeline is compiled when it is first used. Metal does it when the pipeline is made.
+    pub(crate) fn ready(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 pub struct MetalComputePipeline {
     raw: Id,
     pub max_threads: usize,
@@ -777,6 +785,10 @@ pub struct MetalCommandQueue {
     pub(crate) pace: crate::imp::kiln_mat::Pace,
     /// kiln patch k142: committed and not waited for yet.
     pending: std::cell::RefCell<Vec<Id>>,
+    /// kiln patch k165: the card's time for the finished command buffers since [`Self::take_gpu_ms`], in ms (all, and those
+    /// that move a scene), and when the last one ended.
+    gpu_ms: std::cell::Cell<[f64; 2]>,
+    gpu_end: std::cell::Cell<f64>,
 }
 
 unsafe fn bind_metal_args(enc: Id, args: &[MetalArg<'_>]) {
@@ -834,6 +846,7 @@ impl MetalCommandQueue {
             msg0_void(enc, sel("endEncoding"));
             msg0_void(cmd, sel("commit"));
             msg0_void(cmd, sel("waitUntilCompleted"));
+            self.count(cmd, false);
             let error = msg0_id(cmd, sel("error"));
             if !error.is_null() {
                 return Err(format!("Metal compute failed: {}", nserror_to_string(error)));
@@ -873,12 +886,32 @@ impl MetalCommandQueue {
         self.submit(passes, false)
     }
 
+    /// kiln patch k165: count the card's time for `cmd`, which has finished; two at once count once.
+    pub(crate) fn count(&self, cmd: Id, moves: bool) {
+        // SAFETY: a finished command buffer; both properties are seconds as doubles.
+        let at: extern "C" fn(Id, Sel) -> f64 = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        let (start, end, last) = (at(cmd, sel("GPUStartTime")), at(cmd, sel("GPUEndTime")), self.gpu_end.get());
+        let ms = (end - start.max(last)).max(0.0) * 1e3;
+        let [all, moved] = self.gpu_ms.get();
+        self.gpu_ms.set([all + ms, if moves { moved + ms } else { moved }]);
+        self.gpu_end.set(end.max(last));
+    }
+
+    pub(crate) fn take_gpu_ms(&self) -> [f64; 2] {
+        self.gpu_ms.take()
+    }
+
+    pub(crate) fn card_ms(&self) -> f64 {
+        self.gpu_ms.get()[0]
+    }
+
     /// Wait for everything committed by [`Self::dispatch_2d_chain_later`]; the first error it met.
     fn finish(&self) -> Result<(), String> {
         let mut result = Ok(());
         for cmd in self.pending.take() {
             unsafe {
                 msg0_void(cmd, sel("waitUntilCompleted"));
+                self.count(cmd, false);
                 let error = msg0_id(cmd, sel("error"));
                 if !error.is_null() && result.is_ok() {
                     result = Err(format!("Metal compute failed: {}", nserror_to_string(error)));
@@ -933,6 +966,7 @@ impl MetalCommandQueue {
                 return Ok(());
             }
             msg0_void(cmd, sel("waitUntilCompleted"));
+            self.count(cmd, false);
             let error = msg0_id(cmd, sel("error"));
             if !error.is_null() {
                 return Err(format!("Metal compute failed: {}", nserror_to_string(error)));

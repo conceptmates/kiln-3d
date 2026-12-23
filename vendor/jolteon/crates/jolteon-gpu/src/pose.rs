@@ -78,6 +78,13 @@ impl PoseTree {
         p
     }
 
+    /// kiln patch k136: its tree is built in this pose.
+    pub fn built(&mut self, joints: &[[f32; 4]], morphs: &[f32]) {
+        let p = self.pose(joints, morphs);
+        self.order = sorted(&p);
+        self.cost = cost(&self.order, &p);
+    }
+
     /// Whether the mesh should get a new tree in the pose it takes now; from then on that is the pose of its tree.
     pub fn wants_new(&mut self, joints: &[[f32; 4]], morphs: &[f32]) -> bool {
         let p = self.pose(joints, morphs);

@@ -20,6 +20,8 @@ pub mod exr_piz;
 pub mod fast_eevee;
 pub mod fixtures;
 pub mod jpeg;
+mod kiln_shrink;
+mod kiln_twins;
 pub mod loaders;
 pub mod oracle;
 pub mod path_cycles;

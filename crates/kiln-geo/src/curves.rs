@@ -46,7 +46,7 @@ pub(crate) fn lower(
     out: &mut Scene,
     host: &Object,
     n: &GeoNode,
-    world: &HashMap<Id, M4>,
+    world: &crate::quick::Map<Id, M4>,
     load: &mut dyn Source,
     mesh_name: String,
 ) -> Stat {

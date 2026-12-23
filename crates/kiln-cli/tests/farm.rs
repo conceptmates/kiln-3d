@@ -130,3 +130,80 @@ fn wrong_words_are_errors() {
         assert!(!ok && err.contains(want), "{a:?}: {out}{err}");
     }
 }
+
+/// A box that turns, 50 frames.
+fn turning() -> String {
+    let (still, box_) = (FILM.replace(" base_tex=\"tex.png\"", ""), "obj Box mesh=box");
+    let turns = "light Sun sun strength=3 rot=40,0,30\nclip go\ntrack go Box.rot linear 1:0,0,0 50:0,0,180";
+    still.replace("frames=1..20", "frames=1..50").replace(box_, &format!("{box_}\n{turns}"))
+}
+
+/// A piece of `film` (50 frames); with `guest`, a second one asks for one still as soon as the first picture is there.
+/// Returns the pictures, and how many of them were there when the guest had its still.
+fn piece(d: &Path, film: &str, how: [&str; 4], stub: bool, guest: bool) -> Result<(Vec<Vec<u8>>, usize), String> {
+    let _ = std::fs::remove_dir_all(d);
+    std::fs::create_dir_all(d).unwrap();
+    std::fs::write(d.join("s.kiln"), film).unwrap();
+    std::fs::write(d.join("still.kiln"), turning()).unwrap();
+    let start = |scene: &str, out: &str, frames: &str, [mode, w, h, spp]: [&str; 4]| {
+        let mut c = Command::new(KILN);
+        if stub {
+            c.env("KILN_MCP_BACKEND", "stub").env("KILN_MCP_STUB_MS", "40");
+        }
+        if stub || out == "out" {
+            c.env("KILN_MCP_LOCKS", d.join("card.lock"));
+        }
+        c.current_dir(d).stdin(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        c.args(["farm-part", scene, out, frames, mode, w, h, spp, "off"]).spawn().unwrap()
+    };
+    let mine = |f: usize| d.join(format!("out/f_{f:06}.png"));
+    let mut a = start("s.kiln", "out", "1..50", how);
+    let mut there = 0;
+    if guest {
+        while !mine(1).exists() && a.try_wait().unwrap().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // real pictures are made faster than a busy machine starts a program: there the lock is asked for here
+        let lock = std::fs::File::options().append(true).create(true).open(d.join("card.lock")).unwrap();
+        if !stub {
+            lock.lock().unwrap();
+        }
+        let mut b = start("still.kiln", "one", "1", ["fast", "64", "36", "4"]);
+        while !d.join("one/f_000001.png").exists() && b.try_wait().unwrap().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        there = (1..=50).filter(|f| mine(*f).exists()).count();
+        // its stdin stays open until it is done
+        let hold = b.stdin.take();
+        assert!(b.wait().unwrap().success() && d.join("one/f_000001.png").exists());
+        drop(hold);
+    }
+    let hold = a.stdin.take();
+    let o = a.wait_with_output().unwrap();
+    drop(hold);
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).into_owned());
+    }
+    Ok(((1..=50).map(|f| std::fs::read(mine(f)).unwrap()).collect(), there))
+}
+
+/// Somebody who wants one still while a piece is drawn has it before the piece ends, and the piece does not show it.
+#[test]
+fn a_still_goes_between_the_pictures_of_a_piece() {
+    let film = turning();
+    let edit = "kiln 1\nseq res=64x36 fps=24\nstrip a scene=still.kiln frames=1..50\n";
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("farm_turns");
+    let (all, there) = piece(&d, &film, ["fast", "64", "36", "4"], true, true).unwrap();
+    assert!(all.len() == 50 && (24..50).contains(&there), "{there}");
+    for (text, how) in [(&film[..], ["pt", "64", "36", "4"]), (&film[..], ["fast", "64", "36", "4"]), (edit, ["edit-pt", "64", "36", "4"])] {
+        let alone = match piece(&d, text, how, false, false) {
+            Ok(p) => p.0,
+            Err(e) if std::env::var_os("KILN_REQUIRE_GPU").is_none() => return kiln_skip::skip(e),
+            Err(e) => panic!("{how:?}: {e}"),
+        };
+        let (shared, there) = piece(&d, text, how, false, true).unwrap();
+        assert!((24..50).contains(&there), "{how:?}: the still came after {there} pictures");
+        let off: Vec<usize> = (0..50).filter(|i| alone[*i] != shared[*i]).map(|i| i + 1).collect();
+        assert!(off.is_empty(), "{how:?}: other pictures {off:?}");
+    }
+}

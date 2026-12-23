@@ -6,7 +6,10 @@ use crate::displace::{Dice, Eye, Height, Point};
 use crate::geom::{add, cross, dot, len, mul, sub, xform, M4, V3};
 use crate::lower::{worlds, Source};
 use kiln_ir::{Id, MeshData, MeshSrc, ObjKind, Object, Scene, TexSlot, TexXf};
-use std::collections::HashMap;
+use crate::quick::Map;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// The mark of a mesh that was moved here. Parts of it lie lower than the surface did: ground under it must not cover them.
@@ -18,6 +21,8 @@ const MAX_TRIS: usize = 2_000_000;
 const MAX_OBJECTS: usize = 64;
 /// Most pieces of touching edges for one object.
 const MAX_SEAM: usize = 400_000;
+/// A result of more triangles is kept on the disk ([`Source::store`]).
+const KEPT: usize = 50_000;
 /// Above so many triangles the distance is measured to the corners alone.
 const EXACT: usize = 20_000;
 
@@ -78,9 +83,9 @@ impl Sharp {
         let all: Vec<Vec<V3>> = d.prims.iter().map(|p| if p.mode == 4 { p.positions.iter().map(|q| xform(world, *q)).collect() } else { vec![] }).collect();
         let Some(size) = all.iter().flatten().fold(None, |b, q| Some(around(b, *q))) else { return Sharp::default() };
         let one = (f64::from(len(sub(size[1], size[0]))) * 1e-5).max(1e-9);
-        let (mut ids, mut at) = (HashMap::new(), vec![]);
+        let (mut ids, mut at) = (Map::default(), vec![]);
         // how many triangles an edge has, the way the first one looks, and whether it turns sharply there
-        let mut edges: HashMap<[u32; 2], (u32, V3, bool)> = HashMap::new();
+        let mut edges: Map<[u32; 2], (u32, V3, bool)> = Map::default();
         for (p, all) in d.prims.iter().zip(&all) {
             let mut id = |q: &V3| {
                 *ids.entry(q.map(|x| (f64::from(x) / one).round() as i64)).or_insert_with(|| {
@@ -119,7 +124,7 @@ impl Sharp {
             let (a, b) = (find(&mut root, *a), find(&mut root, *b));
             root[a as usize] = b;
         }
-        let (mut nr, mut pieces) = (HashMap::new(), vec![]);
+        let (mut nr, mut pieces) = (Map::default(), vec![]);
         for (i, q) in at.iter().enumerate() {
             let k = *nr.entry(find(&mut root, i as u32)).or_insert(pieces.len());
             match pieces.get_mut(k) {
@@ -141,12 +146,12 @@ struct Seams {
     edges: Vec<Box3>,
     /// How wide the thing with the edge is, metres.
     size: Vec<f32>,
-    near: HashMap<[i32; 3], Vec<u32>>,
+    near: Map<[i32; 3], Vec<u32>>,
 }
 
 impl Seams {
     fn new(own: &Sharp, others: &[&Sharp], wide: f32, slack: f32) -> Seams {
-        let mut o = Seams { wide, edges: vec![], size: vec![], near: HashMap::new() };
+        let mut o = Seams { wide, edges: vec![], size: vec![], near: Map::default() };
         let size = |b: &Box3| (b[1][0] - b[0][0]).max(b[1][1] - b[0][1]);
         // so many pieces are a hedge, not a wall
         if own.pieces.len() <= 256 {
@@ -192,6 +197,13 @@ impl Seams {
         p.map(|x| (x / (2.0 * self.wide)).floor() as i32)
     }
 
+    /// No edge is in reach at `p` nor `by` metres beside it.
+    fn none(&self, p: V3, by: f32) -> bool {
+        let c = self.cell(p);
+        let same = [[by, 0.0], [-by, 0.0], [0.0, by], [0.0, -by]].iter().all(|b| self.cell([p[0] + b[0], p[1] + b[1], p[2]]) == c);
+        same && !self.near.contains_key(&c)
+    }
+
     /// Metres to the nearest such edge, if it is in reach, and the size of the thing there.
     fn gap(&self, p: V3) -> (f32, f32) {
         let far = |e: &u32| {
@@ -225,50 +237,48 @@ impl Seams {
 }
 
 /// Lean the normals of level ground with its heaps: the normal picture does not know them.
-fn lean(d: &mut MeshData, world: &M4, high: &dyn Fn(V3) -> f32) {
+/// `flat`: nothing is there, nor a centimetre beside it.
+fn lean(d: &mut MeshData, world: &M4, high: &(dyn Fn(V3) -> f32 + Sync), flat: &(dyn Fn(V3) -> bool + Sync)) {
     let o = xform(world, [0.0; 3]);
     let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|a| sub(xform(world, a), o));
     for p in &mut d.prims {
-        for (q, n) in p.positions.iter().zip(&mut p.normals) {
+        p.positions.par_iter().zip(&mut p.normals).with_min_len(1024).for_each(|(q, n)| {
             let q = xform(world, *q);
+            if flat(q) {
+                return;
+            }
             let at = |x: f32, y: f32| high([q[0] + x, q[1] + y, q[2]]);
             let slope = [at(0.01, 0.0) - at(-0.01, 0.0), at(0.0, 0.01) - at(0.0, -0.01)].map(|h| h / 0.02);
             if slope != [0.0; 2] {
                 let w = axes.map(|a| dot(a, [-slope[0], -slope[1], 1.0]));
                 *n = mul(w, 1.0 / len(w).max(1e-20));
             }
-        }
+        });
     }
 }
 
 /// What stands still and may touch one of the jobs, by the number of its object.
-fn neighbours(s: &Scene, load: &mut dyn Source, all: &[Job]) -> HashMap<usize, Sharp> {
+fn neighbours(s: &Scene, load: &mut dyn Source, all: &[Job], world: &Map<Id, M4>) -> HashMap<usize, Sharp> {
     let on: Vec<&Job> = all.iter().filter(|j| j.out.why.is_none()).collect();
     if on.is_empty() {
         return HashMap::new();
     }
-    let boxes: HashMap<Id, Box3> = load.boxes(s).into_iter().collect();
+    let boxes: Map<Id, Box3> = load.boxes(s).into_iter().collect();
     let mine: Vec<Box3> = on.iter().filter_map(|j| boxes.get(&s.objects[j.i].id).copied()).collect();
-    let (moves, world) = (load.moves(s), worlds(s));
-    let still = |o: &Object| {
-        let mut at = Some(o.id);
-        std::iter::from_fn(|| {
-            let id = at?;
-            at = s.object(id).and_then(|o| o.parent);
-            Some(id)
-        })
-        .take(64)
-        .all(|id| !moves.contains(&id))
-    };
+    // what moves, or hangs on something that does
+    let moves: HashSet<Id> = load.moves(s);
+    let on_what: Map<Id, Id> = if moves.is_empty() { Map::default() } else { s.objects.iter().filter_map(|o| Some((o.id, o.parent?))).collect() };
+    let still = |o: &Object| std::iter::successors(Some(o.id), |id| on_what.get(id).copied()).take(64).all(|id| !moves.contains(&id));
     // grass and leaves on the ground are no walls
-    let mut copies: HashMap<Id, usize> = HashMap::new();
+    let mut copies: Map<Id, usize> = Map::default();
     for o in &s.objects {
         if let ObjKind::Mesh(m) = &o.kind {
             *copies.entry(m.mesh).or_default() += 1;
         }
     }
     let meets = |a: &Box3, b: &Box3| (0..3).all(|k| a[0][k] <= b[1][k] + 0.01 && b[0][k] <= a[1][k] + 0.01);
-    let mut o = HashMap::new();
+    let mut some: Vec<(usize, Arc<MeshData>, M4)> = vec![];
+    let mut read: Map<Id, Option<Arc<MeshData>>> = Map::default();
     for (i, x) in s.objects.iter().enumerate().filter(|(_, x)| x.visible) {
         let ObjKind::Mesh(mi) = &x.kind else { continue };
         let job = on.iter().find(|j| j.i == i);
@@ -277,22 +287,25 @@ fn neighbours(s: &Scene, load: &mut dyn Source, all: &[Job]) -> HashMap<usize, S
             continue;
         }
         let data = match (job, s.mesh(mi.mesh)) {
-            (Some(j), _) => Some(j.data.clone()),
-            (None, Some(m)) => match &m.src {
-                MeshSrc::Inline(d) => Some((**d).clone()),
-                _ => load.mesh(m),
-            },
+            (Some(j), _) => Some(Arc::new(j.data.clone())),
+            (None, Some(m)) => {
+                let one = || match &m.src {
+                    MeshSrc::Inline(d) => Some(Arc::new((**d).clone())),
+                    _ => load.mesh(m).map(Arc::new),
+                };
+                read.entry(m.id).or_insert_with(one).clone()
+            }
             _ => None,
         };
         let small = |d: &MeshData| d.prims.iter().map(|p| p.indices.len().max(p.positions.len())).sum::<usize>() < 3 * EXACT;
         let grows = |d: &MeshData| job.is_none() && d.prims.iter().any(|p| !p.sway.is_empty());
         let Some(d) = data.filter(|d| small(d) && !grows(d)) else { continue };
-        o.insert(i, Sharp::new(&d, world.get(&x.id).unwrap_or(&crate::geom::IDENT)));
-        if o.len() >= 4096 {
+        some.push((i, d, world.get(&x.id).copied().unwrap_or(crate::geom::IDENT)));
+        if some.len() >= 4096 {
             break;
         }
     }
-    o
+    some.into_par_iter().map(|(i, d, w)| (i, Sharp::new(&d, &w))).collect()
 }
 
 struct Job {
@@ -308,13 +321,15 @@ struct Job {
 
 /// Which objects of the lowered scene `s` get real relief, and why the others do not. `own`: objects with a `disp=`.
 pub fn plan(s: &Scene, load: &mut dyn Source, own: &dyn Fn(&Object) -> bool) -> Vec<Raised> {
-    jobs(s, load, own).into_iter().map(|j| j.out).collect()
+    jobs(s, load, own).0.into_iter().map(|j| j.out).collect()
 }
 
-fn jobs(s: &Scene, load: &mut dyn Source, own: &dyn Fn(&Object) -> bool) -> Vec<Job> {
-    let has = |m: &Id| s.material(*m).is_some_and(|m| m.relief > 0.0 && m.tex(TexSlot::Height).is_some());
-    if !s.materials.iter().any(|m| has(&m.id)) {
-        return vec![];
+/// The jobs, the deepest first, and where every object is.
+fn jobs(s: &Scene, load: &mut dyn Source, own: &dyn Fn(&Object) -> bool) -> (Vec<Job>, Map<Id, M4>) {
+    let deep: Vec<Id> = s.materials.iter().filter(|m| m.relief > 0.0 && m.tex(TexSlot::Height).is_some()).map(|m| m.id).collect();
+    let has = |m: &Id| deep.contains(m);
+    if deep.is_empty() {
+        return Default::default();
     }
     let world = worlds(s);
     let mut all = vec![];
@@ -342,7 +357,7 @@ fn jobs(s: &Scene, load: &mut dyn Source, own: &dyn Fn(&Object) -> bool) -> Vec<
     }
     all.sort_by(|a, b| a.out.why.is_some().cmp(&b.out.why.is_some()).then(b.out.px.total_cmp(&a.out.px)));
     all.iter_mut().skip(MAX_OBJECTS).filter(|j| j.out.why.is_none()).for_each(|j| j.out.why = Some("64 others are deeper"));
-    all
+    (all, world)
 }
 
 fn look(s: &Scene, load: &mut dyn Source, o: &Object, mesh: Id, mats: &[Id], j: &mut Job) -> Result<(), &'static str> {
@@ -431,10 +446,11 @@ fn look(s: &Scene, load: &mut dyn Source, o: &Object, mesh: Id, mats: &[Id], j: 
 
 /// Move the surfaces of `s` that [`plan`] picks. The height pictures leave the materials: nothing after this knows them.
 pub fn raise(s: &mut Scene, load: &mut dyn Source, own: &dyn Fn(&Object) -> bool) -> Vec<Raised> {
-    let mut all = jobs(s, load, own);
+    let (mut all, world) = jobs(s, load, own);
     let mut left = MAX_TRIS;
     let mut read: HashMap<String, Option<(Box<Height>, u64, f32)>> = HashMap::new();
-    let sharp = neighbours(s, load, &all);
+    let sharp = neighbours(s, load, &all, &world);
+    let store = load.store();
     for j in all.iter_mut().filter(|j| j.out.why.is_none()) {
         let t0 = Instant::now();
         for p in j.pics.iter().flatten() {
@@ -479,6 +495,7 @@ pub fn raise(s: &mut Scene, load: &mut dyn Source, own: &dyn Fn(&Object) -> bool
             (tall - stay) * pic.deep * seams.ease(q) + high(q)
         };
         let dice = Dice { px: 4.0, max: (left / 2).max(20_000), relief: Some(j.out.deep) };
+        // the version of what is made here: another number whenever the same input gives another mesh
         let mut key = 0x7e11f0;
         let mut mix = |x: f32| crate::subsurf::bits(&mut key, u64::from(x.to_bits()));
         j.world.iter().flatten().for_each(|x| mix(*x));
@@ -493,9 +510,16 @@ pub fn raise(s: &mut Scene, load: &mut dyn Source, own: &dyn Fn(&Object) -> bool
         j.pics.iter().flatten().for_each(|p| crate::subsurf::bits(&mut key, read[&p.src].as_ref().map_or(0, |r| r.1)));
         let key = crate::subsurf::hash(&j.data, key);
         let d = crate::subsurf::kept(key, || {
+            if let Some(d) = store.as_ref().and_then(|p| crate::store::read(p, key)) {
+                return (d, 0);
+            }
             let mut d = crate::displace::mesh(&j.data, &j.world, &j.eyes, dice, &up);
             if earth.is_some() {
-                lean(&mut d, &j.world, &high);
+                let flat = |p: V3| earth.as_ref().is_none_or(|e| e.none([p[0], p[1], level], 0.01));
+                lean(&mut d, &j.world, &high, &flat);
+            }
+            if let Some(p) = store.as_ref().filter(|_| d.prims.iter().map(|p| p.indices.len()).sum::<usize>() > 3 * KEPT) {
+                crate::store::write(p, key, &d);
             }
             (d, 0)
         })

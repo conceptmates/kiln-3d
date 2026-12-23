@@ -831,6 +831,7 @@ impl Project {
 
     /// [`Project::edit`] of split text ([`text::statements`]).
     pub fn edit_stmts(&mut self, st: Vec<Stmt>) -> Result<Option<Committed>, Vec<ToolError>> {
+        let made = crate::held::made(&st);
         // a shot of nothing is refused, so the way back is kept
         let keep = st.iter().any(|l| l.1.contains("of")).then(|| self.state());
         // an edit never waits for a long simulation
@@ -846,7 +847,57 @@ impl Project {
         if r.is_err() {
             self.puts.clear();
         }
-        r.map_err(|v| v.into_iter().map(|e| self.made_by_code(e)).collect())
+        r.map_err(|v| self.named(v, &made))
+    }
+
+    /// What the `code` blocks made that this edit adds or changes, and what any of them says anew. Nothing about how long
+    /// it took or whether a bake was kept: the same edit gives the same reply.
+    fn code_lines(&self, new: &Scene, st: &[kiln_code::Stat]) -> Vec<String> {
+        let block = |s: &Scene, n: &str| s.code.iter().find(|c| c.name == n).cloned();
+        let ours = |x: &&kiln_code::Stat| block(new, &x.name) != block(&self.scene, &x.name);
+        let mut out: Vec<String> = st.iter().filter(ours).map(|x| crate::geolower::untimed(&x.to_string())).collect();
+        let mut others = st.iter().filter(|x| !ours(x) && !x.log.is_empty()).peekable();
+        if others.peek().is_some() {
+            let was = crate::geolower::code(&self.scene, &self.dir).unwrap_or_default();
+            let said = |x: &kiln_code::Stat| was.iter().any(|w| w.name == x.name && w.log == x.log);
+            out.extend(others.filter(|x| !said(x)).map(|x| format!("code {}:\n  {}", x.name, x.log.join("\n  "))));
+        }
+        out
+    }
+
+    /// What is wrong with an edit, on a trial run: nothing changes.
+    pub(crate) fn mistakes(&mut self, mut st: Vec<Stmt>) -> Vec<ToolError> {
+        st.retain(|s| s.1.trim() != "rewrite");
+        if st.is_empty() {
+            return vec![];
+        }
+        let made = crate::held::made(&st);
+        self.cache.assets.quick = true;
+        let r = self.edit_in(st, true);
+        self.cache.assets.quick = false;
+        self.trial = None;
+        self.puts.clear();
+        r.err().map_or(vec![], |v| self.named(v, &made))
+    }
+
+    /// Errors with the names there are: of the scene, of files, and those the edit gives (`made`).
+    fn named(&self, v: Vec<ToolError>, made: &[(usize, &'static str, String)]) -> Vec<ToolError> {
+        let said = |e| {
+            let mut e = self.made_by_code(e);
+            // the statement itself is no answer, and `rm` takes what is in the scene
+            let (at, rm) = (e.at.map(|a| a.0), e.msg.starts_with("nothing named '"));
+            let made = || made.iter().filter(|m| !rm && Some(m.0) != at);
+            crate::near::file(&mut e, &self.dir);
+            crate::near::name(&mut e, &|k| {
+                let mut all: Vec<(String, String)> = made().filter(|m| m.1 == k).map(|m| (m.2.clone(), String::new())).collect();
+                all.extend(self.names_of(k));
+                let mut seen = HashSet::new();
+                all.retain(|n| seen.insert(n.0.clone()));
+                all
+            });
+            e
+        };
+        v.into_iter().map(said).collect()
     }
 
     /// The scene `src` would make, and what an edit with it would say. Nothing changes.
@@ -941,6 +992,14 @@ impl Project {
             format!("nothing undone: {what}: somebody else changed that after your rev {rev}"),
             format!("set it by hand, or undo to={} takes both changes back", rev - 1),
         )
+    }
+
+    /// Names of the things that `code` blocks make.
+    pub(crate) fn made_names(&self) -> Vec<String> {
+        if self.scene.code.is_empty() {
+            return vec![];
+        }
+        crate::geolower::lowered(&self.scene, &self.dir).0.objects.iter().map(|o| o.name.clone()).collect()
     }
 
     /// A name that is missing here may be one that a `code` block makes: say so.
@@ -1189,6 +1248,8 @@ impl Project {
         let mut photos: Vec<crate::web::Near> = vec![];
         // `obj` lines for a part or model this edit adds: they run after the adds, in any order
         let made = made_here(&stmts);
+        let has = |n: &str| index.contains_key(&Key::Ent("obj", n.to_string()));
+        let waits = waiting(&stmts, made.keys().filter(|n| !has(n)).cloned().collect(), &has);
         let mut placed: HashSet<String> = HashSet::new();
         let mut late: Vec<(usize, String)> = vec![];
         let mut saves: Vec<(usize, crate::parts::Kv)> = vec![];
@@ -1463,6 +1524,10 @@ impl Project {
                             continue;
                         }
                     }
+                    if waits.contains(no) {
+                        late.push((*no, st.clone()));
+                        continue;
+                    }
                     match k {
                         Some(k) => match index.get(&k) {
                             Some(&i) => match crate::seqedit::merge(&lines[i].0, st) {
@@ -1606,12 +1671,14 @@ impl Project {
                         })?;
                         added.push(name);
                     }
-                    for (no, l) in &late {
-                        s = upsert(&s, std::slice::from_ref(l)).map_err(|e| vec![e.at(*no, 1)])?;
-                    }
+                    // lines about a model that waits itself come after it
+                    let on_wait = |l: &(usize, String)| wait.iter().any(|w| crate::held::mentions(&l.1, &w.1.name, ""));
+                    let (last, late): (Vec<_>, Vec<_>) = late.iter().cloned().partition(on_wait);
+                    s = after_adds(s, &late, &stmts)?;
                     if !wait.is_empty() || !tex_late.is_empty() {
                         set.extend(self.place_assets(&mut s, &wait, &tex_late, &mut notes)?);
                     }
+                    s = after_adds(s, &last, &stmts)?;
                     for p in &set {
                         p.moved(&s, &mut notes);
                     }
@@ -1773,7 +1840,7 @@ impl Project {
                                 .map(|e| map_err(e, &lines, &stmts))
                                 .collect::<Vec<_>>()
                         })?;
-                        notes.extend(st.iter().filter(|x| !x.kept).map(|x| x.to_string()));
+                        notes.extend(self.code_lines(&s, &st));
                     }
                     if self.looks {
                         notes.extend(crate::odd::blur(&self.scene, &mut s));
@@ -3119,6 +3186,27 @@ impl Project {
         Err(vec![denied(&self.file(), filetext::Denied::Changing)])
     }
 
+    /// The names there are of a kind, for an error about one that is not ([`crate::near::name`]).
+    pub fn names_of(&self, kind: &str) -> Vec<(String, String)> {
+        let own = |n: &String| (n.clone(), String::new());
+        match kind {
+            "mesh" => self.scene.meshes.iter().map(|m| own(&m.name)).collect(),
+            "mat" => self.scene.materials.iter().map(|m| own(&m.name)).collect(),
+            "obj" => self.scene.objects.iter().map(|o| own(&o.name)).collect(),
+            "part" => kiln_parts::catalog().iter().map(|p| (p.name.into(), p.desc.into())).collect(),
+            "preset" => {
+                let own = crate::library::READY.iter().map(|p| p.0);
+                crate::presets::PRESETS.iter().map(|p| p.name).chain(own).map(|n| (n.into(), String::new())).collect()
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The scene for [`crate::words`].
+    pub fn things(&self) -> crate::words::Things {
+        crate::words::Things::new(self.text())
+    }
+
     /// [`filetext::hold`], and one line when there is no place for a lock.
     pub(crate) fn hold(&mut self) -> Result<Option<std::fs::File>, ToolError> {
         let l = filetext::hold(&self.path).map_err(|d| denied(&self.file(), d))?;
@@ -3768,6 +3856,13 @@ fn rm(
                 i += 2;
                 (Some(ns), text::unquote(&n.text), n.col)
             }
+            // `rm mat Redd`: the slip is in the name, not in the kind
+            (Some(ns), Some(n)) if args.len() == 2 && !index.keys().any(|k| matches!(k, Key::Ent(_, x) if *x == text::unquote(&args[i].text) || *x == text::unquote(&n.text))) => {
+                let names: Vec<&str> = index.keys().filter_map(|k| if let Key::Ent(s, x) = k { (*s == ns).then_some(x.as_str()) } else { None }).collect();
+                let name = text::unquote(&n.text);
+                errs.push(ToolError::new("E_EDIT", format!("no {ns} '{name}'"), did_you_mean(&name, &names)).at(no, n.col));
+                return;
+            }
             _ => {
                 i += 1;
                 (None, text::unquote(&args[i - 1].text), args[i - 1].col)
@@ -3956,6 +4051,79 @@ fn made_here(stmts: &[(usize, String)]) -> HashMap<String, Option<String>> {
     out
 }
 
+/// The statements that speak of a thing this edit adds, `names`: they run after the adds, wherever they stand. What they
+/// make themselves (a lamp with `only=Mug`) is waited for as well, and later lines on the same thing keep their order.
+fn waiting(stmts: &[(usize, String)], mut names: HashSet<String>, has: &dyn Fn(&str) -> bool) -> HashSet<usize> {
+    const KINDS: &[&str] = &[
+        "obj", "cam", "light", "body", "joint", "cloth", "strands", "particles", "force", "rule", "smoke", "geo", "con", "ik", "track", "shot", "move", "lineart",
+    ];
+    let (mut out, mut keys) = (HashSet::new(), HashSet::new());
+    if names.is_empty() {
+        return out;
+    }
+    loop {
+        let n = out.len();
+        for (no, st) in stmts {
+            let t = text::tokens(st);
+            let kw = t.first().map(|t| text::keyword(&t.text)).unwrap_or_default();
+            if out.contains(no) || !KINDS.contains(&kw.as_str()) || text::is_code(st) || t.len() < 2 {
+                continue;
+            }
+            let own = text::unquote(&t[1].text);
+            // an object with a shape of its own is no part: a clash
+            let shape = kw == "obj" && t.iter().any(|t| text::kv(&t.text).is_some_and(|k| k.0 == "mesh")) && names.contains(&own);
+            let key = text::key(&t);
+            let same = key.as_ref().is_some_and(|k| keys.contains(k));
+            if shape || !(same || names.iter().any(|n| crate::held::mentions(st, n, ""))) {
+                continue;
+            }
+            out.insert(*no);
+            keys.extend(key);
+            if matches!(kw.as_str(), "obj" | "cam" | "light" | "particles" | "smoke") && !has(&own) {
+                names.insert(own);
+            }
+        }
+        if out.len() == n {
+            return out;
+        }
+    }
+}
+
+/// `s` with the lines that waited for the adds of the edit, each merged as if the scene had been there before.
+fn after_adds(s: Scene, late: &[(usize, String)], stmts: &[(usize, String)]) -> Result<Scene, Vec<ToolError>> {
+    if late.is_empty() {
+        return Ok(s);
+    }
+    let mut lines: Vec<(String, Option<usize>)> = kiln_lang::code::fold(&kiln_lang::print(&s)).lines().map(|l| (l.to_string(), None)).collect();
+    let mut index: HashMap<Key, usize> = lines.iter().enumerate().filter_map(|(i, l)| Some((text::key(&text::tokens(&l.0))?, i))).collect();
+    let mut errs = vec![];
+    for (no, st) in late {
+        let k = text::key(&text::tokens(st));
+        let at = match &k {
+            Some(k) => index.get(k).copied(),
+            None => crate::simedit::same(st, &lines),
+        };
+        let Some(i) = at else {
+            index.extend(k.map(|k| (k, lines.len())));
+            lines.push((st.clone(), Some(*no)));
+            continue;
+        };
+        let m = match k {
+            Some(_) => crate::seqedit::merge(&lines[i].0, st).map(|m| crate::look::focus_switch(st, m)),
+            None => crate::simedit::merge(&lines[i].0, st),
+        };
+        match m {
+            Ok(m) => lines[i] = (m, Some(*no)),
+            Err(m) => errs.push(ToolError::new("E_EDIT", m, "").at(*no, 1)),
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    let txt: Vec<&str> = lines.iter().map(|l| l.0.as_str()).collect();
+    kiln_lang::parse(&kiln_lang::code::unfold(&txt.join("\n"))).map_err(|es| es.iter().map(|e| map_err(e, &lines, stmts)).collect())
+}
+
 /// `s` with statement lines merged in (known names change only the keys given), re-parsed.
 fn upsert(s: &Scene, new: &[String]) -> Result<Scene, ToolError> {
     let txt = kiln_lang::print(s);
@@ -4107,6 +4275,8 @@ fn map_err(
         return ToolError::new("E_PARSE", e.msg.clone(), e.hint.clone());
     };
     match origin {
+        // a line of a block
+        Some(no) if down > 0 => ToolError::new("E_PARSE", e.msg.clone(), e.hint.clone()).at(no + down, e.col),
         Some(no) => {
             // locate the offending token of the merged line in the statement
             let tok: String = txt
@@ -4115,20 +4285,26 @@ fn map_err(
                 .take_while(|c| !c.is_whitespace())
                 .collect();
             let key = tok.split('=').next().unwrap_or("").to_string();
-            let st = stmts
-                .iter()
-                .find(|(n, _)| n == no)
-                .map(|(_, s)| s.as_str())
-                .unwrap_or("");
+            let has = |s: &str| text::tokens(s).iter().any(|t| t.text == tok || !key.is_empty() && text::kv(&t.text).is_some_and(|k| k.0 == key));
+            let last = stmts.iter().find(|(n, _)| n == no);
+            // several statements about one thing are one line: the mistake is where the word is
+            let of = last.map(|s| text::key(&text::tokens(&s.1)));
+            let other = || stmts.iter().rev().find(|s| s.0 < *no && of.as_ref().is_some_and(|k| k.is_some() && text::key(&text::tokens(&s.1)) == *k) && has(&s.1));
+            let of = last.filter(|s| has(&s.1)).or_else(other).or(last);
+            let (no, st) = of.map_or((no, ""), |s| (&s.0, s.1.as_str()));
             let col = if key.is_empty() {
                 1
             } else {
-                st.find(&key)
-                    .map(|i| st[..i].chars().count() + 1)
+                // the key itself before a name it is a part of
+                text::tokens(st)
+                    .iter()
+                    .find(|t| t.text == tok || text::kv(&t.text).is_some_and(|k| k.0 == key))
+                    .map(|t| t.col)
+                    .or(st.find(&key).map(|i| st[..i].chars().count() + 1))
                     .unwrap_or(1)
             };
             let mut hint = e.hint.clone();
-            if e.msg.starts_with("unknown statement") {
+            if e.msg.starts_with("unknown statement") && hint.contains("statements: kiln") {
                 // edit-only statements the .kiln parser does not know
                 hint += " key add rm import undo (key <obj> frame=N pos= rot= scale= vis=)";
             }

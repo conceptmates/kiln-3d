@@ -68,6 +68,15 @@ pub const FILM: &str = ".film";
 const GIVES_BACK: f32 = 0.05;
 
 impl Flow {
+    /// Whether it is drawn like `o`: only what is said about it may differ.
+    pub fn same(&self, o: &Flow) -> bool {
+        let frame = |(a, b): (&Arc<Skin>, &Arc<Skin>)| Arc::ptr_eq(a, b) || a == b;
+        (self.object, self.line, self.start) == (o.object, o.line, o.start)
+            && (&self.name, &self.films, &self.flags) == (&o.name, &o.films, &o.flags)
+            && self.frames.len() == o.frames.len()
+            && self.frames.iter().zip(&o.frames).all(frame)
+    }
+
     /// The surface at a time in frames.
     pub fn at(&self, frame: f64) -> &Arc<Skin> {
         let i = (frame.round() as i64 - i64::from(self.start)).clamp(0, self.frames.len() as i64 - 1);

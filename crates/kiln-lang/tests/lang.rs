@@ -1043,3 +1043,58 @@ fn render_view_and_lut() {
     let e = on("view=acess").unwrap_err()[0].to_string();
     assert!(e.contains("no view 'acess'") && e.contains("AgX") && e.contains("\"ACES 1.3\"") && e.starts_with("3:13"), "{e}");
 }
+
+/// The reason is the name nobody knows, not the material on the same line.
+#[test]
+fn a_material_beside_an_unknown_mesh_is_not_the_mistake() {
+    let e = |l: &str| kiln_lang::parse(&format!("kiln 1\nscene s\nmat Red base=1,0,0\n{l}\n")).unwrap_err().iter().map(|e| e.msg.clone()).collect::<Vec<_>>();
+    assert_eq!(e("obj A mesh=nope mat=Red"), ["unknown mesh 'nope'"]);
+    assert_eq!(e("obj A mat=Red"), ["mat= on an object without a mesh"]);
+}
+
+/// `joints=` with nothing behind it was written, and no command could open that file again.
+#[test]
+fn a_skin_needs_joints_and_a_rewrite_that_would_not_open_is_not_written() {
+    let e = kiln_lang::parse("scene s\nskin S").unwrap_err();
+    assert!(e.len() == 1 && e[0].msg.contains("needs joints=") && e[0].line == 2, "{e:?}");
+    kiln_lang::parse("scene s\nobj Hip\nskin S joints=Hip").unwrap();
+    use kiln_lang::filetext::{store, Denied, How};
+    let p = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rewrite-broken.kiln");
+    let seen = "kiln 1\n# mine\nscene s\nobj Hip\n";
+    std::fs::write(&p, seen).unwrap();
+    let broken = "kiln 1\nscene s\nobj Hip\nskin S joints=\n";
+    let r = store(&p, seen, "s", broken, How { anew: true, was: "" });
+    assert!(matches!(r, Err(Denied::Broken(_)) | Err(Denied::Unkept(_))), "{:?}", r.is_ok());
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), seen);
+}
+
+/// `mat=none` and `parent=none` take the material and the parent off; a thing that is called none is still found.
+#[test]
+fn none_takes_the_material_and_the_parent_off() {
+    let head = "kiln 1\nscene s\nmat Red base=1,0,0\nmesh box cube size=1\nmesh red cube size=1 mat=Red\n";
+    let read = |l: &str| kiln_lang::parse(&format!("{head}{l}\n")).unwrap();
+    let was = "obj Kid mesh=box mat=Red parent=Top pos=0,0,2";
+    // an edit of an object that has both
+    let off = kiln_lang::edit::patch_line(was, "obj Kid mat=none parent=none").unwrap();
+    let s = read(&format!("obj Top mesh=red\n{off}\nlight Lamp point power=9 parent=none\nobj Bare mesh=red mat=None"));
+    let kid = s.objects.iter().find(|o| o.name == "Kid").unwrap();
+    assert!(kid.mats.is_empty() && kid.parent.is_none() && kid.xf.pos == [0.0, 0.0, 2.0]);
+    // it is as if the word was never there, and stays so
+    let t = kiln_lang::print(&s);
+    assert!(t.contains("\nobj Kid mesh=box pos=0,0,2\n") && !t.to_lowercase().contains("none"), "{t}");
+    assert_eq!(s, read("obj Top mesh=red\nobj Kid mesh=box pos=0,0,2\nlight Lamp point power=9\nobj Bare mesh=red"));
+    assert_eq!(kiln_lang::print(&kiln_lang::parse(&t).unwrap()), t);
+    // a mesh gives up its own material, too
+    assert_eq!(read("mesh c cube mat=none"), read("mesh c cube"));
+    // so do particles and strands
+    let own = |p: &str, m: &str| read(&format!("obj Top mesh=box\nparticles P from=point rate=20 life=2{p}{m}\nstrands Top count=9{m}"));
+    assert_eq!(own(" parent=none", " mat=none"), own("", ""));
+    // things with that name are names
+    let s = read("mat none base=0,1,0\nobj none mesh=box\nobj Kid mesh=box mat=none parent=none");
+    let kid = s.objects.iter().find(|o| o.name == "Kid").unwrap();
+    assert!(kid.mats.len() == 1 && kid.parent.is_some());
+    assert_eq!(kiln_lang::parse(&kiln_lang::print(&s)).unwrap(), s);
+    // in a list of materials it is a name nobody knows
+    let e = kiln_lang::parse(&format!("{head}obj A mesh=box mat=Red,none")).unwrap_err();
+    assert!(e[0].msg.contains("unknown mat 'none'"), "{e:?}");
+}

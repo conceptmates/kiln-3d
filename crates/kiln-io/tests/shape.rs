@@ -126,7 +126,7 @@ code C {
     let (v, _) = low("code C { sphere(B, r=0.5); box(A, size=9); common(B, A) }")
         .map(|x| solid(&x.0, "B"))
         .unwrap();
-    near(v, 0.5236, 3e-3);
+    near(v, std::f64::consts::FRAC_PI_6, 3e-3);
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn bevel_shell_inset_remesh() {
     assert_eq!(open, 0);
     near(solid(&s, "D").0, 1.0 - 0.36 * 0.1, 1e-5);
     let (v, open) = solid(&s, "E");
-    near(v, 0.5236 + 0.16 * 1.0, 0.03);
+    near(v, std::f64::consts::FRAC_PI_6 + 0.16 * 1.0, 0.03);
     assert_eq!(open, 0);
 }
 
@@ -298,8 +298,8 @@ fn balls_melt_together() {
     let set: std::collections::HashSet<_> = edges.iter().collect();
     assert_eq!(set.len(), edges.len());
     assert!(edges.iter().all(|(a, b)| a != b && set.contains(&(*b, *a))));
-    near(a.0, 0.5236, 0.01);
-    assert!(b.0 > 0.5236 + 0.268, "more than both: a neck joins them");
+    near(a.0, std::f64::consts::FRAC_PI_6, 0.01);
+    assert!(b.0 > std::f64::consts::FRAC_PI_6 + 0.268, "more than both: a neck joins them");
     let e = |s: &str| low(&format!("code C {{ {s} }}")).unwrap_err();
     assert!(e("obj(mesh=blob([0, 0, 0], r=1, cell=0.001))").contains("cell="));
     assert!(e("box(A); push(A, r=1, by=1)").contains("needs a place"));

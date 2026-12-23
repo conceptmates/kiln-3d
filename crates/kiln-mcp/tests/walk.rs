@@ -472,6 +472,12 @@ fn wings_beat() {
     let g = bird("move Hero flap frames=0..48 amount=0.8");
     let z: Vec<f64> = (60..=96).map(|f| tip(&g.bones(f64::from(f)), "L")).collect();
     assert!(z.iter().all(|v| (v - z[0]).abs() < 1e-3) && far(g.place(20.0), [0.0, 0.0, 2.0]) < 1e-9, "{z:?}");
+    // the beat begins with its line: a bird that starts 5 frames later is 5 frames behind (a flock that is not one bird)
+    let [early, late] = [10, 15].map(|a| bird(&format!("move Hero flap speed=0.4 frames={a}..90")));
+    for f in 30..70 {
+        let [a, b] = [tip(&early.bones(f64::from(f)), "L"), tip(&late.bones(f64::from(f + 5)), "L")];
+        assert!((a - b).abs() < 1e-3, "f{f}: {a} {b}");
+    }
     // on its feet its wings are folded
     let w = drawn(&figure("bird_rig", "", "move Hero walk by=1", 96).unwrap());
     let b = w.bones(48.0);

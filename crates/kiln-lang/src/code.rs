@@ -457,20 +457,25 @@ pub const FOLD: char = '\u{2}';
 /// assert_eq!(kiln_lang::code::unfold(&f), s);
 /// let f = kiln_lang::code::fold("mat A {\n  rough = 1 # high {\n}\nobj B\n");
 /// assert_eq!(kiln_lang::code::unfold(&f), "mat A {\n  rough = 1 \n}\nobj B\n");
+/// // a comment in a block says nothing about the blocks after it
+/// let s = "code C {\n  // four { boxes\n  x = 1 # }\n}\nmat A {\n  base = #00ff00\n  rough = 0.2\n}\nobj B\n";
+/// let f = kiln_lang::code::fold(s);
+/// assert_eq!((f.lines().count(), kiln_lang::code::unfold(&f)), (3, s.to_string()));
 /// ```
 pub fn fold(src: &str) -> String {
-    let src = fold_code(src);
     if !src.lines().any(crate::matgraph::starts) {
-        return src;
+        return fold_code(src);
     }
+    // each piece by itself: a `//` in a code block on one line would hide the brace that ends it
     let one = |p: &str| {
         let body = p.trim_end_matches(['\n', '\r']);
-        match body.contains('\n') && crate::matgraph::starts(body) {
-            true => crate::matgraph::lines(body)[0].text.replace('\n', &FOLD.to_string()) + &p[body.len()..],
-            false => p.to_string(),
+        match body.contains('\n') {
+            true if is_code(body) => fold_code(p),
+            true if crate::matgraph::starts(body) => crate::matgraph::lines(body)[0].text.replace('\n', &FOLD.to_string()) + &p[body.len()..],
+            _ => p.to_string(),
         }
     };
-    pieces(&src).into_iter().map(one).collect()
+    pieces(src).into_iter().map(one).collect()
 }
 
 fn fold_code(src: &str) -> String {

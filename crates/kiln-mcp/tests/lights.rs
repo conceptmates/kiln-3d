@@ -102,13 +102,17 @@ fn errors_and_parse_help() {
             "add lights=interior window=Cam foo=1",
             "'foo' in add lights=",
         ),
-        ("mat G alpha=0.06", "opacity is base's 4th number"),
     ] {
         let (t, e) = s.call("edit", &json!({"kiln": l}));
         assert!(e && t.contains(want), "{l}: {t}");
     }
     let (t, e) = s.call("edit", &json!({"kiln": "light A area shape=rect size=2,1"}));
     assert!(!e, "{t}");
+    // an opacity goes to the colour's fourth number
+    let (t, e) = s.call("edit", &json!({"kiln": "mat G base=1,1,1 alpha=0.06"}));
+    assert!(!e && t.contains("read alpha=0.06 as base=1,1,1,0.06 alpha=blend"), "{t}");
+    let (t, _) = s.call("scene", &json!({}));
+    assert!(t.contains("mat G base=1,1,1,0.06 alpha=blend"), "{t}");
     // what the renderer draws is offered
     let (t, _) = s.call("inspect", &json!({"what": "help"}));
     assert!(t.contains(" fog "), "{t}");

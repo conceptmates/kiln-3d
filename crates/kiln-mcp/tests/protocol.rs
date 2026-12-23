@@ -1065,10 +1065,6 @@ fn parts_add_and_lookup() {
             "add part=table mat.top=nope",
             "E_PART at 1:1: unknown_material: ",
         ),
-        (
-            "obj Box pos=0,0,0.3\nadd part=table name=Box",
-            "E_PART at 2:1: name_taken: ",
-        ),
         ("add bolt", "E_EDIT at 1:5: 'bolt' in add"),
         ("add w=1", "E_EDIT at 1:1: add needs part=<name>"),
         ("add part=cube at=1,2", "E_EDIT at 1:1: bad at=1,2"),
@@ -1077,6 +1073,12 @@ fn parts_add_and_lookup() {
         eprintln!("ERR {src}: {t}");
         assert!(e && t.starts_with(want), "{src}: {t}");
     }
+    // in a list: held, and `undo` lets go of it first
+    let (t, e) = s.call("edit", json!({"kiln": "obj Box pos=0,0,0.3\nadd part=table name=Box"}));
+    assert!(e && t.starts_with("not in yet: 1 of 2 lines are good, held") && t.contains("E_PART at 2:1: name_taken: "), "{t}");
+    assert!(!t.contains("hang on"), "Box is there: {t}");
+    let (t, e) = s.call("edit", json!({"kiln": "undo"}));
+    assert!(!e && t.starts_with("the held list of 2 lines is gone"), "{t}");
     let (t, e) = s.call("edit", json!({"kiln": "undo"}));
     assert!(!e && t.starts_with("ok rev 4: undo to rev 2"), "{t}");
 }

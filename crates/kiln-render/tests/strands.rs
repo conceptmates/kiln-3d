@@ -82,6 +82,39 @@ fn fur_in_pt_is_as_bright_as_in_cycles() {
 }
 
 /// A stretched object does not stretch the width of its hairs (Blender's rule).
+/// `specular` of a hair's material scales its white shine and nothing else: 1 is the hair of Blender, 0 has no shine.
+#[test]
+fn specular_scales_the_white_shine_of_hair() {
+    let Some(mut s) = session() else { return };
+    for (mode, req) in modes(N) {
+        let mut fur = |base: &str, spec: &str, world: f32, light: &str| {
+            load(
+                &mut s,
+                world,
+                &format!(
+                    "mat skin base=0,0,0 rough=1 specular=0\nmat fur base={base} rough=0.35 {spec}\n\
+                     obj Skin mesh=skin mat=skin\n{light}\n{FUR} lean=3,0,0"
+                ),
+            );
+            s.render(&req).unwrap()
+        };
+        // the fur lies down, across the sun: along a hair that stands up nothing shines into the eye above it
+        let sun = "light L sun strength=12 rot=30,0,0";
+        let said = fur("0.6,0.35,0.2", "", 0.0, sun);
+        assert!(said.rgba == fur("0.6,0.35,0.2", "specular=1", 0.0, sun).rgba, "{mode}: 1 is what a hair has without the word");
+        // black hair takes all light that goes into it: what is seen of it is the white shine alone
+        let mut black = |spec: &str| mean(&fur("0,0,0", spec, 0.0, sun), N, 32);
+        let (one, half, none) = (black("specular=1"), black("specular=0.5"), black("specular=0"));
+        eprintln!("{mode}: black hair with specular 1 {one:.4?}, 0.5 {half:.4?}, 0 {none:.4?}");
+        assert!(one[1] > 0.02, "{mode}: black hair shines in the sun ({one:?})");
+        assert!((half[1] / one[1] - 0.5).abs() < 0.08, "{mode}: half the number is half the shine ({half:?} of {one:?})");
+        assert!(none[1] < 0.02 * one[1], "{mode}: no shine is left ({none:?} of {one:?})");
+        // white hair gives back all light with 1, and no more than that with any number
+        let white = mean(&fur("1,1,1", "specular=4", 0.5, ""), N, 32)[1];
+        assert!(white < 0.515, "{mode}: white hair gives back {white} of a sky of 0.5");
+    }
+}
+
 #[test]
 fn hairs_keep_their_width_on_a_stretched_body() {
     let Some(mut s) = session() else { return };

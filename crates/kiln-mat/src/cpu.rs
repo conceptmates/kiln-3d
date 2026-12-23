@@ -330,7 +330,9 @@ fn grad(h: u32, [x, y, z, w]: [f32; 4], dim: usize) -> f32 {
     }
 }
 fn snoise(p: V, dim: usize) -> f32 {
-    let p = p.map(|x| x % 100_000.0 + if x.abs() >= 1_000_000.0 { 0.5 } else { 0.0 }).cut(dim).0;
+    // the remainder is slow, and below that number it is `x` itself
+    let near = |x: f32| if x.abs() < 100_000.0 { x + 0.0 } else { x % 100_000.0 + if x.abs() >= 1_000_000.0 { 0.5 } else { 0.0 } };
+    let p = p.map(near).cut(dim).0;
     let fl = p.map(f32::floor);
     let c = fl.map(|x| x as i32 as u32);
     let f: [f32; 4] = from_fn(|i| p[i] - fl[i]);
@@ -872,8 +874,8 @@ fn map_range(mode: u32, x: V, [a, b, c, d]: [V; 4], steps: f32) -> V {
 fn run(prog: &Program, start: usize, count: u32, at: &At, look: &Look) -> [V; 17] {
     let word = |i: usize| prog.words.get(i).copied().unwrap_or(0);
     let float = |i: usize| f32::from_bits(word(i));
-    let mut r = [V::default(); REGS];
-    let mut out = [V::default(); 17];
+    let mut r = [V([0.0; 4]); REGS];
+    let mut out = [V([0.0; 4]); 17];
     let mut pc = start;
     for _ in 0..count.min(4096) {
         let (w0, imm) = (word(pc), word(pc + 1));

@@ -136,6 +136,13 @@ pub struct ResidentScene {
     strands: Option<StrandBatch>,
     /// kiln patch k120: the first pixel behind the sky and the grids of fog.
     splats_at: Option<usize>,
+    /// kiln patch k136: per object hidden, or drawn by copies; objects to keep up although they are hidden right now; per
+    /// BLAS 0 = up to date, 1 = left alone while nobody sees it, 2 = and its memory given back.
+    hidden: Vec<bool>,
+    copied: Vec<bool>,
+    awake: Vec<usize>,
+    asleep: Vec<u8>,
+    keep_hidden: bool,
     /// kiln patch k132: where the picture of a room lies behind the pixels of the sky, and what the header says without it.
     room_at: Option<usize>,
     own_sh: Option<[[f32; 4]; 9]>,
@@ -212,6 +219,8 @@ struct PrevPose {
     /// and the count again.
     params: Vec<(Buffer, u32)>,
     pending: bool,
+    /// kiln patch k153: the transforms as the card has them: reading them back from there took 60 ms a pose.
+    now: Vec<[[f32; 4]; 3]>,
 }
 
 impl GpuContext {
@@ -247,10 +256,11 @@ impl ResidentScene {
         dynamic: &[bool],
         deform: &[bool],
     ) -> Result<Self, String> {
-        Self::upload_with_pool(ctx, scene, env, include_hulls, lod_level, dynamic, deform, 0)
+        Self::upload_with_pool(ctx, scene, env, include_hulls, lod_level, dynamic, deform, 0, 0)
     }
 
-    /// kiln patch k90: [`ResidentScene::upload`] with room for `pool` mesh copies ([`ResidentScene::write_copies`]).
+    /// kiln patch k90: [`ResidentScene::upload`] with room for `pool` mesh copies ([`ResidentScene::write_copies`]). k132: and
+    /// for the light of a room with a picture of `rows` rows (0: none), written by [`ResidentScene::write_room`].
     #[allow(clippy::too_many_arguments)]
     pub fn upload_with_pool(
         ctx: &GpuContext,
@@ -261,6 +271,7 @@ impl ResidentScene {
         dynamic: &[bool],
         deform: &[bool],
         pool: usize,
+        rows: usize,
     ) -> Result<Self, String> {
         let dynamic = &super::kiln_mat::own_instances(scene, dynamic)[..]; // kiln patch m02
         let mut plan = plan_instanced_scene_dyn(scene, include_hulls, lod_level, dynamic, deform);
@@ -280,6 +291,9 @@ impl ResidentScene {
         pack_unique_meshes_into(scene, &plan, &mut v_vec, &mut i_vec, &mut m_vec);
         let verts = ctx.device.new_as_input_buffer_from_slice(&v_vec)?;
         let tri_indices = ctx.device.new_as_input_buffer_from_slice(&i_vec)?;
+        // kiln patch p01: the card has them, the trees over them need the room
+        let geometry_bytes = std::mem::size_of_val(v_vec.as_slice()) + std::mem::size_of_val(i_vec.as_slice());
+        drop((v_vec, i_vec));
         let mut accel = ctx.device.build_resident_acceleration_structure(
             &ctx.queue,
             &verts,
@@ -300,9 +314,13 @@ impl ResidentScene {
         let instances = ctx.device.new_buffer_from_slice(&plan.gpu_instances)?;
         let mut packed = pack_scene_non_geometry_only(scene, env, plan.has_transmissive, plan.has_alpha_mask);
         mat_slots.link(&mut packed.materials);
+        // kiln patch k170: behind the sky before it goes to the card, whose memory the CPU reads at a crawl
+        let room_at = (rows > 0).then_some(packed.env_pixels.len());
+        if let Some(own) = room_at {
+            packed.env_pixels.resize(own + 1 + KilnRoom::COPIES + 2 * rows * rows, [0.0; 4]);
+        }
         packed.env_header.fog.glow_info[2] = f32::from_bits(round_at);
-        let upload_bytes = std::mem::size_of_val(v_vec.as_slice())
-            + std::mem::size_of_val(i_vec.as_slice())
+        let upload_bytes = geometry_bytes
             + std::mem::size_of_val(m_vec.as_slice())
             + std::mem::size_of_val(plan.gpu_instances.as_slice())
             + packed.tex_pixels.len()
@@ -348,7 +366,12 @@ impl ResidentScene {
             moved_to: 0.0,
             strands: None,
             splats_at: None,
-            room_at: None,
+            hidden: vec![false; scene.objects.len()],
+            copied: vec![false; scene.objects.len()],
+            awake: vec![],
+            asleep: vec![0; plan.meshes.len()],
+            keep_hidden: std::env::var_os("KILN_KEEP_HIDDEN").is_some(),
+            room_at,
             own_sh: None,
         };
         me.attach_strands(ctx, scene)?;
@@ -473,6 +496,10 @@ impl ResidentScene {
         let n = self.gpu_instance_count;
         let inst = &mut self.gpu.instances.as_mut_slice::<GpuInstance>(n)[t];
         set_gpu_instance_transform(inst, m);
+        if let Some(r) = self.prev.as_mut().and_then(|p| p.now.get_mut(t)) {
+            let c = m.cols;
+            *r = [0, 1, 2].map(|i| [c[0][i], c[1][i], c[2][i], c[3][i]]);
+        }
         inst.meta[3] = self.obj_ext.get(oi).map_or(0.0, |&e| kiln_thickness(e, m)).to_bits();
         self.gpu.accel.set_instance_transform(t, m)?;
         for o in self.strands_on(oi) {
@@ -490,10 +517,63 @@ impl ResidentScene {
     pub fn set_object_visible(&mut self, oi: usize, visible: bool) -> Result<(), String> {
         let t = self.tlas_of(oi)?;
         self.gpu.accel.set_instance_visible(t, visible)?;
+        self.hidden[oi] = !visible;
         for o in self.strands_on(oi) {
             self.set_object_visible(o, visible)?; // kiln patch k87
         }
         Ok(())
+    }
+
+    /// kiln patch k136: objects that are hidden now and seen at another moment of the same picture (a shutter they come
+    /// into): they are kept up as if they were seen.
+    pub fn set_awake(&mut self, objects: Vec<usize>) {
+        self.awake = objects;
+    }
+
+    /// kiln patch k136: per BLAS, whether nobody sees an object that uses it: hidden (rays of every kind pass hidden
+    /// objects), no copies of it, no visible fur on it.
+    fn unseen(&self) -> Vec<bool> {
+        let mut unseen = vec![!self.keep_hidden; self.asleep.len()];
+        let mut seen = |o: usize| {
+            if let Some(u) = self.obj_blas.get(o).and_then(|&b| unseen.get_mut(b as usize)) {
+                *u = false;
+            }
+        };
+        for o in 0..self.obj_blas.len() {
+            if !self.hidden[o] || self.copied[o] || self.awake.contains(&o) {
+                seen(o);
+            }
+        }
+        for s in self.strands.iter().flat_map(|b| &b.slots).filter(|s| !self.hidden[s.object] || self.awake.contains(&s.body)) {
+            seen(s.object);
+            seen(s.body);
+        }
+        unseen
+    }
+
+    /// kiln patch k136: put the bodies that nobody sees to sleep and wake the others: the BLASes that need a new tree.
+    fn sleep_and_wake(&mut self) -> Result<Vec<u32>, String> {
+        let unseen = self.unseen();
+        let mut bodies: Vec<u32> = self.deform.iter().flat_map(|d| &d.slots).map(|s| s.blas).collect();
+        bodies.extend(self.strands.iter().flat_map(|b| &b.slots).map(|s| s.blas));
+        let mut new = Vec::new();
+        for b in bodies {
+            let i = b as usize;
+            match (self.asleep[i], unseen[i]) {
+                (0, true) => self.asleep[i] = 1 + u8::from(self.gpu.accel.drop_blas(b)?),
+                (1 | 2, false) => {
+                    if self.asleep[i] == 2 {
+                        self.gpu.accel.restore_blas(b)?;
+                        new.push(b);
+                    }
+                    self.asleep[i] = 0;
+                    self.pending_deform |= self.deform.is_some();
+                    self.strands.iter_mut().for_each(|s| s.pending = true);
+                }
+                _ => {}
+            }
+        }
+        Ok(new)
     }
 
     /// Overwrite the packed lights in place (same count and kinds as at upload).
@@ -509,17 +589,6 @@ impl ResidentScene {
     pub fn set_kiln_time(&mut self, seconds: f32, frame: f32) -> bool {
         let words = self.gpu.tri_mats.as_mut_slice::<u32>(self.mat_words);
         self.mat_slots.set_time(words, seconds, frame)
-    }
-
-    /// kiln patch k132: make place for the light of a room, with a picture of this many `rows`. Before the first splats are written.
-    pub fn reserve_room(&mut self, ctx: &GpuContext, rows: usize) -> Result<(), String> {
-        let own = self.gpu.env_pixels.byte_len().div_ceil(16);
-        let mut all = vec![[0.0f32; 4]; own + 1 + KilnRoom::COPIES + 2 * rows * rows];
-        let had = self.gpu.env_pixels.byte_len() / 16;
-        all[..had].copy_from_slice(&self.gpu.env_pixels.as_mut_slice::<[f32; 4]>(had)[..had]);
-        self.gpu.env_pixels = ctx.device.new_buffer_from_slice(&all)?;
-        self.room_at = Some(own);
-        Ok(())
     }
 
     /// kiln patch k132: light the scene with a room in place of the world; `None`: with the world again. The camera still sees the
@@ -723,13 +792,20 @@ impl ResidentScene {
             let inst = ctx.device.new_buffer_from_slice(&rows)?;
             let pos = ctx.device.new_device_buffer(total.max(1) as usize * 16)?;
             self.gpu.kiln_prev = Some((inst, pos));
-            self.prev = Some(PrevPose { save, params, pending: false });
+            let fixed = self.pool_base.min(n);
+            let now = self.gpu.instances.as_slice::<GpuInstance>(fixed).iter().map(|s| [s.xform_r0, s.xform_r1, s.xform_r2]).collect();
+            self.prev = Some(PrevPose { save, params, pending: false, now });
         }
         if let (Some((inst, _)), Some(p)) = (self.gpu.kiln_prev.as_mut(), self.prev.as_mut()) {
             // the pool's rows are kept by the kernel that moves it
             let n = if self.movers.is_empty() { n } else { self.pool_base };
-            let now = self.gpu.instances.as_slice::<GpuInstance>(n);
-            for (d, s) in inst.as_mut_slice::<KilnPrevInstance>(n).iter_mut().zip(now) {
+            let inst = inst.as_mut_slice::<KilnPrevInstance>(n);
+            for (d, s) in inst.iter_mut().zip(&p.now) {
+                d.rows = *s;
+            }
+            // the card's own kernels write the pool
+            let all = self.gpu.instances.as_slice::<GpuInstance>(n);
+            for (d, s) in inst.iter_mut().zip(all).skip(p.now.len()) {
                 d.rows = [s.xform_r0, s.xform_r1, s.xform_r2];
             }
             p.pending = self.deform.is_some();
@@ -829,6 +905,12 @@ impl ResidentScene {
             return Err(format!("{n} mesh copies do not fit {} slots", self.pool));
         }
         let at: Vec<usize> = protos.iter().map(|&o| self.tlas_of(o)).collect::<Result<_, _>>()?;
+        // kiln patch k136: what copies draw is seen, hidden or not
+        protos.iter().for_each(|&o| self.copied[o] = true);
+        if protos.iter().any(|&o| self.asleep[self.obj_blas[o] as usize] > 0) {
+            self.gpu.accel.touch();
+            self.commit(ctx)?;
+        }
         self.gpu.kiln_particles = true;
         let recs = self.gpu.accel.pool_protos(&at, n)?;
         if n == 0 {
@@ -1009,15 +1091,21 @@ impl ResidentScene {
         if !self.has_pending() {
             return Ok(false);
         }
+        let woken = self.sleep_and_wake()?; // kiln patch k136
+        let asleep = &self.asleep;
         let GpuUploadedScene { verts, accel, kiln_prev, .. } = &mut self.gpu;
         let verts: &Buffer = verts;
         let mut refit = std::mem::take(&mut self.rebuild); // kiln patch k90
         // kiln patch k126: a refit keeps the tree of the pose it was built in; far from that pose it is slow
-        let mut anew: Vec<u32> = Vec::new();
+        let mut anew: Vec<u32> = woken.clone();
         if let (Some(d), true) = (&mut self.deform, self.pending_deform) {
             let (all, pose) = (self.tree_every.map(|n| n > 0 && self.poses % n == 0), &d.pose);
             self.poses = self.poses.wrapping_add(1);
-            for s in &mut d.slots {
+            for s in d.slots.iter_mut().filter(|s| asleep[s.blas as usize] == 0) {
+                if woken.contains(&s.blas) {
+                    s.tree.iter_mut().for_each(|t| t.built(&pose.0, &pose.1));
+                    continue;
+                }
                 if all.unwrap_or_else(|| s.tree.as_mut().is_some_and(|t| t.wants_new(&pose.0, &pose.1))) {
                     anew.push(s.blas);
                     // the fur on it lies as it does
@@ -1025,13 +1113,13 @@ impl ResidentScene {
                     anew.extend(furs.filter(|f| f.now.flags[0] & 2 != 0 && self.obj_blas[f.body] == s.blas).map(|f| f.blas));
                 }
             }
-            self.trees_built += anew.len() as u32;
+            self.trees_built += (anew.len() - woken.len()) as u32;
         }
         let mut arg_sets: Vec<[Arg<'_>; 8]> = Vec::new();
         let mut dims: Vec<(usize, usize)> = Vec::new();
         let pso = match (&self.deform, self.pending_deform) {
             (Some(d), true) => {
-                for s in &d.slots {
+                for s in d.slots.iter().filter(|s| asleep[s.blas as usize] == 0) {
                     arg_sets.push([
                         Arg::Buffer(&s.params),
                         Arg::Buffer(verts),
@@ -1066,7 +1154,7 @@ impl ResidentScene {
         // kiln patch k87: ribbons, after the surfaces they grow on.
         let mut strand_args: Vec<([Arg<'_>; 4], usize)> = Vec::new();
         if let Some(b) = &self.strands {
-            for s in b.slots.iter().filter(|s| b.pending || (self.pending_deform && s.now.flags[0] & 2 != 0)) {
+            for s in b.slots.iter().filter(|s| asleep[s.blas as usize] == 0).filter(|s| b.pending || (self.pending_deform && s.now.flags[0] & 2 != 0)) {
                 let a = [Arg::Buffer(&s.params), Arg::Buffer(verts), Arg::Buffer(&s.points), Arg::Buffer(&s.roots)];
                 strand_args.push((a, s.vert_count.div_ceil(DEFORM_ROW).max(1) as usize));
                 refit.push(s.blas);

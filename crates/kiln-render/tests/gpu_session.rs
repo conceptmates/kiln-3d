@@ -243,7 +243,7 @@ fn kiln_ir_scene_edits() {
     let c = s.render(&req).unwrap();
     assert_ne!(b.rgba, c.rgba, "material edit did not change the image");
 
-    // Light power: re-upload of the same shot.
+    // Light power: in place; a light that goes out: re-upload of the same shot.
     let key = scene.find(kiln_ir::Kind::Object, "Key").unwrap();
     let mut tx = scene.begin();
     if let kiln_ir::ObjKind::Light(l) = &mut tx.object(key).unwrap().kind {
@@ -251,10 +251,19 @@ fn kiln_ir_scene_edits() {
     }
     let cs = tx.commit().unwrap();
     let r = s.apply(&scene, &cs, &mut assets).unwrap();
-    assert!(r.reloaded && r.reason.is_some(), "{r:?}");
-    assert_eq!(s.active(), Some(shot));
+    assert!(!r.reloaded, "{r:?}");
     let d = s.render(&req).unwrap();
     assert_ne!(c.rgba, d.rgba, "light edit did not change the image");
+    let mut tx = scene.begin();
+    if let kiln_ir::ObjKind::Light(l) = &mut tx.object(key).unwrap().kind {
+        l.power = 0.0;
+    }
+    let cs = tx.commit().unwrap();
+    let r = s.apply(&scene, &cs, &mut assets).unwrap();
+    assert!(r.reloaded && r.reason.is_some(), "{r:?}");
+    assert_eq!(s.active(), Some(shot));
+    let e = s.render(&req).unwrap();
+    assert_ne!(d.rgba, e.rgba, "light edit did not change the image");
 
     // A glTF-loaded shot refuses kiln-ir edits with a clear error.
     let g = s
