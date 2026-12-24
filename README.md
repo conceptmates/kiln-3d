@@ -15,6 +15,10 @@
   <a href="docs/INDEX.md">Docs</a>
 </p>
 
+<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/falcon.mp4"><img src="docs/img/falcon_loop.webp" alt="Seen through a falcon's eyes: wings and talons reach for a hare, miss, and chase it towards an autumn forest, rendered by Kiln" width="100%"></a>
+
+*Our remake of a video by [@camperaigg](https://x.com/camperaigg/status/2135112396972949754). 1920x1080 at 60 frames a second, every frame path traced: around 9 s a picture, around 4.5 h for the 29 s film, on one laptop GPU (RTX 3050 Laptop). Drawn with a test build of this version. Falcon, hare, forest and sound are made by our own scripts; the sky, bark and ground pictures are CC0, and the feathers use a public-domain photo ([credits](docs/CREDITS.md)).*
+
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/squirrel.mp4"><img src="docs/img/squirrel_loop.webp" alt="A leap through a misty forest onto a mossy branch, seen through the eyes of a squirrel, rendered by Kiln" width="100%"></a>
 
 *Our remake of a video by [@DanielZambrini](https://x.com/danielzambrini/status/2135352552531108343). Every frame is path traced: around 12 s a picture, around 3 h for the 30 s film, on a Mac mini (M6). Drawn with a test build of this version. Trees, squirrel, skies and sound are made by our own scripts; textures and the clover are [CC0](docs/CREDITS.md).*
@@ -53,14 +57,6 @@ Then ask your agent for a picture or a film. Needs Rust 1.99+, ffmpeg, and Linux
 - **Shots:** say what the [camera](docs/CAMERAS.md) should show, or take the camera from a [real clip](docs/TRACK.md).
 - **Help for the agent:** Kiln says [what looks fake](docs/CHECK.md) and gives the line that fixes it. 12 [looks](looks) to start from.
 - **And:** soft bodies in [physics](docs/PHYSICS.md), [picture layers](docs/LAYERS.md) as EXR, import of FBX, OBJ, STL, PLY and BVH, a [viewer](docs/VIEWER.md) where you click and move things.
-
-## Coming next
-
-**Falcon hunt**, a film we are making
-
-![Seen from a falcon: wings and talons over a meadow, and a rabbit between the talons](docs/img/next_falcon.jpg)
-
-*Our remake of a video by [@camperaigg](https://x.com/camperaigg/status/2135112396972949754). Models are ours; sky, bark and ground are [CC0](docs/CREDITS.md).*
 
 ## Gallery
 
@@ -155,6 +151,6 @@ The very first render takes some minutes and stays silent. [Full quick start](do
 
 ## Credits
 
-Built on [Jolteon](https://github.com/wrong-nebula/jolteon) and [Sculta](https://github.com/wrong-nebula/sculta), with parts from Blender and Cycles. Models, textures and skies: [CC0 from Poly Haven](docs/CREDITS.md), or ours. [All credits](docs/CREDITS.md) · [Contributing](CONTRIBUTING.md)
+Built on [Jolteon](https://github.com/wrong-nebula/jolteon) and [Sculta](https://github.com/wrong-nebula/sculta), with parts from Blender and Cycles. Models, textures and skies: [CC0 or public domain](docs/CREDITS.md), or ours. [All credits](docs/CREDITS.md) · [Contributing](CONTRIBUTING.md)
 
 [GPL-3.0-or-later](LICENSE)

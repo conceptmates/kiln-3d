@@ -11,8 +11,8 @@
 - [Open Image Denoise](https://github.com/RenderKit/oidn) (Intel, Apache-2.0) is loaded when you install it; it is not
   included.
 
-**Pictures.** All third-party assets are CC0, from [Poly Haven](https://polyhaven.com/license) if no other place is named, and are
-not in this repository, except one small photo for a test ([pine bark](https://wordpress.org/photos/photo/75768cf79b), Bigul
+**Pictures.** All third-party assets are CC0, from [Poly Haven](https://polyhaven.com/license) if no other place is named; one photo
+(Feathers) is public domain. None of them are in this repository, except one small photo for a test ([pine bark](https://wordpress.org/photos/photo/75768cf79b), Bigul
 Malayi, WordPress Photo Directory, CC0):
 
 | Asset | By | Seen in |
@@ -41,6 +41,7 @@ Malayi, WordPress Photo Directory, CC0):
 | [Withered Grass](https://polyhaven.com/a/withered_grass) | Charlotte Baglioni | falcon |
 | [Forest Leaves 03](https://polyhaven.com/a/forest_leaves_03) | Rob Tuytel, Dimitrios Savva | falcon |
 | [Bark Brown 02](https://polyhaven.com/a/bark_brown_02) | Rob Tuytel | falcon |
+| [Feathers (photo)](https://commons.wikimedia.org/wiki/File:Feathers.jpg), Wikimedia Commons, public domain | CopyrightFreePhotos | falcon |
 | [Tree Bark 03](https://polyhaven.com/a/tree_bark_03), [Bark Brown 01](https://polyhaven.com/a/bark_brown_01) | Rob Tuytel | squirrel |
 | [Bark Willow 02](https://polyhaven.com/a/bark_willow_02), [Japanese Sycamore](https://polyhaven.com/a/japanese_sycamore) | Charlotte Baglioni | squirrel |
 | [Leaves Forest Ground](https://polyhaven.com/a/leaves_forest_ground), [Roots](https://polyhaven.com/a/roots) | Dimitrios Savva, Dario Barresi | squirrel |
