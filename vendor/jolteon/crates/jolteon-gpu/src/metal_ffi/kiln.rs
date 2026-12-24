@@ -32,6 +32,9 @@ const USAGE_REFIT: usize = 1;
 const USAGE_PREFER_FAST_BUILD: usize = 1 << 1;
 /// Upper bound of the temporary BLAS build scratch (same budget as the one-shot build).
 const SCRATCH_BUDGET: usize = 64 * 1024 * 1024;
+/// kiln patch k178: the same for the updates of a resident scene. It stays with the scene: room for every tree at once was
+/// 580 MB for a furred one.
+const UPDATE_BUDGET: usize = 128 * 1024 * 1024;
 
 fn align256(n: usize) -> usize {
     (n.max(256) + 255) & !255
@@ -69,8 +72,8 @@ impl Drop for KilnLibrary {
 pub(super) struct Resident {
     /// Retained primitive descriptor of each BLAS built with refit usage (null for static BLASes).
     blas_descs: Vec<Id>,
-    /// Byte offset of each refittable BLAS's refit scratch inside `refit_scratch`.
-    refit_offsets: Vec<usize>,
+    /// Scratch memory for a refit and for a new build of each refittable BLAS, out of `refit_scratch`.
+    update_need: Vec<[usize; 2]>,
     refit_scratch: Option<MetalBuffer>,
     /// Retained instance descriptor of the TLAS (references `inst_buf` and every BLAS).
     tlas_desc: Id,
@@ -264,8 +267,8 @@ impl MetalDevice {
                 MetalAccelerationStructure { raw: ptr::null_mut(), blases: Vec::with_capacity(meshes.len()), resident: None, _mem: Vec::new() };
             let mut keep = Retained(Vec::with_capacity(meshes.len() + 1));
             let mut build_descs: Vec<(Id, usize)> = Vec::with_capacity(meshes.len());
-            let mut refit_offsets = Vec::with_capacity(meshes.len());
-            let mut refit_total = 0usize;
+            let mut update_need = Vec::with_capacity(meshes.len());
+            let (mut refit_total, mut refit_most) = (0usize, 0usize);
             let mut max_single_scratch = 256usize;
 
             // 1. One BLAS per unique mesh; refittable ones keep their descriptor.
@@ -308,12 +311,15 @@ impl MetalDevice {
                 build_descs.push((accel_desc, scratch));
                 if m.allow_update {
                     keep.0.push(msg0_id(accel_desc, sel("retain")));
-                    refit_offsets.push(refit_total);
                     // kiln patch k90: enough to build it anew too
-                    refit_total += align256(sizes.refit_scratch_buffer_size.max(sizes.build_scratch_buffer_size));
+                    let need = [sizes.refit_scratch_buffer_size, sizes.build_scratch_buffer_size].map(align256);
+                    update_need.push(need);
+                    let most = need[0].max(need[1]);
+                    refit_total += most;
+                    refit_most = refit_most.max(most);
                 } else {
                     keep.0.push(ptr::null_mut());
-                    refit_offsets.push(0);
+                    update_need.push([0; 2]);
                 }
             }
 
@@ -340,7 +346,7 @@ impl MetalDevice {
                 return Err("Metal HW-BVH: TLAS allocation failed".into());
             }
             let tlas_scratch = self.new_buffer_empty(align256(tlas_sizes.build_scratch_buffer_size))?;
-            let refit_scratch = if refit_total > 0 { Some(self.new_buffer_empty(refit_total)?) } else { None };
+            let refit_scratch = if refit_total > 0 { Some(self.new_buffer_empty(refit_total.min(UPDATE_BUDGET.max(refit_most)))?) } else { None };
             let total_scratch: usize = build_descs.iter().map(|&(_, s)| s).sum();
             let scratch_cap = total_scratch.min(SCRATCH_BUDGET.max(max_single_scratch));
             let scratch = self.new_buffer_empty(scratch_cap)?;
@@ -394,7 +400,7 @@ impl MetalDevice {
             tlas_keep.0.clear(); // owned by `Resident` from here on
             accel.resident = Some(Resident {
                 blas_descs: std::mem::take(&mut keep.0),
-                refit_offsets,
+                update_need,
                 refit_scratch,
                 tlas_desc,
                 inst_buf,
@@ -412,6 +418,16 @@ impl MetalDevice {
 }
 
 impl MetalAccelerationStructure {
+    /// kiln patch k179: every tree and what renews them. The descriptors own the trees and the vertices as well.
+    pub(crate) fn let_go(&mut self) {
+        self.resident = None;
+        for t in self.blases.drain(..).chain([std::mem::replace(&mut self.raw, ptr::null_mut())]) {
+            // SAFETY: owned (+1), and not reachable from here any more; a message to nil does nothing.
+            unsafe { msg0_void(t, sel("release")) }
+        }
+        self._mem.clear();
+    }
+
     fn resident_mut(&mut self) -> Result<&mut Resident, String> {
         self.resident.as_mut().ok_or_else(|| "acceleration structure was not built resident".to_string())
     }
@@ -547,18 +563,28 @@ impl MetalCommandQueue {
                     std::mem::transmute(objc_msgSend as *const c_void);
                 let build_fn: extern "C" fn(Id, Sel, Id, Id, Id, usize) =
                     std::mem::transmute(objc_msgSend as *const c_void);
-                let enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
+                let mut enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
+                let mut at = 0;
                 for &b in refit {
-                    let new = anew.contains(&b);
                     let b = b as usize;
-                    if new || r.rebuilt[b] {
+                    let new = r.rebuilt[b] || anew.contains(&(b as u32));
+                    let need = r.update_need[b][usize::from(new)];
+                    if at + need > scratch.byte_len() {
+                        // kiln patch k178: the next ones wait for these, in the same memory
+                        msg0_void(enc, sel("endEncoding"));
+                        enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
+                        at = 0;
+                    }
+                    let offset = at;
+                    at += need;
+                    if new {
                         build_fn(
                             enc,
                             sel("buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),
                             blases[b],
                             r.blas_descs[b],
                             scratch.raw,
-                            r.refit_offsets[b],
+                            offset,
                         );
                         continue;
                     }
@@ -569,7 +595,7 @@ impl MetalCommandQueue {
                         r.blas_descs[b],
                         ptr::null_mut(), // nil destination = refit in place
                         scratch.raw,
-                        r.refit_offsets[b],
+                        offset,
                     );
                 }
                 msg0_void(enc, sel("endEncoding"));

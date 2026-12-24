@@ -151,6 +151,14 @@ impl SceneSnapshot {
     }
 }
 
+/// The GPU has `scene`: let go of what only the upload needed, the points of strands and the pixels of pictures.
+pub(crate) fn uploaded(scene: &mut Scene) {
+    crate::strands::forget(scene);
+    for t in &mut scene.textures {
+        (t.rgba8, t.rgba32f) = Default::default();
+    }
+}
+
 /// Animated state of one light (Z-up world).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightState {
@@ -248,6 +256,8 @@ impl FrameDeltas {
 pub trait SceneSource {
     /// The static scene, uploaded once by [`crate::Session::load`].
     fn snapshot(&self) -> &SceneSnapshot;
+    /// Everything is on the GPU: let go of what only the upload needed.
+    fn uploaded(&mut self) {}
     /// Fill `out` with the absolute state of every animated property at `t` seconds (`out` arrives cleared).
     fn sample(&mut self, t: f64, out: &mut FrameDeltas);
     /// The state at `t`, a moment of the shutter interval around `centre` (motion blur). Held (constant) keys keep

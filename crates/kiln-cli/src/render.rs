@@ -190,7 +190,9 @@ pub fn run(raw: &[String]) -> ExitCode {
     }
     #[cfg(all(unix, feature = "render"))]
     let scene = a.scene.clone();
-    let code = here(a, &mut kiln_mcp::Server::new(kiln_mcp::Config::from_env()));
+    let mut srv = kiln_mcp::Server::new(kiln_mcp::Config::from_env());
+    srv.jobs.once.store(true, std::sync::atomic::Ordering::Relaxed);
+    let code = here(a, &mut srv);
     #[cfg(all(unix, feature = "render"))]
     if code == 0 && keep.is_none() {
         crate::keep::hint(scene.as_ref(), kiln_mcp::gpu::load_secs());

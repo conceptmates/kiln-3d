@@ -341,6 +341,24 @@ fn still_things_and_closed_shutters_change_nothing() {
     assert!(s.last_motion().is_none());
 }
 
+/// On Apple silicon the scene is gone before the denoiser starts, and nothing of the picture may miss it.
+#[test]
+fn the_last_picture_is_like_any_other_and_unloads_its_scene() {
+    let Some(mut s) = session() else { return };
+    let req = RenderRequest::pt(W, H, 8);
+    let mut draw = |last: bool| {
+        load(&mut s, BOX);
+        s.set_frame(5).unwrap();
+        let f = if last { s.render_last(&req) } else { s.render(&req) }.unwrap();
+        (f.rgba, s.render(&req).is_err())
+    };
+    let (any, last) = (draw(false), draw(true));
+    assert!(any.0 == last.0, "another picture");
+    assert_eq!((any.1, last.1), (false, true), "the scene is unloaded after the last picture only");
+    assert!(draw(false).0 == any.0, "the scene after it");
+    assert!(s.last_motion().is_some_and(|m| m.poses > 1), "the shutter was open");
+}
+
 #[test]
 fn a_cut_on_a_held_key_does_not_smear() {
     let Some(mut s) = session() else { return };

@@ -2,9 +2,11 @@
 //! keeps turned towards the camera and the main light and on the surface they grow from.
 
 use jolteon_gpu::StrandView;
-use jolteon_ir::{Camera, CameraProjection, KilnStrands, LightKind, Scene, SceneObject, Vec3};
+use jolteon_ir::{Aabb, Camera, CameraProjection, KilnRibbons, KilnStrands, LightKind, Mesh, Scene, SceneObject, Vec3};
 use kiln_io::mask::Mask;
 use kiln_ir::strands::{at_rest, grow_posed, Skin, Strands};
+use rayon::prelude::*;
+use std::sync::Arc;
 
 use crate::source::SceneSnapshot;
 
@@ -41,15 +43,24 @@ pub(crate) fn add(snap: &mut SceneSnapshot, body: usize, part: usize, s: &Strand
     }
     let material = material.or(o.material_override).or_else(|| m.tri_materials.first().copied()).unwrap_or(0);
     let w = g.segs + 1;
-    let mut points: Vec<[f32; 4]> = g.points.iter().map(|p| [p[0], p[2], -p[1], 0.0]).collect();
-    let mut roots = Vec::with_capacity(g.roots.len());
-    for (r, c) in g.roots.iter().zip(points.chunks_exact_mut(w)) {
+    let mut points: Vec<[f32; 4]> = g.points.par_iter().map(|p| [p[0], p[2], -p[1], 0.0]).collect();
+    let roots: Vec<[u32; 4]> = g
+        .roots
+        .par_iter().zip(points.par_chunks_exact_mut(w)).map(|(r, c)| {
         c[0][3] = r.width;
         c[1][3] = r.shade;
         let t = m.indices[r.tri as usize];
         let q = |x: f32| (x.clamp(0.0, 1.0) * 65535.0).round() as u32;
-        roots.push([t[0], t[1], t[2], q(r.bary[0]) | q(r.bary[1]) << 16]);
-    }
+        [t[0], t[1], t[2], q(r.bary[0]) | q(r.bary[1]) << 16]
+    })
+    .collect();
+    let none = || Aabb::new(Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    let bounds = points.par_iter().fold(none, |b, p| {
+        let p = Vec3::new(p[0], p[1], p[2]);
+        Aabb::new(b.min.min(p), b.max.max(p))
+    });
+    let bounds = bounds.reduce(none, |a, b| Aabb::new(a.min.min(b.min), a.max.max(b.max)));
+    let points = Arc::new(points);
     let k = KilnStrands {
         object: scene.objects.len(),
         body,
@@ -57,11 +68,12 @@ pub(crate) fn add(snap: &mut SceneSnapshot, body: usize, part: usize, s: &Strand
         blade: s.blade,
         segs: g.segs as u32,
         ramp: [s.root, s.tip],
-        points,
-        roots,
+        points: points.clone(),
+        roots: roots.into(),
     };
-    let root_uv: Vec<_> = g.roots.iter().map(|r| jolteon_ir::Vec2::new(r.uv[0], r.uv[1])).collect();
-    scene.meshes.push(k.mesh(&format!("{name}.strands"), &root_uv, material).into());
+    let uvs = g.roots.iter().map(|r| jolteon_ir::Vec2::new(r.uv[0], r.uv[1])).collect();
+    let ribbons = Some(KilnRibbons::new(k.segs, points, uvs));
+    scene.meshes.push(Mesh { name: format!("{name}.strands"), tri_materials: vec![material], bounds, kiln_ribbons: ribbons, ..Mesh::default() }.into());
     let id = scene.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
     let mut so = SceneObject::new(id, format!("{name}.strands"), scene.meshes.len() - 1);
     so.material_override = Some(material);
@@ -74,6 +86,15 @@ pub(crate) fn add(snap: &mut SceneSnapshot, body: usize, part: usize, s: &Strand
     // Both keep a place of their own in the ray tracing scene.
     snap.dynamic[body] = true;
     snap.dynamic.push(true);
+}
+
+/// The strands are on the GPU: nothing of `scene` needs their points any more.
+pub(crate) fn forget(scene: &mut Scene) {
+    for k in &mut scene.kiln_strands {
+        (k.points, k.roots) = Default::default();
+        let m = &mut scene.meshes[scene.objects[k.object].mesh_idx];
+        *m = m.without_ribbons().into();
+    }
 }
 
 /// What the ribbons turn to in a `width` x `height` picture; `None` without strands.

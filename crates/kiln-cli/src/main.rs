@@ -22,6 +22,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+/// Large blocks go back to the system when they are let go.
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOC: kiln_io::alloc::Direct = kiln_io::alloc::Direct;
+
 const USAGE: &str = "usage:
   kiln import <file.glb|gltf|obj|stl|ply|fbx|bvh|spz|sequence.json> [--scale N] [--up y|z] [--extras extras.json] [-o scene.kiln]
   kiln check <scene.kiln> [--deep]      errors as file:line:col: msg (hint); exit 1 on error

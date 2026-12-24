@@ -400,6 +400,8 @@ struct ShotMotion<'a> {
     deltas: FrameDeltas,
     /// Of the picture, px.
     size: [u32; 2],
+    /// The scene is not needed after this picture.
+    last: bool,
 }
 
 impl KilnMotion for ShotMotion<'_> {
@@ -434,6 +436,12 @@ impl KilnMotion for ShotMotion<'_> {
     }
     fn travel(&self) -> Option<f32> {
         self.plan.camera_only.then_some(self.plan.px)
+    }
+    fn traced(&mut self, ctx: &GpuContext) -> std::result::Result<(), String> {
+        if self.last {
+            self.shot.resident.let_go(ctx)?;
+        }
+        Ok(())
     }
 }
 
@@ -762,6 +770,8 @@ pub struct Session {
     device: String,
     camera_override: Option<Camera>,
     pt_seed: u32,
+    /// The picture that is asked for is the last one of its shot ([`Session::render_last`]).
+    last: bool,
     passes_on: bool,
     passes: Option<Passes>,
     /// kiln-comp for the path tracer's Glare Bloom, on its own wgpu device (jolteon drives Vulkan / Metal
@@ -949,6 +959,7 @@ impl Session {
             device,
             camera_override: None,
             pt_seed: RenderConfig::default().seed,
+            last: false,
             passes_on: false,
             passes: None,
             comp: None,
@@ -1146,7 +1157,7 @@ impl Session {
             .ok_or_else(|| input_err("no shot loaded"))
     }
 
-    fn upload(&self, source: Src) -> Result<Shot> {
+    fn upload(&self, mut source: Src) -> Result<Shot> {
         let t0 = Instant::now();
         self.ctx.kiln_build.set(0); // k160: each scene starts with the smallest path tracer
         let snap = source.get().snapshot();
@@ -1207,9 +1218,7 @@ impl Session {
                 .attach_deform(&self.ctx, &snap.deform.as_input())
                 .map_err(gpu_err)?;
         }
-        for k in &mut scene.kiln_strands {
-            (k.points, k.roots) = Default::default(); // on the GPU now
-        }
+        crate::source::uploaded(&mut scene);
         let info = ShotInfo {
             name: snap.name.clone(),
             objects: snap.scene.objects.len(),
@@ -1221,6 +1230,10 @@ impl Session {
             upload_bytes: resident.upload_bytes(),
             warnings: snap.warnings.iter().cloned().chain(fog_warning).chain(crate::splats::warning(source.splats(), &snap.scene.camera)).collect(),
         };
+        match &mut source {
+            Src::Dyn(s) => s.uploaded(),
+            Src::Ir(s) => s.uploaded(),
+        }
         Ok(Shot {
             source,
             time: None,
@@ -1572,6 +1585,8 @@ impl Session {
     }
 
     /// Render the active shot in its current state. A stereo camera draws both eyes, each in its part of the picture.
+    ///
+    /// The last picture of a scene: [`Session::render_last`].
     pub fn render(&mut self, req: &RenderRequest) -> Result<Frame> {
         req.validate()?;
         let i = self.active_index()?;
@@ -1582,7 +1597,10 @@ impl Session {
             _ => None,
         };
         match pair {
-            Some(p) => self.render_pair(req, i, p.layout),
+            Some(p) => {
+                self.last = false; // the other eye sees it too
+                self.render_pair(req, i, p.layout)
+            }
             None if self.still && req.mode == Mode::Pt => self.render_still(req),
             None => self.render_one(req),
         }
@@ -1701,7 +1719,10 @@ impl Session {
     }
 
     fn render_still(&mut self, req: &RenderRequest) -> Result<Frame> {
+        // only a picture that is drawn whole is one render, all others draw the scene several times
+        let end = std::mem::take(&mut self.last);
         let whole = |s: &mut Self, why| {
+            s.last = end;
             s.last_still = Some(StillStats { traced: 1.0, rays: 1.0, whole: Some(why) });
             s.render_one(req)
         };
@@ -1957,8 +1978,20 @@ impl Session {
         Ok(r)
     }
 
+    /// [`Session::render`] of a picture without layers, and the active shot is unloaded. On Apple silicon a `pt` picture with
+    /// motion blur gives the memory of the scene to the denoiser, as soon as the last sample is traced.
+    pub fn render_last(&mut self, req: &RenderRequest) -> Result<Frame> {
+        let i = self.active_index()?;
+        self.last = true;
+        let r = self.render(req);
+        self.last = false;
+        self.unload(ShotId(i))?;
+        r
+    }
+
     fn render_one(&mut self, req: &RenderRequest) -> Result<Frame> {
         let i = self.active_index()?;
+        let end = std::mem::take(&mut self.last); // not after the light of the room or a layer
         // the layers of a picture have its light, and show its materials in another way
         if !self.lay.making {
             self.light_room(i, req)?;
@@ -2027,7 +2060,7 @@ impl Session {
         ctx.stage("plan", ms(t0));
         if plan.is_none() && sh.off_pose {
             let still = MotionPlan { centre: sh.time.unwrap_or_default(), len: 0.0, times: Vec::new(), px: 0.0, camera_only: false };
-            ShotMotion { shot: sh, plan: &still, camera: None, deltas: FrameDeltas::default(), size: [req.width, req.height] }
+            ShotMotion { shot: sh, plan: &still, camera: None, deltas: FrameDeltas::default(), size: [req.width, req.height], last: false }
                 .pose(ctx, 0)
                 .map_err(gpu_err)?;
             sh.off_pose = false;
@@ -2147,6 +2180,7 @@ impl Session {
                             camera: *camera_override,
                             size: [req.width, req.height],
                             deltas: FrameDeltas::default(),
+                            last: false,
                         };
                         let r = render_realtime_motion_gpu(ctx, &mut m, &cfg, rt);
                         rt.mark_scene_changed();
@@ -2224,6 +2258,7 @@ impl Session {
                         camera: *camera_override,
                         size: [req.width, req.height],
                         deltas: FrameDeltas::default(),
+                        last: end,
                     };
                     let (out, (pose, trace)) =
                         render_scene_gpu_motion(ctx, &mut m, &cfg, glare).map_err(gpu_err)?;

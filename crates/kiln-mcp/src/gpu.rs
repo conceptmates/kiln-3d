@@ -20,6 +20,8 @@ pub struct GpuRender {
     /// `render still=auto`: the scene of the last sync asks for it, a film is being made with it, and how its frames were.
     still: bool,
     filming: bool,
+    /// The picture that is being made is the last one of the scene.
+    last: bool,
     sum: std::cell::RefCell<kiln_render::StillSum>,
     /// Pictures that are too small ([`crate::geolower::small`]), and what was said of them last.
     small: (String, String),
@@ -104,6 +106,7 @@ impl GpuRender {
             drawn: vec![],
             still: false,
             filming: false,
+            last: false,
             sum: Default::default(),
             small: Default::default(),
             fresh: None,
@@ -147,7 +150,7 @@ impl GpuRender {
         let before = kiln_render::prepared_secs();
         let t = Instant::now();
         let _step = kiln_io::times::step("picture");
-        let f = self.s.render(&Self::req(req)).map_err(conv)?;
+        let f = if self.last { self.s.render_last(&Self::req(req)) } else { self.s.render(&Self::req(req)) }.map_err(conv)?;
         if self.drawn.contains(&req.mode) && req.spp > 1 {
             crate::first::timed(req.mode, [req.w, req.h], req.spp, t.elapsed().as_secs_f64());
         }
@@ -426,6 +429,13 @@ impl RenderBackend for GpuRender {
             h: f.height,
             rgba: f.rgba,
         })
+    }
+    fn last_frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError> {
+        self.last = true;
+        let r = self.frame(frame, req);
+        self.last = false;
+        self.on = Slot::default(); // the session let go of it
+        r
     }
     fn video(
         &mut self,

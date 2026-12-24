@@ -9,6 +9,8 @@
 //! * [`prim`]: procedural primitive meshes.
 //!
 //! Units: metres, radians, linear colour, Z-up (Blender). glTF is Y-up: converted here, nowhere else.
+#[cfg(target_os = "macos")]
+pub mod alloc;
 pub mod backdrop;
 pub mod bounds;
 pub mod code;

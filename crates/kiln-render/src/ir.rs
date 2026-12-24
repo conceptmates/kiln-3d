@@ -218,7 +218,7 @@ fn own_place(snap: &mut crate::SceneSnapshot) {
         of[o.mesh_idx] += 1;
     }
     for (o, d) in snap.scene.objects.iter().zip(&mut snap.dynamic) {
-        *d |= o.visible && (of[o.mesh_idx] > 1 || snap.scene.meshes[o.mesh_idx].indices.len() > MERGED);
+        *d |= o.visible && (of[o.mesh_idx] > 1 || snap.scene.meshes[o.mesh_idx].drawn().1 > MERGED);
     }
 }
 
@@ -832,6 +832,9 @@ impl IrSource {
 impl SceneSource for IrSource {
     fn snapshot(&self) -> &SceneSnapshot {
         self.gltf.snapshot()
+    }
+    fn uploaded(&mut self) {
+        crate::source::uploaded(&mut self.gltf.snapshot_mut().scene);
     }
     fn sample(&mut self, t: f64, out: &mut FrameDeltas) {
         self.gltf.sample(t, out);

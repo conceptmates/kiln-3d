@@ -266,6 +266,8 @@ fn compositor_drops(s: &Scene) -> Vec<String> {
 /// assert_eq!(kiln_mcp::look::drops_line(&s, d, "cycles", true).unwrap(), "! cycles drops: colour and gloss patterns on 1 mat; mode=pt keeps them");
 /// let s = kiln_lang::parse("kiln 1\nscene s\nlight Panel area power=9 spread=30\n").unwrap();
 /// assert_eq!(kiln_mcp::look::drops_line(&s, d, "eevee", true).unwrap(), "! eevee drops: spread= of Panel (its light goes everywhere); engine=cycles, or mode=pt, keeps it");
+/// let s = kiln_lang::parse("kiln 1\nscene s\nmat m clearcoat=1 clearcoat_tex=\"a.png\" specular_tex=\"b.png\"\n").unwrap();
+/// assert_eq!(kiln_mcp::look::drops_line(&s, d, "pt", true).unwrap(), "! pt drops: specular_tex on 1 mat; mode=blender keeps it");
 /// let s = kiln_lang::parse("kiln 1\nscene s\nrender lut=a.cube\n").unwrap();
 /// assert_eq!(kiln_mcp::look::drops_line(&s, d, "cycles", true).unwrap(), "! cycles drops: lut=a.cube (fast and pt use it)");
 /// ```
@@ -280,6 +282,18 @@ pub fn drops_line(s: &Scene, dir: &Path, mode: &str, blender: bool) -> Option<St
             .count();
         if n > 0 {
             d.push(format!("{PROGRAMS} on {}", mats(n)));
+        }
+    }
+    if matches!(mode, "fast" | "pt") {
+        // pictures that only Blender reads; their numbers count everywhere
+        use kiln_ir::TexSlot as T;
+        let lost = [T::Transmission, T::Specular, T::SpecularColor, T::Aniso];
+        let of = |m: &&kiln_ir::Material| m.tex.iter().any(|t| lost.contains(&t.slot));
+        let n = s.materials.iter().filter(of).count();
+        if n > 0 {
+            let used = lost.iter().filter(|l| s.materials.iter().any(|m| m.tex.iter().any(|t| t.slot == **l)));
+            let keys: Vec<String> = used.map(|l| format!("{}_tex", l.key())).collect();
+            d.push(format!("{} on {}", keys.join(", "), mats(n)));
         }
     }
     if d.is_empty() {
@@ -665,6 +679,34 @@ pub fn toon_lines(s: &Scene) -> String {
     out
 }
 
+/// Said with every picture: light that the scene does not ask for. In a dark plain world with polished metal every
+/// shiny surface, skin and cloth too, mirrors a soft studio sky ([`Scene::reflect`]). Two copies of a scene, one with
+/// `reflect=0`, differ by a whole stop in places, and without this line nothing tells why.
+///
+/// ```
+/// let w = "kiln 1\nscene s\nworld color=0.012,0.015,0.035\nmat chrome base=0.9,0.9,0.95 metal=1 rough=0.2\n";
+/// let line = |t: &str| kiln_mcp::look::studio_line(&kiln_lang::parse(t).unwrap());
+/// assert!(line(w).unwrap().starts_with("! studio light added: dark world, polished metal chrome"));
+/// for own in ["reflect=0", "reflect=1", "strength=100"] {
+///     assert_eq!(line(&w.replace("0.035", &format!("0.035 {own}"))), None);
+/// }
+/// assert_eq!(line(&w.replace("rough=0.2", "rough=0.5")), None);
+/// ```
+pub fn studio_line(s: &Scene) -> Option<String> {
+    if s.world.reflect.is_some() || s.reflect() <= 0.0 {
+        return None;
+    }
+    let names = polished(s);
+    let names = names[..names.len().min(3)].join(",");
+    Some(format!("! studio light added: dark world, polished metal {names}, so all shiny surfaces mirror a soft grey sky; world reflect=0 leaves it out, reflect=1 keeps it"))
+}
+
+/// Metal that mirrors the world, by name.
+fn polished(s: &Scene) -> Vec<&str> {
+    let shines = |m: &&kiln_ir::Material| m.emit_strength > 0.0 && m.emit.iter().any(|&c| c > 0.0);
+    s.materials.iter().filter(|m| m.metal >= 0.7 && m.rough < 0.35 && !shines(m)).map(|m| m.name.as_str()).collect()
+}
+
 /// `scene open` line when polished metal faces a dark plain world: a mirror of black renders
 /// black with lit edges (agent test v3 motion: the "silver" prism read as a dark outline in both
 /// K3 runs).
@@ -682,16 +724,7 @@ pub fn metal_line(s: &Scene) -> Option<String> {
     if s.world.pictured() || lum >= 0.05 {
         return None;
     }
-    let names: Vec<&str> = s
-        .materials
-        .iter()
-        .filter(|m| {
-            m.metal >= 0.7
-                && m.rough < 0.35
-                && !(m.emit_strength > 0.0 && m.emit.iter().any(|&c| c > 0.0))
-        })
-        .map(|m| m.name.as_str())
-        .collect();
+    let names = polished(s);
     if names.is_empty() || s.reflect() > 0.0 && s.world.reflect.is_some() {
         return None;
     }

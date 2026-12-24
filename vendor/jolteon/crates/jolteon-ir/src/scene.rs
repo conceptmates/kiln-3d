@@ -35,6 +35,8 @@ pub struct Mesh {
     pub provenance: Vec<ProvenanceRecord>,
     /// Per-triangle index into `provenance` (`u32::MAX` = no record). Empty when the mesh has none.
     pub tri_provenance: Vec<u32>,
+    /// kiln patch k177: ribbons of strands instead of positions and triangles; `tri_materials` has one entry then.
+    pub kiln_ribbons: Option<KilnRibbons>,
 }
 
 /// One source face group as written by Sculta: persistent lineage (unique within its part),
@@ -1299,7 +1301,7 @@ impl KilnFog {
 }
 
 /// kiln patch k87: strands (fur, hair, grass) drawn as ribbons. Their triangles are the mesh of an object of their own
-/// ([`KilnStrands::mesh`]); the GPU turns the ribbons towards the camera whenever it, the light or the surface moves.
+/// ([`KilnRibbons`]); the GPU turns the ribbons towards the camera whenever it, the light or the surface moves.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KilnStrands {
     /// Index into `Scene::objects` of the strands, and of the object they grow on (they share its transform).
@@ -1314,9 +1316,9 @@ pub struct KilnStrands {
     pub ramp: [f32; 2],
     /// `segs + 1` points per strand in object space, root first; `w` of the first = width, of the second = brightness.
     /// Emptied once they are on the GPU.
-    pub points: Vec<[f32; 4]>,
+    pub points: std::sync::Arc<Vec<[f32; 4]>>,
     /// Per strand: corners of the root triangle and the weights of the second and third as two 16 bit fractions.
-    pub roots: Vec<[u32; 4]>,
+    pub roots: std::sync::Arc<Vec<[u32; 4]>>,
 }
 
 impl Mesh {
@@ -1327,44 +1329,75 @@ impl Mesh {
     }
 }
 
-impl KilnStrands {
-    /// Ribbons at rest facing up, with the root's texture coordinates: right in place and size for the first BVH.
-    pub fn mesh(&self, name: &str, uvs: &[Vec2], material: u32) -> Mesh {
-        let (w, per) = (self.segs as usize + 1, 2 * self.segs as usize + 1);
-        let n = self.points.len() / w;
-        let mut m = Mesh { name: name.into(), ..Mesh::default() };
-        m.positions.reserve(n * per);
-        m.indices.reserve(n * (per - 2));
+/// kiln patch k177: the ribbons of strands at rest, facing up, with the root's texture coordinates: right in place and size for
+/// the first BVH. Worked out where they are packed for the card; as positions, normals and triangles of a mesh they were most of
+/// the memory a furred scene took.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KilnRibbons {
+    segs: usize,
+    /// As in [`KilnStrands::points`].
+    points: std::sync::Arc<Vec<[f32; 4]>>,
+    /// One per strand.
+    uvs: Vec<Vec2>,
+    /// Half the width at each point, relative to the root's width.
+    half: Vec<f32>,
+}
+
+impl KilnRibbons {
+    /// ```
+    /// use jolteon_ir::{KilnRibbons, Vec2};
+    /// // one straight strand of two pieces, 0.2 wide at its root
+    /// let r = KilnRibbons::new(2, vec![[0.0, 0.0, 0.0, 0.2], [1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 0.0]].into(), vec![Vec2::new(0.5, 0.25)]);
+    /// assert_eq!((r.verts(), r.tris()), (5, 3));
+    /// assert_eq!([r.tri(0), r.tri(1), r.tri(2)], [[0, 1, 2], [1, 3, 2], [2, 3, 4]]);
+    /// let (a, b) = (r.vertex(0).0, r.vertex(1).0);
+    /// assert!(((b - a).len() - 0.2).abs() < 1e-6 && (a + b).len() < 1e-6);
+    /// assert_eq!((r.vertex(4).0.x, r.vertex(4).1.y), (2.0, 0.25));
+    /// ```
+    pub fn new(segs: u32, points: std::sync::Arc<Vec<[f32; 4]>>, uvs: Vec<Vec2>) -> Self {
+        let half = (0..=segs).map(|k| 1.0 - (k as f32 / segs as f32).powf(3.2)).collect();
+        KilnRibbons { segs: segs as usize, points, uvs, half }
+    }
+
+    pub fn verts(&self) -> usize {
+        self.points.len() / (self.segs + 1) * (2 * self.segs + 1)
+    }
+
+    pub fn tris(&self) -> usize {
+        self.points.len() / (self.segs + 1) * (2 * self.segs - 1)
+    }
+
+    /// Place and texture coordinates of vertex `i`: two at each point of a strand, one at its tip.
+    pub fn vertex(&self, i: usize) -> (Vec3, Vec2) {
+        let (w, per) = (self.segs + 1, 2 * self.segs + 1);
+        let (s, k) = (i / per, i % per / 2);
+        let c = &self.points[s * w..s * w + w];
         let at = |p: &[f32; 4]| Vec3::new(p[0], p[1], p[2]);
-        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        for (s, c) in self.points.chunks_exact(w).enumerate() {
-            let first = m.positions.len() as u32;
-            for k in 0..w {
-                let (a, b) = (at(&c[k.saturating_sub(1)]), at(&c[(k + 1).min(w - 1)]));
-                let t = k as f32 / self.segs as f32;
-                let side = (b - a).cross(Vec3::new(0.31, 0.17, 0.93)).normalize() * (0.5 * c[0][3] * (1.0 - t.powf(3.2)));
-                let p = at(&c[k]);
-                if k + 1 < w {
-                    m.positions.extend([p - side, p + side]);
-                } else {
-                    m.positions.push(p);
-                }
-                lo = lo.min(p);
-                hi = hi.max(p);
-            }
-            for k in 0..self.segs {
-                let a = first + 2 * k;
-                m.indices.push([a, a + 1, a + 2]);
-                if k + 1 < self.segs {
-                    m.indices.push([a + 1, a + 3, a + 2]);
-                }
-            }
-            m.uvs.extend(std::iter::repeat_n(uvs.get(s).copied().unwrap_or(Vec2::new(0.0, 0.0)), per));
+        let (p, uv) = (at(&c[k]), self.uvs.get(s).copied().unwrap_or(Vec2::new(0.0, 0.0)));
+        if k == self.segs {
+            return (p, uv);
         }
-        m.normals = vec![Vec3::new(0.0, 0.0, 1.0); m.positions.len()];
-        m.tri_materials = vec![material; m.indices.len()];
-        m.bounds = Aabb::new(lo, hi);
-        m
+        let (a, b) = (at(&c[k.saturating_sub(1)]), at(&c[k + 1]));
+        let side = (b - a).cross(Vec3::new(0.31, 0.17, 0.93)).normalize() * (0.5 * c[0][3] * self.half[k]);
+        (if i % per % 2 == 0 { p - side } else { p + side }, uv)
+    }
+
+    pub fn tri(&self, i: usize) -> [u32; 3] {
+        let per = 2 * self.segs - 1;
+        let a = (i / per * (2 * self.segs + 1) + i % per / 2 * 2) as u32;
+        if i % per % 2 == 0 { [a, a + 1, a + 2] } else { [a + 1, a + 3, a + 2] }
+    }
+}
+
+impl Mesh {
+    /// kiln patch k177: how many vertices and triangles it is drawn with.
+    pub fn drawn(&self) -> (usize, usize) {
+        self.kiln_ribbons.as_ref().map_or((self.positions.len(), self.indices.len()), |r| (r.verts(), r.tris()))
+    }
+
+    /// kiln patch k177: what is left of the ribbons of strands once the card has them: a name, a box and a material.
+    pub fn without_ribbons(&self) -> Mesh {
+        Mesh { name: self.name.clone(), bounds: self.bounds, tri_materials: self.tri_materials.clone(), ..Mesh::default() }
     }
 }
 

@@ -217,6 +217,8 @@ pub struct Jobs {
     /// Memory of the card, looked at while the renderer waits for work ([`Jobs::watch_card`]).
     card: Mutex<Option<Card>>,
     watch: AtomicBool,
+    /// This program ends after its one job (`kiln render`): a scene can go with its last picture.
+    pub once: AtomicBool,
 }
 
 impl Jobs {
@@ -1289,7 +1291,12 @@ fn run_native(
                 }
                 for (i, f) in w.frames.iter().enumerate() {
                     jobs.stopped(w.job)?;
-                    let img = if many { b.film_frame(*f, &w.req) } else { b.frame(*f, &w.req) }?;
+                    let last = !many && w.layers.is_none() && jobs.once.load(std::sync::atomic::Ordering::Relaxed);
+                    let img = match (many, last) {
+                        (true, _) => b.film_frame(*f, &w.req),
+                        (_, true) => b.last_frame(*f, &w.req),
+                        _ => b.frame(*f, &w.req),
+                    }?;
                     if let Some(out) = out {
                         let p = frame_path(out, *f, many);
                         if let Some(d) = p.parent() {

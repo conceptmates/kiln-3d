@@ -655,6 +655,28 @@ fn inline_images() {
     assert_eq!(content(&r).len(), 1, "an image is delivered once");
 }
 
+/// The same scene with and without `reflect=0` gives two pictures: every render tells that Kiln added light by itself.
+#[test]
+fn a_render_tells_of_light_the_scene_does_not_ask_for() {
+    let d = fixture("studio");
+    let scene = |world: &str| {
+        format!("kiln 1\nscene s\ntimeline fps=24 frames=0..1\nworld color=0.03,0.012,0.008{world}\nmat wire base=0.6,0.5,0.4 metal=1 rough=0.25\nmesh ball sphere r=0.5\nobj ball mesh=ball mat=wire\nlight key area power=80 size=1,1 pos=2,-2,3 rot=45,0,45\ncam c fov=40 pos=0,-4,0 rot=90,0,0\n")
+    };
+    for (i, (world, told)) in [("", true), (" reflect=0", false), (" reflect=1", false)].into_iter().enumerate() {
+        let name = format!("studio{i}.kiln");
+        std::fs::write(d.join(&name), scene(world)).unwrap();
+        // a session of its own for each: what was said once is not said again
+        for mode in ["fast", "pt", "blender"] {
+            let mut s = Srv::start(&d, &[]);
+            let (t, e) = s.call("scene", json!({"open": name}));
+            assert!(!e, "{t}");
+            let (t, e) = s.call("render", json!({"mode": mode, "frames": "0", "wait": true}));
+            assert!(!e && t.contains("done"), "{t}");
+            assert_eq!(t.contains("\n! studio light added: dark world, polished metal wire"), told, "{mode}{world}: {t}");
+        }
+    }
+}
+
 /// Agent-test v2 changes: stills from the video pass, render wait=true, check=image,
 /// inspect image/color/frames, mode drop lines, Blender missing said once at open.
 #[test]

@@ -61,12 +61,12 @@ const _: () = assert!(std::mem::size_of::<GpuInstance>() == 112);
 pub fn kiln_rich(scene: &Scene) -> bool {
     let f = &scene.kiln_fog;
     let world = scene.volume.is_active() && f.noise[0] > 0.0;
-    world || f.land.is_some() || f.clouds.is_some() || scene.kiln_splats || !scene.kiln_strands.is_empty() || !f.bodies.is_empty() || scene.materials.iter().any(|m| m.textures.kiln_sss[3] > 0.0)
+    world || f.land.is_some() || f.clouds.is_some() || scene.kiln_splats || !scene.kiln_strands.is_empty() || !f.bodies.is_empty() || scene.materials.iter().any(|m| m.textures.kiln_sss[3] > 0.0 || m.textures.kiln_coat[2].is_some())
 }
 
 /// kiln patch k155: the parts of the path tracer that a build can lack, in the order of the bits of `KILN_PARTS` (`KILN_PART`,
 /// `KILN_ALSO` and `KILN_SURE` in `shaders.metal`), and whether a scene needs them.
-pub const PARTS: [(&str, fn(&Scene) -> bool); 17] = [
+pub const PARTS: [(&str, fn(&Scene) -> bool); 18] = [
     ("fog", |s| s.volume.is_active() || !s.kiln_fog.bodies.is_empty() || s.kiln_fog.land.is_some()),
     // of the renderer below: relief, wear, dust, scratches, decals
     ("detail", |s| {
@@ -92,6 +92,7 @@ pub const PARTS: [(&str, fn(&Scene) -> bool); 17] = [
     ("splats", |s| s.kiln_splats),
     ("bodies", |s| !s.kiln_fog.bodies.is_empty()),
     ("particles", |_| false), // known from what was uploaded: `kiln_parts` too
+    ("coat", |s| s.materials.iter().any(|m| m.textures.kiln_coat != [None; 3])),
 ];
 
 const fn mask(parts: &[usize]) -> u32 {
@@ -107,11 +108,11 @@ const fn mask(parts: &[usize]) -> u32 {
 /// because the graphics card's driver compiles each for up to a minute or two when it is first used.
 pub const BUILDS: [(&str, u32); 6] = [
     ("lean", 0),
-    ("fur", mask(&[9, 10])),
-    ("film", mask(&[0, 6, 9, 10, 11])),
+    ("fur", mask(&[9, 10, 17])),
+    ("film", mask(&[0, 6, 9, 10, 11, 17])),
     ("sparks", mask(&[0, 6, 16])),
-    ("plain", mask(&[0, 1, 2, 3, 4, 5, 6, 7, 8])),
-    ("whole", mask(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])),
+    ("plain", mask(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 17])),
+    ("whole", mask(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])),
 ];
 
 /// Is one of the switches for tried things set, by the names of its variables?
@@ -211,7 +212,7 @@ pub struct InstancedScenePlan {
     pub obj_tlas: Vec<u32>,
 }
 
-/// 368-byte per-material GPU payload (matches `GpuMaterial` in `shaders.metal`).
+/// 384-byte per-material GPU payload (matches `GpuMaterial` in `shaders.metal`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuMaterial {
@@ -238,8 +239,9 @@ pub struct GpuMaterial {
     pub det9: [f32; 4],               // kiln k82: translucency colour.rgb, weight
     pub det10: [u32; 4], // kiln k82: translucency weight / colour texture id + 1, colour = base colour (0/1); k83: subsurface anisotropy bits
     pub det11: [f32; 4], // kiln k83: subsurface mean free path.rgb (m), weight
+    pub det12: [u32; 4], // kiln k175: clear coat: weight / roughness / normal texture id + 1, normal scale bits
 }
-const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 368);
+const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 384);
 
 /// 96-byte world-space OBB decal layer payload (matches `GpuDecal` in `shaders.metal`).
 #[repr(C)]
@@ -649,7 +651,8 @@ pub fn plan_instanced_scene_dyn(
         let Some(mesh) = scene.meshes.get(obj.mesh_idx) else {
             continue;
         };
-        if mesh.indices.is_empty() || mesh.positions.is_empty() {
+        let (verts, tris) = mesh.drawn();
+        if verts == 0 || tris == 0 {
             continue;
         }
         visible_objs.push(oi);
@@ -722,7 +725,7 @@ pub fn plan_instanced_scene_dyn(
     let found: Vec<std::sync::OnceLock<bool>> = ask.iter().map(|_| Default::default()).collect();
     parallel_for_chunks(ask.len(), |k| {
         let mesh = &scene.meshes[ask[k]];
-        let _ = found[k].set(kiln_is_closed(&mesh.positions, &mesh.indices));
+        let _ = found[k].set(mesh.kiln_ribbons.is_none() && kiln_is_closed(&mesh.positions, &mesh.indices));
     });
     let mut closed = vec![false; scene.meshes.len()];
     ask.iter().zip(&found).for_each(|(&i, f)| closed[i] = f.get() == Some(&true));
@@ -763,12 +766,12 @@ pub fn plan_instanced_scene_dyn(
                 (false, false, false) => MASK_OPAQUE_NOSHADOW,
             }
         };
-        let has_normals = mesh.normals.len() == mesh.positions.len();
-        let has_tangents = mesh.tangents.len() == mesh.positions.len();
+        let has_normals = mesh.kiln_ribbons.is_some() || mesh.normals.len() == mesh.positions.len();
+        let has_tangents = mesh.tangents.len() == mesh.drawn().0;
         obj_info.push((oi, inst_alpha, inst_trans, mask, has_normals, has_tangents));
         // Coalesce small/medium single-use static objects (`<= 50k` tris each); leave mega-meshes
         // as individual BLASes so the GPU BVH builder can construct them concurrently.
-        if can_pack_16 && mesh_ref_count[obj.mesh_idx] == 1 && mesh.indices.len() <= 50_000 && !is_dyn(oi) && !solid[oi] && !own[oi] {
+        if can_pack_16 && mesh_ref_count[obj.mesh_idx] == 1 && mesh.drawn().1 <= 50_000 && !is_dyn(oi) && !solid[oi] && !own[oi] {
             static_buckets.entry((mask, has_normals, has_tangents)).or_default().push(oi);
         }
     }
@@ -816,9 +819,9 @@ pub fn plan_instanced_scene_dyn(
             meshes.push(BlasMeshDesc {
                 scene_mesh_idx: obj.mesh_idx,
                 vert_offset: vo,
-                vert_count: mesh.positions.len(),
+                vert_count: mesh.drawn().0,
                 tri_offset: to,
-                tri_count: mesh.indices.len(),
+                tri_count: mesh.drawn().1,
                 opaque: !m_alpha,
                 allow_update: deformable,
             });
@@ -826,15 +829,15 @@ pub fn plan_instanced_scene_dyn(
                 scene_mesh_idx: obj.mesh_idx,
                 static_obj_idx: None,
                 vert_offset: vo,
-                vert_count: mesh.positions.len(),
+                vert_count: mesh.drawn().0,
                 local_vert_base: 0,
                 tri_offset: to,
-                tri_count: mesh.indices.len(),
+                tri_count: mesh.drawn().1,
                 mat_override: None,
                 oid_slot: 0,
             });
-            total_verts += mesh.positions.len();
-            total_tris += mesh.indices.len();
+            total_verts += mesh.drawn().0;
+            total_tris += mesh.drawn().1;
             bi
         };
         if inst_alpha {
@@ -914,15 +917,15 @@ pub fn plan_instanced_scene_dyn(
                 scene_mesh_idx: obj.mesh_idx,
                 static_obj_idx: Some(oi),
                 vert_offset: batch_vo + batch_vc,
-                vert_count: mesh.positions.len(),
+                vert_count: mesh.drawn().0,
                 local_vert_base: batch_vc as u32,
                 tri_offset: batch_to + batch_tc,
-                tri_count: mesh.indices.len(),
+                tri_count: mesh.drawn().1,
                 mat_override: obj.material_override.map(|v| v.min(mat_cap)),
                 oid_slot,
             });
-            batch_vc += mesh.positions.len();
-            batch_tc += mesh.indices.len();
+            batch_vc += mesh.drawn().0;
+            batch_tc += mesh.drawn().1;
         }
         meshes.push(BlasMeshDesc {
             scene_mesh_idx: usize::MAX,
@@ -1035,6 +1038,14 @@ pub fn pack_unique_meshes_into(
         let dst = unsafe {
             std::slice::from_raw_parts_mut((vp as *mut GpuVertex).add(ch.dst_offset), ch.count)
         };
+        if let Some(r) = &mesh.kiln_ribbons {
+            let up = oct_encode_snorm16x2(Vec3::new(0.0, 0.0, 1.0)); // k177
+            for (k, v) in dst.iter_mut().enumerate() {
+                let (p, uv) = r.vertex(ch.src_start + k);
+                *v = GpuVertex { pos_u: [p.x, p.y, p.z, uv.x], attr: [up, uv.y.to_bits(), 0, KILN_WHITE] };
+            }
+            return;
+        }
         if let Some(oi) = ch.static_obj_idx {
             let obj = &scene.objects[oi];
             let xform = obj.transform;
@@ -1126,8 +1137,8 @@ pub fn pack_unique_meshes_into(
         };
         // kiln patch m13: a mirroring transform turns the triangles of a baked object round; keep their outer side
         let turned = s_desc.static_obj_idx.is_some_and(|oi| kiln_mirrors(&scene.objects[oi].transform));
-        let tris = &mesh.indices[ch.src_start..ch.src_start + ch.count];
-        for (k, &[a, b, c]) in tris.iter().enumerate() {
+        for k in 0..ch.count {
+            let [a, b, c] = mesh.kiln_ribbons.as_ref().map_or_else(|| mesh.indices[ch.src_start + k], |r| r.tri(ch.src_start + k));
             let (b, c) = if turned { (c, b) } else { (b, c) };
             idx_dst[k * 3] = v_base + a.min(max_v);
             idx_dst[k * 3 + 1] = v_base + b.min(max_v);
@@ -1587,6 +1598,10 @@ pub fn pack_materials(scene: &Scene) -> (Vec<GpuMaterial>, Vec<jolteon_ir::SvmOp
                 mt.kiln_sss[4].to_bits(),
             ],
             det11: [mt.kiln_sss[0], mt.kiln_sss[1], mt.kiln_sss[2], mt.kiln_sss[3]],
+            det12: {
+                let [w, r, n] = mt.kiln_coat.map(|t| (tid(t) + 1) as u32);
+                [w, r, n, mt.kiln_coat_scale.to_bits()]
+            },
         });
     }
     if shader_ops.is_empty() {
@@ -2345,7 +2360,7 @@ mod kiln_pick_tests {
     fn a_scene_gets_a_path_tracer_with_all_it_needs() {
         use super::{kiln_build, kiln_parts, BUILDS, PARTS};
         type Edit = fn(&mut Scene);
-        let need: [(&str, &str, Edit); 22] = [
+        let need: [(&str, &str, Edit); 23] = [
             ("fog", "fog", |s| s.volume.density = 0.1),
             ("detail", "relief", |s| s.materials[0].detail.bump_amplitude = 1e-5),
             ("detail", "wear", |s| s.materials[0].detail.edge_wear = 0.5),
@@ -2367,6 +2382,7 @@ mod kiln_pick_tests {
             ("clouds", "clouds", |s| s.kiln_fog.clouds = Some(Default::default())),
             ("land", "fog that lies on the land", |s| s.kiln_fog.land = Some(Default::default())),
             ("splats", "splats", |s| s.kiln_splats = true),
+            ("coat", "a picture of the clear coat", |s| s.materials[0].textures.kiln_coat[0] = Some(0)),
             ("bodies", "a hidden body of fog", |s| {
                 let volume = Default::default();
                 s.kiln_fog.bodies.push(jolteon_ir::KilnFogBody { object: 0, visible: false, volume, shape: 3, axis: 2, center: Default::default(), half: Default::default(), transform: Default::default(), grid: None });

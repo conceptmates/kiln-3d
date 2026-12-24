@@ -130,6 +130,10 @@ pub trait RenderBackend {
     fn sync(&mut self, scene: &Scene, dir: &Path) -> Result<(), BackendError>;
     /// Render one frame of the synced scene.
     fn frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError>;
+    /// [`RenderBackend::frame`], after which the scene is not needed any more.
+    fn last_frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError> {
+        self.frame(frame, req)
+    }
     /// The next frame is drawn as if it were the first, with nothing left in it of those before.
     fn afresh(&mut self) {}
     /// Encode frames to an MP4, calling `each(frame, image)` once per rendered frame (progress,

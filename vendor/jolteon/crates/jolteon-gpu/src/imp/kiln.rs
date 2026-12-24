@@ -391,13 +391,18 @@ impl ResidentScene {
             if count as usize != n * (2 * w - 1) || s.roots.len() != n || s.points.len() != n * w {
                 return Err(format!("strands of object {}: points, roots and ribbons do not fit together", s.object));
             }
-            let mut points = s.points.clone();
+            let mut points = std::borrow::Cow::Borrowed(&s.points[..]);
             let mut from = 0;
             let follow = s.follow && self.is_dynamic(s.body);
             if follow {
                 let mesh = &scene.meshes[scene.objects[s.body].mesh_idx];
                 from = self.blas_verts[self.obj_blas[s.body] as usize].0;
-                for (c, r) in points.chunks_exact_mut(w).zip(&s.roots) {
+                let own = points.to_mut().as_mut_ptr() as usize;
+                jolteon_cpu::sampler::parallel_for_chunks(n.div_ceil(4096), |part| {
+                  for i in part * 4096..n.min((part + 1) * 4096) {
+                    // SAFETY: the parts are ranges of strands of their own, and `points` is not touched until they are done
+                    let c = unsafe { std::slice::from_raw_parts_mut((own as *mut [f32; 4]).add(i * w), w) };
+                    let r = &s.roots[i];
                     let p = |i: usize| mesh.positions[r[i] as usize];
                     let (e1, e2) = (p(1) - p(0), p(2) - p(0));
                     let (n, t) = (e1.cross(e2).normalize(), e1.normalize());
@@ -408,7 +413,8 @@ impl ResidentScene {
                         let d = Vec3::new(q[0], q[1], q[2]) - o;
                         (q[0], q[1], q[2]) = (d.dot(t), d.dot(b), d.dot(n));
                     }
-                }
+                  }
+                });
             }
             // Instance flags the shaders read: bit 11 strands, then segments from bit 12, bit 16 blades.
             let flags = &mut self.gpu.instances.as_mut_slice::<GpuInstance>(self.gpu_instance_count)[t].meta[1];
@@ -465,6 +471,24 @@ impl ResidentScene {
                 b.pending = true;
             }
         }
+    }
+
+    /// kiln patch k179: nobody draws this scene again, and what is large in it goes back to the system now. Only on Apple
+    /// silicon, where the card has no memory of its own; elsewhere nothing happens.
+    pub fn let_go(&mut self, ctx: &GpuContext) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            (self.deform, self.strands, self.prev, self.copies) = (None, None, None, None);
+            self.movers.clear();
+            let g = &mut self.gpu;
+            g.accel.let_go();
+            g.kiln_prev = None;
+            for b in [&mut g.verts, &mut g.tri_indices, &mut g.tri_mats, &mut g.tex_pixels] {
+                *b = ctx.device.new_buffer_empty(16)?;
+            }
+        }
+        let _ = ctx;
+        Ok(())
     }
 
     /// The uploaded buffers, for render steps.

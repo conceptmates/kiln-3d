@@ -17,7 +17,7 @@ const FLAT: f32 = 0.906;
 ///
 /// ```
 /// use jolteon_gpu::round::radius;
-/// assert_eq!((radius(0.0, 0.1), radius(0.0, 2.0), radius(0.002, 2.0)), (0.0008, 0.009, 0.002));
+/// assert_eq!((radius(0.0, 0.125), radius(0.0, 2.0), radius(0.002, 2.0)), (0.001, 0.009, 0.002));
 /// ```
 pub fn radius(fixed: f32, size: f32) -> f32 {
     if fixed > 0.0 { fixed } else { (0.008 * size).min(0.005 + 0.002 * size) }

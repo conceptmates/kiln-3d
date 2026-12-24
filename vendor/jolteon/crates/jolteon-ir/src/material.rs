@@ -914,6 +914,9 @@ pub struct MaterialTextures {
     pub kiln_transl_color: Option<u32>,
     /// kiln patch k82: colour factor of the light that comes through; `None` = the surface's base colour.
     pub kiln_transl_rgb: Option<[f32; 3]>,
+    /// kiln patch k175: the clear coat's own pictures: how much of it (R), how rough (G), its normal; and that one's scale.
+    pub kiln_coat: [Option<u32>; 3],
+    pub kiln_coat_scale: f32,
     /// kiln patch k83: subsurface scattering (Principled Subsurface, "Random Walk"): mean free path per channel in
     /// metres, weight, anisotropy. Weight 0 = off.
     pub kiln_sss: [f32; 5],

@@ -358,7 +358,7 @@ pub fn grow_scaled(s: &Strands, skin: &Skin, scale: V3, density: &(dyn Fn([f32; 
         })
         .collect();
     let mut g = grow(s, &Skin { positions: &positions, normals: &normals, ..*skin }, density);
-    g.points.iter_mut().for_each(|p| (0..3).for_each(|a| p[a] /= k[a]));
+    on_cores(g.points.chunks_mut(16 * PART), |_, c| c.iter_mut().for_each(|p| (0..3).for_each(|a| p[a] /= k[a])));
     g.roots.iter_mut().for_each(|r| r.width /= mean(k));
     g.scale = k;
     g
@@ -380,14 +380,17 @@ pub fn grow_posed(s: &Strands, part: usize, skin: &Skin, scale: V3, density: &(d
         let t = unit(e1, across(n).0);
         (add(add(a, e1, r.bary[0]), e2, r.bary[1]), [t, cross(n, t), n])
     };
-    for (r, c) in g.roots.iter().zip(g.points.chunks_exact_mut(g.segs + 1)) {
-        let ((o, from), (to, axes)) = (frame(rest.positions, r), frame(skin.positions, r));
-        for p in c {
-            let d = sub(size(*p), o);
-            let q = (0..3).fold(to, |q, i| add(q, axes[i], dot(d, from[i])));
-            *p = std::array::from_fn(|a| q[a] / k[a]);
+    let w = g.segs + 1;
+    on_cores(g.roots.chunks(PART).zip(g.points.chunks_mut(PART * w)), |_, (roots, points)| {
+        for (r, c) in roots.iter().zip(points.chunks_exact_mut(w)) {
+            let ((o, from), (to, axes)) = (frame(rest.positions, r), frame(skin.positions, r));
+            for p in c {
+                let d = sub(size(*p), o);
+                let q = (0..3).fold(to, |q, i| add(q, axes[i], dot(d, from[i])));
+                *p = std::array::from_fn(|a| q[a] / k[a]);
+            }
         }
-    }
+    });
     g
 }
 
@@ -415,17 +418,23 @@ pub fn grow(s: &Strands, skin: &Skin, density: &(dyn Fn([f32; 2]) -> f32 + Sync)
     }
     // Roots: even steps through the area, a low-discrepancy pair inside each triangle.
     let seed = s.seed.wrapping_mul(0x9E37_79B9);
-    let mut at_root: Vec<(V3, V3)> = Vec::with_capacity(s.count as usize);
-    out.roots.reserve(s.count as usize);
-    for i in 0..s.count {
-        let u = (f64::from(i) + f64::from(rnd(i, seed ^ 1))) / f64::from(s.count) * area;
-        let tri = cum.partition_point(|&c| c < u).min(skin.tris.len() - 1);
+    let one = |i: u32, tri: usize| -> Option<(V3, V3, Root)> {
         let (r1, r2) = (0.754_877_7_f64 * f64::from(i), 0.569_840_3_f64 * f64::from(i));
         let (mut b1, mut b2) = ((r1.fract() as f32 + rnd(tri as u32, seed ^ 2)).fract(), (r2.fract() as f32 + rnd(tri as u32, seed ^ 3)).fract());
         if b1 + b2 > 1.0 {
             (b1, b2) = (1.0 - b1, 1.0 - b2);
         }
         let t = skin.tris[tri];
+        let uv = if skin.uvs.len() == skin.positions.len() {
+            let v = |k: usize| skin.uvs[t[k] as usize];
+            [0, 1].map(|k| v(0)[k] * (1.0 - b1 - b2) + v(1)[k] * b1 + v(2)[k] * b2)
+        } else {
+            [0.0; 2]
+        };
+        let (chance, mut keep) = (rnd(i, seed ^ 4), density(uv));
+        if chance >= keep {
+            return None; // the masks below only take more away
+        }
         let (a, b, c) = (at(t[0]), at(t[1]), at(t[2]));
         let p = add(add(a, sub(b, a), b1), sub(c, a), b2);
         let face = unit(cross(sub(b, a), sub(c, a)), [0.0, 0.0, 1.0]);
@@ -435,13 +444,6 @@ pub fn grow(s: &Strands, skin: &Skin, density: &(dyn Fn([f32; 2]) -> f32 + Sync)
         } else {
             face
         };
-        let uv = if skin.uvs.len() == skin.positions.len() {
-            let v = |k: usize| skin.uvs[t[k] as usize];
-            [0, 1].map(|k| v(0)[k] * (1.0 - b1 - b2) + v(1)[k] * b1 + v(2)[k] * b2)
-        } else {
-            [0.0; 2]
-        };
-        let mut keep = density(uv);
         if let Some([x, y, z, r]) = s.near {
             let d = sub(p, [x, y, z]);
             keep *= 1.0 - smooth(0.67, 1.0, dot(d, d).sqrt() / r.max(1e-6));
@@ -449,14 +451,33 @@ pub fn grow(s: &Strands, skin: &Skin, density: &(dyn Fn([f32; 2]) -> f32 + Sync)
         if s.flat_only > 0.0 {
             keep *= smooth(s.flat_only - 0.05, s.flat_only + 0.05, n[2]);
         }
-        if rnd(i, seed ^ 4) >= keep {
-            continue;
+        if chance >= keep {
+            return None;
         }
+        Some((p, n, Root { tri: tri as u32, bary: [b1, b2], uv, shade: 1.0, width: s.width }))
+    };
+    let mut parts: Vec<Vec<(V3, V3, Root)>> = vec![vec![]; (s.count as usize).div_ceil(PART)];
+    on_cores(parts.iter_mut(), |j, part| {
+        let first = (j * PART) as u32;
+        // The places go up with the number: from one strand to the next only a step or two through the triangles.
+        let place = |i: u32| (f64::from(i) + f64::from(rnd(i, seed ^ 1))) / f64::from(s.count) * area;
+        let mut tri = cum.partition_point(|&c| c < place(first));
+        for i in first..s.count.min(first.saturating_add(PART as u32)) {
+            let u = place(i);
+            while tri < cum.len() && cum[tri] < u {
+                tri += 1;
+            }
+            part.extend(one(i, tri.min(skin.tris.len() - 1)));
+        }
+    });
+    let n = parts.iter().map(Vec::len).sum();
+    let mut at_root: Vec<(V3, V3)> = Vec::with_capacity(n);
+    out.roots.reserve_exact(n);
+    for (p, n, r) in parts.into_iter().flatten() {
         at_root.push((p, n));
-        out.roots.push(Root { tri: tri as u32, bary: [b1, b2], uv, shade: 1.0, width: s.width });
+        out.roots.push(r);
     }
     // Every strand on its own first.
-    let n = out.roots.len();
     out.points = vec![[0.0; 3]; n * (segs + 1)];
     let mut len = vec![0.0f32; n];
     let step = |c: &mut [V3], i: usize, len: &mut f32, r: &mut Root| {
@@ -501,7 +522,12 @@ pub fn grow(s: &Strands, skin: &Skin, density: &(dyn Fn([f32; 2]) -> f32 + Sync)
             c[k] = o;
         }
     };
-    spread(&mut out.points, &mut out.roots, &mut len, segs + 1, &step);
+    let w = segs + 1;
+    on_cores(out.points.chunks_mut(PART * w).zip(out.roots.chunks_mut(PART)).zip(len.chunks_mut(PART)), |j, ((p, r), l)| {
+        for (k, ((c, r), l)) in p.chunks_exact_mut(w).zip(r).zip(l).enumerate() {
+            step(c, j * PART + k, l, r);
+        }
+    });
     if s.clump > 0.0 && n > 2 {
         let size = if s.clump_size > 0.0 { s.clump_size } else { s.length * 5.0 / 12.0 };
         clump(&mut out, &at_root, &len, size, s.clump.min(1.0), s.vary * 0.5, seed ^ 21);
@@ -510,73 +536,109 @@ pub fn grow(s: &Strands, skin: &Skin, density: &(dyn Fn([f32; 2]) -> f32 + Sync)
     out
 }
 
-/// Run `f` for every strand on all cores.
-#[allow(clippy::type_complexity)]
-fn spread(points: &mut [V3], roots: &mut [Root], len: &mut [f32], w: usize, f: &(dyn Fn(&mut [V3], usize, &mut f32, &mut Root) + Sync)) {
-    let n = roots.len();
-    let cores = std::thread::available_parallelism().map_or(1, |c| c.get()).min(8);
-    let part = n.div_ceil(cores).max(4096);
-    std::thread::scope(|sc| {
-        for (j, ((p, r), l)) in points.chunks_mut(part * w).zip(roots.chunks_mut(part)).zip(len.chunks_mut(part)).enumerate() {
-            sc.spawn(move || {
-                for (k, ((c, r), l)) in p.chunks_exact_mut(w).zip(r.iter_mut()).zip(l.iter_mut()).enumerate() {
-                    f(c, j * part + k, l, r);
-                }
-            });
-        }
+/// Strands a core takes at a time.
+const PART: usize = 4096;
+
+/// Run `f(number, part)` for every part on all cores: whoever is done takes the next one.
+fn on_cores<T>(parts: impl ExactSizeIterator<Item = T> + Send, f: impl Fn(usize, T) + Sync) {
+    let cores = std::thread::available_parallelism().map_or(1, |c| c.get()).min(parts.len());
+    let line = std::sync::Mutex::new(parts.enumerate());
+    let work = || loop {
+        let next = line.lock().unwrap().next();
+        let Some((j, part)) = next else { return };
+        f(j, part);
+    };
+    std::thread::scope(|s| {
+        (1..cores).for_each(|_| drop(s.spawn(work)));
+        work();
     });
+}
+
+/// Cells of space and a strand in each. The standard hasher is most of the time tufts take.
+type Cells = std::collections::HashMap<(i32, i32, i32), u32, std::hash::BuildHasherDefault<Mix>>;
+
+#[derive(Default)]
+struct Mix(u64);
+
+impl std::hash::Hasher for Mix {
+    fn write(&mut self, b: &[u8]) {
+        b.iter().for_each(|&b| self.write_i32(i32::from(b)));
+    }
+    fn write_i32(&mut self, v: i32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(v as u32)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
 }
 
 /// Pull every strand towards the nearest guide strand, more so near the tip; guides lie about `size` apart.
 fn clump(g: &mut Grown, at_root: &[(V3, V3)], len: &[f32], size: f32, pull: f32, vary: f32, seed: u32) {
-    use std::collections::HashMap;
-    let cell = |p: V3| p.map(|v| (v / size).floor() as i32);
+    let cell = |p: V3| {
+        let [x, y, z] = p.map(|v| (v / size).floor() as i32);
+        (x, y, z)
+    };
     // One guide per occupied cell: the strand that comes first in a shuffled order.
-    let mut guide: HashMap<[i32; 3], u32> = HashMap::new();
-    for (i, (p, _)) in at_root.iter().enumerate() {
-        let i = i as u32;
-        let e = guide.entry(cell(*p)).or_insert(i);
+    let first = |cells: &mut Cells, c: (i32, i32, i32), i: u32| {
+        let e = cells.entry(c).or_insert(i);
         if rnd(i, seed) < rnd(*e, seed) {
             *e = i;
         }
+    };
+    let mut parts: Vec<Cells> = vec![Cells::default(); at_root.len().div_ceil(PART)];
+    on_cores(parts.iter_mut().zip(at_root.chunks(PART)), |j, (cells, roots)| {
+        roots.iter().enumerate().for_each(|(k, r)| first(cells, cell(r.0), (j * PART + k) as u32));
+    });
+    let mut guide = Cells::default();
+    for (c, i) in parts.into_iter().flatten() {
+        first(&mut guide, c, i);
     }
+    // What the strands need of the guides, before any of them moves: from here on a cell holds the place in these lists.
     let (w, segs) = (g.segs + 1, g.segs as f32);
-    let old = g.points.clone();
-    let near = |i: usize| -> u32 {
-        let (p, c) = (at_root[i].0, cell(at_root[i].0));
-        let mut best = (f32::MAX, i as u32);
-        for x in -1..=1 {
-            for y in -1..=1 {
-                for z in -1..=1 {
-                    if let Some(&j) = guide.get(&[c[0] + x, c[1] + y, c[2] + z]) {
-                        let d = sub(at_root[j as usize].0, p);
-                        if dot(d, d) < best.0 {
-                            best = (dot(d, d), j);
-                        }
+    let mut ids = Vec::with_capacity(guide.len());
+    let mut old: Vec<V3> = Vec::with_capacity(guide.len() * w);
+    for i in guide.values_mut() {
+        let j = *i as usize;
+        old.extend(&g.points[j * w..j * w + w]);
+        *i = ids.len() as u32;
+        ids.push(j);
+    }
+    let last = g.segs - 1;
+    on_cores(g.points.chunks_mut(PART * w).zip(g.roots.chunks_mut(PART)), |part, (points, roots)| {
+        // Strands next to each other in the list mostly stand in the same cell, with the same guides around them.
+        let (mut here, mut around) = (None, Vec::with_capacity(27));
+        for (i, (c, r)) in (part * PART..).zip(points.chunks_exact_mut(w).zip(roots)) {
+            let p = at_root[i].0;
+            let (x, y, z) = cell(p);
+            if here.replace((x, y, z)) != Some((x, y, z)) {
+                around.clear();
+                for a in -1..=1 {
+                    for b in -1..=1 {
+                        around.extend((-1..=1).filter_map(|c| guide.get(&(x + a, y + b, z + c)).map(|&j| j as usize)));
                     }
                 }
             }
+            let mut best = (f32::MAX, None);
+            for &j in &around {
+                let d = sub(at_root[ids[j]].0, p);
+                if dot(d, d) < best.0 {
+                    best = (dot(d, d), Some(j));
+                }
+            }
+            let id = best.1.map_or(i, |j| ids[j]);
+            r.shade *= 1.0 + vary * (2.0 * rnd(id as u32, seed ^ 1) - 1.0);
+            let Some(j) = best.1.filter(|_| id != i) else { continue };
+            let gd = &old[j * w..j * w + w];
+            for (k, q) in c.iter_mut().enumerate().skip(1) {
+                let t = k as f32 / segs;
+                // The guide's point at the same distance from the root (past its tip: straight on).
+                let x = (t * len[i] / len[id].max(1e-9)) * segs;
+                let a = (x.floor() as usize).min(last);
+                let on = add(gd[a], sub(gd[a + 1], gd[a]), x - a as f32);
+                *q = add(*q, sub(on, *q), pull * smooth(0.02, 0.81, t));
+            }
         }
-        best.1
-    };
-    let mut lens = len.to_vec();
-    let f = |c: &mut [V3], i: usize, l: &mut f32, r: &mut Root| {
-        let j = near(i) as usize;
-        r.shade *= 1.0 + vary * (2.0 * rnd(j as u32, seed ^ 1) - 1.0);
-        if i == j {
-            return;
-        }
-        let gd = &old[j * w..j * w + w];
-        for (k, q) in c.iter_mut().enumerate().skip(1) {
-            let t = k as f32 / segs;
-            // The guide's point at the same distance from the root (past its tip: straight on).
-            let x = (t * *l / len[j].max(1e-9)) * segs;
-            let a = (x.floor() as usize).min(g.segs - 1);
-            let on = add(gd[a], sub(gd[a + 1], gd[a]), x - a as f32);
-            *q = add(*q, sub(on, *q), pull * smooth(0.02, 0.81, t));
-        }
-    };
-    spread(&mut g.points, &mut g.roots, &mut lens, w, &f);
+    });
 }
 
 #[cfg(test)]
@@ -619,6 +681,46 @@ mod tests {
         let g = plane(&Strands { guard: 0.1, vary: 0.0, ..Strands::default() });
         let n = g.roots.iter().filter(|r| r.shade > 1.2).count();
         assert!((1700..2300).contains(&n), "{n}");
+    }
+
+    /// The quick way through parts and cells against the plain one: every strand looks at every guide of the cells around it.
+    #[test]
+    fn tufts_are_the_same_to_the_bit_as_done_strand_by_strand() {
+        let s = Strands { count: 3 * PART as u32, spread: 0.4, frizz: 0.2, length: 0.2, ..Strands::default() };
+        let before = plane(&s);
+        let at_root: Vec<(V3, V3)> = before.points.iter().step_by(before.segs + 1).map(|p| (*p, [0.0; 3])).collect();
+        let len: Vec<f32> = (0..at_root.len() as u32).map(|i| 0.1 + 0.1 * rnd(i, 5)).collect();
+        let (size, pull, vary, seed, w) = (0.07f32, 0.8, 0.3, 9, before.segs + 1);
+        let mut quick = before.clone();
+        clump(&mut quick, &at_root, &len, size, pull, vary, seed);
+        let cell = |i: usize| at_root[i].0.map(|v| (v / size).floor() as i32);
+        let mut guides: Vec<usize> = vec![];
+        for i in 0..at_root.len() {
+            match guides.iter_mut().find(|j| cell(**j) == cell(i)) {
+                Some(j) if rnd(i as u32, seed) < rnd(*j as u32, seed) => *j = i,
+                Some(_) => {}
+                None => guides.push(i),
+            }
+        }
+        guides.sort_by_key(|j| cell(*j)); // of two that are just as near, the one in the first cell counts
+        let mut plain = before.clone();
+        for i in 0..at_root.len() {
+            let near = |j: &&usize| (0..3).all(|a| (cell(**j)[a] - cell(i)[a]).abs() <= 1);
+            let far = |j: &usize| { let d = sub(at_root[*j].0, at_root[i].0); dot(d, d) };
+            let j = *guides.iter().filter(near).min_by(|a, b| far(a).total_cmp(&far(b))).unwrap();
+            plain.roots[i].shade *= 1.0 + vary * (2.0 * rnd(j as u32, seed ^ 1) - 1.0);
+            for k in (1..w).filter(|_| i != j) {
+                let t = k as f32 / before.segs as f32;
+                let x = (t * len[i] / len[j].max(1e-9)) * before.segs as f32;
+                let a = (x.floor() as usize).min(before.segs - 1);
+                let gd = &before.points[j * w..j * w + w];
+                let on = add(gd[a], sub(gd[a + 1], gd[a]), x - a as f32);
+                let q = before.points[i * w + k];
+                plain.points[i * w + k] = add(q, sub(on, q), pull * smooth(0.02, 0.81, t));
+            }
+        }
+        assert!(guides.len() > 500 && plain != before);
+        assert!(quick == plain);
     }
 
     /// Length and width are metres in the scene: a mesh of half the size at twice the scale gets the same fur.

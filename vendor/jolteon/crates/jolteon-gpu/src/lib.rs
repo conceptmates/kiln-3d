@@ -1822,6 +1822,11 @@ mod imp {
         fn travel(&self) -> Option<f32> {
             None
         }
+        /// kiln patch k179: the last sample of the picture is traced. A scene that is not needed any more can give back its
+        /// memory here ([`ResidentScene::let_go`]), before the denoiser takes its own.
+        fn traced(&mut self, _ctx: &GpuContext) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     /// kiln patch k80: how `poses` poses share `spp` samples of a pixel: the poses really used and the interleave
@@ -1966,6 +1971,7 @@ mod imp {
             eprintln!("PROFILE[gpu_motion]: poses={poses} interleave={r} pose={t_pose:.1}ms trace={t_trace:.1}ms smear={t_smear:.1}ms (card: poses={c_pose:.1} all={c_all:.1})");
         }
         ctx.stage("trace", t_trace);
+        motion.traced(ctx)?;
         let (gpu_scene, scene) = motion.view();
         let out = render_scene_gpu_inner(ctx, gpu_scene, scene, cfg, n, prof, t0, 0.0, 0.0, glare, Some(bufs))?;
         Ok((out, (t_pose, t_trace)))
@@ -4053,7 +4059,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Tri4SoA>(), 160);
         assert_eq!(std::mem::size_of::<upload::GpuVertex>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuInstance>(), 112);
-        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 368);
+        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 384);
         assert_eq!(std::mem::size_of::<upload::GpuDecal>(), 96);
         assert_eq!(std::mem::size_of::<upload::GpuTexDesc>(), 16);
         assert_eq!(std::mem::size_of::<upload::GpuLight>(), 128);

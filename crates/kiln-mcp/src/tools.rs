@@ -2906,6 +2906,7 @@ left out, send again what is still wanted:";
         let dl = crate::look::drops_line(&scene, &dir, drop_mode, self.blender.is_ok())
             .into_iter()
             .chain(crate::look::slow_line(&scene, drop_mode))
+            .chain(crate::look::studio_line(&scene))
             .map(|l| format!("\n{l}"))
             .collect::<String>()
             + &route;

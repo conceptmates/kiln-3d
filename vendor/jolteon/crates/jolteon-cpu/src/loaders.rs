@@ -993,6 +993,15 @@ fn load_gltf_core<'a>(
             if let Some(cc) = ext.get("KHR_materials_clearcoat") {
                 if let Some(f) = cc.get("clearcoatFactor").and_then(|v| v.as_f32()) { pbr.coat_weight = f; }
                 if let Some(r) = cc.get("clearcoatRoughnessFactor").and_then(|v| v.as_f32()) { pbr.coat_roughness = r; }
+                // kiln patch k175: its pictures; all pictures of a material share one place on the surface, the first that names one
+                let pic = ["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"].map(|k| cc.get(k));
+                mtex.kiln_coat = pic.map(|t| t?.get("index")?.as_usize().and_then(|ti| register_tex(scene, ti, false)));
+                mtex.kiln_coat_scale = pic[2].and_then(|t| t.get("scale")).and_then(|v| v.as_f32()).unwrap_or(1.0);
+                let own = |t: &Option<&JVal>| t.is_some_and(|t| t.get("index").is_some());
+                let others = [mtex.base_color, mtex.metallic_roughness, mtex.normal].iter().any(Option::is_some);
+                if let Some(tt) = pic.iter().filter(|t| own(t) && !others).find_map(|t| t.as_ref()?.get("extensions")?.get("KHR_texture_transform")) {
+                    mtex.uv_transform = parse_uv_transform(tt);
+                }
             }
             if let Some(sp) = ext.get("KHR_materials_specular") {
                 if let Some(f) = sp.get("specularFactor").and_then(|v| v.as_f32()) { pbr.specular_weight = f; }

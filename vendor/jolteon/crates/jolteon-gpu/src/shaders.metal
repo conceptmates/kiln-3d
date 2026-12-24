@@ -16,7 +16,7 @@ constant float PI = 3.14159265359f;
 // kiln patch k155: parts of the path tracer that most scenes never ask for have names. `KILN_PARTS` is the mask of those a build has;
 // without it a build has them all. KILN_ALSO(name, x) is `x`, and false in a build without the part; KILN_SURE(name, x) is `x`, and
 // true there. `PARTS` in upload.rs has the same names in the same order and says what scenes need them.
-constant uint KP_fog = 1u, KP_detail = 2u, KP_bevel = 4u, KP_matte = 8u, KP_toon = 16u, KP_hologram = 32u, KP_program = 64u, KP_tinted_shadow = 128u, KP_trial = 256u, KP_hair = 512u, KP_skin = 1024u, KP_uneven = 2048u, KP_clouds = 4096u, KP_land = 8192u, KP_splats = 16384u, KP_bodies = 32768u, KP_particles = 65536u;
+constant uint KP_fog = 1u, KP_detail = 2u, KP_bevel = 4u, KP_matte = 8u, KP_toon = 16u, KP_hologram = 32u, KP_program = 64u, KP_tinted_shadow = 128u, KP_trial = 256u, KP_hair = 512u, KP_skin = 1024u, KP_uneven = 2048u, KP_clouds = 4096u, KP_land = 8192u, KP_splats = 16384u, KP_bodies = 32768u, KP_particles = 65536u, KP_coat = 131072u;
 #ifdef KILN_PARTS
 #define KILN_PART(name) ((KILN_PARTS & KP_##name) != 0u)
 #define KILN_ALSO(name, x) (KILN_PART(name) && (x))
@@ -107,6 +107,7 @@ struct GpuMaterial {
     float4 det9;         // kiln k82: translucency colour.rgb, weight
     uint4 det10;         // kiln k82: translucency weight texture id + 1, colour texture id + 1, colour = base colour (0/1); k83: subsurface anisotropy (float bits)
     float4 det11;        // kiln k83: subsurface mean free path.rgb (m), weight
+    uint4 det12;         // kiln k175: clear coat: weight, roughness, normal texture id + 1, normal scale (float bits)
 };
 
 struct GpuDecal {
@@ -700,6 +701,11 @@ inline float2 km_unhalf2(uint v) { return float2(as_type<half2>(v)); }
 #else
 inline uint km_half2(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16u); }
 inline float2 km_unhalf2(uint v) { return float2(f16tof32(v & 0xFFFFu), f16tof32(v >> 16u)); }
+#endif
+
+// kiln patch k175: kernels whose clear coat can have a normal of its own (a picture, or a graph's Coat Normal)
+#if defined(KILN_MAT) || defined(KM_HOOK) || defined(KILN_RICH)
+#define KILN_COAT_N 1
 #endif
 
 // kiln patch c01: linear colour of one vertex (GpuVertex.attr.w above the tangent bit, 10 bits per channel, square root).
@@ -1330,7 +1336,7 @@ struct Surface {
     float spec_w;
     float coat_w;
     float coat_r;
-#if defined(KILN_MAT) || defined(KM_HOOK)
+#ifdef KILN_COAT_N
     float3 coat_n; // kiln patch m01: Principled's Coat Normal, which bump leaves alone; 0 = the surface's
 #endif
     float coat_darkening;
@@ -1771,9 +1777,21 @@ inline Surface KM_RESOLVE(
         }
     }
     if (m.det10.z > 255u) kiln_vary(sp, float(m.det10.z >> 8u) * (1.0f / 255.0f), hit.t * abs(cone_spread), inst, hit.prim_id, tri_mats, instances);
-#if defined(KILN_MAT) || defined(KM_HOOK)
+#ifdef KILN_COAT_N
     sp.coat_n = float3(0.0f);
 #endif
+    // kiln patch k175: the clear coat's pictures as glTF has them: how much (R), how rough (G), its own normal
+    if (KILN_ALSO(coat, (m.det12.x | m.det12.y | m.det12.z) != 0u)) {
+        if (m.det12.x != 0u) sp.coat_w *= sample_tex_lod(int(m.det12.x) - 1, uv, lod_uv, tex_descs, tex_pixels).x;
+        if (m.det12.y != 0u) sp.coat_r *= sample_tex_lod(int(m.det12.y) - 1, uv, lod_uv, tex_descs, tex_pixels).y;
+#ifdef KILN_COAT_N
+        if (m.det12.z != 0u && bounce <= 1u) {
+            float3 nm = sample_tex_lod(int(m.det12.z) - 1, uv, lod_uv, tex_descs, tex_pixels).xyz * 2.0f - 1.0f;
+            nm.xy *= as_type<float>(m.det12.w);
+            sp.coat_n = kiln_seen(normalize(surf_t * nm.x + surf_b * nm.y + n * max(nm.z, 0.05f)), sp.geom_n, normalize(-ray_d));
+        }
+#endif
+    }
 #if defined(KILN_MAT) && !defined(KM_HOOK)
     if ((m.shader_range.y & 0x80000000u) != 0u) {
         km_shade(sp, m, inst, hit.inst_id, hit.prim_id, float2(hit.u, hit.v), ray_d, cone_spread <= -2.0f ? -2.0f - cone_spread : hit.t * abs(cone_spread), lod_uv, verts, tri_indices, tri_mats, tex_descs, tex_pixels);
@@ -3222,7 +3240,7 @@ inline bool eval_rough_transmission_gpu(Surface sp, float3 wo, float3 wi,
 
 inline float3 kiln_coat_normal(Surface sp) {
     float3 cn = sp.n;
-#if defined(KILN_MAT) || defined(KM_HOOK)
+#ifdef KILN_COAT_N
     if (dot(sp.coat_n, sp.coat_n) > 0.0f) cn = sp.coat_n;
 #endif
     return cn;
@@ -3436,7 +3454,7 @@ inline void kiln_eval_principled(Surface sp, float3 wo, float3 wi, thread float3
         float Dc = ggx_d_iso(sp.n, h, ca);
         float visc = 0.5f / max(ndl * (ndv * (1.0f - ca) + ca) + ndv * (ndl * (1.0f - ca) + ca), 1e-5f);
         float Fc = 0.04f + 0.96f * om5;
-#if defined(KILN_MAT) || defined(KM_HOOK)
+#ifdef KILN_COAT_N
         if (dot(sp.coat_n, sp.coat_n) > 0.0f) {
         // the caller multiplies by dot(n, wi)
         float cl = max(dot(sp.coat_n, wi), 0.0f), cv = max(dot(sp.coat_n, wo), 0.01f);
@@ -6043,7 +6061,7 @@ inline void km_apply(thread Surface& sp, GpuMaterial m, GpuPixelOut r, float3 wo
     if ((on & 4096u) != 0u) sp.spec_w = f.y;
     if ((on & 8192u) != 0u) sp.specular_color = float3(e.x, e.y, f.x);
     if ((on & 8u) != 0u) {
-        sp.coat_n = sp.n;
+        if (dot(sp.coat_n, sp.coat_n) == 0.0f) sp.coat_n = sp.n;
         sp.n = decode_oct_u32(as_type<uint>(r.meta.z));
         sp.n = kiln_seen(sp.n, sp.geom_n, wo); // as in resolve_surface
     }
