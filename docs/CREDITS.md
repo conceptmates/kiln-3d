@@ -16,13 +16,10 @@ Seedance 2.5: 52 shots, 114 s at 24 frames a second, around 6.5 s a picture and 
 a laptop GPU (RTX 3050 Laptop). Most shots were drawn at 3072x1728 and enlarged to 4K. No picture and no sound of the original is in ours. Every
 part, photo and sound in it, with its maker and licence: [credits of the mole film](CREDITS_MOLE.md).
 
-The falcon film is our remake of [a video by @camperaigg](https://x.com/camperaigg/status/2135112396972949754): 1920x1080 at 60 frames a second,
-every frame path traced, around 9 s a picture and 4.5 h for the 29 s film on one laptop GPU (RTX 3050 Laptop).
-
 **The mole picture** is one frame from the work on the mole film.
 
-**Pictures.** Outside the mole film all third-party assets are CC0, from [Poly Haven](https://polyhaven.com/license) if no other place is named; one photo
-(Feathers) is public domain. None of them are in this repository, except one small photo for a test ([pine bark](https://wordpress.org/photos/photo/75768cf79b), Bigul
+**Pictures.** Outside the mole film all third-party assets are CC0, from [Poly Haven](https://polyhaven.com/license) if no other place is named.
+None of them are in this repository, except one small photo for a test ([pine bark](https://wordpress.org/photos/photo/75768cf79b), Bigul
 Malayi, WordPress Photo Directory, CC0):
 
 | Asset | By | Seen in |
@@ -47,11 +44,6 @@ Malayi, WordPress Photo Directory, CC0):
 | [Brown Leather](https://polyhaven.com/a/brown_leather) | Rob Tuytel | room |
 | [Ground Grey](https://polyhaven.com/a/ground_grey) | Rob Tuytel | agent test |
 | [Poly Wool Herringbone](https://polyhaven.com/a/poly_wool_herringbone), [Rough Linen](https://polyhaven.com/a/rough_linen), [Knitted Fleece](https://polyhaven.com/a/knitted_fleece), [Wool Boucle](https://polyhaven.com/a/wool_boucle) | colormass, Rico Cilliers | room, physics |
-| [Kloppenheim 06 Pure Sky](https://polyhaven.com/a/kloppenheim_06_puresky) | Greg Zaal, Jarod Guest | falcon |
-| [Withered Grass](https://polyhaven.com/a/withered_grass) | Charlotte Baglioni | falcon |
-| [Forest Leaves 03](https://polyhaven.com/a/forest_leaves_03) | Rob Tuytel, Dimitrios Savva | falcon |
-| [Bark Brown 02](https://polyhaven.com/a/bark_brown_02) | Rob Tuytel | falcon |
-| [Feathers (photo)](https://commons.wikimedia.org/wiki/File:Feathers.jpg), Wikimedia Commons, public domain | CopyrightFreePhotos | falcon |
 | [Tree Bark 03](https://polyhaven.com/a/tree_bark_03), [Bark Brown 01](https://polyhaven.com/a/bark_brown_01) | Rob Tuytel | squirrel |
 | [Bark Willow 02](https://polyhaven.com/a/bark_willow_02), [Japanese Sycamore](https://polyhaven.com/a/japanese_sycamore) | Charlotte Baglioni | squirrel |
 | [Leaves Forest Ground](https://polyhaven.com/a/leaves_forest_ground), [Roots](https://polyhaven.com/a/roots) | Dimitrios Savva, Dario Barresi | squirrel |
