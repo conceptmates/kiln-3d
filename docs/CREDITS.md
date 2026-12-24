@@ -11,6 +11,9 @@
 - [Open Image Denoise](https://github.com/RenderKit/oidn) (Intel, Apache-2.0) is loaded when you install it; it is not
   included.
 
+**Films.** The falcon film is our remake of [a video by @camperaigg](https://x.com/camperaigg/status/2135112396972949754): 1920x1080 at 60 frames a second,
+every frame path traced, around 9 s a picture and 4.5 h for the 29 s film on one laptop GPU (RTX 3050 Laptop).
+
 **Pictures.** All third-party assets are CC0, from [Poly Haven](https://polyhaven.com/license) if no other place is named; one photo
 (Feathers) is public domain. None of them are in this repository, except one small photo for a test ([pine bark](https://wordpress.org/photos/photo/75768cf79b), Bigul
 Malayi, WordPress Photo Directory, CC0):

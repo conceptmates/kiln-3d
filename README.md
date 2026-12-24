@@ -17,8 +17,6 @@
 
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/falcon.mp4"><img src="docs/img/falcon_loop.webp" alt="Seen through a falcon's eyes: wings and talons reach for a hare, miss, and chase it towards an autumn forest, rendered by Kiln" width="100%"></a>
 
-*Our remake of a video by [@camperaigg](https://x.com/camperaigg/status/2135112396972949754). 1920x1080 at 60 frames a second, every frame path traced: around 9 s a picture, around 4.5 h for the 29 s film, on one laptop GPU (RTX 3050 Laptop). Drawn with a test build of this version. Falcon, hare, forest and sound are made by our own scripts; the sky, bark and ground pictures are CC0, and the feathers use a public-domain photo ([credits](docs/CREDITS.md)).*
-
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/squirrel.mp4"><img src="docs/img/squirrel_loop.webp" alt="A leap through a misty forest onto a mossy branch, seen through the eyes of a squirrel, rendered by Kiln" width="100%"></a>
 
 *Our remake of a video by [@DanielZambrini](https://x.com/danielzambrini/status/2135352552531108343). Every frame is path traced: around 12 s a picture, around 3 h for the 30 s film, on a Mac mini (M6). Drawn with a test build of this version. Trees, squirrel, skies and sound are made by our own scripts; textures and the clover are [CC0](docs/CREDITS.md).*
