@@ -60,6 +60,12 @@ Then ask your agent for a picture or a film. Needs Rust 1.99+, ffmpeg, and Linux
 
 Best quality (`pt` with [Open Image Denoise](docs/START.md#1-install)) unless it says otherwise.
 
+### Fur, wool and glass
+
+<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/mole_4k.jpg"><img src="docs/img/mole.jpg" alt="A young mole with round glasses and a green woollen pullover laughs, rendered by Kiln" width="100%"></a>
+
+*One frame of our next film, a remake of [this Instagram reel](https://www.instagram.com/reel/DgAH5CJBM0T/) (its text names @dreamina_ai and Seedance 2.5). Path traced in 4K, 42 s on a Mac mini (M6). Head, fur, pullover and glasses are made by our own scripts.*
+
 ### Water
 
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/sea.mp4"><img src="docs/img/sea_loop.webp" alt="A turquoise wave curls over, with an island behind it" width="100%"></a>
