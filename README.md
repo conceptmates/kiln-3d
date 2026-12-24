@@ -15,6 +15,8 @@
   <a href="docs/INDEX.md">Docs</a>
 </p>
 
+<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/mole.mp4"><img src="docs/img/mole_loop.webp" alt="A young mole gets his first glasses, sees a kitten and laughs, rendered by Kiln" width="100%"></a>
+
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/falcon.mp4"><img src="docs/img/falcon_loop.webp" alt="Seen through a falcon's eyes: wings and talons reach for a hare, miss, and chase it towards an autumn forest, rendered by Kiln" width="100%"></a>
 
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/squirrel.mp4"><img src="docs/img/squirrel_loop.webp" alt="A leap through a misty forest onto a mossy branch, seen through the eyes of a squirrel, rendered by Kiln" width="100%"></a>
@@ -64,7 +66,7 @@ Best quality (`pt` with [Open Image Denoise](docs/START.md#1-install)) unless it
 
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/mole_4k.jpg"><img src="docs/img/mole.jpg" alt="A young mole with round glasses and a green woollen pullover laughs, rendered by Kiln" width="100%"></a>
 
-*One frame of our next film, a remake of [this Instagram reel](https://www.instagram.com/reel/DgAH5CJBM0T/) (its text names @dreamina_ai and Seedance 2.5). Path traced in 4K, 42 s on a Mac mini (M6). Head, fur, pullover and glasses are made by our own scripts.*
+*One frame from the work on the mole film ([HD](https://github.com/conceptmates/kiln-3d/releases/download/videos-1/mole.mp4), [4K](https://github.com/conceptmates/kiln-3d/releases/download/videos-1/mole_4k.mp4)), our remake of [a short film by @rezaistudio](https://x.com/rezaistudio/status/2123758967109362147). Path traced in 4K, 42 s on a Mac mini (M6). Head, fur, pullover and glasses are made by our own scripts. [Credits of the film](docs/CREDITS_MOLE.md)*
 
 ### Water
 

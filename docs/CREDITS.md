@@ -11,13 +11,17 @@
 - [Open Image Denoise](https://github.com/RenderKit/oidn) (Intel, Apache-2.0) is loaded when you install it; it is not
   included.
 
-**Films.** The falcon film is our remake of [a video by @camperaigg](https://x.com/camperaigg/status/2135112396972949754): 1920x1080 at 60 frames a second,
+**Films.** The mole film is our remake of [a short film by Kaveh R (@rezaistudio)](https://x.com/rezaistudio/status/2123758967109362147) that was made with
+Seedance 2.5: 52 shots, 114 s at 24 frames a second, around 6.5 s a picture and 5 hours of drawing on two machines together, a Mac mini (M6) and
+a laptop GPU (RTX 3050 Laptop). Most shots were drawn at 3072x1728 and enlarged to 4K. No picture and no sound of the original is in ours. Every
+part, photo and sound in it, with its maker and licence: [credits of the mole film](CREDITS_MOLE.md).
+
+The falcon film is our remake of [a video by @camperaigg](https://x.com/camperaigg/status/2135112396972949754): 1920x1080 at 60 frames a second,
 every frame path traced, around 9 s a picture and 4.5 h for the 29 s film on one laptop GPU (RTX 3050 Laptop).
 
-**The mole picture** is one frame of a film we are still working on, a remake of [this Instagram reel](https://www.instagram.com/reel/DgAH5CJBM0T/).
-The reel's text names @dreamina_ai and Seedance 2.5. No picture of the reel is in ours.
+**The mole picture** is one frame from the work on the mole film.
 
-**Pictures.** All third-party assets are CC0, from [Poly Haven](https://polyhaven.com/license) if no other place is named; one photo
+**Pictures.** Outside the mole film all third-party assets are CC0, from [Poly Haven](https://polyhaven.com/license) if no other place is named; one photo
 (Feathers) is public domain. None of them are in this repository, except one small photo for a test ([pine bark](https://wordpress.org/photos/photo/75768cf79b), Bigul
 Malayi, WordPress Photo Directory, CC0):
 

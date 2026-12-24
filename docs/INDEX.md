@@ -4,7 +4,7 @@
 - [README](../README.md): what Kiln is, in pictures.
 - [START.md](START.md): install, first scene, render, connect an agent.
 - [FEATURES.md](FEATURES.md): what works and what doesn't yet.
-- [CREDITS.md](CREDITS.md): code and CC0 pictures we use, with names and links.
+- [CREDITS.md](CREDITS.md): code and CC0 pictures we use, with names and links. [CREDITS_MOLE.md](CREDITS_MOLE.md): everything in the mole film.
 - [CONTRIBUTING.md](../CONTRIBUTING.md): build, test, clippy, pull requests, reporting bugs and render differences.
 - [DEV.md](DEV.md): building and testing Kiln, test-only environment variables, GPU suites.
 - [CLI.md](CLI.md): every `kiln` command, the video editor, `kiln doctor`, Blender (optional), environment variables.
