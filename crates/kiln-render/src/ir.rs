@@ -28,6 +28,8 @@ pub struct IrOptions {
     /// Follow `render lod=`: detail levels (`kiln_geo::lod`) for the shot. `false` = every object as it is (for a view
     /// that leaves the scene's camera).
     pub levels: bool,
+    /// Only these frames are drawn, in pictures of this size: of the strands that none of them shows only a few are kept.
+    pub only: Option<(Vec<i64>, [u32; 2])>,
 }
 
 impl Default for IrOptions {
@@ -36,6 +38,7 @@ impl Default for IrOptions {
             gltf: GltfOptions::default(),
             max_editable_objects: 4096,
             levels: true,
+            only: None,
         }
     }
 }
@@ -416,7 +419,39 @@ impl IrSource {
         told.extend(kiln_ir::matgraph::idle_channels(scene));
         drop(t);
         src.start_look();
+        src.thin_strands();
         Ok(src)
+    }
+
+    /// [`IrOptions::only`].
+    fn thin_strands(&mut self) {
+        let Some((frames, size)) = self.opts.only.clone() else {
+            return;
+        };
+        let Some(mut seen) = crate::strands::Seen::new(&self.gltf.snapshot().scene) else {
+            return;
+        };
+        let _t = kiln_io::times::step("strands in no picture");
+        let tl = self.gltf.snapshot().timeline;
+        let len = self.shutter() / tl.fps.max(1e-6);
+        for f in frames {
+            let mid = tl.time_of(f);
+            if self.stereo(mid).is_some() {
+                return;
+            }
+            for k in if len > 0.0 {
+                &[-0.5, 0.0, 0.5][..]
+            } else {
+                &[0.0]
+            } {
+                let mut d = FrameDeltas::default();
+                self.sample_shutter(mid, mid + len * k, &mut d);
+                if !seen.look(self.gltf.snapshot(), &d, size) {
+                    return;
+                }
+            }
+        }
+        seen.thin(&mut self.gltf.snapshot_mut().scene);
     }
 
     /// The camera the IR asks for, over the glTF one. False when the glTF camera says it all.
@@ -705,7 +740,7 @@ impl IrSource {
                     let mut a2 = a.clone();
                     a2.dof.clone_from(&b.dof);
                     // what they come to is in the rest
-                    (a2.shot, a2.blur, a2.sharp) = (b.shot.clone(), b.blur.clone(), b.sharp.clone());
+                    (a2.shot, a2.blur, a2.sharp) = (b.shot.clone(), b.blur, b.sharp);
                     if (relief || self.levels.is_some()) && a2 != b {
                         return Err(format!("relief and detail levels are cut again for camera {name}"));
                     }

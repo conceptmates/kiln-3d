@@ -205,7 +205,13 @@ fn parts(d: &MeshData) -> Vec<Part> {
         if p.mode == 4 && p.uv0.len() == n {
             let all: Vec<u32> = if p.indices.is_empty() { (0..n as u32).collect() } else { p.indices.clone() };
             let step = (all.len() / 3).div_ceil(EXACT).max(1);
-            for t in all.chunks_exact(3).step_by(step).filter(|t| t.iter().all(|i| (*i as usize) < n)) {
+            for t in all
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .step_by(step)
+                .filter(|t| t.iter().all(|i| (*i as usize) < n))
+            {
                 let q = [0, 1, 2].map(|k| p.positions[t[k] as usize].map(f64::from));
                 let u = [0, 1, 2].map(|k| p.uv0[t[k] as usize].map(f64::from));
                 part.area += area(&q);

@@ -187,7 +187,7 @@ fn hidden_bodies_have_no_fur() {
                 mesh wall plane size=3\nobj Wall mesh=wall mat=skin pos=0,0,-0.5";
     for (mode, req) in modes(N) {
         let [bare, hidden, shown] = [
-            format!("{look}"),
+            look.to_string(),
             format!("{look}\nobj Skin mesh=skin mat=skin hide=true\n{FUR}"),
             format!("{look}\nobj Skin mesh=skin mat=skin\n{FUR}"),
         ]
@@ -233,8 +233,97 @@ fn a_posed_body_has_the_fur_it_has_at_rest() {
             s.render(&req).unwrap().rgba
         });
         let off = a.iter().zip(&b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64;
-        let dark = a.chunks_exact(4).filter(|p| p[1] < 90).count();
+        let dark = a.as_chunks::<4>().0.iter().filter(|p| p[1] < 90).count();
         eprintln!("{mode}: {off:.3} levels of 255 apart, {dark} pixels of fur");
         assert!(off < 1.0 && dark > 150, "{mode}: {off} {dark}");
+    }
+}
+
+/// How much brighter `b` is, in steps of 255, and the largest step between the means of 8 x 8 pixels. Another tree for the
+/// rays gives other noise in dense fur, on Apple's cards more than on others: single pixels say nothing.
+fn apart(a: &[u8], b: &[u8]) -> (f64, f64) {
+    let block = |v: &[u8], x: u32, y: u32, c: u32| {
+        (0..64)
+            .map(|i| f64::from(v[(((y + i / 8) * N + x + i % 8) * 4 + c) as usize]))
+            .sum::<f64>()
+            / 64.0
+    };
+    let (mut shift, mut worst, mut n) = (0.0, 0.0f64, 0.0);
+    for (x, y) in (0..N / 8).flat_map(|y| (0..N / 8).map(move |x| (x * 8, y * 8))) {
+        for c in 0..3 {
+            let d = block(b, x, y, c) - block(a, x, y, c);
+            (shift, worst, n) = (shift + d, worst.max(d.abs()), n + 1.0);
+        }
+    }
+    (shift / n, worst)
+}
+
+/// A render that draws only some frames leaves most strands out that none of them shows, and nobody sees it: the others keep
+/// their places and turns, and a few wide ones stand for those that went.
+#[test]
+fn strands_in_no_picture_are_thinned_out() {
+    let Some(mut s) = session() else { return };
+    let look = "mat skin base=0.3,0.3,0.3 rough=1\nmat fur base=0.6,0.35,0.2 rough=0.35\nlight L sun strength=3 rot=50,0,20\n\
+                obj Skin mesh=skin mat=skin\nstrands Skin count=120000 length=0.12 width=0.004 mat=fur\n\
+                mat light base=0.9,0.9,0.9 rough=0.35\nstrands Skin count=3000 length=0.16 width=0.01 mat=light\n\
+                clip go\ntrack go C.pos linear 1:-1,0,4 10:1,0,4";
+    let light = "strands Skin count=3000 length=0.16 width=0.01 mat=light\n";
+    let mirror = "\nmat glass base=1,1,1 metal=1 rough=0.02\nmesh pane plane size=1\nobj Pane mesh=pane mat=glass pos=0.4,0,0.6 rot=20,0,0";
+    for (mode, req) in modes(N) {
+        let mut draw = |rest: &str, only: Option<Vec<i64>>, frame: i64| {
+            let (look, rest) = if rest == "bald" {
+                (look.replace(light, ""), "")
+            } else {
+                (look.to_string(), rest)
+            };
+            let t = format!(
+                "kiln 1\nscene t\ntimeline fps=24 frames=1..10\nrender res={N}x{N} view=Standard shutter=0\nworld color=1,1,1 strength=0.3\n\
+                 mesh skin plane size=5\ncam C pos=0,0,4 rot=0,0,0 lens=100\n{look}{rest}\n"
+            );
+            let opts = kiln_render::IrOptions {
+                only: only.map(|f| (f, [N, N])),
+                ..Default::default()
+            };
+            let id = s
+                .load_ir_with(&kiln_lang::parse(&t).unwrap(), &mut Assets::new("."), &opts)
+                .unwrap();
+            s.set_frame(frame).unwrap();
+            let f = s.render(&req).unwrap();
+            let bytes = s.shot_info(id).unwrap().upload_bytes;
+            s.unload(id).unwrap();
+            (f.rgba, bytes)
+        };
+        for (only, frame) in [(vec![1], 1), (vec![1, 10], 10)] {
+            let (all, few) = (draw("", None, frame), draw("", Some(only.clone()), frame));
+            let (shift, worst) = apart(&all.0, &few.0);
+            eprintln!("{mode} frames {only:?}: {} of {} bytes, {shift:+.3} brighter, 8 x 8 pixels at most {worst:.2} apart", few.1, all.1);
+            assert!(
+                few.1 * 10 < all.1 * 6,
+                "{mode} {only:?}: {} of {}",
+                few.1,
+                all.1
+            );
+            assert!(
+                shift.abs() < 0.2 && worst < 2.5,
+                "{mode} {only:?}: {shift} {worst}"
+            );
+        }
+        // the few long light hairs are never thinned: without them it would be another picture
+        let bald = apart(&draw("", None, 1).0, &draw("bald", Some(vec![1]), 1).0);
+        eprintln!("{mode} without the light hairs: {bald:.2?}");
+        assert!(bald.1 > 4.0, "{mode}: {bald:?}");
+        assert_eq!(
+            draw(mirror, None, 5).1,
+            draw(mirror, Some(vec![5]), 5).1,
+            "{mode}: a mirror can show any of them"
+        );
+        let lens = mirror.replace("base=1,1,1 ", "base=1,1,1,0.045 alpha=blend ");
+        let (all, few) = (draw(&lens, None, 5), draw(&lens, Some(vec![5]), 5));
+        let (shift, worst) = apart(&all.0, &few.0);
+        eprintln!("{mode} behind a clear lens: {} of {} bytes, {shift:+.3} brighter, 8 x 8 pixels at most {worst:.2} apart", few.1, all.1);
+        assert!(
+            few.1 * 10 < all.1 * 6 && shift.abs() < 0.2 && worst < 2.5,
+            "{mode}: the shine of a clear lens is too faint to keep them all"
+        );
     }
 }

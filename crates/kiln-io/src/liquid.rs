@@ -868,8 +868,11 @@ mod tests {
     #[test]
     fn what_cannot_be_poured_says_why() {
         let e = |more: &str, line: &str| {
-            let t = format!("kiln 1\nscene s\ntimeline fps=24 frames=0..3\nobj Cup\n{more}\n{line}\n");
-            low(&t, &mut Assets::new(std::env::temp_dir())).err().expect(line).to_string()
+            let t =
+                format!("kiln 1\nscene s\ntimeline fps=24 frames=0..3\nobj Cup\n{more}\n{line}\n");
+            low(&t, &mut Assets::new(std::env::temp_dir()))
+                .expect_err(line)
+                .to_string()
         };
         // a bottle whose neck is narrower than one of its thousand drops
         let neck = "geo Cup lathe path=\"0,0 0.05,0 0.05,0.1 0.006,0.11 0.006,0.13 0.004,0.13 0.004,0.108 0.047,0.098 0.047,0.004 0,0.004\" as=poly sides=24";

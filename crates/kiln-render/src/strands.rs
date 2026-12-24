@@ -2,13 +2,16 @@
 //! keeps turned towards the camera and the main light and on the surface they grow from.
 
 use jolteon_gpu::StrandView;
-use jolteon_ir::{Aabb, Camera, CameraProjection, KilnRibbons, KilnStrands, LightKind, Mesh, Scene, SceneObject, Vec3};
+use jolteon_ir::{
+    Aabb, Camera, CameraProjection, KilnRibbons, KilnStrands, LightKind, Mesh, Scene, SceneObject,
+    Vec3, LOBE_ALPHA_BLEND,
+};
 use kiln_io::mask::Mask;
 use kiln_ir::strands::{at_rest, grow_posed, Skin, Strands};
 use rayon::prelude::*;
 use std::sync::Arc;
 
-use crate::source::SceneSnapshot;
+use crate::source::{FrameDeltas, SceneSnapshot};
 
 /// How much surface part `part` of a body has for the strands `s`: of the body at rest, so a pose moves none to another.
 pub(crate) fn area(snap: &SceneSnapshot, body: usize, part: usize, s: &Strands) -> f64 {
@@ -86,6 +89,249 @@ pub(crate) fn add(snap: &mut SceneSnapshot, body: usize, part: usize, s: &Strand
     // Both keep a place of their own in the ray tracing scene.
     snap.dynamic[body] = true;
     snap.dynamic.push(true);
+}
+
+/// Bodies with fewer strands are left as they are. (One in [`THIN`] of these is still a coat that `fast` draws as the whole one.)
+const FEW: usize = 20_000;
+/// Of the strands that no picture shows one in so many stays, and is so many times as wide: it keeps about the same light
+/// off, and what shines shows no bald body.
+const THIN: u32 = 8;
+/// So much more than the picture counts as seen, of half its size, and round every root so many times its strand's length.
+const EDGE: f32 = 0.1;
+const ROUND: f32 = 4.0;
+
+/// What a picture shows.
+struct Eye {
+    cam: Camera,
+    basis: (Vec3, Vec3, Vec3),
+    /// Half the picture across and up, and its middle: at one metre, or in metres (`ortho`).
+    half: [f32; 2],
+    mid: [f32; 2],
+    ortho: bool,
+}
+
+impl Eye {
+    /// `None`: a panorama or a lens of its own, which can see anything.
+    fn new(cam: &Camera, [w, h]: [u32; 2]) -> Option<Eye> {
+        let (ortho, up) = match cam.projection {
+            CameraProjection::Perspective => (false, (cam.fov_y_deg.to_radians() * 0.5).tan()),
+            CameraProjection::Orthographic { ortho_scale } => {
+                (true, ortho_scale * 0.5 * h as f32 / w.max(1) as f32)
+            }
+            _ => return None,
+        };
+        let half = [up * w as f32 / h.max(1) as f32, up];
+        Some(Eye {
+            cam: *cam,
+            basis: cam.basis(),
+            half,
+            mid: [2.0 * cam.shift_x * half[0], 2.0 * cam.shift_y * half[1]],
+            ortho,
+        })
+    }
+
+    /// Whether some of a ball is in the picture, or nearly.
+    fn sees(&self, at: Vec3, r: f32) -> bool {
+        let d = at - self.cam.pos;
+        let (c, z) = (
+            [d.dot(self.basis.0), d.dot(self.basis.1)],
+            d.dot(self.basis.2),
+        );
+        // out of focus it is as much larger
+        let f = self.cam.focus_distance.max(1e-3);
+        let r = r + self.cam.aperture_radius() * (z - f).abs() / f;
+        z > -r
+            && (0..2).all(|k| {
+                let (half, mid) = (self.half[k] * (1.0 + EDGE), self.mid[k]);
+                if self.ortho {
+                    (c[k] - mid).abs() <= half + r
+                } else {
+                    (c[k] - mid * z).abs() <= half * z + r * (half + mid.abs()).hypot(1.0)
+                }
+            })
+    }
+}
+
+/// Which strands the pictures of a render show ([`Seen::look`] for each of them, [`Seen::thin`] at the end).
+pub(crate) struct Seen {
+    /// For each strand of each entry of `kiln_strands`: is it seen, and how far it reaches from its root.
+    of: Vec<(Vec<bool>, Vec<f32>)>,
+}
+
+impl Seen {
+    pub(crate) fn new(scene: &Scene) -> Option<Seen> {
+        let far = |c: &[[f32; 4]]| {
+            c.iter()
+                .map(|p| (0..3).map(|k| (p[k] - c[0][k]).powi(2)).sum::<f32>())
+                .fold(0.0, f32::max)
+                .sqrt()
+        };
+        let of: Vec<_> = scene
+            .kiln_strands
+            .iter()
+            .map(|k| {
+                if k.roots.len() < FEW || k.segs < 2 {
+                    (vec![], vec![])
+                } else {
+                    (
+                        vec![false; k.roots.len()],
+                        k.points
+                            .par_chunks_exact(k.segs as usize + 1)
+                            .map(far)
+                            .collect(),
+                    )
+                }
+            })
+            .collect();
+        of.iter().any(|x| !x.0.is_empty()).then_some(Seen { of })
+    }
+
+    /// One moment of a picture of so many pixels. False: any strand can be in it.
+    pub(crate) fn look(&mut self, snap: &SceneSnapshot, d: &FrameDeltas, size: [u32; 2]) -> bool {
+        let scene = &snap.scene;
+        let Some(eye) = Eye::new(&d.camera.unwrap_or(scene.camera), size) else {
+            return false;
+        };
+        let place = |i: usize| {
+            d.transforms
+                .iter()
+                .find(|t| t.0 as usize == i)
+                .map_or(scene.objects[i].transform, |t| t.1)
+        };
+        let shown = |i: usize| {
+            d.visibility
+                .iter()
+                .find(|v| v.0 as usize == i)
+                .map_or(scene.objects[i].visible, |v| v.1)
+        };
+        let wide = |m: &jolteon_ir::Mat4| {
+            (0..3)
+                .map(|c| m.cols[c][..3].iter().map(|v| v * v).sum::<f32>().sqrt())
+                .fold(0.0, f32::max)
+        };
+        // the shine of a clear lens (alpha under a tenth) is too faint to show single hairs
+        let clear = |m: &jolteon_ir::Material| {
+            m.pbr.flags & LOBE_ALPHA_BLEND != 0 && m.pbr.opacity < 0.1 && m.kiln_graph.is_none()
+        };
+        let mirror = |i: u32| {
+            scene.materials.get(i as usize).is_some_and(|m| {
+                m.pbr.base_metalness >= 0.5 && m.pbr.specular_roughness <= 0.1 && !clear(m)
+            })
+        };
+        // a mirror that takes up a tenth of the picture's height or more
+        for (i, o) in scene.objects.iter().enumerate() {
+            let Some(m) = scene.meshes.get(o.mesh_idx).filter(|_| shown(i)) else {
+                continue;
+            };
+            if o.material_override
+                .map_or_else(|| m.tri_materials.iter().any(|t| mirror(*t)), mirror)
+            {
+                let t = place(i);
+                let (at, r) = (
+                    t.transform_point((m.bounds.min + m.bounds.max) * 0.5),
+                    (m.bounds.max - m.bounds.min).len() * 0.5 * wide(&t),
+                );
+                let z = if eye.ortho {
+                    1.0
+                } else {
+                    (at - eye.cam.pos).dot(eye.basis.2).max(0.0)
+                };
+                if eye.sees(at, r) && r >= 0.1 * eye.half[1] * z {
+                    if kiln_io::times::on() {
+                        eprintln!("HAIR all kept, {} is a mirror", o.name);
+                    }
+                    return false;
+                }
+            }
+        }
+        for (k, (seen, reach)) in scene.kiln_strands.iter().zip(&mut self.of) {
+            if seen.is_empty() || !shown(k.body) {
+                continue;
+            }
+            let rest = &scene.meshes[scene.objects[k.body].mesh_idx].positions;
+            let (t, bent) = (
+                place(k.body),
+                snap.deform.meshes.iter().find(|m| m.object == k.body),
+            );
+            let posed: Vec<Vec3> = match bent {
+                Some(m) => (0..rest.len())
+                    .into_par_iter()
+                    .map(|v| {
+                        t.transform_point(crate::motion::deformed(
+                            &snap.deform,
+                            m,
+                            rest.len(),
+                            v,
+                            d,
+                        ))
+                    })
+                    .collect(),
+                None => rest.par_iter().map(|p| t.transform_point(*p)).collect(),
+            };
+            let s = wide(&t) * ROUND;
+            let part = |x: u32| x as f32 / 65535.0;
+            seen.par_iter_mut()
+                .zip(reach.par_iter())
+                .zip(k.roots.par_iter())
+                .filter(|x| !*x.0 .0)
+                .for_each(|((seen, reach), r)| {
+                    let p = |i: usize| posed[r[i] as usize];
+                    let at = p(0)
+                        + (p(1) - p(0)) * part(r[3] & 0xffff)
+                        + (p(2) - p(0)) * part(r[3] >> 16);
+                    *seen = eye.sees(at, reach * s);
+                });
+        }
+        true
+    }
+
+    /// Thin out what was not seen. The strands that stay keep their numbers, so they look the same whichever others go.
+    pub(crate) fn thin(self, scene: &mut Scene) {
+        let (mut all, mut gone) = (0, 0);
+        for (k, (seen, _)) in scene.kiln_strands.iter_mut().zip(self.of) {
+            let stays =
+                |i: &u32| seen[*i as usize] || i.wrapping_mul(0x27D4_EB2F) >> 16 < 0x1_0000 / THIN;
+            let keep: Vec<u32> = (0..seen.len() as u32)
+                .into_par_iter()
+                .filter(stays)
+                .collect();
+            all += k.roots.len();
+            if seen.is_empty() || keep.len() * 10 > seen.len() * 9 {
+                continue; // not looked at, or not worth it
+            }
+            gone += seen.len() - keep.len();
+            let w = k.segs as usize + 1;
+            let mut points = vec![[0.0f32; 4]; keep.len() * w];
+            points
+                .par_chunks_exact_mut(w)
+                .zip(keep.par_iter())
+                .for_each(|(to, i)| {
+                    let i = *i as usize;
+                    to.copy_from_slice(&k.points[i * w..(i + 1) * w]);
+                    if !seen[i] {
+                        to[0][3] *= THIN as f32;
+                    }
+                    to[w - 1][3] = i as f32 + 1.0;
+                });
+            let points = Arc::new(points);
+            k.roots = keep
+                .par_iter()
+                .map(|i| k.roots[*i as usize])
+                .collect::<Vec<_>>()
+                .into();
+            k.points = points.clone();
+            let m = &mut scene.meshes[scene.objects[k.object].mesh_idx];
+            let ribbons = m.kiln_ribbons.as_ref().map(|r| r.pick(&keep, points));
+            *m = Mesh {
+                kiln_ribbons: ribbons,
+                ..m.without_ribbons()
+            }
+            .into();
+        }
+        if kiln_io::times::on() {
+            eprintln!("HAIR {gone} of {all} strands are in no picture and left out");
+        }
+    }
 }
 
 /// The strands are on the GPU: nothing of `scene` needs their points any more.

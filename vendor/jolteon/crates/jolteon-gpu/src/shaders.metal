@@ -7466,7 +7466,8 @@ inline uint kiln_oct_u32(float3 n) { // the inverse of decode_oct_u32
 // so thin strands face anywhere there, pi / 2 wider: seen from any side they cover on average what a round one does. The ribbons are made in the scene's axes: a stretched object does not stretch
 // the width of its hairs. points: segments + 1 per strand, in object space or, on a
 // deforming mesh, in the root triangle's frame; points[0].w = width, points[1].w = brightness. roots: the triangle's
-// corners and the place on it (two 16 bit fractions).
+// corners and the place on it (two 16 bit fractions). A strand turns by its number in the whole coat, also when others of
+// it were left out (kiln patch k181: the last point's w, plus 1).
 kernel void kernel_kiln_strands(
     device const GpuKilnStrands* params [[buffer(0)]],
     device GpuVertex* verts [[buffer(1)]],
@@ -7481,6 +7482,7 @@ kernel void kernel_kiln_strands(
     uint s = v / per, l = v - s * per, k = l >> 1u, b = s * (segs + 1u);
     float4 q0 = points[b], q1 = points[b + 1u], qt = points[b + segs];
     float3 P = points[b + k].xyz, A = points[b + (k > 0u ? k - 1u : 0u)].xyz, B = points[b + min(k + 1u, segs)].xyz;
+    uint id = (segs > 1u && qt.w > 0.5f) ? uint(qt.w) - 1u : s;
     float3 R = q0.xyz, R1 = q1.xyz, E = qt.xyz;
     if ((p.flags.x & 2u) != 0u) {
         uint4 r = roots[s];
@@ -7513,7 +7515,7 @@ kernel void kernel_kiln_strands(
         // A blade bends over its flat side; a straight one faces anywhere.
         float3 g = R1 - R;
         float3 d = cross(g, E - R);
-        float a = float((s * 2654435769u) >> 16u) * (TAU / 65536.0f);
+        float a = float((id * 2654435769u) >> 16u) * (TAU / 65536.0f);
         float3 u, w;
         make_onb(g * rsqrt(max(dot(g, g), 1e-30f)), u, w);
         float bent = dot(d, d) / max(dot(g, g) * dot(E - R, E - R), 1e-30f);
@@ -7540,10 +7542,10 @@ kernel void kernel_kiln_strands(
                 widen = 1.0f / max(dot(F, V), 0.7f);
             }
         }
-        float turn = float((s * 2246822519u) >> 8u) * (1.0f / 16777216.0f);
+        float turn = float((id * 2246822519u) >> 8u) * (1.0f / 16777216.0f);
         if ((p.flags.x & 8u) != 0u && turn < 1.0f - smoothstep(2.0f, 5.0f, width / max(px, 1e-12f))) {
             float3 g = E - R;
-            float a = float((s * 3266489917u) >> 16u) * (TAU / 65536.0f);
+            float a = float((id * 3266489917u) >> 16u) * (TAU / 65536.0f);
             make_onb(g * rsqrt(max(dot(g, g), 1e-30f)), u, w);
             u = u * cos(a) + w * sin(a);
             u -= T * dot(u, T);
@@ -7558,7 +7560,7 @@ kernel void kernel_kiln_strands(
     float least = p.look.z * px;
     if ((p.flags.x & 4u) != 0u && width < least) {
         // Finer than a pixel: fewer strands, each as wide as that, cover the same share of it.
-        width = (float((s * 2654435769u) >> 8u) * (1.0f / 16777216.0f) < width / least) ? least : 0.0f;
+        width = (float((id * 2654435769u) >> 8u) * (1.0f / 16777216.0f) < width / least) ? least : 0.0f;
     }
     float h = 0.5f * width * widen * (1.0f - pow(t, 3.2f));
     float3 at = (width > 0.0f) ? P + side * (((l & 1u) != 0u) ? h : -h) : R;

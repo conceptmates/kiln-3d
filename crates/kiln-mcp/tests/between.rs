@@ -12,10 +12,12 @@ const FRAMES: i32 = 14;
 const LONG: Duration = Duration::from_secs(60);
 
 /// Draws the scene it was synced to. A film tells `drawn` each frame, then waits for a word on `go`; so do the pictures
-/// of the scene `pictures`.
+/// of the scene `pictures`. The scene `large` is drawn picture by picture: each is told with the scene's exposure, and minus
+/// one of them when the scene went with it. 10000 and so many frames: only these are drawn of the scene that comes next.
 struct Slow {
     at: f32,
     waits: bool,
+    large: bool,
     layers: bool,
     drawn: Sender<i32>,
     go: Receiver<()>,
@@ -27,6 +29,9 @@ impl RenderBackend for Slow {
     }
     fn engine(&self, _: NativeMode) -> String {
         "test".into()
+    }
+    fn only(&mut self, frames: Vec<i32>, _: &FrameReq) {
+        self.drawn.send(10_000 + frames.len() as i32).unwrap();
     }
     fn sync(&mut self, s: &kiln_ir::Scene, dir: &Path) -> Result<(), BackendError> {
         if s.name == "broken" {
@@ -40,6 +45,7 @@ impl RenderBackend for Slow {
         }
         self.at = s.render.exposure;
         self.waits = s.name == "pictures";
+        self.large = s.name == "large";
         Ok(())
     }
     fn layers(&mut self, ask: Option<&Ask>) -> Result<(), BackendError> {
@@ -49,7 +55,19 @@ impl RenderBackend for Slow {
     fn save_layers(&self, _: [u32; 2], out: &Path, _: &Ask) -> Result<Vec<PathBuf>, BackendError> {
         Ok(self.layers.then(|| out.with_extension("exr")).into_iter().collect())
     }
+    fn one_by_one(&mut self, _: &FrameReq) -> bool {
+        self.large
+    }
+    fn last_frame(&mut self, frame: i32, r: &FrameReq) -> Result<Image, BackendError> {
+        let img = self.frame(frame, r);
+        self.at = 0.0;
+        self.drawn.send(-frame).unwrap();
+        img
+    }
     fn frame(&mut self, frame: i32, r: &FrameReq) -> Result<Image, BackendError> {
+        if self.large {
+            self.drawn.send(100 * self.at as i32 + frame).unwrap();
+        }
         if self.waits {
             self.drawn.send(frame).unwrap();
             self.go.recv_timeout(LONG).unwrap();
@@ -107,6 +125,7 @@ fn start(name: &str) -> Test {
             Ok(Box::new(Slow {
                 at: 0.0,
                 waits: false,
+                large: false,
                 layers: false,
                 drawn: drawn_tx,
                 go: go_rx,
@@ -183,6 +202,35 @@ impl Test {
 
     fn state(&self, id: u32) -> JobState {
         self.jobs.wait(&[id], LONG)[0].state.clone()
+    }
+}
+
+/// The scene goes with every picture and is there again for the next, but only in a program that ends after its job.
+#[test]
+fn a_large_scene_is_loaded_for_every_picture() {
+    for (once, want) in [
+        (
+            true,
+            vec![10_003, 701, -1, 10_001, 702, -2, 10_001, 703, -3],
+        ),
+        (false, vec![701, 702, 703]),
+    ] {
+        let mut t = start(if once { "large" } else { "kept" });
+        t.jobs
+            .once
+            .store(once, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = channel();
+        let mut w = t.work("large", 7.0, vec![1, 2, 3], Some("p.png"));
+        w.scene = Arc::new({
+            let mut s = (*w.scene).clone();
+            s.render.shutter = 0.5;
+            s
+        });
+        (w.video, w.reply) = (false, Some(tx));
+        t.worker.send(w);
+        let done = rx.recv_timeout(LONG).unwrap().unwrap();
+        assert_eq!(done.files.len(), 3);
+        assert_eq!(t.drawn.try_iter().collect::<Vec<_>>(), want);
     }
 }
 

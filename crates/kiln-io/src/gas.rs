@@ -125,7 +125,7 @@ fn fill(tris: &[[[f32; 3]; 3]], n: [usize; 3]) -> Vec<bool> {
     }
     for (i, h) in hits.iter_mut().enumerate() {
         h.sort_by(f32::total_cmp);
-        for p in h.chunks_exact(2) {
+        for p in h.as_chunks::<2>().0 {
             for z in (p[0] - 0.5).ceil().max(0.0) as usize..((p[1] - 0.5).floor() + 1.0).clamp(0.0, n[2] as f32) as usize {
                 on[z * n[0] * n[1] + i] = true;
             }

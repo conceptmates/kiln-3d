@@ -285,11 +285,28 @@ mod tests {
             rgb: [0.5; 3],
             alpha: 0.95,
         };
-        let far_first: Vec<Splat> = (0..8).rev().map(|y| wall(y as f32, 40.0)).chain([wall(-1.0, 0.1)]).collect();
-        let mut scene = Scene::default();
-        scene.camera = Camera { pos: Vec3::new(0.0, -5.0, 0.0), target: Vec3::ZERO, ..Camera::default() };
-        scene.objects.push(jolteon_ir::SceneObject::new(1, "scan", 0));
-        let bound = [Bound { object: 0, data: Arc::new(Splats::from_list(&far_first)), tint: [1.0; 3] }];
+        let far_first: Vec<Splat> = (0..8)
+            .rev()
+            .map(|y| wall(y as f32, 40.0))
+            .chain([wall(-1.0, 0.1)])
+            .collect();
+        let camera = Camera {
+            pos: Vec3::new(0.0, -5.0, 0.0),
+            target: Vec3::ZERO,
+            ..Camera::default()
+        };
+        let mut scene = Scene {
+            camera,
+            ..Scene::default()
+        };
+        scene
+            .objects
+            .push(jolteon_ir::SceneObject::new(1, "scan", 0));
+        let bound = [Bound {
+            object: 0,
+            data: Arc::new(Splats::from_list(&far_first)),
+            tint: [1.0; 3],
+        }];
         let b = block(&bound, &scene, 60, 60);
         assert_eq!((b[0], b[1], b.len() % 4), (8, 8, 0));
         let list = |x: u32, y: u32| {

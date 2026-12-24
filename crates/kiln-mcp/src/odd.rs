@@ -57,13 +57,21 @@ pub fn lines(s: &Scene) -> Vec<String> {
     if let Some(f) = s.world.fog.as_ref().filter(|f| f.bounds.is_none() && f.height > 0.0) {
         // full density up to `base`, then 1/e per `height`; the ground is at 0, over `fog_over=` things too
         let deep = f64::from(if f.base > 0.0 { f.base + f.height } else { f.height * (f.base / f.height).exp() });
-        let through = s.objects.iter().filter(|o| o.visible).find_map(|o| match &o.kind {
-            ObjKind::Light(l) if l.kind == LightKind::Sun && l.power > 0.0 && l.angle.to_degrees() < 10.0 => {
-                let up = f64::from(kiln_ir::math::quat_to_mat3(kiln_ir::math::euler_to_quat(o.xf.rot.map(f64::from)))[2][2]);
-                (up > 0.05).then(|| (quote(&o.name), up))
-            }
-            _ => None,
-        });
+        let through = s
+            .objects
+            .iter()
+            .filter(|o| o.visible)
+            .find_map(|o| match &o.kind {
+                ObjKind::Light(l)
+                    if l.kind == LightKind::Sun && l.power > 0.0 && l.angle.to_degrees() < 10.0 =>
+                {
+                    let up = kiln_ir::math::quat_to_mat3(kiln_ir::math::euler_to_quat(
+                        o.xf.rot.map(f64::from),
+                    ))[2][2];
+                    (up > 0.05).then(|| (quote(&o.name), up))
+                }
+                _ => None,
+            });
         if let Some((n, up)) = through {
             let lost = 1.0 - (-f64::from(f.density) * deep / up).exp();
             if lost > 0.8 {

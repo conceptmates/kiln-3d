@@ -460,6 +460,15 @@ impl Shot {
         for (d, t) in d.iter_mut().zip([centre - len * 0.5, centre, centre + len * 0.5]) {
             self.source.get_mut().sample_shutter(centre, t, d);
         }
+        let mut odd: [FrameDeltas; 2] = Default::default();
+        if req.mode == Mode::Pt && !tiny {
+            for (d, t) in odd
+                .iter_mut()
+                .zip([centre - len * 0.19, centre + len * 0.19])
+            {
+                self.source.get_mut().sample_shutter(centre, t, d);
+            }
+        }
         let [a, b, c] = &d;
         // hidden at one moment of the shutter and seen at another: bent all the way through
         let seen = |d: &FrameDeltas, v: bool| d.visibility.iter().filter(|x| x.1 == v).map(|x| x.0 as usize).collect::<Vec<_>>();
@@ -473,13 +482,19 @@ impl Shot {
         }
         let cam = camera.copied().unwrap_or(self.scene.camera);
         let spec = &self.source.get().snapshot().deform;
-        let px = motion::screen_motion(&self.scene, spec, &cam, !own_camera, [a, b, c], &paths, req.width, req.height);
-        let n = match req.mode {
-            Mode::Fast => req.spp,
-            Mode::Pt if tiny => req.spp,
-            Mode::Pt => smear_poses(smear_asked(), req.spp, px)
-                .unwrap_or_else(|| kiln_motion_split(req.spp, motion::poses_for(px)).0),
+        let way = |s, paths: &[_]| {
+            motion::screen_motion(
+                &self.scene,
+                spec,
+                &cam,
+                !own_camera,
+                s,
+                paths,
+                req.width,
+                req.height,
+            )
         };
+        let [px, beside] = way([a, b, c], &paths);
         let lit = [a, c].iter().any(|d| d.lights != b.lights || d.materials != b.materials || d.visibility != b.visibility);
         // A shadow can cross the picture without its object, a rotor turn far between two of these moments, and fog has no
         // motion of its own: only a moving camera is known well enough.
@@ -487,6 +502,32 @@ impl Shot {
         // Gaussian splats and smoke are written anew for the poses, into one buffer.
         let still = self.scene.kiln_fog.bodies.is_empty() && self.source.gas().is_empty() && !self.scene.kiln_splats;
         let camera_only = !lit && !things && still;
+        let n = match req.mode {
+            Mode::Fast => req.spp,
+            Mode::Pt if tiny => req.spp,
+            Mode::Pt => {
+                let usual = motion::USUAL_POSES;
+                let mut n = motion::poses_for(px).max(motion::poses_for(beside.min(usual as f32)));
+                // the way of light, colour, fog and smoke is not in `px`; what makes whole turns from one of the three
+                // moments to the next seems to stand still, but not at two others
+                let turns = |[x, y]: [f32; 2]| x.max(y) > 0.6 * px.max(beside) + 0.5;
+                if lit || !still || n < usual && turns(way([&odd[0], b, &odd[1]], &[])) {
+                    n = n.max(usual);
+                }
+                // to compare: so many for every picture that has blur
+                let n = std::env::var("KILN_MOMENTS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(n);
+                let n = smear_poses(smear_asked(), req.spp, px)
+                    .unwrap_or_else(|| kiln_motion_split(req.spp, n).0);
+                if kiln_io::times::on() {
+                    eprintln!("BLUR {px:.1} px, beside the picture {beside:.1} px, light changes: {lit}, fog or smoke: {}: {n} moments", !still);
+                }
+                n
+            }
+        };
         Ok(Some(MotionPlan { centre, len, times: motion::pose_times(centre, len, n), px, camera_only }))
     }
 

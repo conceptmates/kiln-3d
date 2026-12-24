@@ -29,6 +29,9 @@ pub struct GpuRender {
     fresh: Option<(PathBuf, Assets)>,
     /// What liquids said when they were simulated, and how many of these a reply had.
     told: (Vec<String>, usize),
+    /// What the next [`RenderBackend::sync`] is for, and what the last one was for.
+    asked: Only,
+    only: Only,
 }
 
 /// A resident scene.
@@ -44,7 +47,12 @@ struct Slot {
     part: Option<Part>,
     /// The frames to bake in this sync; `None` = the whole timeline.
     window: Option<(i32, i32)>,
+    /// The frames it was loaded for, and their size; `None` = any.
+    only: Only,
 }
+
+/// The frames that are drawn of a scene, and their size.
+type Only = Option<(Vec<i64>, [u32; 2])>;
 
 /// A scene whose `verts` code is baked only for the frames asked for.
 struct Part {
@@ -111,6 +119,8 @@ impl GpuRender {
             small: Default::default(),
             fresh: None,
             told: Default::default(),
+            asked: None,
+            only: None,
         })
     }
 
@@ -150,7 +160,17 @@ impl GpuRender {
         let before = kiln_render::prepared_secs();
         let t = Instant::now();
         let _step = kiln_io::times::step("picture");
+        if kiln_io::times::on() {
+            self.s.take_stages(); // of what came before
+        }
         let f = if self.last { self.s.render_last(&Self::req(req)) } else { self.s.render(&Self::req(req)) }.map_err(conv)?;
+        if kiln_io::times::on() {
+            kiln_io::times::parts(
+                "picture",
+                &self.s.take_stages(),
+                t.elapsed().as_secs_f64() * 1e3,
+            );
+        }
         if self.drawn.contains(&req.mode) && req.spp > 1 {
             crate::first::timed(req.mode, [req.w, req.h], req.spp, t.elapsed().as_secs_f64());
         }
@@ -175,9 +195,17 @@ impl GpuRender {
 
     /// Upload `scene`: change sets against the last upload when possible, else a full load.
     fn upload(&mut self, scene: &Scene, dir: &Path) -> Result<(), BackendError> {
+        // loaded for all that is asked for now
+        let whole = match (&self.on.only, &self.only) {
+            (None, _) => true,
+            (Some((has, was)), Some((want, size))) => {
+                was == size && want.iter().all(|f| has.contains(f))
+            }
+            _ => false,
+        };
         // a file that was written again since is read again: then all of it is
         match (&self.on.last, &mut self.on.assets) {
-            (Some(last), Some(a)) if self.on.dir == dir && a.unchanged() => {
+            (Some(last), Some(a)) if whole && self.on.dir == dir && a.unchanged() => {
                 let _t = kiln_io::times::step("change");
                 a.poured = self.on.poured.clone();
                 let cs = kiln_ir::diff(last, scene);
@@ -197,9 +225,13 @@ impl GpuRender {
                 a.poured = self.on.poured.clone();
                 a.once = true;
                 let _t = kiln_io::times::step("full load");
+                let opts = kiln_render::IrOptions {
+                    only: self.only.clone(),
+                    ..ir_opts()
+                };
                 let r = match self.on.shot {
-                    Some(_) => self.s.reload_ir_with(scene, &mut a, &ir_opts()),
-                    None => self.s.load_ir_with(scene, &mut a, &ir_opts()),
+                    Some(_) => self.s.reload_ir_with(scene, &mut a, &opts),
+                    None => self.s.load_ir_with(scene, &mut a, &opts),
                 };
                 match r {
                     Ok(id) => self.on.shot = Some(id),
@@ -214,6 +246,7 @@ impl GpuRender {
                 a.once = false;
                 self.on.assets = Some(a);
                 self.on.dir = dir.to_path_buf();
+                self.on.only = opts.only;
             }
         }
         self.on.last = Some(scene.clone());
@@ -356,12 +389,19 @@ impl RenderBackend for GpuRender {
         }
         all
     }
+    fn only(&mut self, frames: Vec<i32>, req: &FrameReq) {
+        if std::env::var("KILN_HAIR").is_ok_and(|v| v == "all") {
+            return;
+        }
+        self.asked = Some((frames.into_iter().map(i64::from).collect(), [req.w, req.h]));
+    }
     fn sync(&mut self, scene: &Scene, dir: &Path) -> Result<(), BackendError> {
         self.still = scene.render.still;
         // `verts` code is baked when a frame is asked for, for those frames
         if self.on.window.is_none() && self.later(scene, dir) {
             return Ok(());
         }
+        self.only = self.asked.take();
         let written = scene;
         let _load = Load(Instant::now());
         let _all = kiln_io::times::step("sync");
@@ -397,6 +437,7 @@ impl RenderBackend for GpuRender {
                 .into_owned();
             let anim = kiln_oracle::Anim::load(&pre, &mut kiln_io::glb::Assets::new(dir));
             let at = self.on.rig.as_ref().map(|r| r.at).unwrap_or(0.0);
+            self.only = None; // each frame has its pose from here
             self.on.poured = crate::riglower::poured(&pre, &anim, dir).map_err(|e| BackendError::new("E_PHYS", e.to_string(), "inspect what=help sel=liquid"))?;
             self.on.dir = dir.to_path_buf();
             self.on.rig = Some(RigState {
@@ -436,6 +477,33 @@ impl RenderBackend for GpuRender {
         self.last = false;
         self.on = Slot::default(); // the session let go of it
         r
+    }
+    /// On Apple silicon, where the card has no memory of its own: when the scene and the picture cleaner would take more than
+    /// a third of the computer's memory together. `KILN_ONE_BY_ONE=1` always, `=0` never.
+    fn one_by_one(&mut self, req: &FrameReq) -> bool {
+        if !cfg!(target_os = "macos") || req.mode != NativeMode::Pt || self.still {
+            return false;
+        }
+        // measured at 960x540 and 1920x1080: 1.6 to 1.7 KB for a pixel
+        let cleaner = if req.denoise == kiln_ir::Denoise::Off {
+            0
+        } else {
+            u64::from(req.w) * u64::from(req.h) * 1600 >> 20
+        };
+        let (own, all) = (kiln_io::times::memory(), kiln_io::times::computer());
+        let yes = match std::env::var("KILN_ONE_BY_ONE").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => own + cleaner > all / 3,
+        };
+        if yes {
+            self.told.0.push(format!(
+                "memory: the scene is loaded again for every picture; kept, it takes about {:.1} GB with the picture cleaner \
+                 (KILN_ONE_BY_ONE=0 keeps it, faster)",
+                (own + cleaner) as f64 / 1024.0
+            ));
+        }
+        yes
     }
     fn video(
         &mut self,

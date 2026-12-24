@@ -121,7 +121,9 @@ hidden. The thing in brackets hides the most of it, also when something else sta
 
 ## Moves
 
-A film with moves is drawn with a shutter of 0.5 frames (motion blur) unless the scene has its own `render shutter=`; `shutter=0` turns it off.
+A film with moves is drawn with a shutter of 0.5 frames (motion blur) unless the scene has its own `render shutter=`; `shutter=0` turns it off. In `pt` a picture
+is traced at as many moments of the open shutter as its longest smear has pixels: slow pictures take 1 to 4, fast ones 16 and more.
+`KILN_MOMENTS=<n>` sets the number, to compare.
 ```
 move Hero orbit of=Rabbit by=90 frames=0..60 ease=smooth
 move Hero handheld amount=0.6

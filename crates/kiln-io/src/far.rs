@@ -393,7 +393,7 @@ fn half(p: &PrimData, side: &dyn Fn([f32; 3]) -> f64) -> PrimData {
     };
     let mut indices = vec![];
     let every: Vec<u32> = if p.indices.is_empty() { (0..p.positions.len() as u32).collect() } else { p.indices.clone() };
-    for t in every.chunks_exact(3) {
+    for t in every.as_chunks::<3>().0 {
         let inside = |i: u32| d[i as usize] >= 0.0;
         let mut ring = vec![];
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {

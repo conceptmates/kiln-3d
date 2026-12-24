@@ -147,9 +147,11 @@ pub struct World<'a> {
 #[derive(Clone, Default)]
 struct Boxes {
     /// Its box, and its bodies (`from..to` of `order`) for a leaf, else its second child; the first one follows it.
-    nodes: Vec<([V; 2], Result<[usize; 2], usize>)>,
+    nodes: Vec<Node>,
     order: Vec<usize>,
 }
+
+type Node = ([V; 2], Result<[usize; 2], usize>);
 
 impl Boxes {
     fn new(bodies: &[Body]) -> Boxes {

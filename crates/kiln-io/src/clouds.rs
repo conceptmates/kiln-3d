@@ -286,6 +286,7 @@ fn lobe(cos: f32, g: f32) -> f32 {
 
 /// The light the clouds send along a ray from `eye` (metres, z up) and what is left of the light behind them; `sky` is
 /// the clear sky in that direction, which far clouds sink into. `jitter` 0 to 1 moves the steps.
+#[allow(clippy::too_many_arguments)]
 pub fn march(l: &Layer, k: &Lit, eye: [f32; 3], dir: [f32; 3], far: f32, sky: [f32; 3], steps: u32, jitter: f32) -> ([f32; 3], f32) {
     let cos: f32 = (0..3).map(|a| dir[a] * k.to_sun[a]).sum();
     // a little light comes back towards the sun: the bright rim seen with it behind the eye
@@ -318,8 +319,11 @@ pub fn march(l: &Layer, k: &Lit, eye: [f32; 3], dir: [f32; 3], far: f32, sky: [f
             let depth = depth + CREASE * (fine - 0.25).max(0.0) * near;
             let sun: f32 = (0..4).map(|n| TURNS[n][0] * phase[n] * (-TURNS[n][1] * depth).exp()).sum();
             let h = h.clamp(0.0, 1.0);
-            for c in 0..3 {
-                out[c] += part * (k.sun[c] * sun + k.above[c] * (0.25 + 0.75 * h) + k.below[c] * (1.0 - h) * 0.6);
+            for (c, o) in out.iter_mut().enumerate() {
+                *o += part
+                    * (k.sun[c] * sun
+                        + k.above[c] * (0.25 + 0.75 * h)
+                        + k.below[c] * (1.0 - h) * 0.6);
             }
             air_sum += part * t;
             weight += part;

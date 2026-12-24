@@ -131,8 +131,18 @@ fn seen(low: &Scene, at: f64, geo_assets: &mut kiln_io::glb::Assets) -> Result<S
     Ok(Seen { eye: f.eye, ahead, right, half, view: f, frames })
 }
 
+/// Writes lines into a scene.
+pub type Upsert<'a> = dyn Fn(&Scene, &[String]) -> Result<Scene, ToolError> + 'a;
+
 /// Put the photo of `a` into `s`; `low` and `geo`: `s` as it is drawn in its first frame. The reply.
-pub fn apply(s: &mut Scene, (low, geo): (&Scene, &Geo), a: &Ask, net: &Net, dir: &Path, upsert: &dyn Fn(&Scene, &[String]) -> Result<Scene, ToolError>) -> Result<String, ToolError> {
+pub fn apply(
+    s: &mut Scene,
+    (low, geo): (&Scene, &Geo),
+    a: &Ask,
+    net: &Net,
+    dir: &Path,
+    upsert: &Upsert,
+) -> Result<String, ToolError> {
     let old = s.objects.iter().find(|o| o.name == a.name).map(|o| o.id);
     let ours = |id: Id| s.object(id).is_some_and(|o| o.backdrop());
     if old.is_some_and(|id| !ours(id)) {

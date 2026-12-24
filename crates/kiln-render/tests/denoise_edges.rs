@@ -61,7 +61,14 @@ fn a_bright_sky_in_water_keeps_its_colour() {
     // the rows below the horizon, three bands of them, each colour by itself
     for band in 0..3 {
         let from = (N as usize * (50 + 15 * band) / 100) * N as usize * 4;
-        let mean = |v: &[u8], c: usize| v[from..from + 8 * N as usize * 4].chunks_exact(4).map(|p| linear(p[c])).sum::<f64>();
+        let mean = |v: &[u8], c: usize| {
+            v[from..from + 8 * N as usize * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| linear(p[c]))
+                .sum::<f64>()
+        };
         for c in 0..3 {
             let off = mean(&own, c) / mean(&reference, c) - 1.0;
             eprintln!("band {band}, colour {c}: {off:+.3}");

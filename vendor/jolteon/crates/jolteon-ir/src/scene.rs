@@ -1314,7 +1314,8 @@ pub struct KilnStrands {
     pub segs: u32,
     /// Colour factor at the root and at the tip.
     pub ramp: [f32; 2],
-    /// `segs + 1` points per strand in object space, root first; `w` of the first = width, of the second = brightness.
+    /// `segs + 1` points per strand in object space, root first; `w` of the first = width, of the second = brightness, of
+    /// the last (from the third on) = its number in the whole coat plus 1 when others were left out (kiln patch k181), else 0.
     /// Emptied once they are on the GPU.
     pub points: std::sync::Arc<Vec<[f32; 4]>>,
     /// Per strand: corners of the root triangle and the weights of the second and third as two 16 bit fractions.
@@ -1357,6 +1358,12 @@ impl KilnRibbons {
     pub fn new(segs: u32, points: std::sync::Arc<Vec<[f32; 4]>>, uvs: Vec<Vec2>) -> Self {
         let half = (0..=segs).map(|k| 1.0 - (k as f32 / segs as f32).powf(3.2)).collect();
         KilnRibbons { segs: segs as usize, points, uvs, half }
+    }
+
+    /// kiln patch k181: some of the strands; `points` are theirs.
+    pub fn pick(&self, strands: &[u32], points: std::sync::Arc<Vec<[f32; 4]>>) -> Self {
+        let uvs = strands.iter().filter_map(|s| self.uvs.get(*s as usize).copied()).collect();
+        KilnRibbons { segs: self.segs, points, uvs, half: self.half.clone() }
     }
 
     pub fn verts(&self) -> usize {

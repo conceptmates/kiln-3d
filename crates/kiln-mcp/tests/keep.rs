@@ -27,8 +27,10 @@ fn far(a: P, b: P) -> f64 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt()
 }
 
+type Drawn = (P, HashMap<String, (P, P)>);
+
 /// Where the thing `name` is at every frame, and the ends of its bones, as the file `dir/a.kiln` is drawn.
-fn drawn(dir: &Path, name: &str) -> Vec<(P, HashMap<String, (P, P)>)> {
+fn drawn(dir: &Path, name: &str) -> Vec<Drawn> {
     let s = kiln_lang::parse(&std::fs::read_to_string(dir.join("a.kiln")).unwrap()).unwrap_or_else(|e| panic!("{e:?}"));
     let mut a = kiln_io::glb::Assets::new(dir);
     let (low, _) = kiln_io::code::walked(&s, &mut a);
@@ -84,7 +86,14 @@ fn a_walk_is_kept_as_keys_and_foot_targets() {
             assert!(*d < most, "{rig} {text}: {bone} is {d} m off at f{f}; {worst:?}");
         }
         // a standing foot still stands
-        let toe = |f: usize, all: &[(P, HashMap<String, (P, P)>)]| all[f].1[if rig == "biped_rig" { "foot_L" } else { "shin_BL" }].1;
+        let toe = |f: usize, all: &[Drawn]| {
+            all[f].1[if rig == "biped_rig" {
+                "foot_L"
+            } else {
+                "shin_BL"
+            }]
+            .1
+        };
         for f in 1..before.len() {
             if far(toe(f, &before), toe(f - 1, &before)) < 1e-5 {
                 assert!(far(toe(f, &after), toe(f - 1, &after)) < 2e-3, "{rig} f{f} slides");

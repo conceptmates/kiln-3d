@@ -88,7 +88,10 @@ fn blurred_frames_match_the_mean_of_sharp_ones() {
             s.set_frame(5).unwrap();
             let blurred = linear(&s.render(&req).unwrap());
             let m = s.last_motion().expect("blurred");
-            assert!(m.poses >= 16 && m.motion_px > 4.0, "{m:?}");
+            assert!(
+                m.poses as f32 >= m.motion_px.min(16.0) && m.motion_px > 4.0,
+                "{m:?}"
+            );
             s.set_shutter(Some(0.0));
             let still = linear(&s.render(&req).unwrap());
             s.set_shutter(None);
@@ -140,6 +143,58 @@ fn plate() -> Vec<u8> {
     out
 }
 
+/// A furred plate with two bones; `name`d channel moves by `track`.
+fn furred(file: &str, name: &str, track: &str) -> String {
+    format!(
+        "kiln 1\nscene mb\ntimeline fps=30 frames=0..10\nrender res={W}x{H} view=Standard shutter=0.5\n\
+         world color=0.7,0.7,0.7 strength=1\nmat ground base=0.8,0.8,0.8 rough=0.9\nmat hide base=0.05,0.03,0.02 rough=0.6\n\
+         mat fur base=0.06,0.04,0.03 rough=0.4\nmesh floor plane size=12\nobj Floor mesh=floor mat=ground\n\
+         mesh plate from \"{file}#Plate\"\nobj Rig pos=0,0,0.3\nobj Hips parent=Rig\nobj Tip parent=Hips\n\
+         skin Rig root=Hips joints=Hips,Tip\nobj Plate mesh=plate mat=hide skin=Rig parent=Rig\n\
+         strands Plate count=20000 length=0.12 width=0.003 mat=fur\nlight Sun sun strength=2 rot=40,0,30\n\
+         cam C pos=0,-4.2,1.5 rot=84,0,0\nclip m\ntrack m {name} linear {track}\n"
+    )
+}
+
+/// A picture does not show which ones were drawn before it.
+#[test]
+fn the_pictures_of_one_job_are_like_single_ones() {
+    let Some(mut s) = session() else { return };
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("plate_job.glb"), plate()).unwrap();
+    let scene =
+        kiln_lang::parse(&furred("plate_job.glb", "Tip.rot", "0:0,-70,0 10:0,70,0")).unwrap();
+    let req = RenderRequest::pt(W, H, 8);
+    // two pictures with an open shutter, one without, and the first again
+    let jobs = [(4, None), (5, None), (5, Some(0.0)), (4, None)];
+    let one = |s: &mut Session, (frame, shutter): (i64, Option<f64>)| {
+        s.set_shutter(shutter);
+        s.set_frame(frame).unwrap();
+        s.render(&req).unwrap().rgba
+    };
+    s.load(&scene, &mut Assets::new(dir)).unwrap();
+    let job = jobs.map(|j| one(&mut s, j));
+    for (j, (picture, at)) in job.iter().zip(jobs).enumerate() {
+        s.load(&scene, &mut Assets::new(dir)).unwrap();
+        let single = one(&mut s, at);
+        // a tree that was bent and one that was built for the pose may name another of two ribbons at one place
+        let other = picture
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(single.as_chunks::<4>().0)
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3))
+            .count();
+        eprintln!("picture {j}: {other} pixels differ from the single one");
+        assert!(
+            other < (W * H / 500) as usize,
+            "picture {j}: {other} pixels"
+        );
+    }
+    assert!(job[0] != job[1] && job[1] != job[2], "nothing moves");
+}
+
 /// Fur on a skinned body: ribbons are made from the skinned mesh in every pose, and blur with it. A plate of dark fur in
 /// front of a light sky and floor: one bone carries it 12 px through the shutter, or another bends its top.
 ///
@@ -157,15 +212,7 @@ fn fur_blurs_with_its_body(mode: &str, way: &str, req: &RenderRequest, sharp: &R
     };
     let file = format!("plate_{mode}_{way}.glb");
     std::fs::write(dir.join(&file), plate()).unwrap();
-    let t = format!(
-        "kiln 1\nscene mb\ntimeline fps=30 frames=0..10\nrender res={W}x{H} view=Standard shutter=0.5\n\
-         world color=0.7,0.7,0.7 strength=1\nmat ground base=0.8,0.8,0.8 rough=0.9\nmat hide base=0.05,0.03,0.02 rough=0.6\n\
-         mat fur base=0.06,0.04,0.03 rough=0.4\nmesh floor plane size=12\nobj Floor mesh=floor mat=ground\n\
-         mesh plate from \"{file}#Plate\"\nobj Rig pos=0,0,0.3\nobj Hips parent=Rig\nobj Tip parent=Hips\n\
-         skin Rig root=Hips joints=Hips,Tip\nobj Plate mesh=plate mat=hide skin=Rig parent=Rig\n\
-         strands Plate count=20000 length=0.12 width=0.003 mat=fur\nlight Sun sun strength=2 rot=40,0,30\n\
-         cam C pos=0,-4.2,1.5 rot=84,0,0\nclip m\ntrack m {name} linear {track}\n"
-    );
+    let t = furred(&file, name, track);
     s.load(&kiln_lang::parse(&t).unwrap(), &mut Assets::new(dir)).unwrap();
     let (picks, truth) = (truth(&mut s, sharp, 5.0, 0.5, 31), truth(&mut s, sharp, 5.0, 0.5, 47));
     s.set_frame(5).unwrap();
@@ -308,6 +355,54 @@ fn few_samples_still_cover_the_whole_shutter() {
     };
     let e = rms(&blocks(&few), &blocks(&many));
     assert!(e < 0.012, "{e}");
+}
+
+/// The path tracer takes a moment for every pixel of the longest smear; what it cannot measure gets the usual 16.
+#[test]
+fn moments_follow_the_longest_smear() {
+    let Some(mut s) = session() else { return };
+    let draw = |s: &mut Session, extra: &str| {
+        load(s, extra);
+        s.set_frame(5).unwrap();
+        let f = linear(&s.render(&raw_pt(256)).unwrap());
+        (f, s.last_motion().expect("it moves"))
+    };
+    let slow =
+        |way: f32| format!("clip move\ntrack move Box.pos linear 0:-{way},0,0.3 10:{way},0,0.3");
+    // a crawl: one moment, the middle of the shutter
+    let (f, m) = draw(&mut s, &slow(0.05));
+    assert!(m.motion_px < 0.5 && m.poses == 1, "{m:?}");
+    s.set_shutter(Some(0.0));
+    let e = rms(&f, &linear(&s.render(&raw_pt(256)).unwrap()));
+    s.set_shutter(None);
+    eprintln!("crawl {m:?}, rms to the sharp picture {e:.4}");
+    assert!(e < 0.01, "{e}");
+    // three pixels or so
+    let (f, m) = draw(&mut s, &slow(0.6));
+    assert!(
+        m.motion_px > 1.5 && m.motion_px < 5.0 && m.poses == m.motion_px.ceil() as u32,
+        "{m:?}"
+    );
+    let mean = truth(&mut s, &raw_pt(32), 5.0, 0.5, 31);
+    s.set_shutter(Some(0.0));
+    let sharp = linear(&s.render(&raw_pt(256)).unwrap());
+    s.set_shutter(None);
+    let (e, e0) = (rms(&f, &mean), rms(&sharp, &mean));
+    eprintln!("slow {m:?}, rms to truth {e:.4}, unblurred {e0:.4}");
+    assert!(e < 0.4 * e0, "{e} {e0}");
+    // beside the picture, where only a shadow could tell; and a sun that moves
+    let (_, m) = draw(
+        &mut s,
+        "obj Far mesh=box pos=9,0,1 mat=red\nclip move\ntrack move Far.pos linear 0:9,0,1 10:9,3,1",
+    );
+    eprintln!("beside {m:?}");
+    assert!(m.motion_px < 0.5 && m.poses > 2, "{m:?}");
+    let (_, m) = draw(
+        &mut s,
+        "clip move\ntrack move Sun.rot linear 0:40,0,30 10:40,0,40",
+    );
+    eprintln!("sun {m:?}");
+    assert!(m.poses == 16, "{m:?}");
 }
 
 #[test]

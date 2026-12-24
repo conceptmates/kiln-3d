@@ -134,6 +134,12 @@ environment for all of them) a program stays behind that holds the scene, on mac
 the same file hands its job to it, and only what changed in the file since is loaded, whoever changed it. Picture, reply and
 exit code are those of a render without it. Ctrl-C stops the render, not the program behind it.
 
+On a Mac several path-traced pictures of a large scene (`--frames 1,2,3 -o p.png`) are drawn one by one, and the scene is loaded
+again for each: when the scene and the picture cleaner together would take more than a third of the computer's memory. The
+render says so. `KILN_ONE_BY_ONE=0` keeps the scene, `=1` always draws them this way; the pictures are the same.
+Of hair, fur and grass that none of the asked frames shows, `kiln render` keeps one strand in eight, eight times as wide, for
+its shadow and for what shines; a mirror in the picture keeps all (a lens with alpha under 0.1 is none). `KILN_HAIR=all` keeps all of it everywhere.
+
 - `kiln keep` says what is held: the scene, the memory on the card and beside it, idle since when. `kiln keep stop` ends it.
 - It ends by itself after 5 minutes without a render, when `kiln` was updated, when less than 512 MB of the card are free, and
   when macOS says that memory runs short.

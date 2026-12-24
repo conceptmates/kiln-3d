@@ -129,8 +129,8 @@ fn parted(s: &Small, rate: f64) -> (Vec<(usize, From)>, Vec<usize>) {
         i > 0 && s.change[i] > 2.2 * mid(near) + 0.12
     };
     let mut at: Vec<(usize, From)> = vec![];
-    for i in 1..n {
-        if turns[i] <= 0.12 || !peak(i, sec(0.7)) {
+    for (i, turn) in turns.iter().enumerate().take(n).skip(1) {
+        if *turn <= 0.12 || !peak(i, sec(0.7)) {
             continue;
         }
         let near = i.saturating_sub(2)..(i + 4).min(n);
@@ -193,7 +193,11 @@ fn goes(px: &[&Shown]) -> &'static str {
         let still = off(0, 0);
         let (best, x, y) = (-FAR..=FAR).flat_map(|y| (-FAR..=FAR).map(move |x| (x, y))).map(|(x, y)| (off(x, y), x, y)).min()?;
         // a match has to be one
-        (best * 10 < still * 8 || still < 400).then(|| if still < 400 { [0.0; 2] } else { [x as f32, y as f32] })
+        (best * 10 < still * 8 || still < 400).then_some(if still < 400 {
+            [0.0; 2]
+        } else {
+            [x as f32, y as f32]
+        })
     };
     let all: Vec<[f32; 3]> = (1..px.len())
         .into_par_iter()
@@ -237,8 +241,23 @@ fn read(path: &Path) -> Result<(Vec<Shown>, f64, f64, [usize; 2]), String> {
     let rate = RATE.min(MOST / long.max(0.1));
     let from = unsaid(path).map_or(String::new(), |m| format!(":in_color_matrix={m}"));
     let size = format!("fps={rate:.6},scale={W}:{H}:flags=area{from}:out_range=full,format=rgb24");
-    let o = run(Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-i"]).arg(path).args(["-an", "-vf", &size, "-f", "rawvideo", "-"]))?;
-    let px: Vec<Shown> = o.stdout.as_chunks::<3>().0.chunks_exact(W * H).map(|c| Shown { w: W, h: H, px: c.to_vec() }).collect();
+    let o = run(Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-an", "-vf", &size, "-f", "rawvideo", "-"]))?;
+    let px: Vec<Shown> = o
+        .stdout
+        .as_chunks::<3>()
+        .0
+        .as_chunks::<{ W * H }>()
+        .0
+        .iter()
+        .map(|c| Shown {
+            w: W,
+            h: H,
+            px: c.to_vec(),
+        })
+        .collect();
     if px.len() < 6 {
         return Err(format!("{name}: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("too short for a film")));
     }

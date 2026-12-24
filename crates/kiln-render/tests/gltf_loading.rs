@@ -138,8 +138,21 @@ fn a_360_picture_keeps_its_size() {
 
 /// The pictures of `materials` (base colour, roughness, normal; `None` where a material has none), all from one file of
 /// `width` x 2 pixels that is a checker of `a` and `b`: the first pixel of each, as it is after loading.
-fn checker(width: u32, a: [u8; 4], b: [u8; 4], materials: serde_json::Value) -> Vec<[Option<[u8; 4]>; 3]> {
-    let px: Vec<u8> = (0..2 * width).flat_map(|i| if (i % width + i / width) % 2 == 0 { a } else { b }).collect();
+fn checker(
+    width: u32,
+    a: [u8; 4],
+    b: [u8; 4],
+    materials: serde_json::Value,
+) -> Vec<[Option<[u8; 4]>; 3]> {
+    let px: Vec<u8> = (0..2 * width)
+        .flat_map(|i| {
+            if (i % width + i / width).is_multiple_of(2) {
+                a
+            } else {
+                b
+            }
+        })
+        .collect();
     let mut file = Vec::new();
     let mut e = png::Encoder::new(&mut file, width, 2);
     e.set_color(png::ColorType::Rgba);

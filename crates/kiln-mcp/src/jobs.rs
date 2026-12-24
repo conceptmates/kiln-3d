@@ -1129,6 +1129,16 @@ fn run_native(
 ) -> Result<NativeDone, BackendError> {
     jobs.stopped(w.job)?;
     let _all = kiln_io::times::step("job");
+    if jobs.once.load(std::sync::atomic::Ordering::Relaxed) {
+        b.only(
+            w.frames
+                .iter()
+                .copied()
+                .chain(w.stills.iter().map(|s| s.0))
+                .collect(),
+            &w.req,
+        );
+    }
     b.sync(&w.scene, &w.dir)?;
     // for every job: the one before may have asked for some
     b.layers(w.layers.as_ref())?;
@@ -1284,17 +1294,22 @@ fn run_native(
             }
         }
         (out, _) => {
+            let once = w.layers.is_none() && jobs.once.load(std::sync::atomic::Ordering::Relaxed);
             let many = w.frames.len() > 1;
+            let alone = once && (!many || (w.scene.render.shutter > 0.0 && b.one_by_one(&w.req)));
             let mut all = || -> Result<(), BackendError> {
-                if many {
+                if many && !alone {
                     b.film_start(&w.frames, &w.req)?;
                 }
                 for (i, f) in w.frames.iter().enumerate() {
                     jobs.stopped(w.job)?;
-                    let last = !many && w.layers.is_none() && jobs.once.load(std::sync::atomic::Ordering::Relaxed);
-                    let img = match (many, last) {
-                        (true, _) => b.film_frame(*f, &w.req),
-                        (_, true) => b.last_frame(*f, &w.req),
+                    if alone && i > 0 {
+                        b.only(vec![*f], &w.req);
+                        b.sync(&w.scene, &w.dir)?; // the picture before took it along
+                    }
+                    let img = match (alone, many) {
+                        (true, _) => b.last_frame(*f, &w.req),
+                        (_, true) => b.film_frame(*f, &w.req),
                         _ => b.frame(*f, &w.req),
                     }?;
                     if let Some(out) = out {
@@ -1306,6 +1321,7 @@ fn run_native(
                             layers.extend(b.save_layers([img.w, img.h], &p, ask)?);
                         }
                         if !crate::layerfile::is(&p) {
+                            let _t = kiln_io::times::step("write the PNG");
                             std::fs::write(&p, b.png(&img)).map_err(|e| io_err(&p, e))?;
                             files.push(p);
                         }
@@ -1324,7 +1340,7 @@ fn run_native(
                 Ok(())
             };
             let r = all();
-            if many {
+            if many && !alone {
                 b.film_end(r.is_ok());
             }
             r?;

@@ -29,7 +29,85 @@ pub fn step(name: &'static str) -> Step {
     Step(Some((name, Instant::now())))
 }
 
+/// The parts of a step of `all` ms by name, one line; what they leave is `other`. Those that start with `gpu_` lie inside others.
+pub fn parts(of: &str, parts: &[(&str, f64)], all: f64) {
+    let own = parts.iter().filter(|p| !p.0.starts_with("gpu_"));
+    let other = all - own.clone().map(|p| p.1).sum::<f64>();
+    let line: String = own
+        .filter(|p| p.1 >= 1.0)
+        .map(|p| format!("{} {:.0} ms, ", p.0, p.1))
+        .collect();
+    eprintln!("PARTS {of}: {line}other {other:.0} ms");
+}
+
+/// Memory of this program, MB: what the system holds against it, the buffers of the card too.
+#[cfg(target_os = "macos")]
+pub fn memory() -> u64 {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, out: *mut u64) -> i32;
+    }
+    let mut r = [0u64; 64];
+    // SAFETY: flavor 0 (`rusage_info_v0`) writes 96 bytes: 16 of a uuid, then ten numbers, the eighth is `ri_phys_footprint`.
+    let ok = unsafe { proc_pid_rusage(std::process::id() as i32, 0, r.as_mut_ptr()) } == 0;
+    if ok {
+        r[9] >> 20
+    } else {
+        0
+    }
+}
+
+/// Memory of the computer, MB (0 = not known).
+///
+/// ```
+/// let (own, all) = (kiln_io::times::memory(), kiln_io::times::computer());
+/// assert!(all == 0 || own < all);
+/// ```
+pub fn computer() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                out: *mut u64,
+                len: *mut usize,
+                new: *const u8,
+                n: usize,
+            ) -> i32;
+        }
+        let (mut v, mut len) = (0u64, 8usize);
+        // SAFETY: `hw.memsize` is a 64 bit number, and `len` says that there is room for one.
+        let ok = unsafe {
+            sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                &mut v,
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        } == 0;
+        if ok {
+            v >> 20
+        } else {
+            0
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let kb = s.lines().find_map(|l| {
+            l.strip_prefix("MemTotal:")?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        });
+        kb.unwrap_or(0) / 1024
+    }
+}
+
 /// Memory of this program, MB.
+#[cfg(not(target_os = "macos"))]
 pub fn memory() -> u64 {
     // quick, where there is one: starting `ps` takes longer than many a step on a busy machine
     if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {

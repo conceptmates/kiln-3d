@@ -8,26 +8,34 @@
 use crate::source::{DeformSpec, FrameDeltas};
 use jolteon_ir::{Camera, CameraProjection, Mat4, Scene, Vec3};
 
-/// Vertices sampled per deforming mesh when measuring its motion.
+/// Vertices sampled per deforming mesh to tell whether it moved, and to measure how far.
 const VERTS_PER_MESH: usize = 256;
-/// Screen distance between two poses (px of the rendered image) `pt` aims for.
-const POSE_STEP_PX: f32 = 2.0;
-/// Pose limits of `pt`.
-const MIN_POSES: u32 = 16;
+const VERTS_MEASURED: usize = 1024;
+/// Below this many px of the rendered image nothing is smeared.
+const SHARP_PX: f32 = 0.5;
+/// Poses `pt` takes for what cannot be measured. Up to so many it takes one for every px of motion, then one for two.
+pub(crate) const USUAL_POSES: u32 = 16;
 const MAX_POSES: u32 = 64;
 
 /// Poses for `px` pixels of motion within the shutter.
 ///
 /// ```
 /// use kiln_render::motion::poses_for;
-/// assert_eq!(poses_for(0.5), 16);
+/// assert_eq!([0.0, 0.4, 0.5, 3.0, 3.1, 15.5].map(poses_for), [1, 1, 2, 3, 4, 16]);
+/// assert_eq!(poses_for(30.0), 16);
 /// assert_eq!(poses_for(60.0), 32); // 30 steps of 2 px, rounded up to a power of two
 /// assert_eq!(poses_for(4000.0), 64);
 /// ```
 pub fn poses_for(px: f32) -> u32 {
-    ((px / POSE_STEP_PX).ceil().clamp(1.0, MAX_POSES as f32) as u32)
+    if px < SHARP_PX {
+        return 1;
+    }
+    if px <= USUAL_POSES as f32 {
+        return (px.ceil() as u32).max(2);
+    }
+    ((px / 2.0).ceil().min(MAX_POSES as f32) as u32)
         .next_power_of_two()
-        .clamp(MIN_POSES, MAX_POSES)
+        .clamp(USUAL_POSES, MAX_POSES)
 }
 
 /// Times (seconds) of `n` poses: the middles of `n` equal parts of the shutter interval around `centre`.
@@ -71,7 +79,13 @@ fn project(cam: &Camera, basis: &(Vec3, Vec3, Vec3), w: f32, h: f32, p: Vec3) ->
 }
 
 /// Position of rest vertex `v` of deforming mesh `m` in object space at state `d`.
-fn deformed(spec: &DeformSpec, m: &jolteon_gpu::DeformMesh, count: usize, v: usize, d: &FrameDeltas) -> Vec3 {
+pub(crate) fn deformed(
+    spec: &DeformSpec,
+    m: &jolteon_gpu::DeformMesh,
+    count: usize,
+    v: usize,
+    d: &FrameDeltas,
+) -> Vec3 {
     let r = m.rest_offset as usize + v;
     let at = |a: &[f32; 4]| Vec3::new(a[0], a[1], a[2]);
     let mut p = spec.rest.get(r * 3).map(at).unwrap_or_default();
@@ -106,8 +120,9 @@ fn deformed(spec: &DeformSpec, m: &jolteon_gpu::DeformMesh, count: usize, v: usi
 }
 
 /// Largest screen motion (px of a `w` x `h` image) between the states at the start, middle and end of the shutter:
-/// object bounds, sampled vertices of deforming meshes, the `paths` of particles and the camera. 0 when nothing moves; points outside the
-/// picture at all three times do not count. `cam`: the camera of a state without one.
+/// object bounds, sampled vertices of deforming meshes, the `paths` of particles and the camera. 0 when nothing moves. `cam`: the camera of
+/// a state without one. First what is in the picture at one of the three times, then what never is, as long as its way looks from the camera:
+/// its shadow can cross the picture.
 #[allow(clippy::too_many_arguments)]
 pub fn screen_motion(
     scene: &Scene,
@@ -118,19 +133,39 @@ pub fn screen_motion(
     paths: &[[Vec3; 3]],
     w: u32,
     h: u32,
-) -> f32 {
+) -> [f32; 2] {
+    use rayon::prelude::*;
     let (w, h) = (w.max(1) as f32, h.max(1) as f32);
     let cams = states.map(|d| if fixed_camera { *cam } else { d.camera.unwrap_or(*cam) });
     let basis = cams.map(|c| c.basis());
-    let mut worst = 0.0f32;
-    let mut any = false;
-    let mut add = |p: [Vec3; 3]| {
+    let long = match cams[1].projection {
+        CameraProjection::Orthographic { ortho_scale } => w / ortho_scale.max(1e-6),
+        CameraProjection::Perspective => {
+            0.5 * h / (cams[1].fov_y_deg.to_radians() * 0.5).tan().max(1e-3)
+        }
+        _ => h / std::f32::consts::PI,
+    };
+    let far = |p: Vec3| {
+        if matches!(cams[1].projection, CameraProjection::Orthographic { .. }) {
+            1.0
+        } else {
+            (p - cams[1].pos).len().max(0.01)
+        }
+    };
+    // px in the picture, px beside it, the nearest point
+    let none = [0.0, 0.0, f32::INFINITY];
+    let most = |a: [f32; 3], b: [f32; 3]| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2])];
+    let way = |p: [Vec3; 3]| -> [f32; 3] {
+        let near = (p[1] - cams[1].pos).len();
         let s: [Option<[f32; 2]>; 3] = std::array::from_fn(|i| project(&cams[i], &basis[i], w, h, p[i]));
         let inside = |q: &[f32; 2]| q[0] > -0.1 * w && q[0] < 1.1 * w && q[1] > -0.1 * h && q[1] < 1.1 * h;
         if !s.iter().flatten().any(inside) {
-            return;
+            return [
+                0.0,
+                ((p[1] - p[0]).len() + (p[2] - p[1]).len()) * long / far(p[1]),
+                near,
+            ];
         }
-        any = true;
         let pano = matches!(cams[1].projection, CameraProjection::Lens(_));
         let dist = |a: Option<[f32; 2]>, b: Option<[f32; 2]>| match (a, b) {
             _ if pano && (a.is_none() || b.is_none()) => 0.0,
@@ -140,9 +175,8 @@ pub fn screen_motion(
             _ => w.max(h), // crosses the camera plane
         };
         // Through the middle, so a full turn within the shutter is not read as standing still.
-        worst = worst.max(dist(s[0], s[1]) + dist(s[1], s[2]));
+        [dist(s[0], s[1]) + dist(s[1], s[2]), 0.0, near]
     };
-    let mut near = f32::INFINITY;
     let at = |d: &FrameDeltas, oi: usize, rest: &Mat4| {
         d.transforms.iter().find(|(o, _)| *o as usize == oi).map_or(*rest, |(_, m)| *m)
     };
@@ -156,13 +190,15 @@ pub fn screen_motion(
         })
         .collect();
     let deforming: std::collections::HashSet<usize> = spec.meshes.iter().map(|m| m.object).collect();
-    for (oi, o) in scene.objects.iter().enumerate() {
-        let Some(mesh) = scene.meshes.get(o.mesh_idx) else {
-            continue;
+    let stiff = |(oi, o): (usize, &jolteon_ir::SceneObject)| {
+        let mut worst = none;
+        let Some(mesh) = scene
+            .meshes
+            .get(o.mesh_idx)
+            .filter(|_| o.visible && !deforming.contains(&oi))
+        else {
+            return worst;
         };
-        if !o.visible || deforming.contains(&oi) {
-            continue;
-        }
         let ms = moving.get(&oi).copied().unwrap_or([o.transform; 3]);
         let (lo, hi) = (mesh.bounds.min, mesh.bounds.max);
         for k in 0..8 {
@@ -171,30 +207,44 @@ pub fn screen_motion(
                 if k & 2 == 0 { lo.y } else { hi.y },
                 if k & 4 == 0 { lo.z } else { hi.z },
             );
-            let p = [0, 1, 2].map(|i| ms[i].transform_point(c));
-            near = near.min((p[1] - cams[1].pos).len());
-            add(p);
+            worst = most(worst, way([0, 1, 2].map(|i| ms[i].transform_point(c))));
         }
-    }
-    for m in &spec.meshes {
+        worst
+    };
+    let bent = |m: &jolteon_gpu::DeformMesh| {
         let (Some(o), Some(mesh)) = (
             scene.objects.get(m.object),
             scene.objects.get(m.object).and_then(|o| scene.meshes.get(o.mesh_idx)),
         ) else {
-            continue;
+            return none;
         };
         if !o.visible {
-            continue;
+            return none;
         }
         let count = mesh.positions.len();
         let ms = moving.get(&m.object).copied().unwrap_or([o.transform; 3]);
-        for v in (0..count).step_by((count / VERTS_PER_MESH).max(1)) {
-            let p: [Vec3; 3] =
-                std::array::from_fn(|i| ms[i].transform_point(deformed(spec, m, count, v, states[i])));
-            near = near.min((p[1] - cams[1].pos).len());
-            add(p);
-        }
-    }
+        (0..count)
+            .step_by((count / VERTS_MEASURED).max(1))
+            .map(|v| {
+                way(std::array::from_fn(|i| {
+                    ms[i].transform_point(deformed(spec, m, count, v, states[i]))
+                }))
+            })
+            .fold(none, most)
+    };
+    let [mut seen, mut beside, near] = most(
+        scene
+            .objects
+            .par_iter()
+            .enumerate()
+            .map(stiff)
+            .reduce(|| none, most),
+        spec.meshes.par_iter().map(bent).reduce(|| none, most),
+    );
+    let mut add = |p: [Vec3; 3]| {
+        let [a, b, _] = way(p);
+        (seen, beside) = (seen.max(a), beside.max(b));
+    };
     paths.iter().for_each(|p| add(*p));
     // What a moving camera sees between object corners (a floor, walls): a 3 x 3 grid of points at the distance of
     // the nearest corner, 1..20 m.
@@ -208,7 +258,7 @@ pub fn screen_motion(
             add([cams[1].pos + dir * z; 3]);
         }
     }
-    worst
+    [seen, beside]
 }
 
 /// An object as the picture shows it: the box around it, and a number that changes with its place, pose or visibility.
@@ -331,17 +381,40 @@ mod tests {
         // 90 degrees vertical at 10 m: 20 m high = 100 px, so 2 m = 10 px
         let s = cube_scene();
         let (a, b, c) = (moved(-1.0), moved(0.0), moved(1.0));
-        let px = screen_motion(&s, &DeformSpec::default(), &cam(), true, [&a, &b, &c], &[], 100, 100);
+        let [px, _] = screen_motion(
+            &s,
+            &DeformSpec::default(),
+            &cam(),
+            true,
+            [&a, &b, &c],
+            &[],
+            100,
+            100,
+        );
         assert!((px - 10.0).abs() < 0.1, "{px}");
         let still = screen_motion(&s, &DeformSpec::default(), &cam(), true, [&b, &b, &b], &[], 100, 100);
-        assert_eq!(still, 0.0);
+        assert_eq!(still, [0.0; 2]);
     }
 
     #[test]
-    fn motion_outside_the_picture_does_not_count() {
+    fn motion_outside_the_picture_counts_apart() {
         let s = cube_scene();
         let (a, b, c) = (moved(100.0), moved(110.0), moved(120.0));
-        assert_eq!(screen_motion(&s, &DeformSpec::default(), &cam(), true, [&a, &b, &c], &[], 100, 100), 0.0);
+        let [px, beside] = screen_motion(
+            &s,
+            &DeformSpec::default(),
+            &cam(),
+            true,
+            [&a, &b, &c],
+            &[],
+            100,
+            100,
+        );
+        // 20 m at a distance of 110 m, 50 px for one metre at one metre
+        assert!(
+            px == 0.0 && (beside - 20.0 / 110.45 * 50.0).abs() < 0.1,
+            "{px} {beside}"
+        );
     }
 
     #[test]
@@ -355,7 +428,16 @@ mod tests {
         };
         let (a, b, c) = (at(-1.0), at(0.0), at(1.0));
         assert!(differs(&a, &b, true) && !differs(&a, &b, false));
-        let px = screen_motion(&s, &DeformSpec::default(), &cam(), false, [&a, &b, &c], &[], 100, 100);
+        let [px, _] = screen_motion(
+            &s,
+            &DeformSpec::default(),
+            &cam(),
+            false,
+            [&a, &b, &c],
+            &[],
+            100,
+            100,
+        );
         assert!((px - 10.0).abs() < 0.2, "{px}");
     }
 
@@ -371,8 +453,20 @@ mod tests {
             joint_count: 0,
             morph_weight_count: 1,
         };
-        let d = |w: f32| FrameDeltas { morph_weights: vec![w], ..Default::default() };
-        let px = screen_motion(&s, &spec, &cam(), true, [&d(0.0), &d(0.5), &d(1.0)], &[], 100, 100);
+        let d = |w: f32| FrameDeltas {
+            morph_weights: vec![w],
+            ..Default::default()
+        };
+        let [px, _] = screen_motion(
+            &s,
+            &spec,
+            &cam(),
+            true,
+            [&d(0.0), &d(0.5), &d(1.0)],
+            &[],
+            100,
+            100,
+        );
         assert!((px - 10.0).abs() < 0.1, "{px}");
     }
 }

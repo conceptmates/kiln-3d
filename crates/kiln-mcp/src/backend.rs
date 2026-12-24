@@ -126,6 +126,9 @@ pub trait RenderBackend {
     fn told(&mut self) -> String {
         String::new()
     }
+    /// Of the scene that is synced next only these frames are drawn, in the size of `req`: what they do not show can be left
+    /// out. Without it any frame can be asked for.
+    fn only(&mut self, _frames: Vec<i32>, _req: &FrameReq) {}
     /// Bring the resident scene up to `scene` (first call loads; later calls apply the diff).
     fn sync(&mut self, scene: &Scene, dir: &Path) -> Result<(), BackendError>;
     /// Render one frame of the synced scene.
@@ -133,6 +136,11 @@ pub trait RenderBackend {
     /// [`RenderBackend::frame`], after which the scene is not needed any more.
     fn last_frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError> {
         self.frame(frame, req)
+    }
+    /// Several pictures of the synced scene are wanted, and they need less memory when each is a
+    /// [`RenderBackend::last_frame`] and the scene is synced again for the next.
+    fn one_by_one(&mut self, _req: &FrameReq) -> bool {
+        false
     }
     /// The next frame is drawn as if it were the first, with nothing left in it of those before.
     fn afresh(&mut self) {}

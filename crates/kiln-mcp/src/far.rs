@@ -73,7 +73,12 @@ pub fn run(
     let of = |px, [w, h]: [u32; 2]| Light { w: w as usize, h: h as usize, px };
     let fog = fog.as_ref().map(|(b, t)| (of(b, small), of(t, small)));
     let (rgb, times) = far::paint(&of(&open, f.res), fog.as_ref().map(|(b, t)| (b, t)));
-    let rgba = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+    let rgba = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2], 255])
+        .collect();
     let png = b.png(&Image { w, h, rgba });
     let file = format!("{DIR}/{:016x}.png", png.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, x| (h ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3)));
     crate::backend::write_file(&dir.join(&file), &png)?;
@@ -132,7 +137,12 @@ fn pays(s: &Scene, dir: &Path, frames: &[i32], req: &FrameReq, layers: bool) -> 
 }
 
 fn light_of(i: &Image) -> Vec<[f32; 4]> {
-    i.rgba.chunks_exact(4).map(|p| std::array::from_fn(|k| f32::from(p[k]) / 255.0)).collect()
+    i.rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| std::array::from_fn(|k| f32::from(p[k]) / 255.0))
+        .collect()
 }
 
 /// The reply: what is in the picture, how much it slides, and the distance that would be right.
