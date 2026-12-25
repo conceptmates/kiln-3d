@@ -327,3 +327,65 @@ fn strands_in_no_picture_are_thinned_out() {
         );
     }
 }
+
+/// What lets a ray pass changes nothing in the picture, however close behind it the next thing lies: short hair that lies flat
+/// 0.04 mm under a clear sheet (alpha 0) or a film of clear glass, skin that touches the sheet, the shade of a card behind it.
+/// On the Mac rays went on 0.1 mm behind the sheet, and everywhere 0.2 mm behind the glass, and missed the hair and the skin.
+/// Glass may differ by 0.03: light that leaves the skin starts 0.2 mm above it, so a closer pane does not hold any of it back.
+#[test]
+fn a_clear_sheet_hides_nothing_close_behind_it() {
+    let Some(mut s) = session() else { return };
+    let flat = "world color=1,1,1\nobj Skin mesh=skin mat=skin\nstrands Skin count=6000 length=0.001 width=0.00005 lean=30,0,0 mat=fur\n";
+    let shade = "world color=0,0,0\nobj Floor mesh=skin mat=skin\nlight L sun strength=3 rot=0,60,0\nobj Card mesh=skin mat=card pos=0.0173,0,0.01004\n";
+    let sheet = |mat: &str, pos: &str| format!("obj Sheet mesh=skin mat={mat} pos={pos}\n");
+    let mut bad = vec![];
+    for (what, scene, without, with, most) in [
+        (
+            "hair under a clear sheet",
+            flat,
+            String::new(),
+            sheet("clear", "0,0,0.00004"),
+            0.01,
+        ),
+        (
+            "a clear sheet on the skin",
+            flat,
+            String::new(),
+            sheet("clear", "0,0,0"),
+            0.01,
+        ),
+        (
+            "hair under glass, farther and close",
+            flat,
+            sheet("glass", "0,0,0.0005"),
+            sheet("glass", "0,0,0.00004"),
+            0.03,
+        ),
+        (
+            "the shade of a card",
+            shade,
+            String::new(),
+            sheet("clear", "0.0173,0,0.01"),
+            0.01,
+        ),
+    ] {
+        for (mode, req) in modes(N) {
+            let mut look = |sheet: &str| {
+                let t = format!(
+                    "kiln 1\nscene t\nrender res={N}x{N} view=Standard\nmesh skin plane size=0.02\nmat skin base=0.8,0.5,0.4 rough=1 specular=0\n\
+                     mat fur base=0.02,0.02,0.02 rough=0.5\nmat clear base=1,1,1,0 alpha=blend\nmat glass base=1,1,1 transmission=1 rough=0 ior=1.01\n\
+                     mat card base=0.5,0.5,0.5,0.995 alpha=blend\n{scene}{sheet}cam C pos=0,0,0.5 rot=0,0,0 lens=1000\n"
+                );
+                s.load(&kiln_lang::parse(&t).unwrap(), &mut Assets::new("."))
+                    .unwrap();
+                mean(&s.render(&req).unwrap(), N, 16)
+            };
+            let (a, b) = (look(&without), look(&with));
+            eprintln!("{mode}, {what}: {a:.4?}, {b:.4?}");
+            if (0..3).any(|c| (a[c] - b[c]).abs() > most) {
+                bad.push(format!("{mode}, {what}: {a:.4?} became {b:.4?}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

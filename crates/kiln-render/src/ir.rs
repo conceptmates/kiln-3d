@@ -957,6 +957,29 @@ mod tests {
         assert_eq!(limits(&s), (16, [4, 16, 16]));
     }
 
+    /// `kiln view` tells the session that the camera moved, looks from elsewhere, and comes back with the next frame.
+    #[test]
+    fn a_camera_that_was_edited_is_part_of_every_frame() {
+        let mut s = scene();
+        let mut c = Object::new(Id(0), "C");
+        c.kind = ObjKind::Camera(kiln_ir::Camera::default());
+        c.xf.pos = [0.0, -6.0, 1.5];
+        let c = s.add_object(c);
+        let mut src = IrSource::new(&s, &mut Assets::new("."), &IrOptions::default()).unwrap();
+        let mut d = FrameDeltas::default();
+        src.sample(0.0, &mut d);
+        assert!(d.camera.is_none(), "a camera that stands is not in the frames");
+        let cs = ChangeSet { from: s.rev, to: s.rev, changes: vec![Change::Transform(c)] };
+        let mut e = src.plan(&s, &cs, &mut Assets::new(".")).unwrap();
+        src.commit_locals(&e.locals).unwrap();
+        src.set_ir(&s, e.plain.take());
+        src.relight(e.look.take().expect("the edit is about a camera"));
+        d.clear();
+        src.sample(0.0, &mut d);
+        let (now, own) = (d.camera.expect("in every frame"), src.snapshot().scene.camera);
+        assert!((now.pos - own.pos).len() < 1e-5 && (now.target - own.target).len() < 1e-4, "{now:?} {own:?}");
+    }
+
     #[test]
     fn moves_map_in_place_and_others_reload() {
         let s0 = scene();

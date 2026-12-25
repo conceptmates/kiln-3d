@@ -37,5 +37,9 @@ required-features = ["gpu"]
 name = "gpu"
 required-features = ["gpu"]
 
+[[test]]
+name = "full_card"
+required-features = ["gpu"]
+
 [dev-dependencies]
 kiln-skip = { path = "../kiln-skip" }

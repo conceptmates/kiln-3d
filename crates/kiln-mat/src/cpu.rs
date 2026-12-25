@@ -9,6 +9,8 @@
 //! Perlin noise there is adapted from Open Shading Language:
 //!   Copyright (c) 2009-2010 Sony Pictures Imageworks Inc., et al. All Rights Reserved.
 //!   SPDX-License-Identifier: BSD-3-Clause (text: LICENSES/BSD-3-Clause-Cycles.txt)
+// a number that is none becomes the lower limit, as on the GPU; `clamp` would keep it
+#![allow(clippy::manual_clamp)]
 use crate::{ops, Program};
 use std::array::from_fn;
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -184,7 +186,6 @@ fn vmix(a: V, b: V, t: f32) -> V {
     a.zip(b, |a, b| mix(a, b, t))
 }
 fn sat(x: f32) -> f32 {
-    // a number that is none becomes 0, as on the GPU
     x.max(0.0).min(1.0)
 }
 fn div(a: f32, b: f32) -> f32 {
@@ -711,8 +712,8 @@ fn brick(p: V, mode: u32, size: f32, [smooth, bias, mut bw, rh, offs, squash]: [
     let mut offset = 0.0;
     if ofreq != 0 && sfreq != 0 {
         let ar = row.unsigned_abs();
-        bw *= if ar % sfreq != 0 { 1.0 } else { squash };
-        offset = if ar % ofreq != 0 { 0.0 } else { bw * offs };
+        bw *= if ar.is_multiple_of(sfreq) { squash } else { 1.0 };
+        offset = if ar.is_multiple_of(ofreq) { bw * offs } else { 0.0 };
     }
     let num = ((p.0[0] + offset) / bw).floor() as i32;
     let x = (p.0[0] + offset) - bw * num as f32;

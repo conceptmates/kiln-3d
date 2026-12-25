@@ -193,8 +193,8 @@ impl Body {
                 }
             }
             let base = b.ts.last().map_or(0, |t| t.poly + 1);
-            for (k, t) in all.chunks_exact(3).enumerate() {
-                let mut t = [t[0], t[1], t[2]];
+            for (k, t) in all.as_chunks::<3>().0.iter().enumerate() {
+                let mut t = *t;
                 if det < 0.0 {
                     t.swap(1, 2);
                 }
@@ -303,15 +303,14 @@ impl Body {
             let mut first = 0;
             for t in self.ts.iter().filter(|t| t.slot == *s) {
                 let mut ix = [0; 3];
-                for k in 0..3 {
-                    let c = &t.c[k];
+                for (k, (ix, c)) in ix.iter_mut().zip(&t.c).enumerate() {
                     let bits: Vec<u32> =
                         c.n.iter()
                             .map(|x| (x * 1e4).round().to_bits())
                             .chain(c.uv.iter().chain(&c.uv1).chain(&c.col).map(|x| x.to_bits()))
                             .collect();
                     let id = (t.v[k], bits.try_into().expect("11 numbers"));
-                    ix[k] = *seen.entry(id).or_insert_with(|| {
+                    *ix = *seen.entry(id).or_insert_with(|| {
                         let v = mat4_point(&back, self.vs[t.v[k] as usize]);
                         p.positions.push(v.map(|x| x as f32));
                         let n = c.n.map(f64::from);

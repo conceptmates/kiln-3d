@@ -215,7 +215,7 @@ fn no_legs(s: &Scene, id: Id, m: &Move) -> Option<(String, String)> {
     if legs != 2 && legs != 4 {
         return Some((format!("{} has {legs} legs, and {k} takes two or four", o.name), format!("move {} path via=.. and key its legs", q(&o.name))));
     }
-    let bad = |v: Option<f32>, what: &str| v.is_some_and(|v| !(v > 0.0)).then(|| (format!("{k} {what} has to be more than 0"), HINT.to_string()));
+    let bad = |v: Option<f32>, what: &str| v.is_some_and(|v| v.is_nan() || v <= 0.0).then(|| (format!("{k} {what} has to be more than 0"), HINT.to_string()));
     bad(m.speed, "speed= (m/s)")
 }
 

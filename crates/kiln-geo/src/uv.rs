@@ -128,7 +128,8 @@ pub fn boxed(d: &MeshData, size: f32, scale: V3) -> MeshData {
 fn corners(all: &[([V3; 3], V3)], size: f32) -> Vec<(f32, f32)> {
     let mut slide = vec![(0.0, 1.0); all.len()];
     // upright triangles with one side in common edges: (triangle, u at both ends) per edge
-    let mut edges: HashMap<[[u32; 3]; 2], Vec<(u32, [f32; 2])>> = HashMap::new();
+    type Sides = Vec<(u32, [f32; 2])>;
+    let mut edges: HashMap<[[u32; 3]; 2], Sides> = HashMap::new();
     for (k, (at, n)) in all.iter().enumerate().filter(|(_, t)| t.1[2] == 0.0) {
         for e in 0..3 {
             let mut ends = [at[e], at[(e + 1) % 3]].map(|p| (p.map(|x| (x + 0.0).to_bits()), along(p, *n)[0]));

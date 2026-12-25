@@ -133,8 +133,54 @@ pub struct Comp {
     dummy: wgpu::Buffer,
     free: Vec<wgpu::Buffer>,
     cmds: Vec<Cmd>,
+    /// The buffer the card had no room for: the work it was for ends with that ([`Comp::guarded`]).
+    refused: Option<Error>,
     adapter: String,
     shot: Shot,
+}
+
+/// The least the compositor takes from the card at a time; an image is more and is taken by itself. wgpu's own choice, 128
+/// to 256 MB at a time, is what a card does not have beside a large scene and the denoiser.
+const BLOCK: u64 = 8 << 20;
+
+pub(crate) fn memory_hints() -> wgpu::MemoryHints {
+    wgpu::MemoryHints::Manual {
+        suballocated_device_memory_block_size: BLOCK..BLOCK,
+    }
+}
+
+/// `, 12 MB of the card free`, where the renderer can tell.
+fn card_free() -> String {
+    #[cfg(feature = "jolteon")]
+    return jolteon_gpu::kiln_card_free();
+    #[cfg(not(feature = "jolteon"))]
+    String::new()
+}
+
+/// What a card says that has no room for `bytes`.
+fn card_full(bytes: u64) -> Error {
+    let mb = bytes.max(BLOCK).div_ceil(1 << 20);
+    gpu_err(format!(
+        "out of memory: {mb} MB wanted{}. Free GPU memory or render smaller",
+        card_free()
+    ))
+}
+
+/// `f`, and what the card refused of it. wgpu reports that beside the call, and a report nobody takes ends the thread.
+fn asked<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> (T, Option<Error>) {
+    use wgpu::ErrorFilter as F;
+    let scopes = [F::Internal, F::Validation, F::OutOfMemory].map(|k| device.push_error_scope(k));
+    let r = f();
+    let mut said = None;
+    for s in scopes.into_iter().rev() {
+        // memory first: the others follow from a buffer that is not there
+        said = said.or(pollster::block_on(s.pop()));
+    }
+    let e = said.map(|e| match e {
+        wgpu::Error::OutOfMemory { .. } => card_full(BLOCK),
+        e => gpu_err(e.to_string()),
+    });
+    (r, e)
 }
 
 pub(crate) fn gpu_err(msg: impl Into<String>) -> Error {
@@ -182,6 +228,9 @@ impl Comp {
     pub fn new() -> Result<Comp> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
+            // As in a release build. A debug build also names every object on the card, and in that call the Vulkan loader (1.4.341)
+            // crashes while another thread opens or closes a device.
+            flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -210,13 +259,19 @@ impl Comp {
             required_features: wgpu::Features::empty(),
             required_limits: limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints: memory_hints(),
             trace: wgpu::Trace::Off,
         }))
-        .map_err(|e| gpu_err(format!("request device: {e}")))?;
-        let mut c = Comp::from_device(device, queue);
+        .map_err(|e| gpu_err(format!("request device: {e}{}", card_free())))?;
+        let mut c = Comp::on(device, queue)?;
         c.adapter = format!("{} ({:?})", info.name, info.backend);
         Ok(c)
+    }
+
+    /// [`Comp::from_device`], or why the card cannot have it.
+    pub(crate) fn on(device: wgpu::Device, queue: wgpu::Queue) -> Result<Comp> {
+        let (c, refused) = asked(&device.clone(), || Comp::from_device(device, queue));
+        refused.map_or(Ok(c), Err)
     }
 
     /// Use an existing device (e.g. the renderer's), so frames stay on the GPU.
@@ -298,6 +353,7 @@ impl Comp {
             dummy,
             free: Vec::new(),
             cmds: Vec::new(),
+            refused: None,
             adapter: String::new(),
             shot: Shot::default(),
         }
@@ -323,18 +379,43 @@ impl Comp {
 
     // ------------------------------------------------------------------ buffers
 
+    /// `f`, or what the card refused of it. Nothing of a work that failed is left for the next one.
+    fn guarded<T>(&mut self, f: impl FnOnce(&mut Comp) -> Result<T>) -> Result<T> {
+        let device = self.device.clone();
+        let (r, other) = asked(&device, || f(self));
+        let r = self.refused.take().or(other).map_or(r, Err);
+        if r.is_err() {
+            self.cmds.clear();
+            self.trim();
+        }
+        r
+    }
+
+    fn buffer(&mut self, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation: false,
+        });
+        if pollster::block_on(scope.pop()).is_some() {
+            self.refused.get_or_insert_with(|| card_full(size));
+        }
+        buf
+    }
+
     fn alloc(&mut self, w: i32, h: i32) -> Image {
         let size = (w.max(1) as u64) * (h.max(1) as u64) * 16;
         let buf = match self.free.iter().position(|b| b.size() == size) {
             Some(i) => self.free.swap_remove(i),
-            None => self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kiln-comp image"),
+            None => self.buffer(
+                "kiln-comp image",
                 size,
-                usage: wgpu::BufferUsages::STORAGE
+                wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
+            ),
         };
         Image {
             buf,
@@ -370,22 +451,27 @@ impl Comp {
                 "",
             ));
         }
-        let img = self.alloc(w as i32, h as i32);
-        self.queue
-            .write_buffer(&img.buf, 0, bytemuck::cast_slice(rgba));
-        Ok(img)
+        self.guarded(|c| {
+            let img = c.alloc(w as i32, h as i32);
+            c.queue
+                .write_buffer(&img.buf, 0, bytemuck::cast_slice(rgba));
+            Ok(img)
+        })
     }
 
     /// Read an image back (top-down RGBA f32). Submits pending work first.
     pub fn download(&mut self, img: &Image) -> Result<Vec<f32>> {
+        self.guarded(|c| c.read_back(img))
+    }
+
+    fn read_back(&mut self, img: &Image) -> Result<Vec<f32>> {
         let size = img.buf.size();
-        let rb = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kiln-comp readback"),
+        let rb = self.buffer(
+            "kiln-comp readback",
             size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = self.encode();
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+        let mut enc = self.encode()?;
         enc.copy_buffer_to_buffer(&img.buf, 0, &rb, 0, size);
         let idx = self.queue.submit([enc.finish()]);
         let slice = rb.slice(..);
@@ -470,24 +556,29 @@ impl Comp {
         });
     }
 
-    fn encode(&mut self) -> wgpu::CommandEncoder {
+    /// The recorded work, or the refusal of a buffer it needs.
+    fn encode(&mut self) -> Result<wgpu::CommandEncoder> {
         let cmds = std::mem::take(&mut self.cmds);
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kiln-comp"),
             });
-        if cmds.is_empty() {
-            return enc;
-        }
         if cmds.len() as u64 > self.ucap {
-            self.ucap = (cmds.len() as u64).next_power_of_two();
-            self.ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kiln-comp uniforms"),
-                size: self.ucap * STRIDE,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let cap = (cmds.len() as u64).next_power_of_two();
+            self.ubuf = self.buffer(
+                "kiln-comp uniforms",
+                cap * STRIDE,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            );
+            self.ucap = if self.refused.is_some() { 0 } else { cap };
+        }
+        // left in place for `guarded`: what follows from a refusal is an error too, and says nothing of the megabytes
+        if let Some(e) = self.refused.clone() {
+            return Err(e);
+        }
+        if cmds.is_empty() {
+            return Ok(enc);
         }
         let mut bytes = vec![0u8; cmds.len() * STRIDE as usize];
         for (i, c) in cmds.iter().enumerate() {
@@ -539,12 +630,12 @@ impl Comp {
             pass.set_bind_group(0, &bg, &[(i as u64 * STRIDE) as u32]);
             pass.dispatch_workgroups(c.groups[0], c.groups[1], c.groups[2]);
         }
-        enc
+        Ok(enc)
     }
 
     /// Submit recorded work and wait for it.
     fn flush(&mut self) -> Result<()> {
-        let enc = self.encode();
+        let enc = self.encode()?;
         self.submit(enc)
     }
 
@@ -592,21 +683,25 @@ impl Comp {
 
     /// Run a graph on a GPU image; the input stays owned by the caller. Records and submits the work.
     pub fn run_image(&mut self, graph: &Graph, input: &Image) -> Result<Image> {
-        let (out, _) = self.run_inner(graph, input, false)?;
-        self.flush()?;
-        Ok(out)
+        self.guarded(|c| {
+            let (out, _) = c.run_inner(graph, input, false)?;
+            c.flush()?;
+            Ok(out)
+        })
     }
 
     /// Run a graph and copy its output over `img`, in one submission. Returns when the GPU is done.
     #[cfg(feature = "jolteon")]
     pub(crate) fn run_in_place(&mut self, graph: &Graph, img: &Image) -> Result<()> {
-        let (out, _) = self.run_inner(graph, img, false)?;
-        let mut enc = self.encode();
-        let size = u64::from(img.w) * u64::from(img.h) * 16;
-        enc.copy_buffer_to_buffer(&out.buf, 0, &img.buf, 0, size);
-        self.submit(enc)?;
-        self.release(out);
-        Ok(())
+        self.guarded(|c| {
+            let (out, _) = c.run_inner(graph, img, false)?;
+            let mut enc = c.encode()?;
+            let size = u64::from(img.w) * u64::from(img.h) * 16;
+            enc.copy_buffer_to_buffer(&out.buf, 0, &img.buf, 0, size);
+            c.submit(enc)?;
+            c.release(out);
+            Ok(())
+        })
     }
 
     /// Like [`Comp::run`] but submits and waits after every node, returning per-node GPU wall times.
@@ -617,13 +712,15 @@ impl Comp {
         w: u32,
         h: u32,
     ) -> Result<(Vec<f32>, Vec<NodeTime>)> {
-        let input = self.upload(rgba, w, h)?;
-        self.flush()?;
-        let (out, times) = self.run_inner(graph, &input, true)?;
-        let px = self.download(&out)?;
-        self.release(out);
-        self.release(input);
-        Ok((px, times))
+        self.guarded(|c| {
+            let input = c.upload(rgba, w, h)?;
+            c.flush()?;
+            let (out, times) = c.run_inner(graph, &input, true)?;
+            let px = c.download(&out)?;
+            c.release(out);
+            c.release(input);
+            Ok((px, times))
+        })
     }
 
     fn run_inner(
@@ -1005,19 +1102,7 @@ impl Comp {
                     p.f[4][ch] = 1.0 / (white[ch] - black[ch]).max(1e-5);
                 }
                 let lut = curves::lut(cv);
-                let lbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("kiln-comp curves"),
-                    size: (lut.len() * 16) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.queue
-                    .write_buffer(&lbuf, 0, bytemuck::cast_slice(&lut));
-                let l = Image {
-                    buf: lbuf,
-                    w: lut.len() as u32,
-                    h: 1,
-                };
+                let l = self.table(&lut);
                 p.so = [w, h];
                 let o = self.alloc(w, h);
                 self.push(
@@ -1048,13 +1133,12 @@ impl Comp {
     }
 
     /// A small constant table for a kernel.
-    fn table(&self, v: &[[f32; 4]]) -> Image {
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kiln-comp table"),
-            size: (v.len() * 16) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+    fn table(&mut self, v: &[[f32; 4]]) -> Image {
+        let buf = self.buffer(
+            "kiln-comp table",
+            (v.len() * 16) as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
         self.queue.write_buffer(&buf, 0, bytemuck::cast_slice(v));
         Image {
             buf,
@@ -1141,7 +1225,7 @@ impl Comp {
 
     /// Blender's Glare node on a GPU image (records the work; call [`Comp::run_image`] or download to submit).
     pub fn glare(&mut self, input: &Image, g: &Glare) -> Result<Image> {
-        self.glare_on(input, g, None)
+        self.guarded(|c| c.glare_on(input, g, None))
     }
 
     /// `dirt`: the glare shows only where marks on the lens scatter it ([`look::Dirt::noise`]).

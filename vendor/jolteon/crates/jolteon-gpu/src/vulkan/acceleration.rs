@@ -86,8 +86,7 @@ impl Device {
             .ty(kind)
             .buffer(backing.raw)
             .size(sizes.acceleration_structure_size);
-        let raw = unsafe { self.0.accel.create_acceleration_structure(&create, None) }
-            .map_err(|e| e.to_string())?;
+        let raw = unsafe { self.0.accel.create_acceleration_structure(&create, None) }.map_err(super::says)?;
         let structure = Structure { raw, backing };
         let align = self.0.scratch_alignment;
         let scratch_len = sizes
@@ -552,7 +551,7 @@ impl AccelerationStructure {
             .buffer(backing.raw)
             .size(sizes.acceleration_structure_size);
         // SAFETY: `backing` has the size asked for and lives as long as the structure.
-        let raw = unsafe { ctx.accel.create_acceleration_structure(&create, None) }.map_err(|e| e.to_string())?;
+        let raw = unsafe { ctx.accel.create_acceleration_structure(&create, None) }.map_err(super::says)?;
         let s = Structure { raw, backing };
         // SAFETY: just made on this device.
         let device_handle = unsafe { ctx.accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(s.raw)) };

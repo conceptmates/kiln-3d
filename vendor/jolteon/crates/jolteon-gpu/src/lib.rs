@@ -33,6 +33,12 @@ mod oidn {
         pub(crate) fn denoise(&self, _: usize, _: usize, _: &mut [Vec3], _: &[Vec3], _: &[Vec3], _: bool, _: &dyn Fn() -> Option<u64>) -> Result<(), String> {
             Err("OIDN is not available".into())
         }
+        // kiln patch k184
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn denoise_parts(&self, _: (usize, usize), _: &mut Vec<Vec3>, _: &[Vec3], _: &[Vec3], _: bool, _: ([usize; 2], usize), _: &dyn Fn() -> Option<u64>) -> Result<(), String> {
+            Err("OIDN is not available".into())
+        }
+        pub(crate) fn let_go(&self) {}
     }
     pub(crate) fn is_out_of_memory(_: &str) -> bool {
         false
@@ -48,6 +54,20 @@ mod oidn {
 pub fn oidn_probe() -> Result<String, String> {
     let o = oidn::Oidn::probe()?;
     Ok(format!("{} {} {}", o.kind_name(), o.version(), o.lib_path()))
+}
+
+/// kiln patch k183: `, 12 MB of the card free`, for a message about memory that ran out; empty where the driver does not
+/// tell (Metal), and before there is a device.
+pub fn kiln_card_free() -> String {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    return free_txt(vulkan::free_memory_mb());
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    String::new()
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn free_txt(mb: Option<u64>) -> String {
+    mb.map_or(String::new(), |mb| format!(", {mb} MB of the card free"))
 }
 
 pub mod kiln_agx;
@@ -106,6 +126,7 @@ mod imp {
     mod kiln; // src/imp/kiln.rs
     mod kiln_tiles; // src/imp/kiln_tiles.rs (kiln patch k143)
     pub use kiln_tiles::RawHook;
+    mod kiln_parts; // src/imp/kiln_parts.rs (kiln patch k184)
     pub mod kiln_mat; // src/imp/kiln_mat.rs (kiln patch m02)
     pub mod kiln_warm; // src/imp/kiln_warm.rs (kiln patch m04)
     pub use kiln::{DeformInput, DeformMesh, KilnRoom, MeshCopy, ResidentScene, StrandView};
@@ -183,6 +204,8 @@ mod imp {
         kiln_fast: kiln_mat::FastGraphs,
         kiln_paths: OnceCell<kiln_mat::Paths>,
         kiln_tiles: kiln_tiles::Tiles,
+        /// kiln patch k184: see [`GpuContext::set_parts`].
+        kiln_parts: std::cell::Cell<u32>,
         pso_realtime: OnceCell<ComputePipeline>,
         #[cfg(target_os = "macos")]
         lib_rich: OnceCell<Library>,
@@ -231,6 +254,8 @@ mod imp {
     /// (k40), so reuse needs no clearing; the SHaRC cache is still zeroed per call.
     struct PtBuffers {
         n: usize,
+        /// kiln patch k184: made by `PtBuffers::lean`.
+        lean: bool,
         out_buf: Buffer,
         rr_diff_a: Buffer,
         rr_diff_b: Buffer,
@@ -241,6 +266,8 @@ mod imp {
         rr_wpos: Buffer,
         rr_emit: Buffer,
         sharc_buf: Buffer,
+        /// kiln patch k184: stands for all `rr_` buffers (which hold nothing then) while a picture in parts is traced.
+        one: Option<Buffer>,
     }
 
     impl PtBuffers {
@@ -257,6 +284,7 @@ mod imp {
             };
             Ok(Self {
                 n,
+                lean: false,
                 out_buf: ctx.device.new_readback_buffer(n * std::mem::size_of::<GpuPixelOut>())?,
                 rr_diff_a: scratch(n * 8)?,
                 rr_diff_b: scratch(n * 8)?,
@@ -267,6 +295,7 @@ mod imp {
                 rr_wpos: scratch(n * 16)?,
                 rr_emit: scratch(n * 8)?,
                 sharc_buf: ctx.device.new_buffer_empty(SHARC_SLOTS * 8)?,
+                one: None,
             })
         }
     }
@@ -275,8 +304,10 @@ mod imp {
         /// kiln patch k57: the last call's path-tracing buffers when the pixel count matches. kiln patch k143: only one
         /// set that is at least eight times larger or smaller stays beside the new one, so a small picture traced before
         /// every frame does not drop the buffers of the frames, and at most an eighth more memory is held.
-        fn take_pt_buffers(&self, n: usize) -> Option<PtBuffers> {
+        /// kiln patch k184: `lean` = made by `PtBuffers::lean`; a picture that needs all of them never gets such a set.
+        fn take_pt_buffers(&self, n: usize, lean: bool) -> Option<PtBuffers> {
             let mut kept = self.pt_buffers.borrow_mut();
+            kept.retain(|b| b.lean == lean);
             let found = kept.iter().position(|b| b.n == n).map(|i| kept.swap_remove(i));
             kept.retain(|b| b.n >= n * 8 || b.n * 8 <= n);
             found
@@ -366,6 +397,7 @@ mod imp {
                 kiln_fast: Default::default(),
                 kiln_paths: OnceCell::new(),
                 kiln_tiles: Default::default(),
+                kiln_parts: kiln_parts::asked().into(),
                 pso_tonemap_cas: OnceCell::new(),
                 pso_sr_analysis: OnceCell::new(),
                 pso_sr_resolve: OnceCell::new(),
@@ -1866,9 +1898,12 @@ mod imp {
         let n = pixel_count(cfg.width, cfg.height)?;
         let (w, h) = (cfg.width as usize, cfg.height as usize);
         let t0 = Instant::now();
-        let bufs = match ctx.take_pt_buffers(n) {
-            Some(b) => b,
-            None => PtBuffers::new(ctx, n, false)?,
+        let bufs = match ctx.lean(cfg) {
+            true => PtBuffers::lean(ctx, n)?,
+            false => match ctx.take_pt_buffers(n, false) {
+                Some(b) => b,
+                None => PtBuffers::new(ctx, n, false)?,
+            },
         };
         let spp = cfg.spp.max(1);
         let (poses, r) = kiln_motion_split(spp, motion.poses());
@@ -1920,22 +1955,13 @@ mod imp {
             fp.path_clamp[3] = 0.0; // samples come in time order: no early stop
             let (s0, s1) = if r > 1 { (p / r, p / r + 1) } else { (p * spp / poses, (p + 1) * spp / poses) };
             fp.kiln_mb = [s0, s1, r | ((p % r) << 16), 1 | (u32::from(s1 == spp) << 1)];
-            fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
             let pix = near.as_ref().unwrap_or(&bufs.out_buf);
-            let out = [
-                pix,
-                &bufs.rr_diff_a,
-                &bufs.rr_spec_a,
-                &bufs.rr_diff_alb,
-                &bufs.rr_spec_alb,
-                &bufs.rr_wpos,
-                &bufs.rr_emit,
-            ];
-            let args = pt_args(gpu_scene, &fp_buf, &out);
+            let out = bufs.outs(pix);
             ctx.tile_step(Some((tx, ty)));
-            let traced = ctx.trace(pso, scene, &args, w.div_ceil(tx), h.div_ceil(ty));
+            let traced = ctx.trace_bands(pso, scene, (gpu_scene, &mut fp_buf, fp), &out, w.div_ceil(tx), h.div_ceil(ty));
             ctx.tile_step(None);
             traced?;
+            let args = pt_args(gpu_scene, &fp_buf, &out);
             t_trace += t.elapsed().as_secs_f64() * 1000.0;
             if let Some(s) = smear.as_mut() {
                 let t = Instant::now();
@@ -2023,7 +2049,8 @@ mod imp {
 
     /// kiln patch k96: the error of a render that asked for OIDN and cannot have it.
     fn no_oidn(why: &str) -> String {
-        format!("the denoiser failed: {why}. Free GPU memory, render smaller, or ask for Kiln's own denoiser (denoise=kiln)")
+        let free = if crate::oidn::is_out_of_memory(why) { crate::kiln_card_free() } else { String::new() };
+        format!("the denoiser failed: {why}{free}. Free GPU memory, render smaller, or ask for Kiln's own denoiser (denoise=kiln)")
     }
 
     /// `kernel_pathtrace` arguments; `out` = pixel output, RR diffuse, specular, diffuse / specular albedo, world
@@ -2095,13 +2122,15 @@ mod imp {
                 let traced = pretraced.is_some();
                 let bufs = match pretraced {
                     Some(b) => b,
-                    None => match if dump_aov_dir.is_none() { ctx.take_pt_buffers(n) } else { None } {
+                    None if ctx.lean(cfg) => PtBuffers::lean(ctx, n)?,
+                    None => match if dump_aov_dir.is_none() { ctx.take_pt_buffers(n, false) } else { None } {
                         Some(b) => b,
                         None => PtBuffers::new(ctx, n, dump_aov_dir.is_some())?,
                     },
                 };
                 let PtBuffers {
                     n: _,
+                    lean,
                     out_buf,
                     rr_diff_a,
                     rr_diff_b,
@@ -2112,6 +2141,7 @@ mod imp {
                     rr_wpos,
                     rr_emit,
                     mut sharc_buf,
+                    one,
                 } = bufs;
                 sharc_buf.as_mut_slice::<u64>(SHARC_SLOTS).fill(0);
 
@@ -2119,9 +2149,12 @@ mod imp {
                 let fp_buf = ctx.device.new_buffer_from_slice(&[fp])?;
                 t_alloc = t_kern0.elapsed().as_secs_f64() * 1000.0;
                 t_card = ctx.queue.card_ms();
-                let pt_out = [
+                let mut pt_out = [
                     &out_buf, &rr_diff_a, &rr_spec_a, &rr_diff_alb, &rr_spec_alb, &rr_wpos, &rr_emit,
                 ];
+                if let Some(o) = &one {
+                    pt_out[1..].fill(o);
+                }
                 let pt_args = pt_args(gpu_scene, &fp_buf, &pt_out);
 
                 let dump_raw_aovs = |dir: &std::path::Path| -> Result<(), String> {
@@ -2433,7 +2466,10 @@ mod imp {
                     }
                     gpu_rr_applied = true;
                 } else {
-                    if !tiled {
+                    if !tiled && lean {
+                        // kiln patch k184: a large still too (Metal stops a command buffer that runs for seconds)
+                        trace_pass(&fp, total_spp)?;
+                    } else if !tiled {
                         ctx.trace(pso_pt, scene, &pt_args, w, h)?;
                     }
                     if let Some(ref dir) = dump_aov_dir {
@@ -2444,12 +2480,15 @@ mod imp {
                 let t_up0 = Instant::now();
                 t_gpu = t_kern0.elapsed().as_secs_f64() * 1000.0 - t_alloc;
                 t_card = ctx.queue.card_ms() - t_card;
-                let mut rb = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
+                let mut rb = kiln_parts::unwritten(cfg.width, cfg.height, scene.lights.len());
                 unpack_gpu_pixels(out_buf.as_slice::<GpuPixelOut>(n), &mut rb, cfg.width, cfg.height, scene.lights.len());
                 t_unpack = t_up0.elapsed().as_secs_f64() * 1000.0;
-                if dump_aov_dir.is_none() {
+                // kiln patch k184: the denoiser and the compositor get this memory (Metal: also the picture's)
+                drop(one);
+                if dump_aov_dir.is_none() && !(lean && cfg!(target_os = "macos")) {
                     ctx.pt_buffers.borrow_mut().push(PtBuffers {
                         n,
+                        lean,
                         out_buf,
                         rr_diff_a,
                         rr_diff_b,
@@ -2460,6 +2499,7 @@ mod imp {
                         rr_wpos,
                         rr_emit,
                         sharc_buf,
+                        one: None,
                     });
                 }
                 rb
@@ -2779,15 +2819,20 @@ mod imp {
                 let (bw, bh) = (buffers.width as usize, buffers.height as usize);
                 let high = cfg.denoise != DenoiseMode::Fast3x3;
                 // kiln patch k96: no worse picture than the one asked for: a failure ends the render.
-                o.denoise(bw, bh, &mut buffers.beauty, &buffers.albedo, &buffers.normal, high, &|| ctx.free_memory_mb())
-                    .map_err(|e| no_oidn(&e))?;
+                let parts = ctx.oidn_parts(); // kiln patch k184
+                let clean = |px: &mut Vec<Vec3>| match parts {
+                    Some(p) => o.denoise_parts((bw, bh), px, &buffers.albedo, &buffers.normal, high, p, &|| ctx.free_memory_mb()),
+                    None => o.denoise(bw, bh, px, &buffers.albedo, &buffers.normal, high, &|| ctx.free_memory_mb()),
+                };
+                clean(&mut buffers.beauty).map_err(|e| no_oidn(&e))?;
                 oidn_applied = Some(o.kind_name());
                 // kiln patch k117: the shadow on a catcher is alpha, with the grain of its shadow rays
                 if cfg.transparent_bg && scene.objects.iter().any(|o| o.is_shadow_catcher && o.visible) {
                     let mut a: Vec<Vec3> = buffers.alpha.iter().map(|a| Vec3::new(*a, *a, *a)).collect();
-                    o.denoise(bw, bh, &mut a, &buffers.albedo, &buffers.normal, high, &|| ctx.free_memory_mb()).map_err(|e| no_oidn(&e))?;
+                    clean(&mut a).map_err(|e| no_oidn(&e))?;
                     buffers.alpha.iter_mut().zip(&a).filter(|(o, _)| **o > 0.0 && **o < 1.0).for_each(|(o, n)| *o = n.x.clamp(0.0, 1.0));
                 }
+                ctx.make_room(o, bw * bh); // kiln patch k184
             }
         }
         let t_den = t_den0.elapsed().as_secs_f64() * 1000.0;

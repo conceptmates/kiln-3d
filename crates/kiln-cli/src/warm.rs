@@ -49,16 +49,20 @@ pub fn run(rest: &[String]) -> ExitCode {
 fn one_scene(scene: &str) -> ExitCode {
     let t = std::time::Instant::now();
     let out = std::env::temp_dir().join(format!("kiln_warm_{}.png", std::process::id()));
+    let mut kept = None;
     for mode in ["fast", "pt"] {
         let args = [scene, "--mode", mode, "--res", "64x36", "--spp", "1", "-o", &out.to_string_lossy()].map(String::from);
-        let r = crate::render::run(&args);
+        let r = crate::render::once(&args, kept.take());
         let _ = std::fs::remove_file(&out);
-        if r != ExitCode::SUCCESS {
-            return r;
+        match r {
+            Ok((k, 0)) => kept = k,
+            Ok((k, code)) => kiln_mcp::jobs::end(k, code),
+            Err(code) if code == ExitCode::SUCCESS => {}
+            Err(code) => return code,
         }
     }
     println!("ready for {scene} in {:.0} s", t.elapsed().as_secs_f32());
-    ExitCode::SUCCESS
+    kiln_mcp::jobs::end(kept, 0)
 }
 
 #[cfg(not(feature = "render"))]

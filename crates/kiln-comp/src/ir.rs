@@ -704,6 +704,34 @@ impl Graph {
         out
     }
 
+    /// Every pixel of the result comes from the same pixel of the picture, wherever it is: a large picture can go through strip by strip.
+    ///
+    /// ```
+    /// let g = |t| kiln_comp::Graph::parse(t).unwrap();
+    /// assert!(g("comp up exposure ev=1\ncomp out mix in=render b=up fac=0.5").per_pixel());
+    /// // a blur looks beside its pixel, a vignette asks where it is, a layer is a picture of its own
+    /// assert!(!g("comp up exposure ev=1\ncomp out blur in=up size=2").per_pixel());
+    /// assert!(!g("comp v vignette").per_pixel() && !g("comp fog mix b=0.6,0.7,0.8,1 fac=depth").per_pixel());
+    /// ```
+    pub fn per_pixel(&self) -> bool {
+        let own = |op: &Op| {
+            matches!(
+                op,
+                Op::Mix { .. }
+                    | Op::Exposure { .. }
+                    | Op::BrightContrast { .. }
+                    | Op::Hsv { .. }
+                    | Op::ColorBalance { .. }
+                    | Op::Curves { .. }
+                    | Op::AlphaOver { .. }
+                    | Op::Math { .. }
+                    | Op::VectorMath { .. }
+                    | Op::MapRange { .. }
+            )
+        };
+        self.layers().is_empty() && self.nodes.iter().all(|n| own(&n.op))
+    }
+
     /// Check names and references.
     pub fn validate(&self) -> Result<()> {
         for (i, n) in self.nodes.iter().enumerate() {

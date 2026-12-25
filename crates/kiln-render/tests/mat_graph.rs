@@ -536,6 +536,12 @@ fn a_path_that_stops_for_graphs_ends_in_the_same_picture() {
                 let t = format!("kiln 1\nscene t\ntimeline fps=24 frames=0..23\n{world}\n{}{more}\n", body(way));
                 let id = s.load(&kiln_lang::parse(&t).unwrap_or_else(|e| panic!("{e:?}\n{t}")), &mut Assets::new(&dir)).expect("load");
                 let f = s.render_frame(6, &req).expect("render").rgba;
+                if way == 3 {
+                    // on Metal a ray function that grew too large for these kernels leaves other pixels wrong in every picture (k182, k144)
+                    let again = s.render_frame(6, &req).expect("render").rgba;
+                    let off = f.as_chunks::<4>().0.iter().zip(again.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+                    assert_eq!(off, 0, "{what} {denoise:?}: pixels that are others when the same picture is drawn again");
+                }
                 s.unload(id).expect("unload");
                 f
             });

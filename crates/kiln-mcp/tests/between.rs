@@ -120,15 +120,17 @@ fn start(name: &str) -> Test {
     std::fs::create_dir_all(&dir).unwrap();
     let jobs = Arc::new(Jobs::default());
     let ((drawn_tx, drawn), (go, go_rx)) = (channel(), channel());
+    let mut ends = Some((drawn_tx, go_rx));
     let worker = render_worker(
         Box::new(move || {
+            let (drawn, go) = ends.take().expect("opened once");
             Ok(Box::new(Slow {
                 at: 0.0,
                 waits: false,
                 large: false,
                 layers: false,
-                drawn: drawn_tx,
-                go: go_rx,
+                drawn,
+                go,
             }) as _)
         }),
         jobs.clone(),

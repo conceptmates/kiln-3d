@@ -212,25 +212,38 @@ pub struct KilnVulkan {
     pub extensions: &'static [&'static CStr],
 }
 
-impl Device {
-    /// kiln patch k96: free MB of the largest device-local heap (`VK_EXT_memory_budget`: the driver's budget for this
-    /// process, which leaves out what others hold, less what it uses).
-    pub(super) fn free_memory_mb(&self) -> Option<u64> {
-        let s = self.0.shared;
-        let instance = &s._instance.raw;
-        // SAFETY: plain queries on the live physical device; the budget struct is read only when the device knows it.
-        let known = unsafe { instance.enumerate_device_extension_properties(s.gpu) }.ok()?;
-        if !known.iter().any(|p| p.extension_name_as_c_str().is_ok_and(|n| n == vk::EXT_MEMORY_BUDGET_NAME)) {
-            return None;
-        }
-        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-        unsafe { instance.get_physical_device_memory_properties2(s.gpu, &mut props) };
-        let heaps = &s.memory.memory_heaps[..s.memory.memory_heap_count as usize];
-        let (i, _) = heaps.iter().enumerate().filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|(_, h)| h.size)?;
-        Some(budget.heap_budget[i].saturating_sub(budget.heap_usage[i]) >> 20)
+/// kiln patch k96: free MB of the largest device-local heap (`VK_EXT_memory_budget`: the driver's budget for this
+/// process, which leaves out what others hold, less what it uses).
+fn free_mb(instance: &ash::Instance, gpu: vk::PhysicalDevice) -> Option<u64> {
+    // SAFETY: plain queries on the live physical device; the budget struct is read only when the device knows it.
+    let known = unsafe { instance.enumerate_device_extension_properties(gpu) }.ok()?;
+    if !known.iter().any(|p| p.extension_name_as_c_str().is_ok_and(|n| n == vk::EXT_MEMORY_BUDGET_NAME)) {
+        return None;
     }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    unsafe { instance.get_physical_device_memory_properties2(gpu, &mut props) };
+    let memory = props.memory_properties;
+    let heaps = &memory.memory_heaps[..memory.memory_heap_count as usize];
+    let (i, _) = heaps.iter().enumerate().filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|(_, h)| h.size)?;
+    Some(budget.heap_budget[i].saturating_sub(budget.heap_usage[i]) >> 20)
+}
 
+/// kiln patch k183: what `e` says, with the free megabytes when it is about memory. Not while the device is made (its lock is held).
+fn says(e: vk::Result) -> String {
+    match e {
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => format!("out of memory{}", crate::kiln_card_free()),
+        e => e.to_string(),
+    }
+}
+
+/// kiln patch k183: [`free_mb`] of the card this process draws on; `None` before its first device.
+pub(super) fn free_memory_mb() -> Option<u64> {
+    let s = (*SHARED.lock().unwrap_or_else(|e| e.into_inner()))?;
+    free_mb(&s._instance.raw, s.gpu)
+}
+
+impl Device {
     /// kiln patch e02: `None` when the queue family has one queue only.
     pub(super) fn kiln_vulkan(&self) -> Option<KilnVulkan> {
         let s = self.0.shared;
@@ -340,6 +353,6 @@ fn create_device(
         .push_next(&mut acceleration)
         .push_next(&mut rays);
     let device = unsafe { instance.create_device(gpu, &info, None) }
-        .map_err(|e| format!("create device: {e}"))?;
+        .map_err(|e| format!("create device: {e}{}", crate::free_txt(free_mb(instance, gpu))))?;
     Ok((device, family, scratch_alignment, second_queue))
 }

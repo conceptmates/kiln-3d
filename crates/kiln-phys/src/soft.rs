@@ -123,7 +123,7 @@ struct Lattice {
 fn cell_size(ext: V3, detail: Option<f32>) -> f64 {
     let long = ext.max_element().max(1e-6);
     detail
-        .map_or(long / CELLS, |d| f64::from(d))
+        .map_or(long / CELLS, f64::from)
         .clamp(long / 120.0, long)
 }
 
@@ -354,9 +354,9 @@ impl Lump {
                     continue;
                 };
                 let l = -c / (sum + t.c[usize::from(volume)] / (dt * dt));
-                for k in 0..4 {
-                    let i = t.v[k] as usize;
-                    self.x[i] += g[k] * (l * self.w[i]);
+                for (v, g) in t.v.iter().zip(g) {
+                    let i = *v as usize;
+                    self.x[i] += g * (l * self.w[i]);
                 }
             }
         }

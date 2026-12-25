@@ -320,6 +320,23 @@ fn render_writes_png_and_mp4_stub() {
     assert_eq!(kiln(&["render", "--help"]).0, 0);
 }
 
+/// A render ends its program; this is two of them and an answer.
+#[cfg(feature = "render")]
+#[test]
+fn warm_makes_a_scene_ready_in_both_modes() {
+    let (d, f) = demo("cli_warm");
+    let tmp = d.join("tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (code, out, err) = kiln_env(&["warm", p(&f)], &[STUB[0], ("TMPDIR", p(&tmp)), ("TMP", p(&tmp))]);
+    assert_eq!(code, 0, "{out}{err}");
+    let said = |w: &str| out.lines().any(|l| l.contains(w));
+    assert!(said("done fast stub") && said("s pt stub") && said(&format!("ready for {} in ", p(&f))), "{out}{err}");
+    let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "png")).collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(kiln_env(&["warm", "/nonexistent/x.kiln"], STUB).0, 2);
+}
+
 #[cfg(feature = "render")]
 #[test]
 fn render_fast_on_the_gpu() {

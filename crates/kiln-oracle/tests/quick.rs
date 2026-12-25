@@ -25,7 +25,7 @@ fn a_box_is_the_box_of_every_vertex() {
             };
             let verts: Vec<_> = (0..n).map(|i| at(i, &mut r)).collect();
             let points = PrimData { mode: 0, positions: verts, ..Default::default() };
-            let g = MeshGeo::from_data(&MeshData { prims: vec![points], ..Default::default() });
+            let g = MeshGeo::from_data(&MeshData { prims: vec![points] });
             for _ in 0..40 {
                 let m: [[f64; 4]; 4] = std::array::from_fn(|i| {
                     std::array::from_fn(|k| match (i, k) {

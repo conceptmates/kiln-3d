@@ -26,6 +26,87 @@ use std::rc::Rc;
 /// MSL source of Kiln's kernels (deform, FXAA, accumulation, bloom, DOF), ports of `vulkan/kiln/*.slang`.
 const KILN_MSL: &str = include_str!("kiln.metal");
 
+#[cfg(feature = "oidn")]
+extern "C" {
+    fn object_getClass(object: Id) -> Id;
+    fn class_getInstanceMethod(class: Id, name: Sel) -> *mut c_void;
+    fn method_getImplementation(method: *mut c_void) -> *const c_void;
+    fn method_setImplementation(method: *mut c_void, code: *const c_void) -> *const c_void;
+}
+
+/// kiln patch k184: the buffers that Metal Performance Shaders work in when they run OIDN's network. By themselves they take new ones for
+/// every run, 466 bytes a pixel, and the system has the old ones back up to a second later: the 16 pieces of a picture piled up to 4 GB.
+/// Here a buffer that nobody holds any more serves the next run, which also saves a third of its time.
+#[cfg(feature = "oidn")]
+pub(crate) mod mps_buffers {
+    use super::*;
+    use std::sync::{Mutex, Once, OnceLock};
+
+    type Make = extern "C" fn(Id, Sel, usize, usize) -> Id;
+
+    /// `-[MTLDevice newBufferWithLength:options:]` as it was.
+    static MAKE: OnceLock<Make> = OnceLock::new();
+    /// Length, options and the buffer, of which the pool holds one count.
+    static POOL: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+    thread_local! {
+        /// This thread runs the network now.
+        static ON: Cell<bool> = const { Cell::new(false) };
+    }
+
+    extern "C" fn make(device: Id, name: Sel, len: usize, options: usize) -> Id {
+        let old = MAKE.get().expect("set before this function is in use");
+        if len < 1 << 20 || !ON.get() {
+            return old(device, name, len, options);
+        }
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the pool's count keeps its buffers alive. A count of 1 is that one: no array and no command buffer holds it any more.
+        unsafe {
+            if let Some(b) = pool.iter().find(|b| (b.0, b.1) == (len, options) && msg0_usize(b.2 as Id, sel("retainCount")) == 1) {
+                return msg0_id(b.2 as Id, sel("retain"));
+            }
+            let b = old(device, name, len, options);
+            if !b.is_null() {
+                pool.push((len, options, msg0_id(b, sel("retain")) as usize));
+            }
+            b
+        }
+    }
+
+    /// `f` runs the network; the buffers it asks for on this thread come from the pool.
+    pub(crate) fn again<T>(f: impl FnOnce() -> T) -> T {
+        static HOOK: Once = Once::new();
+        HOOK.call_once(|| {
+            // SAFETY: runtime calls on the class of the one Metal device; `make` has the types of the method it stands for.
+            unsafe {
+                let m = class_getInstanceMethod(object_getClass(super::super::MTLCreateSystemDefaultDevice()), sel("newBufferWithLength:options:"));
+                if !m.is_null() {
+                    let _ = MAKE.set(std::mem::transmute::<*const c_void, Make>(method_getImplementation(m)));
+                    method_setImplementation(m, make as *const c_void);
+                }
+            }
+        });
+        // what the run leaves to the pool of this thread goes with it: a picture in parts makes nine runs, and a server's thread never ends
+        let _pool = AutoreleasePool::new();
+        ON.set(true);
+        let r = f();
+        ON.set(false);
+        r
+    }
+
+    /// Bytes in the pool.
+    pub(crate) fn held() -> u64 {
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|b| b.0 as u64).sum()
+    }
+
+    /// Give back the buffers.
+    pub(crate) fn let_go() {
+        for (_, _, b) in POOL.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            // SAFETY: the count of the pool.
+            unsafe { msg0_void(b as Id, sel("release")) };
+        }
+    }
+}
+
 /// `MTLAccelerationStructureUsageRefit`.
 const USAGE_REFIT: usize = 1;
 /// `MTLAccelerationStructureUsagePreferFastBuild`.

@@ -597,14 +597,14 @@ pub(crate) fn apply_world_volume_raymarch(
                             for _ in 0..4 {
                                 let Some(h) = bvh.intersect_closest(&cur) else { break };
                                 if !scene.objects[bvh.tris[h.tri_idx as usize].obj_idx as usize].casts_shadow {
-                                    cur.t_min = h.t + 1e-4;
+                                    cur.t_min = h.t.next_up();
                                     continue;
                                 }
                                 if crate::bsdf::passes_alpha_mask(scene, &bvh.tris[h.tri_idx as usize], h.u, h.v) {
                                     hit_solid = true;
                                     break;
                                 }
-                                cur.t_min = h.t + 1e-4;
+                                cur.t_min = h.t.next_up();
                             }
                             hit_solid
                         } else {

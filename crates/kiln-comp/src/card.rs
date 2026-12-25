@@ -65,7 +65,7 @@ impl Drop for CardComp {
 #[cfg(not(target_os = "macos"))]
 mod backend {
     use super::*;
-    use crate::gpu::comp_limits;
+    use crate::gpu::{comp_limits, memory_hints};
     use wgpu::hal::api::Vulkan;
 
     pub fn open(ctx: &GpuContext) -> Result<Option<Comp>> {
@@ -106,7 +106,7 @@ mod backend {
                 v.extensions,
                 wgpu::Features::empty(),
                 &limits,
-                &wgpu::MemoryHints::Performance,
+                &memory_hints(),
                 v.family,
                 v.queue_index,
             )
@@ -122,7 +122,7 @@ mod backend {
         let (device, queue) = unsafe { adapter.create_device_from_hal(open, &desc) }
             .map_err(|e| err("wgpu device", &e))?;
 
-        Ok(Some(Comp::from_device(device, queue)))
+        Comp::on(device, queue).map(Some)
     }
 
     pub fn wrap(

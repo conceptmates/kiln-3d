@@ -389,6 +389,71 @@ fn a_shot_is_seen_as_it_is_rendered() {
     }
 }
 
+/// Each camera keeps its own picture: the viewer's while the file changes, with blur and beside a camera with two eyes; the
+/// scene's after looking around. The renderer takes an edit in another way in each of these scenes.
+#[test]
+fn each_camera_keeps_its_own_picture() {
+    let d = dir("cameras");
+    let still = "cam C lens=50 pos=0,-6,1.5 rot=80,0,0";
+    let goes = "cam C lens=50 pos=0,-6,1.5 rot=80,0,0\nclip go\ntrack go C.pos linear 0:0,-6,1.5 9:2,-6,2.5";
+    let relief = "mat Stone { rough = 0.6; bump = noise(obj, 3)*0.05 }\nmesh rock sphere r=0.4 mat=Stone\nobj Rock mesh=rock pos=-1.5,0,0.4 disp=bump\n";
+    let write = |name: &str, more: &str, cam: &str| {
+        let p = d.join(format!("{name}.kiln"));
+        let head = SCENE.split("cam C").next().unwrap();
+        std::fs::write(&p, format!("{head}{more}{cam}\n")).unwrap();
+        p
+    };
+    let o = Options { width: 160, height: 90, start_frame: Some(5), ..Options::default() };
+    for (name, more, cam) in [
+        ("plain", "", still),
+        ("sky", "world strength=1 sky=true\n", still),
+        ("relief", relief, goes),
+        ("eyes", "", "cam C lens=50 pos=0,-6,1.5 rot=80,0,0 stereo=offaxis eyes=sbs"),
+    ] {
+        let p = write(name, more, cam);
+        let Some(mut v) = open(&p, &o) else { return };
+        let own = v.render().unwrap().rgba;
+        assert!(mad(&own, &film(&p)) < 1.0, "{name}: {}", mad(&own, &film(&p)));
+        v.rotate(1.0, 0.3);
+        let around = v.render().unwrap().rgba;
+        assert!(mad(&around, &own) > 3.0, "{name}: still the scene's camera ({})", mad(&around, &own));
+        // hardly another red
+        edit_file(&p, "base=0.8,0.1,0.1", "base=0.8,0.1,0.11").unwrap();
+        assert!(v.reload(false).unwrap().unwrap().error.is_none());
+        let edited = v.render().unwrap().rgba;
+        assert!(mad(&edited, &around) < 1.5, "{name}: an edit moved the viewer camera ({})", mad(&edited, &around));
+        v.set_viewer_cam(false);
+        let back = v.render().unwrap().rgba;
+        assert!(mad(&back, &film(&p)) < 1.0, "{name}, back again: {}", mad(&back, &film(&p)));
+    }
+
+    let p = write("blur", "render shutter=0.5\nclip go\ntrack go B.pos linear 0:1.5,0,0.25 9:-1.5,0,0.25\n", still);
+    let Some(mut v) = open(&p, &o) else { return };
+    v.set_mode(Mode::Pt, Some(8));
+    let own = v.render().unwrap().rgba;
+    v.rotate(1.0, 0.3);
+    let around = v.render().unwrap().rgba;
+    assert!(mad(&around, &own) > 3.0, "blurred: still the scene's camera ({})", mad(&around, &own));
+
+    // the file moves the scene's camera: a viewer camera that nobody moved goes along, and `f` brings any other one there
+    let p = write("moved", "", still);
+    let Some(mut v) = open(&p, &o) else { return };
+    v.render().unwrap();
+    edit_file(&p, "pos=0,-6,1.5", "pos=1.5,-5,1.5").unwrap();
+    let r = v.reload(false).unwrap().unwrap();
+    assert!(r.error.is_none() && !r.reloaded, "{r:?}");
+    let own = v.render().unwrap().rgba;
+    assert!(mad(&own, &film(&p)) < 1.0);
+    v.set_viewer_cam(true);
+    let same = v.render().unwrap().rgba;
+    assert!(mad(&same, &own) < 1.0, "the viewer camera stayed behind ({})", mad(&same, &own));
+    v.rotate(1.0, 0.3);
+    assert!(mad(&v.render().unwrap().rgba, &own) > 3.0);
+    v.home();
+    let home = v.render().unwrap().rgba;
+    assert!(mad(&home, &own) < 1.0, "f went somewhere else ({})", mad(&home, &own));
+}
+
 /// Frame 5 as `kiln render` loads and draws it.
 fn film(p: &Path) -> Vec<u8> {
     let s = kiln_lang::parse(&std::fs::read_to_string(p).unwrap()).unwrap();

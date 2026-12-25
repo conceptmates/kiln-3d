@@ -88,8 +88,7 @@ fn crypto_head(pass: &str, names: &[String], px: &[[[u16; 2]; RANKS]]) -> Vec<(S
 pub fn exr(w: u32, h: u32, layers: &[(&str, Px)]) -> std::result::Result<Vec<u8>, Error> {
     let n = w as usize * h as usize;
     let mut list = SmallVec::new();
-    let mut head = LayerAttributes::default();
-    head.software_name = Some("Kiln".into());
+    let mut head = LayerAttributes { software_name: Some("Kiln".into()), ..Default::default() };
     // an EXR text is bytes: UTF-8 as it is
     let text = |s: &str| Text::new_or_panic(s.bytes().map(char::from).collect::<String>());
     for (name, px) in layers {
@@ -206,7 +205,7 @@ pub fn view(name: &str, px: Px) -> Vec<u8> {
             // a hue by the golden angle, so that neighbours in the list differ
             let hue = |k: usize| {
                 let t = k as f32 * 0.618_034;
-                [0.0, 1.0 / 3.0, 2.0 / 3.0].map(|o| 0.5 + 0.45 * (std::f32::consts::TAU * (t + o)).cos() * if k % 2 == 0 { 1.0 } else { 0.6 })
+                [0.0, 1.0 / 3.0, 2.0 / 3.0].map(|o| 0.5 + 0.45 * (std::f32::consts::TAU * (t + o)).cos() * if k.is_multiple_of(2) { 1.0 } else { 0.6 })
             };
             let all: Vec<[f32; 3]> = std::iter::once([0.0; 3]).chain((0..names.len()).map(hue)).collect();
             let one = |p: &[[u16; 2]; RANKS]| {

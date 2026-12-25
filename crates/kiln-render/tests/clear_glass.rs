@@ -74,3 +74,32 @@ fn light_through_a_window_is_counted_once() {
     }
     assert!(bad.is_empty(), "{}", bad.join("; "));
 }
+
+/// A pane that is in a file twice, the second one turned over so that it shows from both sides, tints the light once: the two lie in
+/// one place, and what differs is the last digits of the way to them. 400 m from the middle of the scene those are 0.03 mm.
+#[test]
+fn a_pane_that_is_there_twice_tints_once() {
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("{e}"),
+        Err(e) => return kiln_skip::skip(format!("{e}")),
+    };
+    let modes = [("pt", RenderRequest { denoise: Denoise::Off, ..RenderRequest::pt(N, N, 64) }), ("fast", RenderRequest::fast_final(N, N, 16))];
+    for ((mode, req), (at, tilt)) in modes.iter().flat_map(|m| [(m, (0, 0)), (m, (400, 30))]) {
+        let mut look = |panes: usize| {
+            let twin = ["", "obj q mesh=p mat=glass parent=g pos=0.3,0.2,0 rot=180,0,20\n"][panes - 1];
+            let t = format!(
+                "kiln 1\nscene t\nrender res={N}x{N} view=Standard\nworld color=0,0,0\nmat w base=0.5,0.5,0.5 rough=1 specular=0\nmesh f plane size=6\nobj f mesh=f mat=w pos={at},0,0\n\
+                 mat glass base=0.25,0.64,1 transmission=1 rough=0 ior=1.5 shadow=clear\nmesh p plane size=9\n\
+                 obj g pos={at},0,1 rot=0,{tilt},0\nobj p mesh=p mat=glass parent=g\n{twin}\
+                 light s sun rot=0,30,0 strength=3 angle=0.5\ncam C pos={at},0,0.9 rot=0,0,0 lens=60\n"
+            );
+            s.load(&kiln_lang::parse(&t).unwrap_or_else(|e| panic!("{e:?}\n{t}")), &mut Assets::new(".")).unwrap();
+            let f = s.render(req).unwrap().rgba;
+            [0, 1, 2].map(|c| f.iter().skip(c).step_by(4).map(|v| f64::from(*v)).sum::<f64>() / f64::from(N * N))
+        };
+        let (one, two) = (look(1), look(2));
+        eprintln!("{mode}, {at} m away: under one pane {one:.2?} of 255, under the same twice {two:.2?}");
+        assert!((0..3).all(|c| (one[c] - two[c]).abs() < 1.0), "{mode}, {at} m away: {one:.1?} became {two:.1?}");
+    }
+}

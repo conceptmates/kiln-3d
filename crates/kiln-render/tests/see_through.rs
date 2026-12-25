@@ -1,6 +1,6 @@
 //! See-through surfaces behind one another each cover their own share of a pixel, whichever triangle the ray meets. Needs a
 //! Vulkan ray-query or Metal GPU; skips without one unless `KILN_REQUIRE_GPU=1`.
-use kiln_render::{Assets, RenderRequest, Session};
+use kiln_render::{Assets, Denoise, RenderRequest, Session};
 
 const W: u32 = 96;
 const COVER: f32 = 90.0 / 255.0;
@@ -49,4 +49,41 @@ fn cards_behind_each_other_add_up_on_both_triangles() {
         let want = 1.0 - (1.0 - COVER).powi(n);
         assert!(parts.iter().all(|p| (p - want).abs() < 0.02), "{n} cards: {parts:?}, not {want}");
     }
+}
+
+/// A thing with `camera=off` keeps its holes and its open back for the rays that do meet it: a mirror under such a card shows the
+/// sky behind it. On the Mac a ray that had been let through asked once more at the same place and took the whole card for solid.
+#[test]
+fn a_card_the_camera_does_not_see_is_open_in_a_mirror() {
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("KILN_REQUIRE_GPU=1 but {e}"),
+        Err(_) => return kiln_skip::skip("no GPU"),
+    };
+    let mut bad = vec![];
+    for (mode, req) in [("pt", RenderRequest { denoise: Denoise::Off, ..RenderRequest::pt(W, W, 16) }), ("fast", RenderRequest::fast_final(W, W, 8))] {
+        let mut look = |card: &str| {
+            let t = format!(
+                "kiln 1\nscene t\nrender view=Standard\nworld color=0.6,0.6,0.6\nmat mirror base=1,1,1 metal=1 rough=0\nmat back base=0,0,0 rough=1 specular=0 cull=true\n\
+                 mat hole base=0,0,0,0 rough=1 specular=0 alpha=mask\nmat clear base=0,0,0,0 rough=1 specular=0 alpha=blend\nmesh m plane size=4\n\
+                 obj Mirror mesh=m mat=mirror\n{card}cam C pos=0,0,4 rot=0,0,0 lens=50\n"
+            );
+            let id = s.load(&kiln_lang::parse(&t).unwrap_or_else(|e| panic!("{e:?}\n{t}")), &mut Assets::new(".")).expect("load");
+            let f = s.render(&req).expect("render").rgba;
+            s.unload(id).expect("unload");
+            f.as_chunks::<4>().0.iter().map(|p| f64::from(p[1])).sum::<f64>() / f64::from(W * W)
+        };
+        let open = look("");
+        // the front of the card is a black thing in the mirror
+        let front = look("obj Card mesh=m mat=back pos=0,0,1 rot=180,0,0 camera=off\n");
+        assert!(front < 0.5 * open, "{mode}: the card is not in the mirror: {front:.1} of {open:.1}");
+        for mat in ["back", "hole", "clear"] {
+            let got = look(&format!("obj Card mesh=m mat={mat} pos=0,0,1 camera=off\n"));
+            eprintln!("{mode}, {mat}: {got:.2} of 255, without the card {open:.2}, its front {front:.2}");
+            if (got - open).abs() > 1.0 {
+                bad.push(format!("{mode}, {mat}: {got:.1} instead of {open:.1}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("; "));
 }

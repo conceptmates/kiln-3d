@@ -35,7 +35,7 @@ impl Net {
         script(
             &d.join("bin/ssh"),
             &format!(
-                "#!/bin/sh\nwhile [ \"$1\" = -o ]; do shift 2; done\nh=$1; shift\nexport HOME={}/far/$h; cd $HOME || exit 255\nexec sh -c \"$*\"\n",
+                "#!/bin/sh\nwhile [ \"$1\" = -o ]; do shift 2; done\nh=$1; shift\necho \"$h: $*\" >> {0}/said\nexport HOME={0}/far/$h; cd $HOME || exit 255\nexec sh -c \"$*\"\n",
                 d.display()
             ),
         );
@@ -89,8 +89,11 @@ fn a_broken_host_gives_its_frames_back_and_a_second_start_does_the_rest() {
         kiln_skip::skip("rsync is not installed");
         return;
     }
-    let (ok, out, err) = n.render(&["--hosts", "good,none,weak", "-o", "o.mp4"]);
+    let (ok, out, err) = n.render(&["--hosts", "good,none,weak", "-o", "o.mp4", "--parts", "2"]);
     assert!(ok, "{out}{err}");
+    let said = std::fs::read_to_string(n.d.join("said")).unwrap();
+    let pieces: Vec<&str> = said.lines().filter(|l| l.contains("farm-part") && !l.contains("--probe")).collect();
+    assert!(!pieces.is_empty() && pieces.iter().all(|l| l.contains("KILN_PARTS=2")), "{said}");
     assert!(out.starts_with("done fast 20 frames @24fps 64x36"), "{out}");
     assert!(err.contains("host none: out: kiln not found there"), "{err}");
     assert!(n.d.join("p/o.mp4").is_file());

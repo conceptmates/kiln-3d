@@ -233,7 +233,7 @@ kernel void kernel_kiln_mat_rays(
                     }
                 }
                 if (!occ || !edge || !kiln_edge_on(b, sh_p + wi * b.t, l.pos_kind.xyz, verts, tri_indices, instances)) break;
-                t = b.t + 1e-4f;
+                t = kiln_beyond(sh_p, b.t);
                 if (t >= ldist - 1e-4f) { occ = false; break; }
             }
             if (!occ) continue;
@@ -281,10 +281,10 @@ kernel void kernel_kiln_mat_rays(
     km_aux[idx * 4u] = uint4(aux0[0], aux0[1], aux0[2], aux0[3]);
 #endif
     if ((fp.opts.x & 4096u) != 0u && sp.trans_w > 1e-3f && sp.front && sp.dispersion <= 0.0f && (sp.material_flags & 256u) == 0u) {
-        KilnRefract rt = kiln_refract(sp, wo, kiln_hit_thickness(instances[prim.inst_id], prim.prim_id, m.specular_color.w, tri_mats, instances));
+        float t0 = kiln_through(prim, sp.pos, verts, tri_indices, instances);
+        KilnRefract rt = kiln_refract(sp, wo, kiln_hit_thickness(instances[prim.inst_id], prim.prim_id, m.specular_color.w, tri_mats, instances), t0);
         o = rt.o;
         d = kiln_refract_ray(rt, gid, float(fp.flags_seed.w & 31u));
-        float t0 = 1e-4f;
         for (uint layer = 0u; layer < 4u; ++layer) {
             HitInfo th;
             if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o, d, t0, fp.cam_fwd_far.w, th, false, MASK_ALL_VISIBLE, prim_bxi, 0.0f)) break;
@@ -295,7 +295,7 @@ kernel void kernel_kiln_mat_rays(
                 km_aux[idx * 4u + 3u] = uint4(as_type<uint>(d.x), as_type<uint>(d.y), as_type<uint>(d.z), 0u);
                 break;
             }
-            t0 = th.t + 1e-4f;
+            t0 = kiln_beyond(o, th.t);
         }
     }
     aux1.y = fl;

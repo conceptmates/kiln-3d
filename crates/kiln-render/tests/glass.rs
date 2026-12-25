@@ -94,3 +94,30 @@ fn a_base_texture_tints_glass() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A slanted pane that lies 300 m above the middle of its mesh, moved back before the camera, looks like one that is built there.
+/// The card rounds in the space of the mesh, here to 0.03 mm: a ray that goes on too close behind the pane could meet it again
+/// (NVIDIA does not, also with 0.008 mm).
+#[test]
+fn a_pane_far_from_the_middle_of_its_mesh_is_met_once() {
+    let Some(mut s) = session() else { return };
+    let mut a = Assets::new(".");
+    for (mode, req) in modes() {
+        let mut see = |pane: &str| {
+            let t = format!(
+                "kiln 1\nscene t\nrender res={N}x{N} view=Standard\nworld color=1,1,1 strength=0.6\n\
+                 mat g base=0.073,0.263,0.107 rough=0 transmission=1 ior=1.5\n{pane}cam C pos=0,0,4 rot=0,0,0\n"
+            );
+            s.load(&kiln_lang::parse(&t).unwrap_or_else(|e| panic!("{e:?}\n{t}")), &mut a).unwrap();
+            seen(&s.render(&req).unwrap(), N / 2 - 4..N / 2 + 4)
+        };
+        let here = see("mesh m plane size=2.8 mat=g\nobj G mesh=m rot=0,45,0\n");
+        // `fast` takes a mesh for a solid that is not flat along x, y or z
+        let far = see(
+            "code A {\n  v = [[-1.4, -1.4, 300], [1.4, -1.4, 300], [1.4, 1.4, 300], [-1.4, 1.4, 300]]\n  \
+             obj(G, mesh={verts=v, faces=[[0, 1, 2, 3]]}, mat=g, pos=[-212.132034, 0, -212.132034], rot=[0, 45, 0])\n}\n",
+        );
+        near(&format!("{mode} pane from far away"), far, here);
+        near(&format!("{mode} slanted pane"), here, through(GREEN.map(f64::sqrt)));
+    }
+}

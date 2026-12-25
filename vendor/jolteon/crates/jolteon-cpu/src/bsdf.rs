@@ -53,7 +53,7 @@ pub fn intersect_closest_alpha(
         if passes_alpha_mask(scene, tri, hit.u, hit.v) {
             return Some(hit);
         }
-        r.t_min = hit.t + 1e-4;
+        r.t_min = hit.t.next_up(); // kiln patch k182
         if r.t_min >= r.t_max {
             return None;
         }

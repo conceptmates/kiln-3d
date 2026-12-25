@@ -261,7 +261,7 @@ fn noise(p: [f32; 4]) -> f32 {
     });
     (0..16)
         .map(|c| {
-            let on = |a: usize| (c >> a & 1) as i32;
+            let on = |a: usize| (c >> a) & 1;
             let i = |a: usize| f[a] as i32 + on(a);
             let s: f32 = (0..4).map(|a| if on(a) == 1 { w[a] } else { 1.0 - w[a] }).product();
             s * hash(i(0), i(1), i(2), i(3))

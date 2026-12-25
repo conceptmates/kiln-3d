@@ -167,7 +167,8 @@ static LIB: LazyLock<Vec<St>> =
     LazyLock::new(|| parse(include_str!("lib.kc")).expect("the library parses"));
 static READY: LazyLock<Mutex<Vec<Arc<Ready>>>> = LazyLock::new(Default::default);
 static BAKES: LazyLock<Mutex<Vec<Baked>>> = LazyLock::new(Default::default);
-static SAID: LazyLock<Mutex<Vec<(u128, Vec<String>)>>> = LazyLock::new(Default::default);
+type Said = (u128, Vec<String>);
+static SAID: LazyLock<Mutex<Vec<Said>>> = LazyLock::new(Default::default);
 /// Compiled blocks kept.
 const KEEP: usize = 128;
 /// Floats of bakes kept in memory.

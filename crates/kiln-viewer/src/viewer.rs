@@ -6,9 +6,9 @@ use crate::orbit::{normalize, Orbit};
 use crate::over::Over;
 use crate::sliders::{self, Slider};
 use crate::watch::{FileWatch, Wake};
-use kiln_ir::{Change, ChangeSet, Id, ObjKind, Prop, Scene, Track, Transform};
+use kiln_ir::{Change, ChangeSet, Id, ObjKind, Scene, Transform};
 use kiln_oracle::CamView;
-use kiln_render::{Assets, Frame, FrameDeltas, IrOptions, Mode, RenderRequest, Session, Timeline};
+use kiln_render::{Assets, Frame, IrOptions, Mode, RenderRequest, Session, Timeline};
 use std::borrow::Cow;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -155,18 +155,9 @@ impl EditReport {
     }
 }
 
-/// How the "scene camera" is shown.
-#[derive(Clone, Copy, Debug)]
-enum SceneCam {
-    /// The renderer samples the scene camera every frame (its node was touched once, see `touch_camera`).
-    Sampled,
-    /// No usable scene camera: a fixed framing.
-    Fixed(Orbit),
-}
-
 /// Pose of the scene's camera (rest pose, Z-up world).
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct IrCam {
-    id: Id,
     pos: [f64; 3],
     fwd: [f64; 3],
     fov_y: f64,
@@ -207,7 +198,6 @@ fn ir_camera(s: &Scene, aspect: f64) -> Option<IrCam> {
     let m = *s.world_matrices().get(&id)?;
     // Row-major affine: column 3 = position, column 2 = local +Z (the camera looks down -Z).
     Some(IrCam {
-        id,
         pos: [m[0][3], m[1][3], m[2][3]],
         fwd: normalize([-m[0][2], -m[1][2], -m[2][2]]),
         fov_y: f64::from(kiln_io::conv::camera_yfov(c, aspect as f32)),
@@ -348,7 +338,9 @@ pub struct Viewer {
     drawn: Option<Scene>,
     hash: u64,
     timeline: Timeline,
-    scene_cam: SceneCam,
+    /// The scene's camera, when it has one.
+    cam: Option<IrCam>,
+    /// The pose of `cam`; without one a framing of all things.
     home: Orbit,
     orbit: Orbit,
     viewer_cam: bool,
@@ -426,7 +418,7 @@ impl Viewer {
             drawn,
             hash: text_hash(&txt),
             timeline,
-            scene_cam: SceneCam::Fixed(home),
+            cam: None,
             home,
             orbit: home,
             viewer_cam: o.viewer_cam,
@@ -461,9 +453,7 @@ impl Viewer {
             view: None,
             said: None,
         };
-        v.home = v.home_orbit();
-        v.orbit = v.home;
-        v.touch_camera()?;
+        v.place_home(true);
         Ok(v)
     }
 
@@ -473,9 +463,8 @@ impl Viewer {
     }
 
     fn home_orbit(&mut self) -> Orbit {
-        let aspect = f64::from(self.width) / f64::from(self.height);
         let bbox = scene_box(&self.scene, &mut self.assets);
-        match ir_camera(self.drawn(), aspect) {
+        match self.cam {
             Some(c) => {
                 let along = bbox.map(|(lo, hi)| {
                     let m = [
@@ -495,31 +484,30 @@ impl Viewer {
         }
     }
 
-    /// Make the renderer sample the scene camera every frame. kiln-render only samples cameras that animate;
-    /// an in-place no-op move of the camera node (a Transform change through `Session::apply`, the kiln-mcp
-    /// path) registers it as moving, so `set_frame` restores it after the viewer camera was shown.
-    fn touch_camera(&mut self) -> Result<(), ViewError> {
-        let aspect = f64::from(self.width) / f64::from(self.height);
-        self.scene_cam = SceneCam::Fixed(self.home);
-        if let Some(c) = ir_camera(self.drawn(), aspect) {
-            let cs = ChangeSet {
-                from: self.scene.rev,
-                to: self.scene.rev,
-                changes: vec![Change::Transform(c.id)],
-            };
-            let scene = self.drawn.as_ref().unwrap_or(&self.scene);
-            let r = self.session.apply(scene, &cs, &mut self.assets)?;
-            // loaded anew (code, physics): a camera with keys is sampled all the same
-            let goes = |t: &Track| {
-                t.target == c.id && matches!(t.prop, Prop::Pos | Prop::Rot | Prop::Quat)
-            };
-            let goes = || scene.clips.iter().flat_map(|c| &c.tracks).any(goes);
-            if !r.reloaded || (self.drawn.is_some() && goes()) {
-                self.scene_cam = SceneCam::Sampled;
-            }
+    /// Find the scene's camera after a change. The viewer camera goes along as long as it stands where that was; the framing of
+    /// a scene without a camera stays until the scene is loaded anew.
+    fn place_home(&mut self, loaded: bool) {
+        // the renderer keeps the shape of the window the scene was opened in
+        let [w, h] = self.load_res.map(f64::from);
+        let cam = ir_camera(self.drawn(), w / h);
+        if !loaded && cam == self.cam {
+            return;
         }
+        self.cam = cam;
+        let home = self.home_orbit();
+        if self.orbit == self.home {
+            self.orbit = home;
+        }
+        self.home = home;
         self.cam_dirty = true;
-        Ok(())
+    }
+
+    /// The camera the picture is seen through when that is not the scene's own.
+    fn eye(&self) -> Option<Orbit> {
+        match self.viewer_cam {
+            true => Some(self.orbit),
+            false => self.cam.is_none().then_some(self.home),
+        }
     }
 
     fn touched(&mut self) {
@@ -657,18 +645,11 @@ impl Viewer {
         r.rev = new.rev;
         self.scene = new;
         self.drawn = drawn;
-        if self.drawn.is_some() && !a.reloaded {
-            self.home = self.home_orbit();
-        }
+        self.place_home(a.reloaded);
         if a.reloaded {
             self.timeline = self.session.timeline()?;
-            self.home = self.home_orbit();
-            self.touch_camera()?;
             self.frame = self.frame.clamp(self.timeline.start, self.timeline.end);
             self.frame_dirty = true;
-        }
-        if self.viewer_cam || matches!(self.scene_cam, SceneCam::Fixed(_)) {
-            self.cam_dirty = true;
         }
         self.touched();
         self.stale = true;
@@ -694,29 +675,12 @@ impl Viewer {
         if self.frame_dirty {
             self.frame_dirty = false;
             self.session.set_frame(self.frame)?;
-            if self.viewer_cam || matches!(self.scene_cam, SceneCam::Fixed(_)) {
-                self.cam_dirty = true;
-            }
         }
         if self.cam_dirty {
             self.cam_dirty = false;
-            let fixed = match (self.viewer_cam, self.scene_cam) {
-                (true, _) => Some(self.orbit),
-                (false, SceneCam::Fixed(o)) => Some(o),
-                (false, SceneCam::Sampled) => None,
-            };
-            match fixed {
-                Some(o) => {
-                    let d = FrameDeltas {
-                        camera: Some(orbit_camera(&o)),
-                        ..FrameDeltas::default()
-                    };
-                    self.session.apply_deltas(&d)?;
-                }
-                None => {
-                    self.session.set_frame(self.frame)?;
-                }
-            }
+            // Beside the scene's camera, never in its place: an edit, a blur, the light of a room and the two eyes of a stereo
+            // camera sample that one again whenever they like.
+            self.session.set_camera_override(self.eye().as_ref().map(orbit_camera));
         }
         Ok(())
     }
@@ -956,10 +920,9 @@ impl Viewer {
     /// The camera the picture is seen through.
     fn cam_view(&mut self) -> Result<CamView, ViewError> {
         let aspect = f64::from(self.width) / f64::from(self.height);
-        let o = match (self.viewer_cam, self.scene_cam) {
-            (true, _) => self.orbit,
-            (false, SceneCam::Fixed(o)) => o,
-            (false, SceneCam::Sampled) => {
+        let o = match self.eye() {
+            Some(o) => o,
+            None => {
                 let (f, rev, res) = (self.frame, self.scene.rev, self.load_res);
                 if !matches!(&self.view, Some(v) if (v.0, v.1) == (f, rev)) {
                     self.view = self.editor()?.camera(f, res)?.map(|c| (f, rev, c));
@@ -1090,11 +1053,7 @@ impl Viewer {
         let r = self.session.apply(scene, &cs, &mut self.assets)?;
         if r.reloaded {
             self.follow = false;
-            self.touch_camera()?;
             self.frame_dirty = true;
-        }
-        if self.viewer_cam || matches!(self.scene_cam, SceneCam::Fixed(_)) {
-            self.cam_dirty = true;
         }
         self.touched();
         Ok(())

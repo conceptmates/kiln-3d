@@ -271,8 +271,8 @@ pub(super) fn brush(
     match kind {
         Brush::Push => {
             let d = dir.map_or(mean, unit);
-            for i in 0..w.len() {
-                b.vs[i] = add(b.vs[i], mul(d, by * w[i]));
+            for (v, w) in b.vs.iter_mut().zip(&w) {
+                *v = add(*v, mul(d, by * w));
             }
         }
         Brush::Inflate => {
@@ -284,9 +284,9 @@ pub(super) fn brush(
             let (s, k) = sum(&|i| b.vs[i]);
             let c = mul(s, 1.0 / k.max(1e-300));
             let d = dir.map_or(mean, unit);
-            for i in 0..w.len() {
-                let up = dot(sub(b.vs[i], c), d);
-                b.vs[i] = sub(b.vs[i], mul(d, up * (w[i] * 1.5).min(1.0) * by));
+            for (v, w) in b.vs.iter_mut().zip(&w) {
+                let up = dot(sub(*v, c), d);
+                *v = sub(*v, mul(d, up * (w * 1.5).min(1.0) * by));
             }
         }
         Brush::Crease => {
@@ -454,9 +454,12 @@ pub(super) fn warp(a: &Body, w: &Warp, axis: usize, key: u64) -> R<Body> {
 /// Most cells of a `blob` along one side.
 const CELLS: usize = 400;
 
+/// Places, normals and the corners of the triangles.
+pub(crate) type Skin = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>);
+
 /// Balls that melt together where they come near: positions, radius of each, cell size. The surface is where the summed
 /// fall-off of all balls passes a level, as in Blender's metaballs; a ball alone keeps its radius.
-pub(crate) fn blob(at: &[V3], r: &[f64], cell: f64) -> R<(Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>)> {
+pub(crate) fn blob(at: &[V3], r: &[f64], cell: f64) -> R<Skin> {
     // fall-off (1 - d²/R²)³ reaches this level at the radius of the ball
     const REACH: f64 = 1.6;
     let level = (1.0 - 1.0 / (REACH * REACH)).powi(3);

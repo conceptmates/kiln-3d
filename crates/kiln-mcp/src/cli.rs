@@ -216,11 +216,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
     }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    match crate::rpc::serve(&mut srv, stdin.lock(), stdout) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("kiln-mcp: {e}");
-            ExitCode::FAILURE
-        }
+    let r = crate::rpc::serve(&mut srv, stdin.lock(), stdout);
+    if let Err(e) = &r {
+        eprintln!("kiln-mcp: {e}");
     }
+    crate::jobs::end(srv.leave(), r.is_err().into())
 }

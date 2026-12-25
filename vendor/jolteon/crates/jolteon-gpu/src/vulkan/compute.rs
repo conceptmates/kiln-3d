@@ -239,7 +239,7 @@ fn compile(
         unsafe {
             let module = dev
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-                .map_err(|e| format!("{name} module: {e}"))?;
+                .map_err(|e| format!("{name} module: {}", super::says(e)))?;
             let stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
@@ -269,7 +269,7 @@ fn compile(
                     for p in partial {
                         dev.destroy_pipeline(p, None);
                     }
-                    Err(format!("compile {name}: {error}"))
+                    Err(format!("compile {name}: {}", super::says(error)))
                 }
             }
         }
@@ -317,12 +317,12 @@ impl CommandQueue {
             .command_pool(self.pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        let cmds = unsafe { dev.allocate_command_buffers(&info) }.map_err(|e| e.to_string())?;
+        let cmds = unsafe { dev.allocate_command_buffers(&info) }.map_err(super::says)?;
         let cmd = cmds[0];
         let result = (|| {
             let info = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            unsafe { dev.begin_command_buffer(cmd, &info) }.map_err(|e| e.to_string())?;
+            unsafe { dev.begin_command_buffer(cmd, &info) }.map_err(super::says)?;
             // kiln patch k95: GPU time of the submission.
             unsafe {
                 dev.cmd_reset_query_pool(cmd, self.stamps, 0, STAMPS);
@@ -331,7 +331,7 @@ impl CommandQueue {
             encode(cmd)?;
             unsafe {
                 dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 1);
-                dev.end_command_buffer(cmd).map_err(|e| e.to_string())?;
+                dev.end_command_buffer(cmd).map_err(super::says)?;
                 // kiln patch k33: the queue is shared by every session in the process.
                 let _queue = self.ctx.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
                 dev.queue_submit(
@@ -358,7 +358,7 @@ impl CommandQueue {
     /// kiln patch m21: a lost device names its kernels, and whatever comes after it in this process says so.
     fn failed(&self, what: &str, e: vk::Result) -> String {
         if e != vk::Result::ERROR_DEVICE_LOST {
-            return format!("{what} Vulkan commands: {e}");
+            return format!("{what} Vulkan commands: {}", super::says(e));
         }
         let at = match self.running.borrow().join(", ") {
             k if k.is_empty() => "a scene upload or update".to_string(),
@@ -524,7 +524,7 @@ impl CommandQueue {
                 None,
             )
         }
-        .map_err(|e| e.to_string())
+        .map_err(super::says)
     }
 
     fn encode_passes(
@@ -555,7 +555,7 @@ impl CommandQueue {
                         .set_layouts(&layouts),
                 )
             }
-            .map_err(|e| e.to_string())?;
+            .map_err(super::says)?;
             let pipeline = pso.handle()?;
             for (index, arg) in args.iter().enumerate() {
                 let write = vk::WriteDescriptorSet::default()

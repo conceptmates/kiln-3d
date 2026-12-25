@@ -140,7 +140,7 @@ mod tests {
                 let lamp = sculta_core::math::Vec3::new(0.0, 0.0, 1.0);
                 let mut tris = 0;
                 for f in &m.mesh.faces {
-                    let p: Vec<_> = f.verts.iter().map(|v| m.mesh.verts[*v as usize]).collect();
+                    let p: Vec<_> = f.verts.iter().map(|v| m.mesh.verts[*v]).collect();
                     let n = (p[1] - p[0]).cross(p[2] - p[0]);
                     assert!(n.dot(lamp - p[0]) > 0.0, "{kind} {wall}: {p:?}");
                     tris += p.len() - 2;

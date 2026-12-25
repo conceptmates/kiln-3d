@@ -245,8 +245,8 @@ pub trait BlenderBridge {
     fn run(&mut self, scene: &Scene, dir: &Path, code: &str) -> Result<String, BackendError>;
 }
 
-/// Factories, called on the worker threads.
-pub type RenderFactory = Box<dyn FnOnce() -> Result<Box<dyn RenderBackend>, BackendError> + Send>;
+/// Factories, called on the worker threads. This one again for the next job when it fails (a full card).
+pub type RenderFactory = Box<dyn FnMut() -> Result<Box<dyn RenderBackend>, BackendError> + Send>;
 /// See [`RenderFactory`].
 pub type BridgeFactory = Box<dyn FnOnce() -> Result<Box<dyn BlenderBridge>, BackendError> + Send>;
 

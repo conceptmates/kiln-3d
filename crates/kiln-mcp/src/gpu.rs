@@ -351,7 +351,7 @@ impl RenderBackend for GpuRender {
         "kiln-render".into()
     }
     fn card(&self) -> Option<crate::backend::Card> {
-        let held = self.s.memory().allocated_bytes >> 20;
+        let held = (self.s.memory().allocated_bytes + self.s.denoiser_keeps()) >> 20;
         Some(crate::backend::Card { held, free: self.s.free_memory_mb() })
     }
     /// pt results name the denoiser that ran (`jolteon-vulkan+oidn-cuda`, `+kiln`, `+off`).
@@ -484,11 +484,12 @@ impl RenderBackend for GpuRender {
         if !cfg!(target_os = "macos") || req.mode != NativeMode::Pt || self.still {
             return false;
         }
-        // measured at 960x540 and 1920x1080: 1.6 to 1.7 KB for a pixel
-        let cleaner = if req.denoise == kiln_ir::Denoise::Off {
-            0
-        } else {
-            u64::from(req.w) * u64::from(req.h) * 1600 >> 20
+        // measured at 960x540 and 1920x1080: 1.6 to 1.7 KB for a pixel; in parts (3840x2160 in 2 x 2) it is the picture itself, and one part
+        let px = u64::from(req.w) * u64::from(req.h);
+        let cleaner = match (req.denoise, self.s.parts() as u64) {
+            (kiln_ir::Denoise::Off, _) => 0,
+            (_, 1) => (px * 1600) >> 20,
+            (_, n) => (px * (150 + 1600 / (n * n))) >> 20,
         };
         let (own, all) = (kiln_io::times::memory(), kiln_io::times::computer());
         let yes = match std::env::var("KILN_ONE_BY_ONE").as_deref() {

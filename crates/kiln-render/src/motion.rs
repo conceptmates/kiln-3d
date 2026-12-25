@@ -38,6 +38,13 @@ pub fn poses_for(px: f32) -> u32 {
         .clamp(USUAL_POSES, MAX_POSES)
 }
 
+/// `KILN_SHARP_PX=<px>`: nothing needs to move less than this between two poses, so a short blur of `px` gets fewer of its `n` poses, but
+/// 8 or more. For pictures of few samples, where every pose costs an update of the fur. A long blur keeps all.
+pub(crate) fn fewer_poses(n: u32, px: f32) -> u32 {
+    let step = std::env::var("KILN_SHARP_PX").ok().and_then(|v| v.parse::<f32>().ok()).filter(|s| *s > 0.0);
+    step.map_or(n, |s| n.min((px / s).ceil().max(8.0) as u32))
+}
+
 /// Times (seconds) of `n` poses: the middles of `n` equal parts of the shutter interval around `centre`.
 ///
 /// ```

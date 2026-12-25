@@ -15,7 +15,7 @@ use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, SendAncillaryBuffer
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -274,8 +274,13 @@ fn close_inherited() {
     let Ok(d) = std::fs::read_dir("/dev/fd") else { return };
     let all: Vec<i32> = d.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
     for fd in all.into_iter().filter(|fd| *fd > 2) {
-        // SAFETY: called before this program has opened anything of its own; the folder just read is closed already
-        unsafe { rustix::io::close(fd) };
+        // SAFETY: called before this program has opened anything of its own
+        unsafe {
+            // the folder just read stands in its own list and is closed already: a debug build of rustix panics at that
+            if rustix::io::fcntl_getfd(BorrowedFd::borrow_raw(fd)).is_ok() {
+                rustix::io::close(fd);
+            }
+        }
     }
 }
 
@@ -353,9 +358,8 @@ fn serve() {
         }
     }
     let _ = std::fs::remove_file(path);
-    drop(kept);
     // the lines that are still open end with the program: the card is free then
-    std::process::exit(0);
+    kiln_mcp::jobs::end(kept, 0)
 }
 
 /// Somebody else needs the memory more than a scene that may not be asked for again.

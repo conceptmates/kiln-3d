@@ -393,7 +393,7 @@ pub fn track(v: &[Strike], clip: Option<&[f32]>, first: i32, frames: usize, fps:
                     .collect()
             }
         };
-        for (o, x) in out.chunks_exact_mut(2).skip(from).zip(&mono) {
+        for (o, x) in out.as_chunks_mut::<2>().0.iter_mut().skip(from).zip(&mono) {
             o[0] += x * s.gain[0];
             o[1] += x * s.gain[1];
         }

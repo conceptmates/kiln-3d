@@ -696,6 +696,28 @@ impl<W: Send + 'static> Lazy<W> {
     }
 }
 
+/// The end of a program that drew, with what its renderer still holds: everything it drew and said is written by now. On
+/// Linux the card gets its memory back with the process and not piece by piece: NVIDIA's driver takes seconds to take a
+/// scene apart, and now and then it does not come back from it.
+pub fn end<T>(held: T, code: u8) -> ! {
+    use std::io::Write;
+    let _ = (std::io::stdout().flush(), std::io::stderr().flush());
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn _exit(code: std::ffi::c_int) -> !;
+        }
+        std::mem::forget(held);
+        // SAFETY: libc's `_exit` runs no destructor and no exit handler
+        unsafe { _exit(code.into()) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        drop(held);
+        std::process::exit(code.into())
+    }
+}
+
 impl<W> Drop for Lazy<W> {
     fn drop(&mut self) {
         self.tx.take();
@@ -890,8 +912,21 @@ fn next_work(rx: &Receiver<NativeWork>, jobs: &Jobs, be: Option<&dyn RenderBacke
     rx.recv().ok()
 }
 
+/// `f`; a panic in it is an error like any other. A worker that ended with one would leave its job open, and whoever waits
+/// for that job would wait for ever.
+pub(crate) fn caught<T>(f: impl FnOnce() -> Result<T, BackendError>) -> Result<T, BackendError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|e| {
+        let why = e.downcast_ref::<String>().map(String::as_str).or(e.downcast_ref::<&str>().copied());
+        let why = format!("the renderer broke off: {}", why.unwrap_or("no reason given").trim());
+        Err(BackendError::new(BROKE, why, "a fault in Kiln: start the program again, and please report it"))
+    })
+}
+
+/// The code of [`caught`].
+const BROKE: &str = "E_CRASH";
+
 /// The native render worker.
-pub fn render_worker(factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork> {
+pub fn render_worker(mut factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork> {
     Lazy {
         tx: None,
         done: None,
@@ -899,13 +934,29 @@ pub fn render_worker(factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork
             spawn_worker("kiln-render", move |rx: Receiver<NativeWork>| {
                 let locks = GpuLocks::from_env();
                 let wait = GpuLocks::wait_from_env();
-                let mut factory = Some(factory);
-                let mut be: Option<Result<Box<dyn RenderBackend>, BackendError>> = None;
+                let mut be: Option<Box<dyn RenderBackend>> = None;
+                // it may have stopped halfway through a change of what it holds: no job after that one uses it
+                let mut broke: Option<BackendError> = None;
                 // jobs that came in while a film ran, in their order
                 let mut later = VecDeque::new();
                 while let Some(mut w) = later.pop_front().or_else(|| {
-                    let b = be.as_ref().and_then(|b| b.as_ref().ok());
-                    next_work(&rx, &jobs, b.map(|b| b.as_ref()))
+                    if broke.is_some() && be.is_some() {
+                        // taken apart when nobody waits, and on Linux with the program (`end`): NVIDIA's driver does not always
+                        // come back from it, and all later jobs would wait for ever instead of being told
+                        if let Ok(w) = rx.try_recv() {
+                            return Some(w);
+                        }
+                        let old = be.take();
+                        if cfg!(target_os = "linux") {
+                            std::mem::forget(old);
+                        } else {
+                            let _ = caught(|| {
+                                drop(old);
+                                Ok(())
+                            });
+                        }
+                    }
+                    next_work(&rx, &jobs, be.as_deref())
                 }) {
                     if jobs.stopped(w.job).is_err_and(|e| jobs.ended(w.job, e)) {
                         continue;
@@ -919,32 +970,36 @@ pub fn render_worker(factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork
                                 jobs.start(j);
                             }
                             let t0 = Instant::now();
-                            let b = be.get_or_insert_with(|| match factory.take() {
-                                Some(f) => f(),
-                                None => Err(BackendError::new("E_RENDER", "no backend", "")),
-                            });
                             // a liquid of its scene stops with it
                             let (all, id) = (jobs.clone(), w.job);
-                            let draw = || match b.as_mut() {
-                                Err(e) => Err(e.clone()),
-                                Ok(b) => {
-                                    let mut next = |b: &mut dyn RenderBackend, w: &NativeWork| {
-                                        checks(b, w, &rx, &mut later, &jobs)
-                                    };
-                                    let mut said = settle(b.as_mut(), &mut w, &jobs, &mut next);
-                                    let whole = w.scene.clone();
-                                    let far = distant(b.as_mut(), &mut w, &jobs);
-                                    let r = far.and_then(|t| {
-                                        said += &t;
-                                        let mut between = |b: &mut dyn RenderBackend| next(b, &w);
-                                        run_native(b.as_mut(), &w, &jobs, t0, &mut between)
-                                    });
-                                    // what is said about the scene is about all of it
-                                    w.scene = whole;
-                                    r.map(|d| NativeDone { said: said + &d.said, ..d })
+                            let draw = || {
+                                if let Some(e) = &broke {
+                                    return Err(e.clone());
                                 }
+                                // one that could not be opened (a full card) is asked for again by the next job
+                                let b = match &mut be {
+                                    Some(b) => b,
+                                    None => be.insert(factory()?),
+                                };
+                                let mut next = |b: &mut dyn RenderBackend, w: &NativeWork| {
+                                    checks(b, w, &rx, &mut later, &jobs)
+                                };
+                                let mut said = settle(b.as_mut(), &mut w, &jobs, &mut next);
+                                let whole = w.scene.clone();
+                                let far = distant(b.as_mut(), &mut w, &jobs);
+                                let r = far.and_then(|t| {
+                                    said += &t;
+                                    let mut between = |b: &mut dyn RenderBackend| next(b, &w);
+                                    run_native(b.as_mut(), &w, &jobs, t0, &mut between)
+                                });
+                                // what is said about the scene is about all of it
+                                w.scene = whole;
+                                r.map(|d| NativeDone { said: said + &d.said, ..d })
                             };
-                            let r = kiln_io::liquid::stoppable(move || all.stopped(id).is_err(), draw);
+                            let r = caught(|| kiln_io::liquid::stoppable(move || all.stopped(id).is_err(), draw));
+                            if let Some(e) = r.as_ref().err().filter(|e| e.code == BROKE) {
+                                broke = Some(e.clone());
+                            }
                             r.map_err(|e| if e.code == "E_STOPPED" { e } else { jobs.stopped(id).err().unwrap_or(e) })
                         }
                     };
@@ -952,8 +1007,7 @@ pub fn render_worker(factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork
                         if let Ok(Some(jp)) = r.as_ref().map(|d| d.jpeg.clone()) {
                             jobs.set_image(j, jp);
                         }
-                        jobs.finish(
-                            j,
+                        let said = caught(|| {
                             r.as_ref()
                                 .map(|d| {
                                     let faster = crate::far::hint(&w.scene, &w.dir, &w.frames, &w.req, w.layers.is_some());
@@ -969,8 +1023,9 @@ pub fn render_worker(factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<NativeWork
                                         + &tail.unwrap_or_default()
                                         + &faster
                                 })
-                                .map_err(|e| e.clone().into()),
-                        );
+                                .map_err(Clone::clone)
+                        });
+                        jobs.finish(j, said.map_err(Into::into));
                     }
                     if let Some(tx) = w.reply {
                         let _ = tx.send(r);
@@ -1369,7 +1424,7 @@ pub fn bridge_worker(factory: BridgeFactory, jobs: Arc<Jobs>) -> Lazy<BridgeWork
             spawn_worker("kiln-bridge", move |rx: Receiver<BridgeWork>| {
                 let locks = GpuLocks::from_env();
                 let wait = GpuLocks::wait_from_env();
-                let mut be = factory();
+                let mut be = caught(factory);
                 for mut w in rx {
                     let mut said = String::new();
                     if let BridgeWork::Render {
@@ -1419,7 +1474,7 @@ pub fn bridge_worker(factory: BridgeFactory, jobs: Arc<Jobs>) -> Lazy<BridgeWork
                                     if let Some(p) = req.out.parent() {
                                         let _ = std::fs::create_dir_all(p);
                                     }
-                                    b.render(&scene, &dir, &req, &mut |n| jobs.progress(job, n))
+                                    caught(|| b.render(&scene, &dir, &req, &mut |n| jobs.progress(job, n)))
                                 }
                             };
                             let files: Vec<PathBuf> = if req.video {
@@ -1467,7 +1522,7 @@ pub fn bridge_worker(factory: BridgeFactory, jobs: Arc<Jobs>) -> Lazy<BridgeWork
                             }
                             let r = match be.as_mut() {
                                 Err(e) => Err(e.clone()),
-                                Ok(b) => b.render(&scene, &dir, &req, &mut |_| {}).and_then(|d| {
+                                Ok(b) => caught(|| b.render(&scene, &dir, &req, &mut |_| {})).and_then(|d| {
                                     let bytes = std::fs::read(&req.out)
                                         .map_err(|e| crate::backend::io_err(&req.out, e))?;
                                     let img = crate::preview::decode_png(&bytes)
@@ -1485,7 +1540,7 @@ pub fn bridge_worker(factory: BridgeFactory, jobs: Arc<Jobs>) -> Lazy<BridgeWork
                         } => {
                             let r = match be.as_mut() {
                                 Err(e) => Err(e.clone()),
-                                Ok(b) => b.run(&scene, &dir, &code),
+                                Ok(b) => caught(|| b.run(&scene, &dir, &code)),
                             };
                             let _ = reply.send(r);
                         }

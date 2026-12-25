@@ -255,6 +255,8 @@ impl Drop for AutoreleasePool {
 
 // kiln patch k02/k04/k06: resident acceleration structures, memory accounting and Kiln's own kernels on Metal.
 mod kiln; // src/metal_ffi/kiln.rs
+#[cfg(feature = "oidn")]
+pub(crate) use kiln::mps_buffers; // kiln patch k184
 
 pub struct MetalDevice {
     raw: Id,

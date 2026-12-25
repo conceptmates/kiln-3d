@@ -239,6 +239,10 @@ impl Host {
             l += &format!("cd {} && ", q(&format!("{}/{sub}", self.dir)));
         }
         l += "env";
+        // `--parts` counts there too; before the host's own words, which win
+        if let Ok(n) = std::env::var("KILN_PARTS") {
+            l += &format!(" {}", q(&format!("KILN_PARTS={n}")));
+        }
         for e in &self.env {
             l += &format!(" {}", q(e));
         }
@@ -872,6 +876,9 @@ fn part(a: &[String]) -> Result<(), String> {
                 Ok(turn.next())
             };
             kiln_seq::each_still(&doc, dir, rest, &o, &mut scenes, &mut take).map_err(|e| e.to_string())?;
+            if turn.done >= fr.len() {
+                kiln_mcp::jobs::end(scenes, 0);
+            }
         }
         return Ok(());
     }
@@ -902,6 +909,9 @@ fn part(a: &[String]) -> Result<(), String> {
                 kiln_seq::Next::Stop => break,
             }
         }
+        if turn.done >= fr.len() {
+            kiln_mcp::jobs::end(b, 0);
+        }
     }
     Ok(())
 }
@@ -928,7 +938,7 @@ impl Turn {
     /// picture of a turn starts afresh whether the card was away or not, so a piece is the same to the byte.
     fn next(&mut self) -> kiln_seq::Next {
         self.done += 1;
-        if self.done % TURN != 0 {
+        if !self.done.is_multiple_of(TURN) {
             return kiln_seq::Next::On;
         }
         if !self.locks.0.is_empty() {

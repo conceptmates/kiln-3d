@@ -46,8 +46,8 @@ fn cos(d: f64) -> f64 {
 /// The sun's declination and the equation of time in minutes.
 fn orbit(t: f64) -> (f64, f64) {
     let c = (t / DAY + 2_440_587.5 - 2_451_545.0) / 36_525.0;
-    let mean = (280.46646 + c * (36_000.76983 + c * 0.0003032)).rem_euclid(360.0);
-    let anomaly = 357.52911 + c * (35_999.05029 - 0.0001537 * c);
+    let mean = (280.46646 + c * (36000.76983 + c * 0.0003032)).rem_euclid(360.0);
+    let anomaly = 357.52911 + c * (35999.05029 - 0.0001537 * c);
     let ecc = 0.016708634 - c * (0.000042037 + 0.0000001267 * c);
     let center = sin(anomaly) * (1.914602 - c * (0.004817 + 0.000014 * c)) + sin(2.0 * anomaly) * (0.019993 - 0.000101 * c) + sin(3.0 * anomaly) * 0.000289;
     let node = 125.04 - 1934.136 * c;

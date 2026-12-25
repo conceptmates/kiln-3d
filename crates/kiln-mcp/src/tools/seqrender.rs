@@ -403,11 +403,13 @@ impl Server {
                             std::thread::sleep(Duration::from_millis(200));
                         }
                     });
-                    let mut scenes = edit_scenes(&jobs, timed.then_some((id, n)));
-                    let film = timed.then_some((&*jobs, id, call.as_str()));
-                    let r = final_job(&doc, &dir2, &out2, &opts, &mut scenes, items, inline, film);
+                    let r = crate::jobs::caught(|| {
+                        let mut scenes = edit_scenes(&jobs, timed.then_some((id, n)));
+                        let film = timed.then_some((&*jobs, id, call.as_str()));
+                        Ok(final_job(&doc, &dir2, &out2, &opts, &mut scenes, items, inline, film))
+                    });
                     done.store(true, std::sync::atomic::Ordering::Relaxed);
-                    r
+                    r.unwrap_or_else(|e| Err(e.into()))
                 });
                 if let Ok((_, Some(j))) = &r {
                     jobs.set_image(id, j.clone());

@@ -1052,6 +1052,7 @@ mod tests {
             near(mean("trunk", &s, "bark"), [0.89; 3], 0.08, &s);
         }
         near(mean("moss", "", "moss"), [0.056, 0.066, 0.007], 0.3, "moss");
+        #[allow(clippy::approx_constant)] // colours
         for (kind, want) in [
             ("oak", [0.227, 0.135, 0.082]),
             ("birch", [0.318, 0.166, 0.073]),

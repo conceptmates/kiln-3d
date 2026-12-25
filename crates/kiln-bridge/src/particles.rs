@@ -74,7 +74,7 @@ pub(crate) fn write(
         let tag = format!("{}-{frame}-{i}", std::process::id());
         if c.p.draw == Draw::Fog {
             let Some(host) = name(c.host) else { continue };
-            let volume = c.p.mat.and_then(|m| s.material(m)?.volume.clone());
+            let volume = c.p.mat.and_then(|m| s.material(m)?.volume);
             let (density, color, aniso, noise) = match &volume {
                 Some(v) => (v.density, v.color, v.anisotropy, crate::compile::fog_noise(&v.noise)),
                 None => (smoke::PLAIN[0], [smoke::PLAIN[1]; 3], 0.0, Value::Null),

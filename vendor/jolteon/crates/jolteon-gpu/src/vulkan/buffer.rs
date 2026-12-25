@@ -98,9 +98,9 @@ impl Device {
             }
         }
         if buffer.memory == vk::DeviceMemory::null() {
-            return Err(format!(
-                "no compatible Vulkan heap could allocate {len} bytes"
-            ));
+            // kiln patch k183: how much was wanted, and how much there is
+            let mb = req.size.div_ceil(1 << 20);
+            return Err(format!("out of memory: {mb} MB wanted{}. Free GPU memory or render smaller", crate::kiln_card_free()));
         }
         unsafe {
             dev.bind_buffer_memory(raw, buffer.memory, 0)

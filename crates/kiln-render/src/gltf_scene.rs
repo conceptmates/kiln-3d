@@ -675,7 +675,9 @@ impl GltfScene {
         if t.camera_all.is_some() {
             self.snap.scene.camera = t.snap.scene.camera;
         }
-        (self.camera, self.camera_all, self.focus) = (t.camera, t.camera_all, t.focus);
+        // a camera that an edit moved is part of every frame from then on (`set_node_local`), so that it comes back after other eyes
+        let eye = t.camera.or_else(|| self.camera.and(t.camera_all));
+        (self.camera, self.camera_all, self.focus) = (eye, t.camera_all, t.focus);
         (self.lights, self.lights_all) = (t.lights, t.lights_all);
         (self.area, self.area_all) = (t.area, t.area_all);
     }

@@ -19,6 +19,8 @@
 //! when memory runs out the filters are made again with 512, 256 and 128 MB, then the render fails. `KILN_OIDN_MAX_MB`
 //! sets the first cap, `KILN_OIDN_FIT=1` (off by default) picks it from the card's free memory; `KILN_OIDN_FAIL_MB=<n>` (tests) makes every cap above `n` MB
 //! run out of memory.
+//! kiln patch k184: a picture drawn in parts ([`crate::GpuContext::set_parts`]) is cleaned piece by piece, which takes the memory of
+//! one piece: [`Oidn::denoise_parts`].
 
 use jolteon_ir::Vec3;
 use std::cell::RefCell;
@@ -65,6 +67,7 @@ struct Api {
     set_filter_image: unsafe extern "C" fn(Handle, *const c_char, Handle, c_int, usize, usize, usize, usize, usize),
     set_filter_bool: unsafe extern "C" fn(Handle, *const c_char, bool),
     set_filter_int: unsafe extern "C" fn(Handle, *const c_char, c_int),
+    set_filter_float: unsafe extern "C" fn(Handle, *const c_char, f32),
     commit_filter: unsafe extern "C" fn(Handle),
     execute_filter: unsafe extern "C" fn(Handle),
     release_filter: unsafe extern "C" fn(Handle),
@@ -169,6 +172,7 @@ impl Api {
                 set_filter_image: sym!("oidnSetFilterImage"),
                 set_filter_bool: sym!("oidnSetFilterBool"),
                 set_filter_int: sym!("oidnSetFilterInt"),
+                set_filter_float: sym!("oidnSetFilterFloat"),
                 commit_filter: sym!("oidnCommitFilter"),
                 execute_filter: sym!("oidnExecuteFilter"),
                 release_filter: sym!("oidnReleaseFilter"),
@@ -257,6 +261,70 @@ struct Frame {
     max_mb: c_int,      // and the scratch cap it got
     bufs: [Handle; 6], // color, albedo, normal, output, albedo (clean), normal (clean)
     filters: [Handle; 3], // beauty, albedo prefilter, normal prefilter (null without prefilter)
+    scale: Option<f32>, // kiln patch k184: the beauty filter's `inputScale`; `None`: OIDN finds it
+}
+
+/// kiln patch k184: a piece begins at a multiple of this many pixels: OIDN's `tileAlignment`, as 2.5 names it.
+const ALIGN: usize = 32;
+
+/// kiln patch k184: where the pieces of `full` pixels begin, at most `most` of them, and their one size, so that one filter does them
+/// all. It is the smallest with which neighbours share twice the border. Every piece begins at a multiple of [`ALIGN`], and the last one
+/// ends with the picture.
+fn pieces(full: usize, most: usize, border: usize) -> (Vec<usize>, usize) {
+    let mut size = 2 * border / ALIGN * ALIGN + full % ALIGN;
+    while size + ALIGN < full {
+        size += ALIGN;
+        let (room, step) = ((full - size) / ALIGN, size.saturating_sub(2 * border) / ALIGN);
+        if step > 0 && room.div_ceil(step) < most {
+            let n = room.div_ceil(step) + 1;
+            return ((0..n).map(|i| room * i / (n - 1) * ALIGN).collect(), size);
+        }
+    }
+    (vec![0], full)
+}
+
+/// kiln patch k184: the part of piece `i` that is taken: from the middle of what it shares with the one before to the middle of what it
+/// shares with the next.
+fn taken(at: &[usize], size: usize, full: usize, i: usize) -> (usize, usize) {
+    let seam = |i: usize| (at[i] + at[i - 1] + size) / 2;
+    (if i == 0 { 0 } else { seam(i) }, if i + 1 == at.len() { full } else { seam(i + 1) })
+}
+
+fn finite(p: Vec3) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+}
+
+/// kiln patch k184: `f(row, its pixels)` for every row of `px`, in several threads.
+fn each_row(px: &mut [Vec3], w: usize, f: impl Fn(usize, &mut [Vec3]) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let rows = (px.len() / w).div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (i, part) in px.chunks_mut(rows * w).enumerate() {
+            let f = &f;
+            s.spawn(move || part.chunks_mut(w).enumerate().for_each(|(r, px)| f(i * rows + r, px)));
+        }
+    });
+}
+
+/// kiln patch k184: the `inputScale` that OIDN finds for a whole HDR picture: it brings the mean brightness, on a log scale, of blocks of
+/// 16 x 16 pixels to 0.18. Pieces need the one of their picture, or each would get its own and their edges would show.
+fn auto_scale(px: &[Vec3], w: usize, h: usize) -> f32 {
+    let (nw, nh) = (w.div_ceil(16), h.div_ceil(16));
+    let (mut sum, mut n) = (0.0f64, 0u32);
+    for by in 0..nh {
+        let (y0, y1) = (by * h / nh, (by + 1) * h / nh);
+        for bx in 0..nw {
+            let (x0, x1) = (bx * w / nw, (bx + 1) * w / nw);
+            let row = |y: usize| px[y * w + x0..y * w + x1].iter().filter(|p| finite(**p));
+            let l: f32 = (y0..y1).flat_map(row).map(|p| 0.212671 * p.x.max(0.0) + 0.715160 * p.y.max(0.0) + 0.072169 * p.z.max(0.0)).sum();
+            let l = l / ((y1 - y0) * (x1 - x0)) as f32;
+            if l > 1e-8 {
+                sum += f64::from(l.log2());
+                n += 1;
+            }
+        }
+    }
+    if n == 0 { 1.0 } else { (0.18 / (sum / f64::from(n)).exp2()) as f32 }
 }
 
 /// An OIDN device. Not `Send`/`Sync`: it lives in the (single-threaded) `GpuContext`.
@@ -267,8 +335,12 @@ pub(crate) struct Oidn {
     version: c_int,
     lib: String,
     frame: RefCell<Option<Frame>>,
+    /// kiln patch k184: size, `KILN_OIDN_MAX_MB` and scratch cap of the filters that [`Oidn::let_go`] gave back.
+    known: std::cell::Cell<Option<(usize, usize, Option<c_int>, c_int)>>,
     /// kiln patch k95: ms of the last call: images in, aux prefilters, beauty filter, image out.
     pub(crate) last: std::cell::Cell<[f64; 4]>,
+    /// kiln patch k184: the picture before the last call of [`Oidn::denoise_parts`]: its memory is the next result's.
+    spare: std::cell::Cell<Vec<Vec3>>,
 }
 
 impl Oidn {
@@ -300,7 +372,7 @@ impl Oidn {
                 (api.release_device)(dev);
                 return Err(format!("{lib}: device error: {text}"));
             }
-            Ok(Self { api, dev, kind, version, lib, frame: RefCell::new(None), last: Default::default() })
+            Ok(Self { api, dev, kind, version, lib, frame: RefCell::new(None), known: Default::default(), last: Default::default(), spare: Default::default() })
         }
     }
 
@@ -350,6 +422,9 @@ impl Oidn {
                 }
             }
         }
+        // kiln patch k184: the buffers its network worked in fit no other size
+        #[cfg(target_os = "macos")]
+        crate::metal_ffi::mps_buffers::let_go();
     }
 
     /// Buffers and filters for `w * h` at `quality`, each filter's scratch memory capped at `max_mb` (roughly).
@@ -369,7 +444,7 @@ impl Oidn {
         for f in filters.iter_mut().take(if prefilter { 3 } else { 1 }) {
             *f = (a.new_filter)(self.dev, c"RT".as_ptr());
         }
-        let f = Frame { w, h, quality, aux, cap, max_mb, bufs, filters };
+        let f = Frame { w, h, quality, aux, cap, max_mb, bufs, filters, scale: None };
         if bufs[..nb].iter().any(|b| b.is_null()) || filters[..if prefilter { 3 } else { 1 }].iter().any(|x| x.is_null()) {
             let e = self.check().err().unwrap_or_else(|| Fail::Memory("OIDN: allocation failed".into()));
             self.release_frame(f);
@@ -419,6 +494,78 @@ impl Oidn {
         high: bool,
         free_mb: &dyn Fn() -> Option<u64>,
     ) -> Result<(), String> {
+        self.denoise_scaled((w, h), beauty, albedo, normal, high, None, free_mb)
+    }
+
+    /// kiln patch k184: [`Oidn::denoise`] piece by piece: `nx` pieces beside each other (at most), `ny` above each other, and how many
+    /// pixels beyond its own each one sees. The memory is that of one piece, and the border comes from the raw picture beside it. Out of
+    /// memory is as there.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn denoise_parts(
+        &self,
+        (w, h): (usize, usize),
+        beauty: &mut Vec<Vec3>,
+        albedo: &[Vec3],
+        normal: &[Vec3],
+        high: bool,
+        ([nx, ny], border): ([usize; 2], usize),
+        free_mb: &dyn Fn() -> Option<u64>,
+    ) -> Result<(), String> {
+        let n = w * h;
+        if beauty.len() != n || albedo.len() != n || normal.len() != n {
+            return Err("OIDN: image size mismatch".into());
+        }
+        let ((xs, bw), (ys, bh)) = (pieces(w, nx, border), pieces(h, ny, border));
+        if xs.len() * ys.len() == 1 {
+            return self.denoise(w, h, beauty, albedo, normal, high, free_mb);
+        }
+        let scale = auto_scale(beauty, w, h);
+        // the next piece needs the raw pixels beside this one
+        let mut out = self.spare.take();
+        out.resize(n, Vec3::ZERO);
+        let mut ms = [0.0; 4];
+        let mut cut = [(); 3].map(|_| vec![Vec3::ZERO; bw * bh]);
+        for (j, &y) in ys.iter().enumerate() {
+            let (top, end) = taken(&ys, bh, h, j);
+            for (i, &x) in xs.iter().enumerate() {
+                for (to, from) in cut.iter_mut().zip([&beauty[..], albedo, normal]) {
+                    each_row(to, bw, |r, to| to.copy_from_slice(&from[(y + r) * w + x..][..bw]));
+                }
+                let [b, a, nrm] = &mut cut;
+                self.denoise_scaled((bw, bh), b, a, nrm, high, Some(scale), free_mb)?;
+                ms.iter_mut().zip(self.last.get()).for_each(|(s, v)| *s += v);
+                let (left, right) = taken(&xs, bw, w, i);
+                each_row(&mut out[top * w..end * w], w, |r, out| {
+                    let at = (top + r - y) * bw;
+                    out[left..right].copy_from_slice(&b[at + left - x..at + right - x]);
+                });
+            }
+        }
+        std::mem::swap(beauty, &mut out);
+        self.spare.set(out);
+        self.last.set(ms);
+        Ok(())
+    }
+
+    /// kiln patch k184: give the filters and their buffers back; the next call makes them again.
+    pub(crate) fn let_go(&self) {
+        if let Some(f) = self.frame.borrow_mut().take() {
+            self.known.set(Some((f.w, f.h, f.cap, f.max_mb)));
+            self.release_frame(f);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_scaled(
+        &self,
+        (w, h): (usize, usize),
+        beauty: &mut [Vec3],
+        albedo: &[Vec3],
+        normal: &[Vec3],
+        high: bool,
+        scale: Option<f32>,
+        free_mb: &dyn Fn() -> Option<u64>,
+    ) -> Result<(), String> {
         let n = w * h;
         if beauty.len() != n || albedo.len() != n || normal.len() != n {
             return Err("OIDN: image size mismatch".into());
@@ -427,7 +574,7 @@ impl Oidn {
         let aux = aux_mode(self.kind);
         let cap = env("KILN_OIDN_MAX_MB").and_then(|v| v.parse::<c_int>().ok());
         for p in beauty.iter_mut() {
-            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            if !finite(*p) {
                 *p = Vec3::ZERO;
             }
         }
@@ -438,8 +585,10 @@ impl Oidn {
             }
         }
         // The filters of the last call keep their cap, so every frame of a film is denoised alike.
-        let caps = match slot.as_ref() {
-            Some(f) => scratch_caps(Some(f.max_mb), None, 0),
+        // So do those that were given back in between (`let_go`).
+        let known = self.known.get().filter(|k| (k.0, k.1, k.2) == (w, h, cap)).map(|k| k.3);
+        let caps = match slot.as_ref().map(|f| f.max_mb).or(known) {
+            Some(mb) => scratch_caps(Some(mb), None, 0),
             None => {
                 let images = (6 * n * std::mem::size_of::<Vec3>()) as u64 >> 20;
                 // CUDA and HIP filters live on the renderer's card. Off by default: whether another cap (other tiles)
@@ -450,7 +599,7 @@ impl Oidn {
         };
         let mut why = String::new();
         for (i, &max_mb) in caps.iter().enumerate() {
-            match self.denoise_once(&mut slot, (w, h, quality, aux, cap, max_mb), beauty, albedo, normal) {
+            match self.denoise_once(&mut slot, (w, h, quality, aux, cap, max_mb), scale, beauty, albedo, normal) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     if let Some(f) = slot.take() {
@@ -475,6 +624,7 @@ impl Oidn {
         &self,
         slot: &mut Option<Frame>,
         (w, h, quality, aux, cap, max_mb): (usize, usize, c_int, Aux, Option<c_int>, c_int),
+        scale: Option<f32>,
         beauty: &mut [Vec3],
         albedo: &[Vec3],
         normal: &[Vec3],
@@ -487,10 +637,26 @@ impl Oidn {
             // SAFETY: new buffers / filters on our device; images describe `w * h` packed float3 pixels.
             *slot = Some(unsafe { self.new_frame(w, h, quality, aux, cap, max_mb) }?);
         }
-        let f = slot.as_ref().expect("frame");
+        let f = slot.as_mut().expect("frame");
+        if f.scale != scale {
+            // SAFETY: a parameter of our filter; not a number = OIDN finds it by itself
+            unsafe {
+                (self.api.set_filter_float)(f.filters[0], c"inputScale".as_ptr(), scale.unwrap_or(f32::NAN));
+                (self.api.commit_filter)(f.filters[0]);
+            }
+            f.scale = scale;
+        }
         let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
         let mut last = [0.0; 4];
         let t = std::time::Instant::now();
+        let run = |f: Handle| {
+            // SAFETY: a filter of our device with all its images set
+            let go = || unsafe { (self.api.execute_filter)(f) };
+            #[cfg(target_os = "macos")]
+            crate::metal_ffi::mps_buffers::again(go); // kiln patch k184
+            #[cfg(not(target_os = "macos"))]
+            go();
+        };
         // SAFETY: Vec3 is repr(C) [f32; 3]; every slice holds exactly `bytes` bytes (checked by the caller). Filters run
         // in order (synchronous execute), the prefilters first.
         unsafe {
@@ -500,12 +666,12 @@ impl Oidn {
             last[0] = ms(t);
             let t = std::time::Instant::now();
             if f.aux == Aux::Prefilter {
-                (self.api.execute_filter)(f.filters[1]);
-                (self.api.execute_filter)(f.filters[2]);
+                run(f.filters[1]);
+                run(f.filters[2]);
             }
             last[1] = ms(t);
             let t = std::time::Instant::now();
-            (self.api.execute_filter)(f.filters[0]);
+            run(f.filters[0]);
             last[2] = ms(t);
         }
         self.check()?;
@@ -530,7 +696,7 @@ impl Drop for Oidn {
 
 #[cfg(test)]
 mod tests {
-    use super::{candidates, device_type, env, is_out_of_memory, missing, scratch_caps, usual, Oidn, GET};
+    use super::{auto_scale, candidates, device_type, env, is_out_of_memory, missing, pieces, scratch_caps, taken, usual, Oidn, ALIGN, GET};
     use std::path::Path;
     use jolteon_ir::Vec3;
 
@@ -605,5 +771,72 @@ mod tests {
             assert!(v1 < v0 * 0.1, "{} {w}x{h}: variance {v0} -> {v1}", o.kind_name());
             assert!((m1 - m0).abs() < 0.05 * m0, "{} {w}x{h}: mean {m0} -> {m1}", o.kind_name());
         }
+    }
+
+    /// kiln patch k184
+    #[test]
+    fn pieces_cover_a_picture_with_borders() {
+        for (full, most, border) in [(3840, 4, 96), (2160, 4, 96), (2160, 2, 48), (1000, 5, 32), (999, 9, 40), (640, 1, 64), (333, 20, 8), (40, 8, 100), (31, 3, 0)] {
+            let (at, size) = pieces(full, most, border);
+            assert!(size <= full && at.len() <= most && (at.len() > 1 || size == full), "{full} {most} {border}: {at:?} {size}");
+            let mut next = 0;
+            for (i, &x) in at.iter().enumerate() {
+                let (a, b) = taken(&at, size, full, i);
+                assert_eq!((x % ALIGN, a), (0, next), "{full} {most} {border}: {at:?} {size}");
+                assert!(b > a && x + size <= full, "{at:?} {size}");
+                assert!(i == 0 || a - x >= border, "too little on the left: {at:?} {size}");
+                assert!(i + 1 == at.len() || x + size - b >= border, "too little on the right: {at:?} {size}");
+                next = b;
+            }
+            assert_eq!((next, at[at.len() - 1] + size), (full, full));
+        }
+        // no larger than it takes
+        assert_eq!((pieces(3840, 4, 96).1, pieces(3840, 2, 96)), (1120, (vec![0, 1824], 2016)));
+        assert_eq!((pieces(2160, 4, 96).1, pieces(2160, 2, 96)), (720, (vec![0, 960], 1200)));
+    }
+
+    /// A picture with a bright and a dark half and `grain`, its albedo and normal.
+    fn halves(w: usize, h: usize, grain: f32) -> [Vec<Vec3>; 3] {
+        let noise = |i: usize| ((i as u32).wrapping_mul(2_654_435_761).rotate_left(11).wrapping_mul(0x9E37_79B9) >> 8) as f32 / 16_777_216.0;
+        let px = |f: &dyn Fn(usize, usize, usize) -> Vec3| (0..w * h).map(|i| f(i % w, i / w, i)).collect::<Vec<_>>();
+        let stripe = |x: usize, y: usize| if (x / 23 + y / 17) % 2 == 0 { 0.8 } else { 0.3 };
+        [
+            px(&|x, y, i| Vec3::splat(stripe(x, y) * if x < w / 2 { 6.0 } else { 0.05 } * (1.0 + (noise(i) - 0.5) * grain))),
+            px(&|x, y, _| Vec3::splat(stripe(x, y))),
+            px(&|_, _, _| Vec3::new(0.0, 0.0, 1.0)),
+        ]
+    }
+
+    /// kiln patch k184: with an OIDN device, a picture cleaned in pieces is the one cleaned whole, also at the seams, and the scale found
+    /// here is the one that OIDN finds. Each piece with its own scale is not.
+    #[test]
+    fn pieces_come_out_as_the_whole_when_available() {
+        let o = match Oidn::probe() {
+            Ok(o) => o,
+            Err(e) => return crate::tests::test_skipped(&format!("OIDN not available ({e}; set KILN_OIDN)")),
+        };
+        let (w, h) = (900, 500);
+        let [raw, a, n] = halves(w, h, 1.4);
+        let off = |x: &[Vec3], y: &[Vec3]| {
+            let d = |i: usize| ((x[i].x - y[i].x) / (0.5 * (x[i].x + y[i].x)).max(1e-3)).abs();
+            let mut d: Vec<f32> = (0..x.len()).map(d).collect();
+            d.sort_by(f32::total_cmp);
+            (d.iter().sum::<f32>() / d.len() as f32, d[d.len() * 999 / 1000])
+        };
+        let (mut whole, mut same, mut parts) = (raw.clone(), raw.clone(), raw.clone());
+        o.denoise(w, h, &mut whole, &a, &n, true, &|| None).unwrap();
+        o.denoise_scaled((w, h), &mut same, &a, &n, true, Some(auto_scale(&raw, w, h)), &|| None).unwrap();
+        let (mean, most) = off(&whole, &same);
+        assert!(mean < 1e-3 && most < 1e-2, "another scale than OIDN's: {mean} {most}");
+        o.denoise_parts((w, h), &mut parts, &a, &n, true, ([3, 2], 96), &|| None).unwrap();
+        let (mean, most) = off(&whole, &parts);
+        let grain = off(&whole, &raw).0;
+        eprintln!("pieces against the whole: mean {mean:.5}, one pixel of 1000 over {most:.5}; the grain was {grain:.5}");
+        assert!(mean < 0.01 && most < 0.1 && mean < grain * 0.05, "pieces differ from the whole: {mean} {most}, grain {grain}");
+        // a whole picture afterwards has OIDN's own scale again
+        let mut again = raw.clone();
+        o.denoise(w, h, &mut again, &a, &n, true, &|| None).unwrap();
+        assert_eq!(off(&whole, &again).1, 0.0);
+        o.let_go();
     }
 }

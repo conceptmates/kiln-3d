@@ -172,6 +172,8 @@ struct StrandSlot {
     now: KilnStrandParams,
     points: Buffer,
     roots: Buffer,
+    /// kiln patch k185: a new tree was due before the first view; it is built with that view.
+    owed: bool,
 }
 
 /// How much the matrix with these rows scales a volume, as a length: what Blender scales the radius of a hair with.
@@ -233,9 +235,18 @@ impl GpuContext {
     /// does not tell (Metal: unified memory).
     pub fn free_memory_mb(&self) -> Option<u64> {
         #[cfg(not(target_os = "macos"))]
-        return self.device.free_memory_mb();
+        return crate::vulkan::free_memory_mb();
         #[cfg(target_os = "macos")]
         None
+    }
+
+    /// kiln patch k184: bytes that the denoiser keeps on a Mac for the next picture of the same size. They belong to Metal Performance
+    /// Shaders, so [`Self::memory_stats`] does not count them. 0 elsewhere.
+    pub fn denoiser_keeps(&self) -> u64 {
+        #[cfg(all(target_os = "macos", feature = "oidn"))]
+        return crate::metal_ffi::mps_buffers::held();
+        #[cfg(not(all(target_os = "macos", feature = "oidn")))]
+        0
     }
 
     /// kiln patch k04: restart peak tracking from the current allocation.
@@ -434,6 +445,7 @@ impl ResidentScene {
                 now,
                 points: ctx.device.new_buffer_from_slice(&points)?,
                 roots: ctx.device.new_buffer_from_slice(&s.roots)?,
+                owed: false,
             });
         }
         if !slots.is_empty() {
@@ -837,6 +849,11 @@ impl ResidentScene {
         Ok(())
     }
 
+    /// Whether the bones and shape keys of this scene still wait for their first pose.
+    pub fn wants_pose(&self) -> bool {
+        self.deform.as_ref().is_some_and(|d| d.pose.0.is_empty() && d.pose.1.is_empty())
+    }
+
     /// Joint matrices for every skin (3 rows of each 3x4 skinning matrix); applied by [`ResidentScene::commit`].
     pub fn write_joint_matrices(&mut self, rows: &[[f32; 4]]) -> Result<(), String> {
         let d = self.deform.as_mut().ok_or("no deformation attached")?;
@@ -1137,8 +1154,23 @@ impl ResidentScene {
                     anew.extend(furs.filter(|f| f.now.flags[0] & 2 != 0 && self.obj_blas[f.body] == s.blas).map(|f| f.blas));
                 }
             }
-            self.trees_built += (anew.len() - woken.len()) as u32;
         }
+        // kiln patch k185: before its first view (`rows` still 0) all ribbons of fur lie in one point, and a tree built of them stays
+        // useless however often it is refitted. Such fur keeps the tree it has and gets the new one with that view.
+        for f in self.strands.iter_mut().flat_map(|b| &mut b.slots).filter(|f| asleep[f.blas as usize] == 0) {
+            let due = anew.contains(&f.blas);
+            if f.now.rows[0][3] > 0.0 {
+                if std::mem::take(&mut f.owed) && !due {
+                    anew.push(f.blas);
+                }
+            } else if due {
+                f.owed = true;
+                if !woken.contains(&f.blas) {
+                    anew.retain(|b| *b != f.blas);
+                }
+            }
+        }
+        self.trees_built += (anew.len() - woken.len()) as u32;
         let mut arg_sets: Vec<[Arg<'_>; 8]> = Vec::new();
         let mut dims: Vec<(usize, usize)> = Vec::new();
         let pso = match (&self.deform, self.pending_deform) {

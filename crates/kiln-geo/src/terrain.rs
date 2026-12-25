@@ -152,7 +152,7 @@ impl Setup {
             Form::Plain => 0.015,
         };
         let height = one("height", share * size[0].min(size[1]))?;
-        if !(height > 0.0) {
+        if height.is_nan() || height <= 0.0 {
             return Err("height=: above 0".into());
         }
         Ok(Setup {
@@ -446,10 +446,10 @@ fn flow(s: &Setup, m: &Map) -> Flow {
         Form::Valley => x == m.n,
         _ => x == 0 || y == 0 || x == m.n || y == m.n,
     };
-    for i in 0..count {
+    for (i, p) in parent.iter_mut().enumerate() {
         if outlet(i % w, i / w) {
             heap.push(std::cmp::Reverse((key(m.v[i]), i as u32)));
-            parent[i] = i as u32;
+            *p = i as u32;
         }
     }
     while let Some(std::cmp::Reverse((_, i))) = heap.pop() {
@@ -1195,7 +1195,8 @@ fn cut(err: &[f32], n: usize, most: f32) -> Vec<[u32; 3]> {
     out
 }
 
-static KEPT: LazyLock<Mutex<Vec<(String, Arc<Made>)>>> = LazyLock::new(Default::default);
+type Kept = (String, Arc<Made>);
+static KEPT: LazyLock<Mutex<Vec<Kept>>> = LazyLock::new(Default::default);
 
 /// The land of these settings; the last four are kept.
 pub fn made(s: &Setup, pic: Option<&Arc<Grey>>) -> Arc<Made> {

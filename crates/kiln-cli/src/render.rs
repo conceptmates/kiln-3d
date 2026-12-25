@@ -8,15 +8,17 @@
 //! Blender's Cycles, always, even with `KILN_CYCLES` set; the standalone Cycles build
 //! (`KILN_CYCLES`, Cycles XML, not Blender) renders only with `--engine kiln-cycles`, and a job that
 //! did not run on it fails. A blender-mode render prints `engine: <renderer>` on stderr.
+use kiln_mcp::tools::Kept;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// Usage line.
-pub const USAGE: &str = "usage: kiln render <scene.kiln> [--mode fast|pt|blender] [--engine cycles|eevee|kiln-cycles] [--frames 0..59|0,30] [--res WxH|N%] [-o out.png|out.mp4] [--stills 0,30] [--spp N] [--denoise oidn|kiln|off] [--cam Name]
+pub const USAGE: &str = "usage: kiln render <scene.kiln> [--mode fast|pt|blender] [--engine cycles|eevee|kiln-cycles] [--frames 0..59|0,30] [--res WxH|N%] [-o out.png|out.mp4] [--stills 0,30] [--spp N] [--denoise oidn|kiln|off] [--cam Name] [--parts 2]
   default mode: fast (eevee scene) or pt (cycles) when they keep the whole scene, else blender; default out: renders/ next to the scene
   --engine: eevee / cycles = Blender EEVEE / Blender Cycles in blender mode (always Blender); kiln-cycles = the standalone Cycles build in KILN_CYCLES (Cycles XML, not Blender; implies --mode blender)
   --spp: samples per pixel of this render (default: fast 32, pt/blender the scene's render spp)
+  --parts 2 (3, ...): a large pt picture in 2 x 2 parts, for sizes that need too much memory at once: --res 3840x2160 --parts 2
   --layers all|depth,object,...: the picture taken apart, as passes in <out>.exr beside it; --layers-as png: as pictures (docs/LAYERS.md)
   --keep, --keep=10m: the scene stays loaded for the next render --keep, until 5 minutes pass, `kiln keep stop`, or another
     Kiln program needs the card; KILN_KEEP=5m asks for it every time (macOS, Linux)
@@ -52,6 +54,7 @@ pub fn parse(raw: &[String], cwd: &std::path::Path) -> Result<Args, String> {
             "--cam" | "--camera" => "cam",
             "--layers" => "layers",
             "--layers-as" => "layers_as",
+            "--parts" => "parts",
             f if f.starts_with('-') => return Err(format!("unknown flag {f}")),
             _ => {
                 if scene.replace(x.clone()).is_some() {
@@ -75,6 +78,11 @@ pub fn parse(raw: &[String], cwd: &std::path::Path) -> Result<Args, String> {
                 }
             };
             tool.insert(key.into(), Value::String(e.into()));
+            continue;
+        }
+        if key == "parts" {
+            let n: u32 = v.parse().ok().filter(|n| (1..=8).contains(n)).ok_or(format!("--parts needs a number from 1 to 8, got {v}"))?;
+            std::env::set_var("KILN_PARTS", n.to_string());
             continue;
         }
         if key == "spp" {
@@ -148,11 +156,20 @@ fn running(t: &str) -> bool {
     states(t).any(|s| s == "queued" || s == "running")
 }
 
-/// `kiln render ...`.
+/// `kiln render ...`: does not come back when it drew here, see [`kiln_mcp::jobs::end`].
 pub fn run(raw: &[String]) -> ExitCode {
+    match once(raw, None) {
+        Ok((held, code)) => kiln_mcp::jobs::end(held, code),
+        Err(code) => code,
+    }
+}
+
+/// `kiln render ...` with the renderer of the one before it, if any: the renderer and the exit code. `Err`: nothing was
+/// drawn in this program (a wrong argument, `--help`, or a program that keeps its scene drew it).
+pub fn once(raw: &[String], kept: Option<Kept>) -> Result<(Option<Kept>, u8), ExitCode> {
     if raw.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
-        return ExitCode::SUCCESS;
+        return Err(ExitCode::SUCCESS);
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     #[cfg(unix)]
@@ -160,7 +177,7 @@ pub fn run(raw: &[String]) -> ExitCode {
         Ok(x) => x,
         Err(e) => {
             eprintln!("kiln render: {e}\n{USAGE}");
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
     #[cfg(unix)]
@@ -169,7 +186,7 @@ pub fn run(raw: &[String]) -> ExitCode {
         Ok(a) => a,
         Err(e) => {
             eprintln!("kiln render: {e}\n{USAGE}");
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
     if a.kiln_cycles {
@@ -179,25 +196,29 @@ pub fn run(raw: &[String]) -> ExitCode {
                 "kiln render: --engine kiln-cycles needs KILN_CYCLES=<standalone cycles binary> (got {})",
                 standalone.map_or("nothing".into(), |p| p.display().to_string())
             );
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     }
     #[cfg(unix)]
     if let Some(idle) = keep.filter(|_| a.tool.get("mode").and_then(Value::as_str) != Some("blender")) {
         if let Some(code) = crate::keep::ask(raw, a.scene.as_ref(), &cwd, idle) {
-            return ExitCode::from(code);
+            return Err(ExitCode::from(code));
         }
     }
     #[cfg(all(unix, feature = "render"))]
     let scene = a.scene.clone();
-    let mut srv = kiln_mcp::Server::new(kiln_mcp::Config::from_env());
+    let c = kiln_mcp::Config::from_env();
+    let mut srv = match kept {
+        Some(k) => kiln_mcp::Server::with(c, k),
+        None => kiln_mcp::Server::new(c),
+    };
     srv.jobs.once.store(true, std::sync::atomic::Ordering::Relaxed);
     let code = here(a, &mut srv);
     #[cfg(all(unix, feature = "render"))]
     if code == 0 && keep.is_none() {
         crate::keep::hint(scene.as_ref(), kiln_mcp::gpu::load_secs());
     }
-    ExitCode::from(code)
+    Ok((srv.leave(), code))
 }
 
 /// The render `a` in this program, with a server that has nothing open: the exit code.

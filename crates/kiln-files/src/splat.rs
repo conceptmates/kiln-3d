@@ -124,7 +124,7 @@ impl Splats {
     /// The packed bytes of a buffer view, with the degree the mesh names.
     pub fn packed(degree: u32, b: &[u8]) -> Option<Splats> {
         let s = Splats { degree, data: b.to_vec() };
-        (degree <= 3 && !s.is_empty() && s.data.len() % s.stride() == 0).then_some(s)
+        (degree <= 3 && !s.is_empty() && s.data.len().is_multiple_of(s.stride())).then_some(s)
     }
 }
 
@@ -187,7 +187,7 @@ impl Taker {
         if self.turned {
             (s.pos[1], s.pos[2]) = (-s.pos[1], -s.pos[2]);
             (s.rot[1], s.rot[2]) = (-s.rot[1], -s.rot[2]);
-            for (c, k) in self.rest.chunks_exact_mut(3).zip(TURNED) {
+            for (c, k) in self.rest.as_chunks_mut::<3>().0.iter_mut().zip(TURNED) {
                 c.iter_mut().for_each(|v| *v *= k);
             }
         }

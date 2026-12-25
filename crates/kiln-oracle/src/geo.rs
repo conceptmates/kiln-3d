@@ -169,13 +169,13 @@ impl MeshGeo {
         // the furthest each block can reach along the three axes, rounded outwards
         let reach = |b: &Aabb| {
             let mut r = Aabb::EMPTY;
-            for i in 0..3 {
-                let (mut mid, mut half, mut size) = (m[i][3], 0.0, m[i][3].abs());
-                for k in 0..3 {
-                    let (lo, hi) = (f64::from(b.min[k]), f64::from(b.max[k]));
-                    mid += m[i][k] * (lo + hi) * 0.5;
-                    half += m[i][k].abs() * (hi - lo) * 0.5;
-                    size += m[i][k].abs() * lo.abs().max(hi.abs());
+            for (i, row) in m.iter().take(3).enumerate() {
+                let (mut mid, mut half, mut size) = (row[3], 0.0, row[3].abs());
+                for (m, (lo, hi)) in row.iter().zip(b.min.iter().zip(&b.max)) {
+                    let (lo, hi) = (f64::from(*lo), f64::from(*hi));
+                    mid += m * (lo + hi) * 0.5;
+                    half += m.abs() * (hi - lo) * 0.5;
+                    size += m.abs() * lo.abs().max(hi.abs());
                 }
                 half += size * 1e-12;
                 (r.min[i], r.max[i]) = ((mid - half) as f32, (mid + half) as f32);

@@ -39,6 +39,16 @@ constant float INV_PI = 0.31830988618f;
 #endif
 constant uint INVALID_PRIM = 0xFFFFFFFFu;
 
+// kiln patch k182: where a ray goes on that a surface at `t` has let pass: at the next float, on the same ray. A fixed step
+// (0.1 mm before) jumps over all that lies close behind: short hair, or the skin itself under a clear sheet.
+inline float kiln_behind(float t) { return as_type<float>(as_type<uint>(t) + 1u); }
+// The same for a ray from `o` that stops at what it passes and goes on by itself (tinted shadows, hair behind hair, glass, layers): sheets
+// in one place whose distances differ by rounding only are one. What was rounded are the distance and, far from the middle of the scene,
+// the places of the sheets (8 thousandths of a mm at 100 m); for those never more than the 0.1 mm of before.
+inline float kiln_beyond(float3 o, float t) {
+    return t + max(max(2e-6f * t, 1e-6f), min(5e-7f * max(max(abs(o.x), abs(o.y)), abs(o.z)), 1e-4f));
+}
+
 struct Bvh4Node {
     float4 min_x; float4 max_x;
     float4 min_y; float4 max_y;
@@ -896,8 +906,30 @@ inline bool tri_faces_away(uint inst_id, uint prim_id, float3 d, device const Gp
     float3 od = d.x * ci.nrm_r0.xyz + d.y * ci.nrm_r1.xyz + d.z * ci.nrm_r2.xyz;
     return dot(cross(p1 - p0, p2 - p0), od) > 0.0f;
 }
+
+// Whether a triangle stops a ray. Not: a cut out or clear place, an unlit surface on the way of light, ink on the way of a
+// bounced ray (k61), the back of a glTF single-sided material (LOBE_CULL_BACK = 1 << 16) for all but light rays, so that
+// inverted-hull outlines work. Metal port of rig-render patch 03 (Vulkan: vulkan/ray_query.slang instead of `hw_*`).
+inline bool tri_stops(uint inst, uint prim, float2 bary, float t, float3 d, bool shadow_ray, bool camera_ray, float blend_xi,
+                      float cone_spread, device const GpuVertex* verts, device const uint* tri_indices, device const uint* tri_mats,
+                      device const GpuInstance* instances, device const GpuMaterial* mats, device const GpuTexDesc* tex_descs,
+                      device const uchar* tex_pixels) {
+    if (shadow_ray) {
+        if (tri_unlit(inst, prim, tri_mats, instances, mats)) return false;
+    } else {
+        if (tri_faces_away(inst, prim, d, verts, tri_indices, tri_mats, instances, mats)) return false;
+        if (!camera_ray && tri_ink(inst, prim, tri_mats, instances, mats)) return false;
+    }
+    return tri_passes_alpha_mask(inst, prim, bary, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, blend_xi, t * cone_spread, d, camera_ray ? -1.0f : t);
+}
+
 #endif
 
+// A real call in the kernels that run material graphs, as `KILN_CALL`: with the second question below pasted into them it left 4 x 4
+// pixels wrong, others in every picture (Apple M6, macOS 27.2). All other kernels are steady with it pasted.
+#if defined(KILN_MAT) && defined(__METAL_VERSION__)
+__attribute__((noinline))
+#endif
 inline bool hw_closest(
     instance_acceleration_structure accel,
     bool has_alpha_mask,
@@ -930,40 +962,47 @@ inline bool hw_closest(
     inter.assume_geometry_type(geometry_type::triangle);
     inter.force_opacity(forced_opacity::opaque);
 
+    best.inst_id = INVALID_PRIM;
+    best.prim_id = INVALID_PRIM;
+    bool found = false;
+    float passed = -1.0f; // the first surface on the way, not a strand, that lets the ray pass
     // kiln patch k22: up to 64 rejected alpha-tested candidates (was 8), so dense cut-out foliage resolves like the
     // Vulkan ray query, which tests every candidate (Metal vs Vulkan pine SSIM 0.984 with 8).
     int steps = has_alpha_mask ? 64 : 1;
     for (int s = 0; s < steps; ++s) {
         auto res = inter.intersect(r, accel, mask);
-        if (res.type != intersection_type::triangle) {
-            best.inst_id = INVALID_PRIM;
-            best.prim_id = INVALID_PRIM;
-            return false;
-        }
-        // kiln: glTF single-sided materials (LOBE_CULL_BACK = 1 << 16) drop back-facing hits on camera and bounce
-        // rays, so inverted-hull outlines work; shadow rays keep both faces. Metal port of rig-render patch 03's
-        // Vulkan `tri_culled_backface` (Vulkan builds replace this function with vulkan/ray_query.slang).
-        bool culled = has_alpha_mask && !shadow_ray && tri_faces_away(res.instance_id, res.primitive_id, r.direction, verts, tri_indices, tri_mats, instances, mats);
-        if (has_alpha_mask && shadow_ray && tri_unlit(res.instance_id, res.primitive_id, tri_mats, instances, mats)) {
-            culled = true;
-        }
-        if (has_alpha_mask && !shadow_ray && !camera_ray && tri_ink(res.instance_id, res.primitive_id, tri_mats, instances, mats)) {
-            culled = true; // kiln patch k61
-        }
-        if (!culled && (!has_alpha_mask || tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, blend_xi, res.distance * cone_spread, d, camera_ray ? -1.0f : res.distance))) {
+        if (res.type != intersection_type::triangle) break;
+        if (!has_alpha_mask || tri_stops(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, res.distance, d, shadow_ray, camera_ray, blend_xi, cone_spread,
+                                         verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
             best.t = res.distance;
             best.u = res.triangle_barycentric_coord.x;
             best.v = res.triangle_barycentric_coord.y;
             best.inst_id = res.instance_id;
             best.prim_id = res.primitive_id;
-            return true;
+            found = true;
+            break;
         }
-        r.min_distance = res.distance + 1e-4f;
+        if (passed < 0.0f && (instances[res.instance_id].meta.y & 2048u) == 0u) passed = res.distance; // STRANDS = 1 << 11
+        r.min_distance = kiln_behind(res.distance);
         if (r.min_distance >= r.max_distance) break;
     }
-    best.inst_id = INVALID_PRIM;
-    best.prim_id = INVALID_PRIM;
-    return false;
+    // kiln patch k182: of two surfaces at the very same distance a ray meets one only. When that one let it pass, a solid one in the
+    // same place (the skin under a clear copy of itself) is asked for here. Strands cut other surfaces in lines, never lie on them.
+    if (passed >= 0.0f) {
+        r.min_distance = max(t_min, as_type<float>(max(as_type<uint>(passed), 1u) - 1u));
+        if (found) r.max_distance = best.t;
+        auto res = inter.intersect(r, accel, mask & ~(MASK_ALPHA_SHADOW | MASK_ALPHA_NOSHADOW));
+        // ALPHA = 1 << 2: things in the other groups (camera=off, shadow catchers) that `tri_stops` was asked about above
+        if (res.type == intersection_type::triangle && (instances[res.instance_id].meta.y & 4u) == 0u && (!found || res.distance < best.t)) {
+            best.t = res.distance;
+            best.u = res.triangle_barycentric_coord.x;
+            best.v = res.triangle_barycentric_coord.y;
+            best.inst_id = res.instance_id;
+            best.prim_id = res.primitive_id;
+            found = true;
+        }
+    }
+    return found;
 }
 
 inline bool hw_occluded(
@@ -1011,10 +1050,8 @@ inline bool hw_occluded(
     for (int s = 0; s < 64; ++s) {
         auto res = inter.intersect(r, accel, alpha_mask);
         if (res.type != intersection_type::triangle) return false;
-        if (!tri_unlit(res.instance_id, res.primitive_id, tri_mats, instances, mats) && tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, blend_xi, 0.0f, KM_DIR(d), res.distance)) {
-            return true;
-        }
-        r.min_distance = res.distance + 1e-4f;
+        if (tri_stops(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, res.distance, d, true, false, blend_xi, 0.0f, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) return true;
+        r.min_distance = kiln_behind(res.distance);
         if (r.min_distance >= r.max_distance) return false;
     }
     return false;
@@ -2350,6 +2387,25 @@ inline float3 kiln_hit_geom_n(HitInfo h, device const GpuVertex* verts, device c
     float3 g = cross(e1, e2);
     float gl = length(g);
     return (gl > 1e-20f) ? (g / gl) : float3(0.0f, 0.0f, 1.0f);
+}
+
+// kiln patch k182: how far behind a surface a ray starts that goes through it. Only so far that rounding cannot make it meet the
+// same triangle again: 2 millionths (17 units in the last place or more) of the largest length at hand. 0.2 mm for all, as
+// before, started inside the skin under a thin film of glass. Never more than that.
+inline float kiln_through(HitInfo h, float3 p, device const GpuVertex* verts, device const uint* tri_indices,
+                          device const GpuInstance* instances) {
+    GpuInstance inst = instances[h.inst_id];
+    uint vo = as_type<uint>(inst.nrm_r0.w), ib = (as_type<uint>(inst.nrm_r1.w) + h.prim_id) * 3u;
+    float3 p0 = verts[vo + tri_indices[ib]].pos_u.xyz;
+    float3 e1 = verts[vo + tri_indices[ib + 1u]].pos_u.xyz - p0, e2 = verts[vo + tri_indices[ib + 2u]].pos_u.xyz - p0;
+    float own = 0.0f; // the card tests a triangle in the space of its mesh, which may have its middle far away
+    if ((inst.meta.y & 16u) == 0u) {
+        e1 = inst_xform_dir(inst, e1);
+        e2 = inst_xform_dir(inst, e2);
+        own = length(inst_xform_dir(inst, p0));
+    }
+    float3 q = max(abs(p), float3(h.t, length(e1), length(e2)));
+    return min(2e-6f * max(max(q.x, q.y), max(q.z, own)), 2e-4f);
 }
 
 // The bevelled normal at `p` (geometric normal `ng` and smooth normal `n` flipped towards the viewer, as Cycles'
@@ -3934,9 +3990,8 @@ inline bool kiln_lit(GpuLight l, uint sets) {
 
 // BSDF rays can reach a native area light even when it has no mesh in the BVH.
 // An area light on a ray, between t_min and t_max: how far, its light, and the density of a light sample there. A lamp that
-// sends nothing this way (spread, soft edge) is not met: it was a black card in mirrors. `past` (k118): the ray has come this far
-// before `o`, from the surface whose light sample it is weighed against.
-inline bool kiln_lamp_on_ray(GpuLight l, float3 o, float3 d, float past, float t_min, float t_max, thread float& t, thread float3& radiance,
+// sends nothing this way (spread, soft edge) is not met: it was a black card in mirrors.
+inline bool kiln_lamp_on_ray(GpuLight l, float3 o, float3 d, float t_min, float t_max, thread float& t, thread float3& radiance,
                              thread float& pdf, device const GpuTexDesc* descs, device const uchar* pixels) {
     if (l.pos_kind.w != 3.0f && l.pos_kind.w != 4.0f) return false;
     float cos_l = -dot(d, l.dir_power.xyz);
@@ -3959,13 +4014,13 @@ inline bool kiln_lamp_on_ray(GpuLight l, float3 o, float3 d, float past, float t
     if (l.shape.y < PI - 1e-4f || l.shape.x > 1e-4f) {  // kiln patch k105: as sample_gpu_light picks its point
         bool disk = l.pos_kind.w == 4.0f, all_of_it = l.shape.y >= PI - 1e-4f;
         float4 part = float4(0.0f, 0.0f, 0.5f * float2(l.up_sx.w, l.color_sy.w));
-        if (!all_of_it && !kiln_beam_part(l, o - past * d, disk, part, area)) return false;
+        if (!all_of_it && !kiln_beam_part(l, o, disk, part, area)) return false;
         if (l.shape.x > 1e-4f && !disk) area = kiln_soft_area(l, part, uv);
         else if (l.shape.x > 1e-4f && all_of_it) area *= kiln_soft_ring_area(min(l.shape.x, 0.98f), length(uv) / max(l.up_sx.w, 1e-5f));
         if (shape_mul <= 0.0f) return false;
     }
     radiance = area_radiance(l, -d, descs, pixels) * shape_mul;
-    pdf = ((t + past) * (t + past) * l.cdf_info.x) / max(area * cos_l, 1e-6f);
+    pdf = (t * t * l.cdf_info.x) / max(area * cos_l, 1e-6f);
     return true;
 }
 
@@ -3977,7 +4032,7 @@ inline bool intersect_area_lights(device const GpuLight* lights, uint count, flo
     for (uint i = 0; i < count; ++i) {
         float t, pdf;
         float3 rad;
-        if (!bool(lights[i].profile.z) || !kiln_lamp_on_ray(lights[i], o, d, 0.0f, t_min, t_max, t, rad, pdf, descs, pixels)) continue;
+        if (!bool(lights[i].profile.z) || !kiln_lamp_on_ray(lights[i], o, d, t_min, t_max, t, rad, pdf, descs, pixels)) continue;
         t_max = t;
         radiance = rad;
         found = true;
@@ -3986,13 +4041,13 @@ inline bool intersect_area_lights(device const GpuLight* lights, uint count, flo
 }
 
 // kiln patch k109: the light of all lamps on a bounced ray. Lamps stop nothing, as in Cycles and as for shadow rays.
-inline float3 kiln_lamps_on_ray(device const GpuLight* lights, uint count, float3 o, float3 d, float past, float t_min, float t_max,
+inline float3 kiln_lamps_on_ray(device const GpuLight* lights, uint count, float3 o, float3 d, float t_min, float t_max,
                                 bool delta, float ray_pdf, uint sets, device const GpuTexDesc* descs, device const uchar* pixels) {
     float3 sum = float3(0.0f);
     for (uint i = 0; i < count; ++i) {
         float t, pdf;
         float3 rad;
-        if (kiln_lit(lights[i], sets) && kiln_lamp_on_ray(lights[i], o, d, past, t_min, t_max, t, rad, pdf, descs, pixels))
+        if (kiln_lit(lights[i], sets) && kiln_lamp_on_ray(lights[i], o, d, t_min, t_max, t, rad, pdf, descs, pixels))
             sum += rad * (delta ? 1.0f : power_heuristic(ray_pdf, pdf));
     }
     return sum;
@@ -4083,7 +4138,7 @@ inline float4 kiln_clear_walk(instance_acceleration_structure accel, bool masked
             keep.xyz *= kiln_clear_tint(m, dot(d, n_w) / max(length(n_w), 1e-20f));
             keep.w += 1.0f;
         }
-        t_min = h.t + 1e-4f;
+        t_min = kiln_beyond(o, h.t);
     }
     return keep;
 }
@@ -4131,7 +4186,7 @@ inline float3 shadow_transmittance(instance_acceleration_structure accel, uint f
         if (m.trans_col_w.w <= 0.3f) return float3(0.0f);
         transmission *= m.trans_col_w.xyz * (0.88f * m.trans_col_w.w);
         if (all(transmission < 0.02f)) return float3(0.0f);
-        min_t = hit.t + 2e-4f;
+        min_t = kiln_beyond(o, hit.t);
         if (min_t >= max_t) return transmission;
     }
     return float3(0.0f);
@@ -4430,14 +4485,14 @@ struct KilnRefract {
     float rough; // perceived roughness
 };
 
-inline KilnRefract kiln_refract(Surface sp, float3 wo, float thick) {
+inline KilnRefract kiln_refract(Surface sp, float3 wo, float thick, float start) { // `start`: kiln_through
     KilnRefract r;
     float ior = max(sp.ior, 1.0001f);
     r.rough = sp.roughness * sqrt(1.0f - 1.0f / ior);
     float m2 = r.rough * r.rough, sm = 1.0f - m2;
     float3 l1 = refract(-wo, sp.n, 1.0f / ior);
     l1 = normalize(mix(-sp.n, l1, sm * (sqrt(sm) + m2)));
-    r.o = sp.pos - sp.geom_n * 2e-4f;
+    r.o = sp.pos - sp.geom_n * start;
     r.d = l1;
     r.n = -sp.n;
     if (thick > 0.0f) {
@@ -5936,7 +5991,7 @@ inline float3 kiln_vol_glow(
 #else
             look = false;
 #endif
-            if (look) t_min = h.t + 2e-5f;
+            if (look) t_min = kiln_beyond(o, h.t);
             else t_seg = h.t;
         }
     }
@@ -6023,7 +6078,7 @@ inline bool kiln_light_blocked(
             return false;
         }
         if (!kiln_edge_on(hit, o + d * hit.t, c, verts, tri_indices, instances)) return true;
-        t0 = hit.t + 1e-4f;
+        t0 = kiln_beyond(o, hit.t);
         if (t0 >= t_max) return false;
     }
     return true;
@@ -6309,7 +6364,7 @@ inline float3 kiln_hair_cross(
             } else {
                 solid = true;
             }
-            t = b.t + 2e-5f;
+            t = kiln_beyond(o, b.t);
             go = hair && t < dist;
         }
     }
@@ -7158,7 +7213,8 @@ kernel void kernel_realtime(
         // sphere probe in the exit direction (`eval_direction`).
         // kiln patch m07: without raytracing EEVEE reads the probe after the same two events.
         if (sp.front && sp.dispersion <= 0.0f) {
-            KilnRefract rt = kiln_refract(sp, wo, kiln_hit_thickness(instances[hit.inst_id], hit.prim_id, mats[hit_mat].specular_color.w, tri_mats, instances));
+            float t0 = kiln_through(hit, sp.pos, verts, tri_indices, instances);
+            KilnRefract rt = kiln_refract(sp, wo, kiln_hit_thickness(instances[hit.inst_id], hit.prim_id, mats[hit_mat].specular_color.w, tri_mats, instances), t0);
             float3 r_o = rt.o;
             float3 r_d = ((fp.opts.x & 4096u) != 0u) ? kiln_refract_ray(rt, gid, frame_f) : rt.d;
             float pq = min(rt.rough, 0.6f) / 0.7f;
@@ -7171,7 +7227,6 @@ kernel void kernel_realtime(
             float2 l_px = float2(fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y))),
                                  fract(52.9829189f * fract(0.06711056f * float(gid.x + 17u) + 0.00583715f * float(gid.y + 31u))));
             float2 l_ign = fract(l_px + frame_f * float2(0.7548777f, 0.5698403f));
-            float t0 = 1e-4f;
             for (uint layer = 0u; layer < 4u && (fp.opts.x & 4096u) != 0u; ++layer) {
                 HitInfo th;
                 uint4 km_rec = uint4(0u); // kiln patch m03
@@ -7183,7 +7238,7 @@ kernel void kernel_realtime(
                     km_rec = km_aux[idx * 4u + 3u];
                 } else if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, r_o, r_d, t0, fp.cam_fwd_far.w, th, false, MASK_ALL_VISIBLE, prim_bxi, 0.0f)) break;
                 if ((km_on & 6u) == 0u && mats[resolve_mat_idx(instances[th.inst_id], th.prim_id, tri_mats)].trans_col_w.w > 1e-3f) {
-                    t0 = th.t + 1e-4f;
+                    t0 = kiln_beyond(r_o, th.t);
                     continue;
                 }
                 float3 c = kiln_shade_blend(th, r_o, r_d, 0.0f, min(n_lights, 16u), has_mask, sh_l2w, l_ign, sh_spp, (fp.opts.x & 128u) != 0u,
@@ -7226,7 +7281,7 @@ kernel void kernel_realtime(
                         HitInfo b;
                         if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, r_o, wi, t_s, ldist - 1e-4f, b, true, MASK_ALL_BOUNCE)) break;
                         open = resolve_mat_idx(instances[b.inst_id], b.prim_id, tri_mats) == hit_mat;
-                        t_s = b.t + 1e-4f;
+                        t_s = kiln_beyond(r_o, b.t);
                     }
                     if (open) transmitted += c * (1.0f / float(l_taps));
                 }
@@ -8443,7 +8498,7 @@ kernel void kernel_kiln_transparent(
         accum += col * (trans * a);
         trans *= 1.0f - a;
         if (trans < 0.004f) break;
-        t_min = hit.t + 1e-4f;
+        t_min = kiln_beyond(ray_o, hit.t);
     }
     if (trans >= 1.0f) return;
     out_buf[idx].meta.x = 1.0f; // kiln patch k142
@@ -8823,7 +8878,7 @@ kernel void kernel_pathtrace(
             float3 thru = float3(1.0f);
             float last_pdf = eye != 0u ? INV_PI : 1.0f;
             uint last_sets = eye != 0u ? KILN_PASSES : 0u; // kiln patch k104; bit 31: k118
-            float ray_past = 0.0f; // kiln patch k118: how far the ray had come when it went on behind a surface
+            float ray_past = 0.0f; // kiln patch k118: how far along this ray the last surface is that let it pass; the ray keeps its start (k182)
             bool last_delta = eye == 0u;
             float kiln_min_pdf = 1e30f; // kiln patch k75: Cycles' min_ray_pdf (smallest BSDF / phase pdf on the path)
             bool last_glossy = false; // kiln patch k48: the last bounce was glossy reflection / transmission
@@ -8880,7 +8935,7 @@ kernel void kernel_pathtrace(
                     mesh_hit = true;
                     if (km_ray) {
                         km_seg = km_sh[km_slot * KM_RAYS].y;
-                        t_min = (bounce == 0u && km_seg == 0u && kiln_skips == 0u) ? fp.cam_pos_near.w : 1e-4f;
+                        t_min = (ray_past > 0.0f) ? kiln_beyond(ray_o, ray_past) : (bounce == 0u) ? fp.cam_pos_near.w : 1e-4f;
                         t_max = (bounce == 0u) ? fp.cam_fwd_far.w : 1e6f;
                     }
                 }
@@ -8925,19 +8980,19 @@ kernel void kernel_pathtrace(
                             if (first_is_spec) s_spec += em_c; else s_diff += em_c;
                         }
                     }
-                    ray_o = hit_p + ray_d * 1e-4f;
-                    ray_past += hit.t + 1e-4f;
-                    t_min = 1e-4f;
+                    ray_past = hit.t;
+                    t_min = kiln_beyond(ray_o, hit.t);
                     mesh_hit = false;
                 }
                 float t_best = mesh_hit ? hit.t : t_max;
+                float3 seg_o = ray_o + ray_d * ray_past; // splats, fog and clouds before this place are counted already
 #ifdef KILN_RICH
                 // kiln patch k120: the splats between the camera and what this sample hits
                 if (bounce == 0u && !sss_exit && kiln_splats_on(*env_hdr) KM_NEW) {
                     float3 ahead = fp.cam_fwd_far.xyz;
-                    float zo = dot(ray_o - fp.cam_pos_near.xyz, ahead);
+                    float zo = dot(seg_o - fp.cam_pos_near.xyz, ahead);
                     KilnSplats g = kiln_splats(*env_hdr, env_pix, float2(gid) + u_pix - fp.shift_jit.zw,
-                                               ray_past > 0.0f ? zo : -1e30f, mesh_hit ? zo + dot(ray_d, ahead) * t_best : 1e30f);
+                                               ray_past > 0.0f ? zo : -1e30f, mesh_hit ? zo + dot(ray_d, ahead) * (t_best - ray_past) : 1e30f);
                     rad += thru * g.rgb;
                     thru *= g.tr;
                     if (aux_avg && pass == 0u) { // colour for the denoiser; a surface behind adds its share below
@@ -8962,7 +9017,7 @@ kernel void kernel_pathtrace(
                 // - Bounce 0 (camera ray): variance-reduced transmittance split (deterministic T on surface +
                 //   truncated-CDF single-scattering NEE weighted by 1 - T on every sample, keeping MetalRR G-buffer 100% intact).
                 // - Bounce >= 1: full free-flight volumetric multi-scattering with Henyey-Greenstein phase sampling.
-                if (fog_last KM_NEW) thru *= kiln_vol_tr(ray_o, ray_d, t_best, *env_hdr, env_pix, rng);
+                if (fog_last KM_NEW) thru *= kiln_vol_tr(seg_o, ray_d, t_best - ray_past, *env_hdr, env_pix, rng);
                 bool in_fog = KILN_ALSO(fog, kiln_vol_on(*env_hdr)) && !sss_exit && !fog_last KM_NEW, scat = false; // kiln patch k86
                 if (in_fog && bounce == 0u && mesh_hit) { // kiln patch k133: not before a picture that holds its fog
                     in_fog = (as_type<uint>(mats[resolve_mat_idx(instances[hit.inst_id], hit.prim_id, tri_mats)].tex_ids_b.w) & 1048576u) == 0u;
@@ -8970,11 +9025,12 @@ kernel void kernel_pathtrace(
                 float tr_seg = 1.0f;
                 KilnVolEvent ev;
                 if (in_fog) {
-                    scat = (bounce == 0u) ? kiln_vol_camera(ray_o, ray_d, t_best, *env_hdr, env_pix, rng, ev, tr_seg)
-                                          : kiln_vol_event(ray_o, ray_d, t_best, *env_hdr, env_pix, rng, ev);
+                    scat = (bounce == 0u) ? kiln_vol_camera(seg_o, ray_d, t_best - ray_past, *env_hdr, env_pix, rng, ev, tr_seg)
+                                          : kiln_vol_event(seg_o, ray_d, t_best - ray_past, *env_hdr, env_pix, rng, ev);
+                    if (scat) ev.t += ray_past;
                 }
                 if (lamps && bounce > eye) { // up to where the ray ends or turns
-                    float3 c = kiln_lamps_on_ray(lights, n_lights, ray_o, ray_d, ray_past, t_min, scat ? ev.t : t_best, last_delta, last_pdf, last_sets, tex_descs, tex_pixels);
+                    float3 c = kiln_lamps_on_ray(lights, n_lights, ray_o, ray_d, t_min, scat ? ev.t : t_best, last_delta, last_pdf, last_sets, tex_descs, tex_pixels);
                     c = clamp_met(thru * c, bounce, fp.path_clamp);
                     rad += c;
                     if (first_is_spec) s_spec += c; else s_diff += c;
@@ -9047,8 +9103,8 @@ kernel void kernel_pathtrace(
                 }
 #ifdef KILN_RICH
                 // kiln patch k125: clouds before a surface
-                if (bounce == 0u && mesh_hit && kiln_clouds_on(*env_hdr) && max(ray_o.z, ray_o.z + ray_d.z * hit.t) > env_hdr->cloud.y KM_NEW) {
-                    KilnCloud c = kiln_clouds(ray_o, ray_d, hit.t, 24u, rng_f32(rng), *env_hdr, env_pix);
+                if (bounce == 0u && mesh_hit && kiln_clouds_on(*env_hdr) && max(seg_o.z, ray_o.z + ray_d.z * hit.t) > env_hdr->cloud.y KM_NEW) {
+                    KilnCloud c = kiln_clouds(seg_o, ray_d, hit.t - ray_past, 24u, rng_f32(rng), *env_hdr, env_pix);
                     rad += thru * c.rgb;
                     thru *= c.tr;
                 }
@@ -9111,7 +9167,7 @@ kernel void kernel_pathtrace(
                     float sun_from = env_hdr->sh_l2[0].w, top = max(max(er.x, er.y), er.z);
                     if (eye != 0u && bounce == eye && sun_from > 0.0f && top > sun_from) er *= sun_from / top;
 #ifdef KILN_RICH
-                    if (bounce == 0u && kiln_clouds_on(*env_hdr)) er = kiln_cloudy_sky(ray_o, ray_d, disc, 32u, rng_f32(rng), *env_hdr, env_pix); // kiln patch k125
+                    if (bounce == 0u && kiln_clouds_on(*env_hdr)) er = kiln_cloudy_sky(seg_o, ray_d, disc, 32u, rng_f32(rng), *env_hdr, env_pix); // kiln patch k125
 #endif
                     // kiln patch k48: glossy rays escape into the world's reflect sky (Cycles Is Glossy Ray; light
                     // sampling keeps the plain colour, as Cycles' PATH_RAY_EMISSION evaluation does).
@@ -9135,14 +9191,13 @@ kernel void kernel_pathtrace(
                 uint kiln_pm = instances[hit.inst_id].meta.y;
                 if (KILN_ALSO(particles, (kiln_pm & 256u) != 0u && kiln_skips < 16u KM_NEW)) {
                     float fw = 0.35f * kiln_card_width(instances[hit.inst_id], hit.prim_id, verts, tri_indices);
-                    float3 at = ray_o + ray_d * hit.t;
+                    float3 at = ray_o + ray_d * hit.t; // from the card: the next one fades by its distance to this one (k90)
                     HitInfo behind;
                     if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, at, ray_d, 1e-4f, fw, behind)
                         && (instances[behind.inst_id].meta.y & 256u) == 0u
                         && rng_f32(rng) > smoothstep(0.0f, 1.0f, behind.t / max(fw, 1e-5f))) {
-                        ray_o = at;
-                        ray_past += hit.t;
-                        t_min = 1e-4f;
+                        ray_past = hit.t;
+                        t_min = kiln_beyond(ray_o, hit.t);
                         kiln_skips += 1u;
                         bounce -= 1u; // the loop adds it back
                         continue;
@@ -9223,7 +9278,9 @@ kernel void kernel_pathtrace(
                 }
                 if (!from_sss) kiln_round_edges(sp, hit, normalize(-ray_d), 0.0f, false, as_type<uint>(env_hdr->glow_info.z), verts, tri_indices, tri_mats, instances, mats); // k119
                 if (!sp.front && sp.transmission_depth > 1e-4f && sp.trans_w > 0.01f) {
-                    thru *= pow(clamp(sp.trans_col, 0.01f, 1.0f), float3(hit.t / sp.transmission_depth));
+                    // k182: a ray that went on through the front face has its start before the glass
+                    float inside = ((sp.material_flags & 524288u) != 0u && (last_sets & KILN_PASSES) != 0u) ? hit.t - ray_past : hit.t;
+                    thru *= pow(clamp(sp.trans_col, 0.01f, 1.0f), float3(inside / sp.transmission_depth));
                 }
                 if (sp.dispersion > 0.0f && sp.trans_w > 0.0f) {
                     pass_limit = use_hero_cv ? 2u : n_bands;
@@ -9256,7 +9313,7 @@ kernel void kernel_pathtrace(
                 if (pass == 0u && prim_here && prim_valid < 0.5f && (s == s_beg || has_mask)) {
                     prim_alb = KILN_ALSO(toon, toon_tex >= 0) ? sp.emission : sp.base_color; // kiln patch k65: a toon surface's colour
                     prim_n = ((sp.material_flags & 256u) != 0u) ? float3(0.0f) : sp.n; // k101
-                    prim_z = eye != 0u ? ray_past + hit.t : hit.t;
+                    prim_z = hit.t;
                     prim_r = sp.roughness;
                     prim_pos = sp.pos;
                     prim_valid = 1.0f;
@@ -9294,9 +9351,8 @@ kernel void kernel_pathtrace(
                 if ((sp.material_flags & 256u) != 0u) {
                     if (bounce == 0u) rad += thru * sp.base_color;
                     if (bounce == 0u || kiln_skips >= 32u) break;
-                    ray_o = ray_o + ray_d * hit.t;
-                    ray_past += hit.t;
-                    t_min = 1e-4f;
+                    ray_past = hit.t;
+                    t_min = kiln_beyond(ray_o, hit.t);
                     kiln_skips += 1u;
                     bounce -= 1u; // the loop adds it back
                     continue;
@@ -9304,9 +9360,8 @@ kernel void kernel_pathtrace(
                 // kiln patch k118: the light that this ray could find behind clear glass has been asked for by a light ray too
                 if ((sp.material_flags & 524288u) != 0u && (last_sets & KILN_PASSES) != 0u && kiln_skips < 31u) {
                     thru *= kiln_clear_tint(mats[resolve_mat_idx(instances[hit.inst_id], hit.prim_id, tri_mats)], dot(ray_d, sp.geom_n));
-                    ray_o = ray_o + ray_d * hit.t;
-                    ray_past += hit.t;
-                    t_min = 1e-4f;
+                    ray_past = hit.t;
+                    t_min = kiln_beyond(ray_o, hit.t);
                     kiln_skips += 1u;
                     bounce -= 1u;
                     continue;
@@ -9360,7 +9415,7 @@ kernel void kernel_pathtrace(
                             if (cosine <= 0.0f || abs(dot(offset, l.dir_power.xyz)) > 0.0002f ||
                                 abs(dot(offset, l.up_sx.xyz)) > 0.5f * l.up_sx.w ||
                                 abs(dot(offset, l.extra.xyz)) > 0.5f * l.color_sy.w) continue;
-                            float pdf = ((hit.t + ray_past) * (hit.t + ray_past) * l.cdf_info.x) / max(cosine * l.up_sx.w * l.color_sy.w, 1e-6f);
+                            float pdf = (hit.t * hit.t * l.cdf_info.x) / max(cosine * l.up_sx.w * l.color_sy.w, 1e-6f);
                             em *= power_heuristic(fog_last ? 0.0f : last_pdf, pdf);
                             break;
                         }
@@ -9512,6 +9567,7 @@ kernel void kernel_pathtrace(
                 float p_spec = (1.0f - p_trans) * specular_pick_probability(sp);
 
                 float3 wi;
+                float start = 1e-4f; // of the next ray, from `ray_o` on
                 bool one = false; // kiln patch k155: weighed below, in one place for the lobes that need it
                 bool transl = u_lobe < sp.transl_w; // kiln patch k82
                 if (transl) u_lobe = 2.0f;
@@ -9547,7 +9603,8 @@ kernel void kernel_pathtrace(
                     if (ndl <= 1e-5f || dot(sp.geom_n, wi) >= 0.0f) break;
                     one = true;
                     min_r = max(min_r, min(sp.roughness, 0.35f));
-                    ray_o = sp.pos - sp.geom_n * 2e-4f;
+                    start = kiln_through(hit, sp.pos, verts, tri_indices, instances);
+                    ray_o = sp.pos - sp.geom_n * start;
 #ifdef KILN_RICH
                 } else if (KILN_ALSO(skin, sp.sss_w > 0.0f) && u_lobe >= p_trans + p_spec &&
                            u_lobe - (p_trans + p_spec) < sp.sss_w * (1.0f - p_trans - p_spec)) {
@@ -9569,6 +9626,7 @@ kernel void kernel_pathtrace(
                     sss_hit.t = 0.01f;
                     ray_o = s_p + sd * 0.01f;
                     ray_d = -sd;
+                    ray_past = 0.0f;
                     sss_exit = true;
                     bounce -= 1u; // the walk is no bounce of its own (one per path: `n_d` ends it)
                     continue;
@@ -9639,7 +9697,8 @@ kernel void kernel_pathtrace(
                             last_pdf = p_trans;
                             last_sets = sp.light_sets;
                         }
-                        ray_o = sp.pos - sp.geom_n * 2e-4f;
+                        start = kiln_through(hit, sp.pos, verts, tri_indices, instances);
+                        ray_o = sp.pos - sp.geom_n * start;
                     }
                 } else if (u_lobe < p_trans + p_spec) {
                     if (bounce == 0u) first_is_spec = true;
@@ -9710,7 +9769,7 @@ kernel void kernel_pathtrace(
                     }
                 }
                 ray_d = wi;
-                t_min = 1e-4f;
+                t_min = start;
                 ray_past = 0.0f;
 #ifdef KILN_RICH
                 if (KILN_ALSO(hair, sp.hair > 0.0f)) t_min = kiln_hair_step(sp.pos); // kiln patch k87

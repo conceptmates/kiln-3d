@@ -152,6 +152,23 @@ its shadow and for what shines; a mirror in the picture keeps all (a lens with a
 - Blender mode does not use it. A render that loaded for more than 3 seconds without `--keep` says once for each scene that it
   could be kept.
 
+### Large pictures
+
+A path-traced picture needs memory for every pixel, most of it for the picture cleaner. `--parts 2` draws it in 2 x 2 parts:
+
+```text
+kiln render shot.kiln --mode pt --res 3840x2160 --parts 2 -o big.png
+```
+
+The scene is loaded once, the rays are those of the whole picture, and with `--denoise off` it is the same picture, byte for
+byte. Open Image Denoise cleans it in pieces that overlap, with one brightness for all, so there is no seam to see. `--parts 3` helps a
+card of 4 GB. `KILN_PARTS=2` asks for it in every render, over MCP too. Kiln's own cleaner (`--denoise kiln`, or when the library
+of Open Image Denoise is missing) needs the whole picture at once: with it `--parts` saves little.
+
+On Linux, a render for which the card has no room ends with exit code 1 and says how much of the card is free and, when it was a
+picture or a part of the scene that did not fit, how much that wanted. A Mac has one memory for everything and swaps instead, which
+is slow.
+
 ### Files from other programs
 
 `kiln import chair.fbx -o chair.kiln`, `scene open=chair.fbx`, or in an edit `import "chair.fbx" at=1,0,0`.
@@ -371,6 +388,7 @@ Blender's Cycles, whether `KILN_CYCLES` is set or not.
 | `KILN_OIDN` | the loader's path, next to `kiln`, on a Mac also Homebrew and Blender.app (none there: `pt` uses Kiln's own denoiser) | Open Image Denoise 2.x folder (the unpacked release; or its `lib` dir or library file); `off` disables it |
 | `KILN_OIDN_DEVICE` | `auto` (a GPU when the library has one, else CPU) | `cuda`, `metal`, `hip`, `sycl` or `cpu` |
 | `KILN_OIDN_MAX_MB` | `1024` | most graphics memory Open Image Denoise may take per step; use `256` on a 4 GB card |
+| `KILN_PARTS` | `1` | `2` or more: a `pt` picture in so many parts along each side, as `--parts` does |
 | `KILN_ASSETS_DIR` | `~/.cache/kiln/assets` | where Poly Haven downloads are kept; `KILN_ASSETS_NET=off` stops downloads |
 | `KILN_HOME` | `~/.kiln` | user plugins (`plugins/`), WASM cache |
 | `KILN_PYTHON` | `python3` | interpreter for Python plugins and scripts |

@@ -507,7 +507,9 @@ impl Shot {
             Mode::Pt if tiny => req.spp,
             Mode::Pt => {
                 let usual = motion::USUAL_POSES;
-                let mut n = motion::poses_for(px).max(motion::poses_for(beside.min(usual as f32)));
+                let beside_px = beside.min(usual as f32);
+                let mut n = motion::poses_for(px).max(motion::poses_for(beside_px));
+                n = motion::fewer_poses(n, px.max(beside_px));
                 // the way of light, colour, fog and smoke is not in `px`; what makes whole turns from one of the three
                 // moments to the next seems to stand still, but not at two others
                 let turns = |[x, y]: [f32; 2]| x.max(y) > 0.6 * px.max(beside) + 0.5;
@@ -591,6 +593,27 @@ impl Shot {
         self.resident.commit(ctx).map_err(gpu_err)?;
         self.liquid_at = Some(frame as i64);
         Ok(true)
+    }
+
+    /// Bones and shape keys of a scene that was only loaded take the pose of its first frame (a film sets its frames itself).
+    /// All else stands there already.
+    fn first_pose(&mut self, ctx: &GpuContext) -> Result<()> {
+        if !self.resident.wants_pose() {
+            return Ok(());
+        }
+        let tl = self.info.timeline;
+        let mut d = FrameDeltas::default();
+        self.source.get_mut().sample(self.time.unwrap_or_else(|| tl.time_of(tl.start)), &mut d);
+        if !d.joint_rows.is_empty() {
+            self.resident.write_joint_matrices(&d.joint_rows).map_err(gpu_err)?;
+        }
+        if !d.morph_weights.is_empty() {
+            self.resident.write_morph_weights(&d.morph_weights).map_err(gpu_err)?;
+        }
+        if !self.resident.wants_pose() {
+            self.resident.commit(ctx).map_err(gpu_err)?;
+        }
+        Ok(())
     }
 
     /// Whether `d` changes anything besides the camera: a light that holds its value keeps the history of `fast`.
@@ -816,11 +839,11 @@ pub struct Session {
     passes_on: bool,
     passes: Option<Passes>,
     /// kiln-comp for the path tracer's Glare Bloom, on its own wgpu device (jolteon drives Vulkan / Metal
-    /// directly, there is no wgpu device to share), made at the first `bloom`; `Err` when that failed (pt then
-    /// keeps jolteon's CPU glare).
-    comp: Option<std::result::Result<SharedComp, String>>,
+    /// directly, there is no wgpu device to share), made at the first `bloom`. While it cannot be opened pt
+    /// keeps jolteon's CPU glare.
+    comp: Option<SharedComp>,
     /// kiln-comp for fast mode's graph, made at the first graph.
-    fast_comp: Option<std::result::Result<FastComp, String>>,
+    fast_comp: Option<FastComp>,
     /// Compositor time of the last render, ms.
     comp_ms: Option<f64>,
     shutter: Option<f64>,
@@ -882,8 +905,20 @@ impl FastComp {
             }
         }
         eprintln!("kiln-render: comp graph: frames are copied through host memory (slower): KILN_COMP_HOST=1 or a GPU with one compute queue");
-        let c = kiln_comp::Comp::new().map_err(|e| e.to_string())?;
-        Ok(Self::Host(Rc::new(RefCell::new(c))))
+        own_comp().map(Self::Host)
+    }
+}
+
+/// A compositor on a device of its own.
+fn own_comp() -> std::result::Result<SharedComp, String> {
+    kiln_comp::Comp::new().map(|c| Rc::new(RefCell::new(c))).map_err(|e| e.to_string())
+}
+
+/// What `slot` holds, or what `open` makes. One that could not be opened (a full card) is asked for again by the next picture.
+fn opened<T: Clone>(slot: &mut Option<T>, open: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<T, String> {
+    match slot {
+        Some(c) => Ok(c.clone()),
+        None => open().map(|c| slot.insert(c).clone()),
     }
 }
 
@@ -1053,7 +1088,7 @@ impl Session {
     /// Fast mode's compositor works on the renderer's own device, without copies through host memory. `false` before the
     /// first graph and on a GPU with one compute queue.
     pub fn comp_on_card(&self) -> bool {
-        self.fast_comp.as_ref().is_some_and(|c| matches!(c, Ok(FastComp::Card(_))))
+        matches!(self.fast_comp, Some(FastComp::Card(_)))
     }
 
     /// GPU name.
@@ -1631,6 +1666,7 @@ impl Session {
     pub fn render(&mut self, req: &RenderRequest) -> Result<Frame> {
         req.validate()?;
         let i = self.active_index()?;
+        self.shots[i].iter_mut().try_for_each(|s| s.first_pose(&self.ctx))?;
         let pair = match self.shots[i].as_ref() {
             Some(Shot { source: Src::Ir(s), info, time, .. }) if self.camera_override.is_none() => {
                 s.stereo(time.unwrap_or_else(|| info.timeline.time_of(info.timeline.start)))
@@ -1666,6 +1702,17 @@ impl Session {
     pub fn set_still(&mut self, on: bool) {
         self.still = on;
         (self.ground, self.last_still) = (None, None);
+    }
+
+    /// From now on `pt` pictures are drawn in `n` x `n` parts (`1`: whole), for sizes that need too much memory whole: the same rays, and
+    /// the denoiser and the compositor see one part after the other. `KILN_PARTS=<n>` asks for it from the start.
+    pub fn set_parts(&mut self, n: u32) {
+        self.ctx.set_parts(n);
+    }
+
+    /// Parts along one side of a `pt` picture ([`Session::set_parts`]).
+    pub fn parts(&self) -> usize {
+        self.ctx.parts()
     }
 
     /// The build of the path tracer that the last `pt` picture came from: `lean`, `fur`, `film`, `sparks`, `plain` or `whole`.
@@ -2072,16 +2119,12 @@ impl Session {
         // transform, as Blender's compositor. A graph that cannot run fails the render.
         let graph = match sh.source.comp().filter(|_| !lay.making) {
             Some(g) => {
-                let err = |e: &String| gpu_err(format!("compositor: {e}"));
-                Some(if req.mode == Mode::Fast && !req.audit && lay.tap.is_none() {
-                    let c = fast_comp.get_or_insert_with(|| FastComp::open(ctx));
-                    (c.as_ref().map_err(err)?.clone(), g)
+                let c = if req.mode == Mode::Fast && !req.audit && lay.tap.is_none() {
+                    opened(fast_comp, || FastComp::open(ctx))
                 } else {
-                    let c = comp.get_or_insert_with(|| {
-                        kiln_comp::Comp::new().map(|c| Rc::new(RefCell::new(c))).map_err(|e| e.to_string())
-                    });
-                    (FastComp::Host(c.as_ref().map_err(err)?.clone()), g)
-                })
+                    opened(comp, own_comp).map(FastComp::Host)
+                };
+                Some((c.map_err(|e| gpu_err(format!("compositor: {e}")))?, g))
             }
             None => None,
         };
@@ -2256,33 +2299,35 @@ impl Session {
                 )
             } else {
                 // Blender's Glare Bloom on kiln-comp's GPU glare (jolteon's CPU port: ~135 ms at 1080p).
-                let kc = (sh.scene.glare.is_some() && graph.is_none()).then(|| {
-                    comp.get_or_insert_with(|| {
-                        kiln_comp::Comp::new().map(|c| Rc::new(RefCell::new(c))).map_err(|e| e.to_string())
-                    })
-                });
+                let kc = (sh.scene.glare.is_some() && graph.is_none()).then(|| opened(comp, own_comp).ok()).flatten();
                 let mut graph_err = None;
                 let (mut comp_hook, mut graph_hook);
-                let glare: Option<GlareHook<'_>> = match (kc, &graph) {
+                let glare: Option<GlareHook<'_>> = match (&kc, &graph) {
                     (_, Some((FastComp::Host(c), g))) => {
+                        use rayon::prelude::*;
                         graph_hook = |rgb: &mut [jolteon_ir::Vec3], w: u32, h: u32, _: &jolteon_ir::GlareBloom| {
                             let t = Instant::now();
-                            let mut px: Vec<[f32; 4]> = rgb.iter().map(|v| [v.x, v.y, v.z, 1.0]).collect();
-                            if let Some(t) = &tap {
-                                t.borrow_mut().rgba.clone_from(&px);
-                            }
-                            if let Err(e) = run_graph(c, g, &comp_shot, &mut px, w, h) {
-                                graph_err = Some(e);
-                            }
-                            for (v, p) in rgb.iter_mut().zip(&px) {
-                                *v = jolteon_ir::Vec3::new(p[0], p[1], p[2]);
+                            // a picture in parts: strip by strip, when no node looks beside its pixel
+                            let strips = if tap.is_none() && g.per_pixel() { 2 * ctx.parts() - 1 } else { 1 };
+                            let rows = (h as usize).div_ceil(strips);
+                            for rgb in rgb.chunks_mut((w as usize * rows).max(1)) {
+                                let mut px: Vec<[f32; 4]> = rgb.par_iter().map(|v| [v.x, v.y, v.z, 1.0]).collect();
+                                if let Some(t) = &tap {
+                                    t.borrow_mut().rgba.clone_from(&px);
+                                }
+                                let h = px.len() as u32 / w.max(1);
+                                if let Err(e) = run_graph(c, g, &comp_shot, &mut px, w, h) {
+                                    graph_err = Some(e);
+                                    break;
+                                }
+                                rgb.par_iter_mut().zip(&px).for_each(|(v, p)| *v = jolteon_ir::Vec3::new(p[0], p[1], p[2]));
                             }
                             *comp_ms = Some(ms(t));
                             Ok(())
                         };
                         Some(&mut graph_hook)
                     }
-                    (Some(Ok(c)), _) => {
+                    (Some(c), _) => {
                         comp_hook = |rgb: &mut [jolteon_ir::Vec3], w: u32, h: u32, g: &jolteon_ir::GlareBloom| {
                             comp_glare(&mut c.borrow_mut(), rgb, w, h, g)
                         };
@@ -2432,6 +2477,11 @@ impl Session {
             allocated_bytes,
             peak_bytes,
         }
+    }
+
+    /// What a Mac's denoiser keeps for the next picture of the same size, in bytes. [`Session::memory`] does not count it. 0 elsewhere.
+    pub fn denoiser_keeps(&self) -> u64 {
+        self.ctx.denoiser_keeps()
     }
 
     /// Free memory of the card in MB, other programs counted; `None` where it is shared with the rest (Metal).
