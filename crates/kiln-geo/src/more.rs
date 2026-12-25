@@ -489,8 +489,8 @@ impl Near {
                 }
                 continue;
             }
-            for i in *l..*r {
-                let [a, b, c] = self.tris[i].p.map(|p| sub(p, o).map(f64::from));
+            for (i, tri) in (*l..*r).zip(&self.tris[*l..*r]) {
+                let [a, b, c] = tri.p.map(|p| sub(p, o).map(f64::from));
                 // signed volumes: neighbours agree about their common edge, so no ray slips between them
                 let e = d.map(f64::from);
                 let x = |a: [f64; 3], b: [f64; 3]| {

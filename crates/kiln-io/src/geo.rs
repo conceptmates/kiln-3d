@@ -179,7 +179,13 @@ impl Src<'_> {
                 pics.push(p);
             }
             p.words.iter().for_each(|w| mix(u64::from(*w)));
-            slots.push(Some((p, pics)));
+            let line = kiln_mat::At::of(m);
+            if p.words[7] != 0 {
+                // it reads numbers of the line
+                let own = [line.metal, line.rough, line.alpha].into_iter().chain(line.base).chain(line.emit);
+                own.for_each(|x| mix(u64::from(x.to_bits())));
+            }
+            slots.push(Some((p, pics, line)));
         }
         if slots.iter().all(Option::is_none) {
             return Err(
@@ -199,7 +205,7 @@ impl Src<'_> {
         // `obj` is in metres, as the renderers have it
         let size = [0, 1, 2].map(|k| (0..3).map(|i| own[i][k] * own[i][k]).sum::<f64>().sqrt().max(1e-18) as f32);
         let height = move |q: &kiln_geo::displace::Point| {
-            let Some(Some((p, pics))) = slots.get(q.slot) else {
+            let Some(Some((p, pics, line))) = slots.get(q.slot) else {
                 return 0.0;
             };
             let n = q.normal.map(f64::from);
@@ -217,7 +223,7 @@ impl Src<'_> {
                 uv: [q.uv[0], 1.0 - q.uv[1]],
                 place: to([0.0; 3]),
                 rnd,
-                ..Default::default()
+                ..*line
             };
             p.bump(&at, &|i, uv, near| pics[i].at(uv, near))
         };

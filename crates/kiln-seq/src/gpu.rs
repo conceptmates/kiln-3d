@@ -9,7 +9,7 @@ use crate::timeline::Wipe;
 use crate::{Error, Result};
 use kiln_ir::seq::{Blend, WipeDir};
 use std::num::NonZeroU64;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use wgpu::util::DeviceExt;
 
 const UNIFORM_SIZE: u64 = 96;
@@ -295,6 +295,15 @@ pub struct Gpu {
     solid: Tex,
     uniforms: Vec<u8>,
     post: Option<Post>,
+    refused: Refused,
+}
+
+/// The first thing the card refused that nobody was told yet, for example a texture on a full card.
+type Refused = Arc<Mutex<Option<Error>>>;
+
+/// That, as the error of the call it ends.
+fn told(refused: &Refused) -> Result<()> {
+    refused.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(Ok(()), Err)
 }
 
 /// A finishing graph on the composited frame (display values, as the encoder gets them, or the light they stand for).
@@ -366,10 +375,19 @@ impl Gpu {
                 ..wgpu::Limits::default().using_resolution(adapter.limits())
             },
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints: kiln_comp::memory_hints(),
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| gpu_err(format!("request device: {e}")))?;
+        let refused = Refused::default();
+        let first = refused.clone();
+        device.on_uncaptured_error(Arc::new(move |e| {
+            let mut first = first.lock().unwrap_or_else(|e| e.into_inner());
+            first.get_or_insert_with(|| {
+                let e = kiln_comp::card_error(&e);
+                Error::new(e.code, e.msg, e.hint)
+            });
+        }));
         let name = format!("{} ({:?})", info.name, info.backend);
 
         let module = |label: &str, src: String| {
@@ -641,6 +659,7 @@ impl Gpu {
                 depth_or_array_layers: 1,
             },
         );
+        told(&refused)?;
         Ok(Gpu {
             device,
             queue,
@@ -662,6 +681,7 @@ impl Gpu {
             solid,
             uniforms: Vec::with_capacity((UNIFORM_STRIDE * MAX_OPS) as usize),
             post: None,
+            refused,
         })
     }
 
@@ -1132,6 +1152,7 @@ impl Gpu {
         let n = self.frame_bytes() as u64;
         enc.copy_buffer_to_buffer(&self.yuv_buf, 0, &self.staging[slot], 0, n);
         let idx = self.queue.submit([enc.finish()]);
+        told(&self.refused)?;
         let (tx, rx) = mpsc::channel();
         self.staging[slot]
             .slice(..)

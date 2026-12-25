@@ -17,7 +17,7 @@ use std::process::ExitCode;
 pub const USAGE: &str = "usage: kiln render <scene.kiln> [--mode fast|pt|blender] [--engine cycles|eevee|kiln-cycles] [--frames 0..59|0,30] [--res WxH|N%] [-o out.png|out.mp4] [--stills 0,30] [--spp N] [--denoise oidn|kiln|off] [--cam Name] [--parts 2]
   default mode: fast (eevee scene) or pt (cycles) when they keep the whole scene, else blender; default out: renders/ next to the scene
   --engine: eevee / cycles = Blender EEVEE / Blender Cycles in blender mode (always Blender); kiln-cycles = the standalone Cycles build in KILN_CYCLES (Cycles XML, not Blender; implies --mode blender)
-  --spp: samples per pixel of this render (default: fast 32, pt/blender the scene's render spp)
+  --spp: samples per pixel of this render (default: fast 32, a still at half size or less 8; pt/blender the scene's render spp)
   --parts 2 (3, ...): a large pt picture in 2 x 2 parts, for sizes that need too much memory at once: --res 3840x2160 --parts 2
   --layers all|depth,object,...: the picture taken apart, as passes in <out>.exr beside it; --layers-as png: as pictures (docs/LAYERS.md)
   --keep, --keep=10m: the scene stays loaded for the next render --keep, until 5 minutes pass, `kiln keep stop`, or another

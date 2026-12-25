@@ -13,6 +13,7 @@ jolteon-cpu = { path = "../../vendor/jolteon/crates/jolteon-cpu" }
 jolteon-gpu = { path = "../../vendor/jolteon/crates/jolteon-gpu", default-features = false }
 kiln-ir = { path = "../kiln-ir" }
 kiln-mat = { path = "../kiln-mat" }
+kiln-geo = { path = "../kiln-geo" }
 kiln-io = { path = "../kiln-io" }
 # Blender's Glare node on the GPU for the path tracer's `bloom` (replaces jolteon's CPU port).
 kiln-comp = { path = "../kiln-comp", features = ["jolteon"] }

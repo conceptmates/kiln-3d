@@ -288,7 +288,14 @@ kernel void kernel_kiln_mat_rays(
         for (uint layer = 0u; layer < 4u; ++layer) {
             HitInfo th;
             if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o, d, t0, fp.cam_fwd_far.w, th, false, MASK_ALL_VISIBLE, prim_bxi, 0.0f)) break;
-            if (mats[resolve_mat_idx(instances[th.inst_id], th.prim_id, tri_mats)].trans_col_w.w <= 1e-3f) {
+            // kiln patch k188: glass by a graph has no transmission among its constants. Is it glass all over (LOBE_ALL_GLASS = 1 << 22), the ray
+            // goes on through its own far walls as through those of any glass. If only a part of it is, it goes on through a far wall right where it
+            // starts (`kiln_refract`: a ball, a bottle at the height of the camera, a pane seen nearly head-on) and ends at any other.
+            // All of this is read behind the call above: two values more kept over it left 54 to 62 blocks of 8 x 4 pixels wrong (see `KILN_CALL`).
+            uint own_mat = resolve_mat_idx(instances[prim.inst_id], prim.prim_id, tri_mats), th_mat = resolve_mat_idx(instances[th.inst_id], th.prim_id, tri_mats);
+            bool own = th.inst_id == prim.inst_id && th_mat == own_mat &&
+                       ((as_type<uint>(mats[own_mat].tex_ids_b.w) & 4194304u) != 0u || (layer == 0u && th.t < 24.0f * t0));
+            if (mats[th_mat].trans_col_w.w <= 1e-3f && !own) {
                 fl |= 17u;
                 aux1.w = th.inst_id;
                 km_aux[idx * 4u + 2u] = uint4(as_type<uint>(th.t), as_type<uint>(th.u), as_type<uint>(th.v), th.prim_id);

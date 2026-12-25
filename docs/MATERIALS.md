@@ -156,6 +156,11 @@ in it: `kiln warm --graphs` compiles those too, minutes of CPU time on NVIDIA. O
   soft edge of particles take the surface as solid.
 - Glass by graph: where `transmission` varies over the surface, light treats all of it as solid, so its shadow is a full
   one; a plain number (`transmission = 1`) casts the light shadow of glass. Blender's shadows of glass are full ones too.
+  Fast mode shows what stands behind such a glass if the graph makes all of it glass (seen through another glass it looks
+  solid). If a part of it is solid, such as a label painted on a bottle, or if the graph reads a value that has a picture on the
+  line, you see one of two, by the shape and the angle: through a ball, a bottle at the height of the camera or a pane seen nearly
+  head-on what stands behind, but not what is painted on the far wall; from elsewhere mostly the object's own far wall. The path
+  tracer shows both.
 - Fast mode: on skin (`subsurface=`) and on what is seen through glass, a cut-out by graph casts the shadow of a solid
   surface; with motion blur the holes move like the card they are in.
 - `image()` takes a picture file, not a picture inside a GLB (that one goes on the line as `base_tex=`).

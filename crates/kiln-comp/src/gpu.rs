@@ -143,7 +143,8 @@ pub struct Comp {
 /// to 256 MB at a time, is what a card does not have beside a large scene and the denoiser.
 const BLOCK: u64 = 8 << 20;
 
-pub(crate) fn memory_hints() -> wgpu::MemoryHints {
+/// How Kiln's compositors take memory from the card: little at a time.
+pub fn memory_hints() -> wgpu::MemoryHints {
     wgpu::MemoryHints::Manual {
         suballocated_device_memory_block_size: BLOCK..BLOCK,
     }
@@ -166,6 +167,15 @@ fn card_full(bytes: u64) -> Error {
     ))
 }
 
+/// What the card said, in Kiln's words: with the free megabytes when it is about memory. For `Device::on_uncaptured_error`, where
+/// wgpu ends the thread if nobody listens.
+pub fn card_error(e: &wgpu::Error) -> Error {
+    match e {
+        wgpu::Error::OutOfMemory { .. } => card_full(BLOCK),
+        e => gpu_err(e.to_string()),
+    }
+}
+
 /// `f`, and what the card refused of it. wgpu reports that beside the call, and a report nobody takes ends the thread.
 fn asked<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> (T, Option<Error>) {
     use wgpu::ErrorFilter as F;
@@ -176,11 +186,7 @@ fn asked<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> (T, Option<Error>) 
         // memory first: the others follow from a buffer that is not there
         said = said.or(pollster::block_on(s.pop()));
     }
-    let e = said.map(|e| match e {
-        wgpu::Error::OutOfMemory { .. } => card_full(BLOCK),
-        e => gpu_err(e.to_string()),
-    });
-    (r, e)
+    (r, said.map(|e| card_error(&e)))
 }
 
 pub(crate) fn gpu_err(msg: impl Into<String>) -> Error {

@@ -28,7 +28,7 @@ kiln edit shot.kiln 'add part=mug name=Mug at=0,0,0.75; light Key aim=Mug'   # c
 kiln inspect shot.kiln what=frame,contacts sel=Mug   # measured: size in the picture, what floats, what is cut
 kiln edit shot.kiln undo                          # takes back the last edit
 kiln check shot.kiln                              # errors with line, column and a hint; must say ok
-kiln render shot.kiln --mode fast --stills 0,24,47   # quick look at three frames, PNGs in renders/
+kiln render shot.kiln --mode fast --frames 0,24,47   # quick look at three frames, PNGs in renders/
 kiln render shot.kiln -o final.png                # final still, in the scene's own mode
 kiln render shot.kiln --frames 0..47 -o final.mp4 # final film
 ```

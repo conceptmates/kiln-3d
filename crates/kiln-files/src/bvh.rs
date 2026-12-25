@@ -166,10 +166,8 @@ pub fn read(b: &[u8], o: &Opts) -> Result<Model, Error> {
         n.r = [-std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2];
         m.nodes.push(n);
         let up = m.nodes.len() - 1;
-        for i in 0..up {
-            if m.nodes[i].parent.is_none() {
-                m.nodes[i].parent = Some(up);
-            }
+        for n in &mut m.nodes[..up] {
+            n.parent.get_or_insert(up);
         }
     }
     Ok(m)

@@ -22,6 +22,10 @@ These are lines for `edit`. In the scene file they become plain keys (`base_tex=
 | `pano=` | a 360° picture around the scene, twice as wide as high: a photo, or a `.hdr` or `.exr` that holds light. It lights the scene too, with its sun; with `ground=` things stand in it ([LOOKS.md](LOOKS.md)) |
 | `by=` `licence=` `page=` | who made it, what may be done with it, where it was |
 
+Picture files from 256 KB on are kept decoded in `.kiln-cache/pictures` beside the scene (1 GB at most for all scenes of that folder
+together, those not used for the longest time go), found by what is in them: the next program has them at once. The folder can be
+deleted at any time.
+
 ## Far land from one photo
 
 `add photo=<link or file> name=Coast far=4000` puts one photo of a mountain, a coast or a city behind the scene, where the camera

@@ -7,6 +7,7 @@ target/
 __pycache__/
 *.pyc
 !docs/img/*.png
+!presets/particles/*.png
 !vendor/jolteon/crates/jolteon-cpu/tests/fixtures/*.exr
 __pycache__/
 *.pyc

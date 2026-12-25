@@ -451,9 +451,9 @@ impl Sim {
             }
             f
         };
-        for a in 0..3 {
+        for (a, vel) in self.vel.iter_mut().enumerate() {
             let o = face(a);
-            self.vel[a].each(|i, v| if busy.at(i) { v + dt * force(std::array::from_fn(|b| i[b] as f32 + o[b]), a) } else { v });
+            vel.each(|i, v| if busy.at(i) { v + dt * force(std::array::from_fn(|b| i[b] as f32 + o[b]), a) } else { v });
         }
     }
 

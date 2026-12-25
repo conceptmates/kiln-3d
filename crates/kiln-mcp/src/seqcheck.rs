@@ -1192,7 +1192,7 @@ sound from motion of an object or camera on screen: vol_from=\"Car.speed 0:0.1,2
 sound from a place: at=Car (or at=3,0,1) near=2: pans and gets quieter from 2 m on, heard from the camera
 sound of physics hits: sound knocks hits=Ball,Box* frames=1..240 (built from the material; kind=wood|metal|glass|stone|plastic|rubber|soft, or file=knock.wav)
 seq loudness=-14 peak=-1: LUFS and true-peak limit of the mix
-higher ch draws on top; frames inclusive; text pos 0..1 from top-left. render (no Blender, GPU encode): no frames or a range = the MP4 with AAC audio, reviewed (scene strips 8 samples; mode=fast out=x.mp4 = 1-sample draft); listed frames or mode=fast = a contact sheet. inspect what=seq: the edit per channel, sounds, mix peak and every item with its fix.";
+higher ch draws on top; frames inclusive; text pos 0..1 from top-left. render (no Blender, GPU encode): no frames or a range = the MP4 with AAC audio, reviewed (each scene strip as its scene says, pt or fast; mode=fast out=x.mp4 = all fast, 32 samples; spp=8 about 4 times quicker); listed frames or mode=fast = a contact sheet. inspect what=seq: the edit per channel, sounds, mix peak and every item with its fix.";
 
 #[cfg(feature = "render")]
 pub mod text {

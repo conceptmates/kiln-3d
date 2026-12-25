@@ -235,6 +235,44 @@ impl FrameDeltas {
         self.camera.is_none() && !self.changes_scene()
     }
 
+    /// `d` on top of this: what both name is as `d` has it.
+    pub(crate) fn add(&mut self, d: &FrameDeltas) {
+        if d.is_empty() {
+            return;
+        }
+        fn over<T: Copy>(to: &mut Vec<(u32, T)>, d: &[(u32, T)], both: impl Fn(T, T) -> T) {
+            let mut at: std::collections::HashMap<u32, usize> = to.iter().enumerate().map(|(k, x)| (x.0, k)).collect();
+            for &(i, v) in d {
+                match at.get(&i) {
+                    Some(&k) => to[k].1 = both(to[k].1, v),
+                    None => {
+                        at.insert(i, to.len());
+                        to.push((i, v));
+                    }
+                }
+            }
+        }
+        over(&mut self.transforms, &d.transforms, |_, v| v);
+        over(&mut self.visibility, &d.visibility, |_, v| v);
+        over(&mut self.lights, &d.lights, |_, v| v);
+        over(&mut self.materials, &d.materials, |a, b| MaterialParams {
+            base_color: b.base_color.or(a.base_color),
+            metalness: b.metalness.or(a.metalness),
+            roughness: b.roughness.or(a.roughness),
+            emission_color: b.emission_color.or(a.emission_color),
+            emission_strength: b.emission_strength.or(a.emission_strength),
+        });
+        if !d.joint_rows.is_empty() {
+            self.joint_rows.clone_from(&d.joint_rows);
+        }
+        if !d.morph_weights.is_empty() {
+            self.morph_weights.clone_from(&d.morph_weights);
+        }
+        if d.camera.is_some() {
+            (self.camera, self.rays) = (d.camera, d.rays.clone());
+        }
+    }
+
     /// Something besides the camera changes (so temporal history must not be reused).
     ///
     /// ```

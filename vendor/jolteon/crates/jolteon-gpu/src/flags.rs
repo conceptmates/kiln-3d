@@ -139,6 +139,8 @@ const _: () = {
             LOBE_GLASS_TINT,
             LOBE_CLEAR_SHADOW,
             LOBE_FOG_IN,
+            LOBE_GRAPH_GLASS,
+            LOBE_ALL_GLASS,
         ]),
         "two material flags share a bit"
     );

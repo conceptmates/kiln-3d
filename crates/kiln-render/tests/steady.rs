@@ -1,6 +1,8 @@
 //! The same picture asked for twice is the same picture. On Apple cards `fast` once left blocks of 8 x 4 pixels wrong,
 //! others in every render, up to 400 in a small still with fog, fire or a shadow catcher (kiln patch k144).
-//! Needs a GPU (skips without one unless `KILN_REQUIRE_GPU=1`); run it alone on the graphics card.
+//! Needs a GPU (skips without one unless `KILN_REQUIRE_GPU=1`); run it alone on the graphics card. For a rare fault:
+//! `KILN_STEADY_TIMES=50` draws each picture that often again, `KILN_STEADY_ONLY="graph, pt, session true"` only those with this in
+//! their name.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,16 +17,23 @@ const HEAD: &str = "kiln 1\nscene t\ntimeline fps=24 frames=1..8\nrender res=480
      cam Eye pos=0,-5,1.4 rot=85,0,0 lens=35\n";
 const THINGS: &str = "obj B mesh=ball mat=Red pos=-0.6,0,0.4\nobj C mesh=box mat=White pos=0.9,0,0.5\n\
      obj Lab mesh=card mat=Label pos=0.9,-0.6,1 rot=90,0,0\n";
+const GLASS: &str = "mat Glass base=1,1,1 transmission=1 rough=0 ior=1.45\nobj G mesh=ball mat=Glass pos=0.2,-1.2,0.4\n\
+     obj K mesh=box mat=Glass pos=1.4,-1.5,0.2 scale=0.4\n";
 const DAY: &str = "world color=0.5,0.55,0.6 strength=0.6\nlight Sun sun strength=3 angle=1 rot=40,0,30\n";
 
-/// Blocks of 8 x 4 pixels in which the two pictures differ.
+/// Blocks of 8 x 4 pixels in which the two pictures differ; says where the first one is and how far off.
 fn blocks(a: &[u8], b: &[u8]) -> usize {
-    let mut hit = vec![false; (W.div_ceil(8) * H.div_ceil(4)) as usize];
+    let mut hit = vec![0u8; (W.div_ceil(8) * H.div_ceil(4)) as usize];
     for (i, (x, y)) in a.iter().zip(b).enumerate() {
         let (px, py) = (i as u32 / 4 % W, i as u32 / 4 / W);
-        hit[(py / 4 * W.div_ceil(8) + px / 8) as usize] |= x != y;
+        let block = &mut hit[(py / 4 * W.div_ceil(8) + px / 8) as usize];
+        *block = x.abs_diff(*y).max(*block);
     }
-    hit.iter().filter(|h| **h).count()
+    if let Some(i) = hit.iter().position(|h| *h > 0) {
+        let i = i as u32;
+        eprintln!("a block at {},{} is up to {} steps off", i % W.div_ceil(8) * 8, i / W.div_ceil(8) * 4, hit[i as usize]);
+    }
+    hit.iter().filter(|h| **h > 0).count()
 }
 
 fn session() -> Result<Session, String> {
@@ -45,6 +54,9 @@ fn a_picture_is_the_same_every_time() {
     };
     let floor = "obj Floor mesh=wall mat=Wall";
     let plain = format!("{DAY}{floor}\n{THINGS}");
+    // a graph on a leaf, a solid ball under a clear copy of itself (k182), a ball of glass and a block of it on the floor (k188)
+    let graphs = format!("mat Cut {{ alpha = obj.x > 0 }} base=0.2,0.5,0.1 rough=0.7 alpha=mask\nmat Clear base=1,1,1,0 alpha=blend\n\
+         obj Leaf mesh=card mat=Cut pos=-0.6,-0.7,0.5 rot=90,0,0\nobj Copy mesh=ball mat=Clear pos=-0.6,0,0.4\n{GLASS}");
     let scenes = [
         ("a floor that only catches shadows", format!("{DAY}{floor} shadow_catcher=true\n{THINGS}")),
         ("a body of fog before a glowing floor", "world color=0,0,0\nobj Floor mesh=wall mat=Glow\nmat v volume=2 volume_color=0,0,0\n\
@@ -53,8 +65,14 @@ fn a_picture_is_the_same_every_time() {
         ("a fire", format!("{plain}smoke Fire pos=0,-0.8,0 fire=1 radius=0.25 detail=24 size=1,1,1.5 warm=0.5\n")),
         ("haze", plain.replacen("strength=0.6", "strength=0.6 fog=0.05", 1)),
         ("no fog, no catcher", plain.clone()),
+        ("glass on the floor", format!("{plain}{GLASS}")),
+        ("a graph that cuts holes", format!("{plain}{graphs}")),
+        ("the same graph without holes", format!("{plain}{}", graphs.replacen("alpha = obj.x > 0", "base = (obj.x > 0) ? #123 : #cde", 1))),
     ];
     let req = RenderRequest::fast_final(W, H, 4);
+    let traced = RenderRequest { denoise: kiln_render::Denoise::Off, ..RenderRequest::pt(W, H, 4) };
+    let times: usize = std::env::var("KILN_STEADY_TIMES").map_or(4, |t| t.parse().expect("a number"));
+    let only = std::env::var("KILN_STEADY_ONLY").unwrap_or_default();
     let mut bad = Vec::new();
     for beside in [false, true] {
         let stop = AtomicBool::new(false);
@@ -71,15 +89,21 @@ fn a_picture_is_the_same_every_time() {
             for (name, text) in &scenes {
                 s.load(&scene(text), &mut Assets::new(".")).unwrap();
                 s.set_frame(5).unwrap();
-                let mut one = || {
-                    s.reset_history(); // each picture on its own
-                    s.render(&req).unwrap().rgba
-                };
-                let first = one();
-                let off: Vec<usize> = (0..4).map(|_| blocks(&first, &one())).collect();
-                eprintln!("{name}, second session {beside}: blocks that differ from the first picture {off:?}");
-                if off.iter().any(|n| *n > 0) {
-                    bad.push(format!("{name}, second session {beside}: {off:?} blocks"));
+                // the graphs and the glass also with `pt`, whose kernels run them on their own
+                for (mode, req) in [("fast", &req), ("pt", &traced)].into_iter().take(if name.contains("graph") || name.contains("glass") { 2 } else { 1 }) {
+                    if !only.split(", ").all(|o| format!("{name}, {mode}, second session {beside}").contains(o)) {
+                        continue;
+                    }
+                    let mut one = || {
+                        s.reset_history(); // each picture on its own
+                        s.render(req).unwrap().rgba
+                    };
+                    let first = one();
+                    let off: Vec<usize> = (0..times).map(|_| blocks(&first, &one())).collect();
+                    eprintln!("{name}, {mode}, second session {beside}: blocks that differ from the first picture {off:?}");
+                    if off.iter().any(|n| *n > 0) {
+                        bad.push(format!("{name}, {mode}, second session {beside}: {off:?} blocks"));
+                    }
                 }
             }
             stop.store(true, Ordering::Relaxed);

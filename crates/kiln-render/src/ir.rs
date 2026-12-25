@@ -12,10 +12,13 @@ use crate::error::{load_err, Result};
 use crate::gltf_scene::{GltfOptions, GltfScene};
 use crate::lamps::Lamps;
 use crate::lens::Lens;
+use crate::pictures::Pictures;
 use crate::source::{FrameDeltas, MaterialParams, SceneSnapshot, SceneSource};
+use kiln_io::export::Exported;
 use kiln_io::glb::Assets;
 use kiln_ir::{Change, ChangeSet, Id, ObjKind, Scene};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// How to load a kiln-ir scene.
 #[derive(Clone, Debug)]
@@ -97,8 +100,8 @@ pub(crate) struct IrEdit {
     pub(crate) look: Option<Look>,
 }
 
-/// Export `scene` and read it. `eye` has the camera as it is written.
-fn read(scene: &Scene, eye: &Scene, assets: &mut Assets, opts: &IrOptions) -> Result<(GltfScene, kiln_io::export::Exported, GltfOptions)> {
+/// Export `scene` and read it. `eye` has the camera as it is written. The pictures are for its material graphs too.
+fn read(scene: &Scene, eye: &Scene, assets: &mut Assets, opts: &IrOptions) -> Result<(GltfScene, Exported, GltfOptions, Arc<Pictures>)> {
     let t = kiln_io::times::step("export");
     let ex = kiln_io::export::parts(scene, assets);
     drop(t);
@@ -145,6 +148,7 @@ fn read(scene: &Scene, eye: &Scene, assets: &mut Assets, opts: &IrOptions) -> Re
         h.retain(|n| n.as_str().is_none_or(|n| !keyed(n)));
     }
     let mut g = opts.gltf.clone();
+    let kept = Pictures::new(g.pictures.clone().unwrap_or_else(|| assets.base.join(".kiln-cache").join("pictures")));
     g.dynamic_all = scene.objects.len() <= opts.max_editable_objects;
     if !g.dynamic_all {
         let keyed: std::collections::HashSet<Id> = ex.shown.iter().map(|t| t.target).collect();
@@ -154,23 +158,50 @@ fn read(scene: &Scene, eye: &Scene, assets: &mut Assets, opts: &IrOptions) -> Re
         g.aspect = Some(scene.render.res[0] as f32 / scene.render.res[1] as f32);
     }
     let t = kiln_io::times::step("read glTF");
-    let mut gltf = GltfScene::from_parts(&scene.name, parts.root, &parts.bufs, &ex.extras, &g)?;
+    let mut gltf = GltfScene::with_pictures(&scene.name, parts.root, &parts.bufs, &ex.extras, &g, Some(kept.clone()))?;
     // the file's camera is the first one; [`Lens`] looks through any other
     if let Some(c) = eye.objects.iter().find_map(|o| if let ObjKind::Camera(c) = &o.kind { Some(c) } else { None }) {
         gltf.see_from(c.near(kiln_ir::Mode::Pt));
     }
     drop(t);
-    Ok((gltf, ex, g))
+    Ok((gltf, ex, g, kept))
 }
 
 /// `s` with nothing in it but its lights, its cameras, what they hang on, and the glow of the materials `glow`: small, and read
-/// by the same code as the whole scene, so the numbers are the same to the last bit. The objects keep their places in the list.
-fn bare(s: &Scene, glow: &[Id]) -> Scene {
+/// by the same code as the whole scene, so the numbers are the same to the last bit. Also the places its objects have in `s`.
+fn bare(s: &Scene, glow: &[Id]) -> (Scene, Vec<usize>) {
+    let at: HashMap<Id, usize> = s.objects.iter().enumerate().map(|(i, o)| (o.id, i)).collect();
+    // what a key shows and hides is part of the lamps
+    let shown = s.clips.iter().flat_map(|c| &c.tracks).filter(|t| t.prop == kiln_ir::Prop::Vis).filter_map(|t| at.get(&t.target).copied());
+    let mut keep = vec![false; s.objects.len()];
+    for i in (0..s.objects.len()).filter(|i| is_cl(&s.objects[*i])).chain(shown) {
+        let mut next = Some(i);
+        while let Some(i) = next.filter(|i| !keep[*i]) {
+            keep[i] = true;
+            next = s.objects[i].parent.and_then(|p| at.get(&p).copied());
+        }
+    }
+    // these name others that may count: everything stays
+    let names = |o: &kiln_ir::Object| !o.cons.is_empty() || !o.rig.is_empty() || o.parent_bone.is_some();
+    if s.clips.iter().any(|c| c.src.is_some()) || s.objects.iter().zip(&keep).any(|(o, k)| *k && names(o)) {
+        keep.fill(true);
+    }
+    let kept = |id: Id| at.get(&id).is_some_and(|i| keep[*i]);
     let mut b = Scene::new(&s.name);
     (b.rev, b.next_id) = (s.rev, s.next_id);
-    (b.timeline, b.render, b.clips, b.extras) = (s.timeline.clone(), s.render.clone(), s.clips.clone(), s.extras.clone());
+    (b.timeline, b.render, b.extras) = (s.timeline.clone(), s.render.clone(), s.extras.clone());
+    for c in &s.clips {
+        b.clips.push(kiln_ir::Clip {
+            id: c.id,
+            name: c.name.clone(),
+            src: c.src.clone(),
+            bind: c.bind.iter().filter(|x| kept(x.1)).cloned().collect(),
+            tracks: c.tracks.iter().filter(|t| kept(t.target)).cloned().collect(),
+            extras: c.extras.clone(),
+        });
+    }
     b.world = kiln_ir::World { hdri: None, sky: None, pano: None, fog: None, fog_over: vec![], ..s.world.clone() };
-    for o in &s.objects {
+    for (o, _) in s.objects.iter().zip(&keep).filter(|x| *x.1) {
         let mut n = kiln_ir::Object::new(o.id, &o.name);
         (n.parent, n.xf, n.visible, n.pose) = (o.parent, o.xf, o.visible, o.pose);
         (n.rig, n.cons, n.parent_bone) = (o.rig.clone(), o.cons.clone(), o.parent_bone.clone());
@@ -190,7 +221,7 @@ fn bare(s: &Scene, glow: &[Id]) -> Scene {
         (n.emit, n.emit_strength) = (m.emit, m.emit_strength);
         b.materials.push(n);
     }
-    b
+    (b, keep.iter().enumerate().filter_map(|(i, k)| k.then_some(i)).collect())
 }
 
 /// The lights and the camera of an edited scene, for [`IrSource::relight`].
@@ -294,7 +325,7 @@ impl IrSource {
         }
         let out = read(scene, scene, assets, opts);
         assets.levels = None;
-        let (mut gltf, mut ex, g) = out?;
+        let (mut gltf, mut ex, g, kept) = out?;
         let clouds = std::mem::take(&mut ex.clouds);
         let gas = std::mem::take(&mut assets.gas);
         let liquid = std::mem::take(&mut assets.liquid);
@@ -303,7 +334,8 @@ impl IrSource {
         crate::share::share(gltf.snapshot_mut());
         drop(t);
         let t = kiln_io::times::step("strands and the rest");
-        gltf.attach_graphs(&ex.graphs, assets);
+        gltf.attach_graphs(&ex.graphs, assets, &kept);
+        drop(kept);
         gltf.trace_glass(scene.traces_water());
         // objects that baking the physics adds come after the scene's own
         let clouds = if clouds.is_empty() {
@@ -757,7 +789,12 @@ impl IrSource {
         look |= must;
         if look || !glow.is_empty() {
             let ids: Vec<Id> = glow.iter().map(|g| g.0).collect();
-            let mut read = |s: &Scene, eye: &Scene| read(&bare(s, &ids), eye, assets, &self.opts).map_err(|e| e.message);
+            let mut read = |s: &Scene, eye: &Scene| {
+                let (b, at) = bare(s, &ids);
+                let mut r = read(&b, eye, assets, &self.opts).map_err(|e| e.message)?;
+                r.0.renumber(&at);
+                Ok::<_, String>(r)
+            };
             let (was, now) = (read(prev, &self.prev)?.0, read(scene, to)?);
             let pbr = |g: &GltfScene, id: Id| {
                 let name = &scene.material(id)?.name;
@@ -776,7 +813,7 @@ impl IrSource {
                 (p.emission_color, p.emission_strength) = (Some(new.0), Some(new.1));
             }
             if look {
-                let (gltf, mut ex, _) = now;
+                let (gltf, mut ex, ..) = now;
                 let plain_light = |g: &GltfScene| g.snapshot().scene.lights.iter().all(|l| l.angular_profile.is_none());
                 let kinds = |g: &GltfScene| g.snapshot().scene.lights.iter().map(|l| (std::mem::discriminant(&l.kind), l.name.clone())).collect::<Vec<_>>();
                 if self.gltf.same_look(&was) && kinds(&was) == kinds(&gltf) && plain_light(&was) && plain_light(&gltf) {
@@ -955,6 +992,32 @@ mod tests {
         s.materials.push(kiln_ir::Material::new(id, "glass"));
         s.materials[0].transmission = 1.0;
         assert_eq!(limits(&s), (16, [4, 16, 16]));
+    }
+
+    /// In fast mode a ray goes on through the far walls of a glass by a graph if all of it is glass (k188). Where the graph reads a
+    /// value of the line that a picture changes, a part of it may be solid.
+    #[test]
+    fn a_graph_makes_all_of_a_thing_glass_only_if_no_part_can_be_solid() {
+        for (line, graph, want) in [
+            ("", "obj.x > -9", true),
+            ("", "obj.x > 0", false),
+            ("base=1,1,1", "base.x", true),
+            ("base=0,1,1", "base.x", false),
+            ("metal=1", "1 - metal", false),
+            ("base_tex=\"pine_bark.jpg\"", "obj.x > -9", true),
+            ("base=1,1,1 base_tex=\"pine_bark.jpg\"", "base.x - base.y < 0.3", false),
+            ("base=1,1,1 mr_tex=\"pine_bark.jpg\"", "base.x", true),
+            ("base=1,1,1 vcol=true", "base.x", false),
+            ("metal=0 mr_tex=\"pine_bark.jpg\"", "1 - metal", false),
+            ("emit=1,1,1 emit_tex=\"pine_bark.jpg\"", "emit.x", false),
+        ] {
+            let text = format!("kiln 1\nscene s\nmat G {{ transmission = {graph} }} {line}\nmesh m cube mat=G\nobj Box mesh=m\nobj Two mesh=m pos=2,0,0\ncam C pos=0,-5,0 rot=90,0,0\n");
+            let s = kiln_lang::parse(&text).unwrap();
+            let src = IrSource::new(&s, &mut Assets::new("../kiln-io/tests/fixtures"), &IrOptions::default()).unwrap();
+            let flags = src.snapshot().scene.materials.iter().find(|m| m.name == "G").unwrap().pbr.flags;
+            assert_ne!(flags & jolteon_ir::LOBE_GRAPH_GLASS, 0, "{text}");
+            assert_eq!(flags & jolteon_ir::LOBE_ALL_GLASS != 0, want, "{text}");
+        }
     }
 
     /// `kiln view` tells the session that the camera moved, looks from elsewhere, and comes back with the next frame.

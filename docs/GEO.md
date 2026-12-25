@@ -133,7 +133,8 @@ obj Path mesh=Path disp="stones.png" height=0.05,0.5 dice=2
   colour, roughness and shape: `mat Rock { n = noise(obj, 2, detail=8); base = ramp(n, #333, #998); bump = n*0.3 }` and
   `obj Rock mesh=Ball subsurf=4 disp=bump`. Heights are in metres, `height=` is a factor (default 1). No UVs needed with
   `obj` or `gen`. Each material slot has its own; one without bump stays flat. The renderer then shades the real surface,
-  not the bump again. A bump that changes over time is an error, and `view` counts as straight above.
+  not the bump again. A bump that changes over time is an error, `view` counts as straight above, and `rough`, `base` and the
+  other values of the line are its numbers without its pictures.
 - `height=H,MID`: metres from black to white; the grey MID stays in place (default 0: black).
 - The mesh is cut finer where the camera needs it: `dice=` pixels per triangle edge (default 4, 1 to 3 for close-ups),
   from the nearest place the camera takes in the shot. It is chosen once per shot, so nothing pops. At most 6 M triangles.

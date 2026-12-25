@@ -14,7 +14,7 @@
 use super::*;
 use jolteon_gpu::upload::GpuMaterial;
 use jolteon_gpu::LinearFrame;
-use jolteon_ir::material::{LOBE_ALPHA_BLEND, LOBE_ALPHA_MASK, LOBE_TRANSMISSION, LOBE_UNLIT, LOBE_VERTEX_COLOR};
+use jolteon_ir::material::{LOBE_ALPHA_BLEND, LOBE_ALPHA_MASK, LOBE_GRAPH_GLASS, LOBE_TRANSMISSION, LOBE_UNLIT, LOBE_VERTEX_COLOR};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -159,6 +159,9 @@ fn flat(_: usize, m: &GpuMaterial) -> GpuMaterial {
         m.tex_ids_a[0] = m.tex_ids_b[0].to_bits() as i32;
         m.det8[3] = 0.0;
         bits &= !LOBE_VERTEX_COLOR;
+    }
+    if m.trans_col_w[3] > 0.3 {
+        bits |= LOBE_GRAPH_GLASS; // it still gives way to another thing in the same place, as in the picture (k188)
     }
     m.trans_col_w[3] = 0.0;
     m.tex_ids_b[3] = f32::from_bits((bits | LOBE_UNLIT) & !LOBE_TRANSMISSION);

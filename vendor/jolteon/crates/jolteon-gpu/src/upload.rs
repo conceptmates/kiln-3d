@@ -8,7 +8,7 @@ use jolteon_cpu::env::BakedEnv;
 use jolteon_cpu::sampler::parallel_for_chunks;
 use jolteon_ir::{
     Camera, CameraProjection, DecalPreset, GrainKind, LightKind, Mat4, RenderConfig, Scene,
-    TextureMapping, Vec2, Vec3, WearSubstrate, LOBE_ALPHA_BLEND, LOBE_ALPHA_MASK, LOBE_CLEAR_SHADOW, LOBE_CULL_BACK, LOBE_TRANSMISSION, LOBE_UNLIT, PI,
+    TextureMapping, Vec2, Vec3, WearSubstrate, LOBE_ALPHA_BLEND, LOBE_ALPHA_MASK, LOBE_CLEAR_SHADOW, LOBE_CULL_BACK, LOBE_GRAPH_GLASS, LOBE_TRANSMISSION, LOBE_UNLIT, PI,
 };
 
 /// TLAS hardware visibility masks (shared by Metal 3 and Vulkan 1.2).
@@ -699,12 +699,15 @@ pub fn plan_instanced_scene_dyn(
     let transl = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_some_and(|m| m.pbr.diffuse_transmission_weight > 0.0);
     // kiln patch k83: a subsurface walk stays inside its own instance, so those objects keep one too.
     let sss = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_some_and(|m| m.textures.kiln_sss[3] > 0.0);
+    // kiln patch k188: glass by a graph is solid to shadow rays, but a ray that meets it asks what else lies in that place.
+    let by_graph = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_some_and(|m| m.pbr.flags & LOBE_GRAPH_GLASS != 0);
     // kiln patch k150: light rays pass through unlit surfaces (k42), so an object with nothing else stays out of their search.
     // Clear glass (k118) does not: they look for its tint.
     let lit = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_none_or(|m| m.pbr.flags & (LOBE_UNLIT | LOBE_CLEAR_SHADOW) != LOBE_UNLIT);
     let mut own = vec![false; scene.objects.len()];
     let mut solid = vec![false; scene.objects.len()];
     let mut unlit = vec![false; scene.objects.len()];
+    let mut glass = vec![false; scene.objects.len()];
     // kiln patch k138: a mesh is looked through once, not once for each object that has it; the closed ones all at once
     let mut mats: Vec<Option<Vec<u32>>> = vec![None; scene.meshes.len()];
     let mut ask = vec![false; scene.meshes.len()];
@@ -718,7 +721,8 @@ pub fn plan_instanced_scene_dyn(
         };
         solid[oi] = uses(&transl);
         ask[obj.mesh_idx] |= solid[oi];
-        own[oi] = uses(&sss);
+        glass[oi] = uses(&by_graph);
+        own[oi] = glass[oi] || uses(&sss); // not merged with solid things: each hit on the group would ask for glass
         unlit[oi] = !uses(&lit);
     }
     let ask: Vec<usize> = (0..ask.len()).filter(|&i| ask[i]).collect();
@@ -731,9 +735,11 @@ pub fn plan_instanced_scene_dyn(
     ask.iter().zip(&found).for_each(|(&i, f)| closed[i] = f.get() == Some(&true));
     visible_objs.iter().for_each(|&oi| solid[oi] &= closed[scene.objects[oi].mesh_idx]);
 
-    // 2. Bucket single-use objects by `(mask, has_normals, has_tangents)` to coalesce `>= 4` into static BLASes.
+    // 2. Bucket single-use objects by `(mask, alpha, transmissive, has_normals, has_tangents)` to coalesce `>= 4` into static BLASes.
+    // kiln patch k186: among things that the camera does not see the mask alone does not tell which are cut out.
+    type Bucket = (u32, bool, bool, bool, bool);
     let can_pack_16 = mat_cap < 65_535 && visible_objs.len() * 2 < 65_535;
-    let mut static_buckets: std::collections::BTreeMap<(u32, bool, bool), Vec<usize>> =
+    let mut static_buckets: std::collections::BTreeMap<Bucket, Vec<usize>> =
         std::collections::BTreeMap::new();
     let mut obj_info: Vec<(usize, bool, bool, u32, bool, bool)> = Vec::with_capacity(visible_objs.len());
     for &oi in &visible_objs {
@@ -772,12 +778,12 @@ pub fn plan_instanced_scene_dyn(
         // Coalesce small/medium single-use static objects (`<= 50k` tris each); leave mega-meshes
         // as individual BLASes so the GPU BVH builder can construct them concurrently.
         if can_pack_16 && mesh_ref_count[obj.mesh_idx] == 1 && mesh.drawn().1 <= 50_000 && !is_dyn(oi) && !solid[oi] && !own[oi] {
-            static_buckets.entry((mask, has_normals, has_tangents)).or_default().push(oi);
+            static_buckets.entry((mask, inst_alpha, inst_trans, has_normals, has_tangents)).or_default().push(oi);
         }
     }
 
     let mut is_coalesced_obj = vec![false; scene.objects.len()];
-    let mut coalesced_groups: Vec<((u32, bool, bool), Vec<usize>)> = Vec::new();
+    let mut coalesced_groups: Vec<(Bucket, Vec<usize>)> = Vec::new();
     for (key, objs) in static_buckets {
         if objs.len() >= 4 {
             for &oi in &objs {
@@ -852,7 +858,7 @@ pub fn plan_instanced_scene_dyn(
         let inst_flags = u32::from(has_normals) * inst::NORMALS
             | u32::from(has_tangents) * inst::TANGENTS
             | u32::from(inst_alpha) * inst::ALPHA
-            | u32::from(inst_trans) * inst::TRANSMISSIVE
+            | u32::from(inst_trans || glass[oi]) * inst::TRANSMISSIVE
             | u32::from(solid[oi]) * inst::SOLID // kiln patch k82
             | obj.kiln_vary << crate::flags::ROW_SHIFT; // kiln patch m19
         let holdout = u32::from(obj.kiln_holdout) << 30; // kiln patch k117
@@ -881,9 +887,7 @@ pub fn plan_instanced_scene_dyn(
     // Append per-sub-object `packed_oid` records after `tlas_instances.len()` in `gpu_instances`.
     let tlas_total_final = tlas_instances.len() + coalesced_groups.len();
     let mut extra_oid_records: Vec<GpuInstance> = Vec::new();
-    for ((mask, has_normals, has_tangents), objs) in coalesced_groups {
-        let inst_alpha = mask == MASK_ALPHA_SHADOW || mask == MASK_ALPHA_NOSHADOW;
-        let inst_trans = mask == MASK_TRANS_SHADOW || mask == MASK_TRANS_NOSHADOW;
+    for ((mask, inst_alpha, inst_trans, has_normals, has_tangents), objs) in coalesced_groups {
         any_alpha |= inst_alpha;
         any_trans |= inst_trans;
 

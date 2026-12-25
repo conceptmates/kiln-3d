@@ -9,6 +9,7 @@ use crate::anim::{affine_rows, Interp, NodeGraph, NodeLocal, Track};
 use crate::error::{input_err, load_err, Result};
 use crate::extras::{self, ExtrasOptions, Glb};
 use crate::lamps::AreaNode;
+use crate::pictures::Pictures;
 use crate::source::{DeformSpec, FrameDeltas, LightState, SceneSnapshot, SceneSource, Timeline};
 use gltf::animation::util::ReadOutputs;
 use gltf::animation::Interpolation;
@@ -18,6 +19,7 @@ use jolteon_ir::{Camera, Mat4, Scene, Vec3};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Per-vertex xyz triples read from a glTF accessor.
 type Vec3s = Vec<[f32; 3]>;
@@ -39,6 +41,8 @@ pub struct GltfOptions {
     /// Nodes that stay instances of their own without it, because something else than the file changes them (keys that
     /// hide and show).
     pub dynamic_nodes: Vec<usize>,
+    /// Folder for the larger pictures once they are decoded; the next program finds them there.
+    pub pictures: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,7 +184,19 @@ impl GltfScene {
 
     /// Load from a glTF document in memory with its buffers, as [`kiln_io::export::parts`] makes it: a buffer without a
     /// `uri` is the one of its number, pictures with one are read from that file.
-    pub fn from_parts(name: &str, mut root: Value, bufs: &[impl AsRef<[u8]>], ex: &Value, opts: &GltfOptions) -> Result<Self> {
+    pub fn from_parts(name: &str, root: Value, bufs: &[impl AsRef<[u8]>], ex: &Value, opts: &GltfOptions) -> Result<Self> {
+        Self::with_pictures(name, root, bufs, ex, opts, None)
+    }
+
+    /// [`GltfScene::from_parts`] with the pictures in `kept`, where the caller will look for more.
+    pub(crate) fn with_pictures(
+        name: &str,
+        mut root: Value,
+        bufs: &[impl AsRef<[u8]>],
+        ex: &Value,
+        opts: &GltfOptions,
+        kept: Option<Arc<Pictures>>,
+    ) -> Result<Self> {
         // WebP images (`EXT_texture_webp`) decode with kiln-io's decoder (jolteon k60).
         jolteon_cpu::loaders::kiln_set_webp_decoder(kiln_io::webp::decode);
         jolteon_cpu::loaders::kiln_set_jpeg_decoder(kiln_io::photo::read_jpeg);
@@ -318,7 +334,9 @@ impl GltfScene {
         let mut scene = Scene { kiln_no_edges: true, ..Scene::default() };
         let t = kiln_io::times::step("jolteon loader");
         let bufs: Vec<&[u8]> = bufs.iter().map(AsRef::as_ref).collect();
-        let (_, mut map) = jolteon_cpu::loaders::kiln_load_parts(&mut scene, &jval(&root), &bufs, name).map_err(load_err)?;
+        let kept = kept.or_else(|| opts.pictures.clone().map(Pictures::new));
+        let load = || jolteon_cpu::loaders::kiln_load_parts(&mut scene, &jval(&root), &bufs, name);
+        let (_, mut map) = jolteon_cpu::loaders::kiln_with_pictures(kept.map(|k| k as _), load).map_err(load_err)?;
         drop(t);
         // Blender's glTF importer parks `occlusionTexture` in an unconnected "glTF Material Output" group, so
         // EEVEE and Cycles render without it; Jolteon would multiply it into the world light.
@@ -638,9 +656,9 @@ impl GltfScene {
         self.snap.scene.kiln_refraction = on;
     }
 
-    pub(crate) fn attach_graphs(&mut self, mats: &[kiln_ir::Material], assets: &kiln_io::glb::Assets) {
+    pub(crate) fn attach_graphs(&mut self, mats: &[kiln_ir::Material], assets: &kiln_io::glb::Assets, kept: &Pictures) {
         let s = &mut self.snap;
-        crate::matgraph::attach(mats, assets, &mut s.scene, &mut s.warnings);
+        crate::matgraph::attach(mats, assets, &mut s.scene, &mut s.warnings, kept);
     }
 
     /// Every `(scene object, glTF node)` pair.
@@ -665,6 +683,18 @@ impl GltfScene {
         a.len() == b.len()
             && a.iter().zip(b).all(|(a, b)| format!("{a:?}") == format!("{:?}", like(b, a)))
             && format!("{:?}", self.camera_all) == format!("{:?}", t.camera_all)
+            // and they hang on the same nodes
+            && self.lights_all == t.lights_all
+            && self.area_all.iter().map(|a| a.node).eq(t.area_all.iter().map(|a| a.node))
+    }
+
+    /// The lights and the camera hang on node `at[n]` instead of node `n`: those of a scene with some of the nodes of another.
+    pub(crate) fn renumber(&mut self, at: &[usize]) {
+        let cams = [&mut self.camera, &mut self.camera_all].into_iter().flatten().map(|c| &mut c.0);
+        let lights = self.lights.iter_mut().chain(&mut self.lights_all).map(|l| &mut l.1);
+        for n in cams.chain(lights).chain(self.area_all.iter_mut().map(|a| &mut a.node)) {
+            *n = at.get(*n).copied().unwrap_or(*n);
+        }
     }
 
     /// Take the lights and the camera of `t`, which has the same nodes and as many lights.

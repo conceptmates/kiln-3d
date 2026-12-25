@@ -78,7 +78,7 @@ mod tests {
             for m in [LARGE - 1, LARGE, 3 * LARGE + 5, LARGE + 1, 2000] {
                 p = Direct.realloc(p, of(n), m);
                 n = m;
-                assert!(p as usize % 8 == 0 && (0..1000).all(|i| *p.add(i) == i as u8), "{m}");
+                assert!((p as usize).is_multiple_of(8) && (0..1000).all(|i| *p.add(i) == i as u8), "{m}");
                 *p.add(n - 1) = 7;
             }
             Direct.dealloc(p, of(n));

@@ -25,6 +25,10 @@ pub const LOBE_GLASS_TINT: u32 = 1 << 18;
 pub const LOBE_CLEAR_SHADOW: u32 = 1 << 19;
 /// kiln patch k133: the picture on this surface holds the fog before it (`render far=`): camera rays add none.
 pub const LOBE_FOG_IN: u32 = 1 << 20;
+/// kiln patch k188: glass whose transmission comes from its graph, point by point; the constant is 0.
+pub const LOBE_GRAPH_GLASS: u32 = 1 << 21;
+/// kiln patch k188: with [`LOBE_GRAPH_GLASS`]: the graph makes all of it glass, not only a part.
+pub const LOBE_ALL_GLASS: u32 = 1 << 22;
 
 /// Legacy Blender Glossy reflects a constant RGB tint at every angle.
 pub const LOBE_GLOSSY_TINT: u32 = 1 << 13;

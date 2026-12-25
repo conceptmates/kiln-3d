@@ -148,6 +148,8 @@ fn alpha_cuts_holes_in_the_panel_and_its_shadow() {
         let solid = shot(&mut s, "mat m base=0.8,0.1,0.1", 0, &req);
         let none = shot(&mut s, "mat m { alpha = step_(obj.x) } base=0.8,0.1,0.1 alpha=mask".replace("step_(obj.x)", "obj.x*0").as_str(), 0, &req);
         let half = shot(&mut s, "mat m { alpha = obj.x > 0 } base=0.8,0.1,0.1 alpha=mask", 0, &req);
+        let again = shot(&mut s, "mat m { alpha = obj.x > 0 } base=0.8,0.1,0.1 alpha=mask", 0, &req);
+        assert!(half == again, "{:?}: other pixels when the same picture is drawn again (k144, k182)", req.mode);
         // left half open (background shows), right half solid
         let (l, r, y) = (R / 2 - R / 8, R / 2 + R / 8, R / 2);
         let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) < 40);

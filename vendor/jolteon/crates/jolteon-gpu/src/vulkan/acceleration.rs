@@ -273,6 +273,30 @@ struct Resident {
     dirty: bool,
     /// kiln patch k136: BLASes given back, with the instances that used them.
     dropped: std::collections::HashMap<u32, Vec<usize>>,
+    /// kiln patch k187: how much scratch the trees of one turn share (`KILN_TREE_TURN_MB`), in bytes.
+    turn: u64,
+    /// kiln patch k187: the n-th memory that trees ask for from now on is refused (`KILN_TREE_FAIL=n`, for tests); 0: none.
+    fail: u64,
+}
+
+/// kiln patch k187: a number from the environment, read when a scene is loaded.
+fn knob(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+/// kiln patch k187: see `Resident::fail`.
+fn refused(left: &mut u64) -> Result<(), String> {
+    match *left {
+        0 => Ok(()),
+        1 => {
+            *left = 0;
+            Err("out of memory for a ray tree (KILN_TREE_FAIL)".into())
+        }
+        n => {
+            *left = n - 1;
+            Ok(())
+        }
+    }
 }
 
 fn triangles_geometry(g: &BlasGeo) -> vk::AccelerationStructureGeometryKHR<'static> {
@@ -428,6 +452,8 @@ impl Device {
                 build_scratch: None,
                 dirty: false,
                 dropped: Default::default(),
+                turn: knob("KILN_TREE_TURN_MB").unwrap_or(256) << 20,
+                fail: knob("KILN_TREE_FAIL").unwrap_or(0),
             }),
         })
     }
@@ -530,7 +556,9 @@ impl AccelerationStructure {
     pub(crate) fn restore_blas(&mut self, b: u32) -> Result<(), String> {
         let ctx = self.top.backing.ctx.clone();
         let r = self.resident_mut()?;
-        let Some(users) = r.dropped.remove(&b) else { return Ok(()) };
+        // kiln patch k187: it stays noted until it has memory again, or a full card would leave the scene without it for good
+        let Some(users) = r.dropped.get(&b).cloned() else { return Ok(()) };
+        refused(&mut r.fail)?;
         let g = [triangles_geometry(&r.geos[b as usize])];
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
@@ -559,6 +587,7 @@ impl AccelerationStructure {
             r.instances[i].acceleration_structure_reference = vk::AccelerationStructureReferenceKHR { device_handle };
         }
         r.dirty = true;
+        r.dropped.remove(&b);
         self._bottoms[b as usize] = Some(s);
         Ok(())
     }
@@ -568,6 +597,16 @@ impl AccelerationStructure {
         let g = self.resident_mut()?.geos.get_mut(b as usize).ok_or("BLAS index out of range")?;
         g.live = Some(tris.min(g.tri_count));
         Ok(())
+    }
+
+    /// kiln patch k187: the memory in which trees were built goes back once they are there, when it is much; not that of trees that are
+    /// built at every frame (k90).
+    pub(super) fn give_back_scratch(&mut self) {
+        if let Ok(r) = self.resident_mut() {
+            if r.build_scratch.as_ref().is_some_and(|s| s.byte_len() > 32 << 20) && r.geos.iter().all(|g| g.live.is_none()) {
+                r.build_scratch = None;
+            }
+        }
     }
 
     /// kiln patch k02: record refits of the `refit` BLASes (their vertices were rewritten earlier in `cmd`)
@@ -595,9 +634,9 @@ impl AccelerationStructure {
             }
             // kiln patch k126: `anew`: a refit keeps the tree of the pose it was built in, see pose.rs
             let builds = |b: u32, g: &BlasGeo| anew.contains(&b) || g.live.is_some();
-            // kiln patch k90: scratch of the BLASes built anew
-            let mut built = vec![0u64; refit.len()];
-            let mut total = 0u64;
+            // kiln patch k90: scratch of the BLASes built anew. kiln patch k187: in turns that share it once it would be much
+            let mut built = vec![(0usize, 0u64); refit.len()];
+            let (mut turns, mut end, mut total) = (0, 0, 0u64);
             for ((&b, g), at) in refit.iter().zip(&geoms).zip(&mut built) {
                 if !builds(b, &r.geos[b as usize]) {
                     continue;
@@ -620,10 +659,16 @@ impl AccelerationStructure {
                         &mut sizes,
                     );
                 }
-                *at = total;
-                total += sizes.build_scratch_size.next_multiple_of(align);
+                let size = sizes.build_scratch_size.next_multiple_of(align);
+                if end > 0 && end + size > r.turn {
+                    (turns, end) = (turns + 1, 0);
+                }
+                *at = (turns, end);
+                end += size;
+                total = total.max(end);
             }
             if total > 0 && r.build_scratch.as_ref().is_none_or(|s| (s.byte_len() as u64) < total + align) {
+                refused(&mut r.fail)?;
                 r.build_scratch = Some(Device(ctx.clone()).allocate(
                     usize::try_from(total + align).map_err(|e| e.to_string())?,
                     vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
@@ -636,7 +681,7 @@ impl AccelerationStructure {
                 .zip(&geoms)
                 .zip(&bottoms)
                 .zip(&built)
-                .map(|(((&b, g), &raw), &at)| {
+                .map(|(((&b, g), &raw), &(_, at))| {
                     let geo = &r.geos[b as usize];
                     let (mode, src, scratch) = if builds(b, geo) {
                         (vk::BuildAccelerationStructureModeKHR::BUILD, vk::AccelerationStructureKHR::null(), build_base + at)
@@ -678,7 +723,18 @@ impl AccelerationStructure {
                     &[],
                     &[],
                 );
-                ctx.accel.cmd_build_acceleration_structures(cmd, &infos, &range_refs);
+                for turn in 0..=turns {
+                    let mine = || (0..refit.len()).filter(|&i| built[i].0 == turn);
+                    if turn > 0 {
+                        let again = [vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
+                            .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)];
+                        let at = vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR;
+                        dev.cmd_pipeline_barrier(cmd, at, at, vk::DependencyFlags::empty(), &again, &[], &[]);
+                    }
+                    let (i, n): (Vec<_>, Vec<_>) = mine().map(|i| (infos[i], range_refs[i])).unzip();
+                    ctx.accel.cmd_build_acceleration_structures(cmd, &i, &n);
+                }
                 let post = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
                     .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR)];

@@ -63,6 +63,23 @@ fn a_frame_comes_apart_and_together_again() {
     }
 }
 
+/// Of a pane of glass in exactly the plane of a wall's face the picture shows the wall, and so do its layers.
+#[test]
+fn glass_in_the_plane_of_a_wall_gives_way_in_the_layers_too() {
+    let text = format!("{SCENE}mat Pane base=1,1,1 rough=0 ior=1.5 transmission=1\nobj Pane mesh=box mat=Pane pos=-1.8,4.75,1.6 rot=0,20,0 scale=1.4,0.5,1.4\n");
+    let Some(mut s) = session(&text) else { return };
+    let at = |x: u32, y: u32| (y * W + x) as usize;
+    for req in [RenderRequest::fast_final(W, H, 16), RenderRequest::pt(W, H, 32)] {
+        s.set_layers(&["picture", "color"]).unwrap();
+        s.reset_history();
+        s.render(&req).unwrap();
+        let c = color(&s, "color");
+        let odd = (14..32).flat_map(|y| (40..56).map(move |x| at(x, y))).filter(|k| !near(c[*k], [0.8, 0.3, 0.2], 0.01)).count();
+        eprintln!("{:?}: {odd} pixels of the pane in the colour layer, {:?} in its middle", req.mode, c[at(48, 23)]);
+        assert_eq!(odd, 0, "{:?}", req.mode);
+    }
+}
+
 #[test]
 fn masks_are_what_an_object_covers() {
     let Some(mut s) = session(SCENE) else { return };

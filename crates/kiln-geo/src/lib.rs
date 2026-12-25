@@ -42,3 +42,4 @@ pub use eval::{eval, Env, GeoError};
 pub use geom::Geometry;
 pub use kiln_curves;
 pub use lower::{has_geo, lower, Source, Stat};
+pub use store::tidy;

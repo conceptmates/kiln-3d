@@ -302,6 +302,38 @@ sound v1 file=vo.flac frames=20..50 vol=20:0,30:1 pan=-0.5
     assert_eq!(a["codec_name"], "opus");
 }
 
+/// An edit that breaks off leaves the film that was there, and nothing else.
+#[test]
+fn a_film_has_its_name_only_when_it_is_whole() {
+    if !required() {
+        return;
+    }
+    struct Breaks;
+    impl kiln_seq::SceneRender for Breaks {
+        fn load(&mut self, _: &kiln_ir::Scene, _: &Path, _: [u32; 2], _: &kiln_seq::Options) -> kiln_seq::Result<usize> {
+            Ok(0)
+        }
+        fn picture(&mut self, _: usize, _: f64, _: f64, _: bool) -> kiln_seq::Result<kiln_seq::scenes::Picture> {
+            Err(kiln_seq::Error::new("E_TEST", "no picture", ""))
+        }
+    }
+    let d = dir("whole");
+    let out = d.join("a.mp4");
+    std::fs::write(&out, "old").unwrap();
+    let film = |strips: &str| {
+        let doc = kiln_lang::seq::parse_doc(&format!("{SCENE}seq res=640x360\n{strips}")).unwrap();
+        kiln_seq::render(&doc, &d, &out, &Default::default(), &mut Breaks)
+    };
+    let red = "strip c color=1,0,0 frames=0..9 ch=1\n";
+    let e = film(&format!("{red}strip s scene=main cam=Cam frames=10..19 ch=1\n")).unwrap_err();
+    assert_eq!(e.code, "E_TEST");
+    assert_eq!(std::fs::read(&out).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+    film(red).unwrap();
+    assert_eq!(probe(&out)["streams"][0]["nb_read_frames"], "10");
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+}
+
 #[test]
 fn cpu_codecs_are_refused() {
     let d = dir("refuse");

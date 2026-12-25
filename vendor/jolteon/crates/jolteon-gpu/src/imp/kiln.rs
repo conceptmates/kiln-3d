@@ -122,6 +122,8 @@ pub struct ResidentScene {
     tree_every: Option<u32>,
     poses: u32,
     trees_built: u32,
+    /// kiln patch k187: BLASes that need a new tree, until a commit has built it.
+    due: Vec<u32>,
     /// kiln patch k81: the pose before the last one (fast motion blur).
     prev: Option<PrevPose>,
     /// kiln patch k91: quads of particles (instance, first vertex, vertices), what moves within the shutter, and where
@@ -366,6 +368,7 @@ impl ResidentScene {
             pool_base,
             pool,
             rebuild: vec![],
+            due: vec![],
             tree_every: std::env::var("KILN_BLAS_REBUILD").ok().and_then(|v| v.parse().ok()),
             poses: 0,
             trees_built: 0,
@@ -587,20 +590,26 @@ impl ResidentScene {
         unseen
     }
 
-    /// kiln patch k136: put the bodies that nobody sees to sleep and wake the others: the BLASes that need a new tree.
-    fn sleep_and_wake(&mut self) -> Result<Vec<u32>, String> {
+    /// kiln patch k136: put the bodies that nobody sees to sleep and wake the others. The BLASes that need a new tree go into `due`.
+    fn sleep_and_wake(&mut self) -> Result<(), String> {
         let unseen = self.unseen();
         let mut bodies: Vec<u32> = self.deform.iter().flat_map(|d| &d.slots).map(|s| s.blas).collect();
         bodies.extend(self.strands.iter().flat_map(|b| &b.slots).map(|s| s.blas));
-        let mut new = Vec::new();
         for b in bodies {
             let i = b as usize;
             match (self.asleep[i], unseen[i]) {
-                (0, true) => self.asleep[i] = 1 + u8::from(self.gpu.accel.drop_blas(b)?),
+                (0, true) => {
+                    self.asleep[i] = 1 + u8::from(self.gpu.accel.drop_blas(b)?);
+                    if self.asleep[i] == 2 {
+                        self.due.retain(|d| *d != b);
+                    }
+                }
                 (1 | 2, false) => {
                     if self.asleep[i] == 2 {
                         self.gpu.accel.restore_blas(b)?;
-                        new.push(b);
+                        if !self.due.contains(&b) {
+                            self.due.push(b);
+                        }
                     }
                     self.asleep[i] = 0;
                     self.pending_deform |= self.deform.is_some();
@@ -609,7 +618,7 @@ impl ResidentScene {
                 _ => {}
             }
         }
-        Ok(new)
+        Ok(())
     }
 
     /// Overwrite the packed lights in place (same count and kinds as at upload).
@@ -1132,13 +1141,15 @@ impl ResidentScene {
         if !self.has_pending() {
             return Ok(false);
         }
-        let woken = self.sleep_and_wake()?; // kiln patch k136
+        self.sleep_and_wake()?; // kiln patch k136
         let asleep = &self.asleep;
         let GpuUploadedScene { verts, accel, kiln_prev, .. } = &mut self.gpu;
         let verts: &Buffer = verts;
-        let mut refit = std::mem::take(&mut self.rebuild); // kiln patch k90
+        let mut refit = self.rebuild.clone(); // kiln patch k90
+        // kiln patch k187: trees whose memory has nothing in it yet, and those of a commit that failed (a full card)
+        let woken: Vec<u32> = self.due.iter().copied().filter(|&b| asleep[b as usize] == 0).collect();
         // kiln patch k126: a refit keeps the tree of the pose it was built in; far from that pose it is slow
-        let mut anew: Vec<u32> = woken.clone();
+        let mut anew = woken.clone();
         if let (Some(d), true) = (&mut self.deform, self.pending_deform) {
             let (all, pose) = (self.tree_every.map(|n| n > 0 && self.poses % n == 0), &d.pose);
             self.poses = self.poses.wrapping_add(1);
@@ -1217,7 +1228,14 @@ impl ResidentScene {
             }
             passes.extend(strand_args.iter().map(|(a, h)| (&b.pso, a.as_slice(), DEFORM_ROW as usize, *h)));
         }
+        for b in &anew {
+            if !self.due.contains(b) {
+                self.due.push(*b); // fur that sleeps while its body gets a new tree stays here until it wakes
+            }
+        }
         ctx.queue.update_resident_sync(&passes, accel, &refit, &anew)?;
+        self.due.retain(|b| !refit.contains(b));
+        self.rebuild.clear();
         if let Some(b) = self.strands.as_mut() {
             b.pending = false;
         }

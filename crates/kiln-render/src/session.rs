@@ -331,6 +331,10 @@ struct Shot {
     source: Src,
     /// Time last set with `set_time` / `set_frame`.
     time: Option<f64>,
+    /// Loaded, and nobody has said what it looks like: its first picture is that of its first frame.
+    fresh: bool,
+    /// What the caller has said since the time was set ([`Session::apply_deltas`]): it holds when the light of a room is taken at another.
+    said: FrameDeltas,
     /// Working copy of the snapshot: camera, lights, materials and transforms follow the deltas.
     scene: Scene,
     resident: ResidentScene,
@@ -420,7 +424,7 @@ impl KilnMotion for ShotMotion<'_> {
         self.shot.resident.move_particles(ctx, s as f32)?;
         self.deltas.clear();
         let t0 = Instant::now();
-        self.shot.source.get_mut().sample_shutter(self.plan.centre, t, &mut self.deltas);
+        self.shot.at(self.plan.centre, t, &mut self.deltas);
         ctx.stage("sample", ms(t0));
         self.shot.apply(ctx, &self.deltas).map_err(|e| e.to_string())?;
         if let Some(c) = self.camera {
@@ -458,7 +462,7 @@ impl Shot {
         let len = shutter / tl.fps.max(1e-6);
         let mut d: [FrameDeltas; 3] = Default::default();
         for (d, t) in d.iter_mut().zip([centre - len * 0.5, centre, centre + len * 0.5]) {
-            self.source.get_mut().sample_shutter(centre, t, d);
+            self.at(centre, t, d);
         }
         let mut odd: [FrameDeltas; 2] = Default::default();
         if req.mode == Mode::Pt && !tiny {
@@ -466,7 +470,7 @@ impl Shot {
                 .iter_mut()
                 .zip([centre - len * 0.19, centre + len * 0.19])
             {
-                self.source.get_mut().sample_shutter(centre, t, d);
+                self.at(centre, t, d);
             }
         }
         let [a, b, c] = &d;
@@ -595,8 +599,13 @@ impl Shot {
         Ok(true)
     }
 
-    /// Bones and shape keys of a scene that was only loaded take the pose of its first frame (a film sets its frames itself).
-    /// All else stands there already.
+    /// The state at `t`, a moment of the shutter that is open around `centre`: the timeline's, and on top what the caller has said.
+    fn at(&mut self, centre: f64, t: f64, out: &mut FrameDeltas) {
+        self.source.get_mut().sample_shutter(centre, t, out);
+        out.add(&self.said);
+    }
+
+    /// Bones and shape keys that nobody has set yet take the pose of the shot's frame.
     fn first_pose(&mut self, ctx: &GpuContext) -> Result<()> {
         if !self.resident.wants_pose() {
             return Ok(());
@@ -1313,6 +1322,8 @@ impl Session {
         Ok(Shot {
             source,
             time: None,
+            fresh: true,
+            said: FrameDeltas::default(),
             scene,
             resident,
             info,
@@ -1380,7 +1391,11 @@ impl Session {
                         rt.mark_scene_changed();
                     }
                 }
-                self.apply_deltas(&e.deltas)?;
+                self.put(&e.deltas)?;
+                let sh = self.shot_mut(i)?;
+                if !sh.said.is_empty() {
+                    sh.said.add(&e.deltas); // the edit came later
+                }
                 if !e.locals.is_empty() || seen {
                     let t = match self.shot(i)?.time {
                         Some(t) => t,
@@ -1581,6 +1596,17 @@ impl Session {
 
     /// Move the active shot to time `t` seconds. Returns update ms (sampling + apply + GPU deform/refit).
     pub fn set_time(&mut self, t: f64) -> Result<f64> {
+        let (i, keep) = (self.active_index()?, self.keep_rooms);
+        let sh = self.shot_mut(i)?;
+        if sh.said.changes_scene() && !keep {
+            sh.rooms.iter_mut().for_each(|r| r.seen.clear());
+        }
+        sh.said.clear();
+        self.go(t)
+    }
+
+    /// The active shot at time `t`, and what the caller has said on top of it.
+    fn go(&mut self, t: f64) -> Result<f64> {
         let t0 = Instant::now();
         let i = self.active_index()?;
         let mut d = std::mem::take(&mut self.scratch);
@@ -1591,8 +1617,10 @@ impl Session {
             _ => false,
         };
         sh.source.get_mut().sample(t, &mut d);
+        d.add(&sh.said);
         let sample_ms = ms(t0);
         sh.time = Some(t);
+        sh.fresh = false;
         if cut {
             // the other camera's pictures are no history for this one
             self.reset_history();
@@ -1607,7 +1635,7 @@ impl Session {
             rt.mark_scene_changed();
         }
         let before = self.pending_update_ms;
-        let r = self.apply_deltas(&d);
+        let r = self.put(&d);
         self.scratch = d;
         r?;
         self.pending_update_ms = before + ms(t0);
@@ -1615,20 +1643,46 @@ impl Session {
     }
 
     /// Apply absolute animated state to the active shot: incremental GPU updates only (instance transforms,
-    /// GPU skinning/morphs + BLAS refit, TLAS rebuild, light/material buffer writes, camera).
+    /// GPU skinning/morphs + BLAS refit, TLAS rebuild, light/material buffer writes, camera). What it does not name stands as the
+    /// timeline has it, in a shot that was only loaded at its first frame. It holds until the time is set the next time: then what the
+    /// timeline moves is as the timeline has it, and what it does not move (a camera that stands, a colour) stays as it was said.
     pub fn apply_deltas(&mut self, d: &FrameDeltas) -> Result<()> {
+        let (i, keep) = (self.active_index()?, self.keep_rooms);
+        self.first_frame(i)?;
+        self.put(d)?;
+        let sh = self.shot_mut(i)?;
+        sh.said.add(d);
+        if d.changes_scene() && !keep {
+            sh.rooms.iter_mut().for_each(|r| r.seen.clear()); // other things and lamps, another light in the room
+        }
+        Ok(())
+    }
+
+    /// A shot that was only loaded goes to its first frame.
+    fn first_frame(&mut self, i: usize) -> Result<()> {
+        if self.shot(i)?.fresh {
+            let start = self.timeline()?.start;
+            if let Err(e) = self.set_frame(start) {
+                self.shot_mut(i)?.fresh = true; // a full card: the next picture tries again
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Session::apply_deltas`] for the session's own steps.
+    fn put(&mut self, d: &FrameDeltas) -> Result<()> {
         let t0 = Instant::now();
         let i = self.active_index()?;
         let shot = self.shots[i]
             .as_mut()
             .ok_or_else(|| input_err("no shot loaded"))?;
         let changed = shot.changed_by(d);
-        shot.apply(&self.ctx, d)?;
-        if changed {
-            if let Some(rt) = self.rt.as_mut() {
-                rt.mark_scene_changed();
-            }
+        let r = shot.apply(&self.ctx, d);
+        if let Some(rt) = self.rt.as_mut().filter(|_| changed) {
+            rt.mark_scene_changed(); // after a refused step too: the next picture makes up for it
         }
+        r?;
         self.pending_update_ms += ms(t0);
         Ok(())
     }
@@ -1666,21 +1720,28 @@ impl Session {
     pub fn render(&mut self, req: &RenderRequest) -> Result<Frame> {
         req.validate()?;
         let i = self.active_index()?;
+        self.first_frame(i)?;
         self.shots[i].iter_mut().try_for_each(|s| s.first_pose(&self.ctx))?;
+        let own = self.shots[i].as_ref().map(|s| s.scene.camera);
         let pair = match self.shots[i].as_ref() {
-            Some(Shot { source: Src::Ir(s), info, time, .. }) if self.camera_override.is_none() => {
+            // a camera from outside is one eye
+            Some(Shot { source: Src::Ir(s), info, time, said, .. }) if self.camera_override.is_none() && said.camera.is_none() => {
                 s.stereo(time.unwrap_or_else(|| info.timeline.time_of(info.timeline.start)))
             }
             _ => None,
         };
-        match pair {
+        let f = match pair {
             Some(p) => {
                 self.last = false; // the other eye sees it too
                 self.render_pair(req, i, p.layout)
             }
             None if self.still && req.mode == Mode::Pt => self.render_still(req),
             None => self.render_one(req),
+        };
+        if let (Err(_), Some(s), Some(c)) = (&f, self.shots[i].as_mut(), own) {
+            s.scene.camera = c; // a picture that failed may have stopped while another camera stood in for it
         }
+        f
     }
 
     /// From now on [`Session::render`] traces only what changes in the frames of a `pt` film (`render still=auto`): the
@@ -1755,6 +1816,7 @@ impl Session {
     /// or with `denoise=kiln`.
     pub fn render_tiles(&mut self, req: &RenderRequest, tiles: &[Tile]) -> Result<Frame> {
         req.validate()?;
+        self.first_frame(self.active_index()?)?;
         let grid = Grid { w: req.width, h: req.height };
         if let Some(why) = self.no_still(req) {
             return Err(input_err(format!("render_tiles: {why}")));
@@ -1829,10 +1891,11 @@ impl Session {
         let times = [t - open * 0.5, t, t + open * 0.5];
         let mut states: [FrameDeltas; 3] = Default::default();
         for (d, at) in states.iter_mut().zip(times) {
-            sh.source.get_mut().sample_shutter(t, at, d);
+            sh.at(t, at, d);
         }
         let mut next = FrameDeltas::default();
         sh.source.get_mut().sample(t + 1.0 / tl.fps.max(1e-6), &mut next);
+        next.add(&sh.said);
         let cam = own.unwrap_or(sh.scene.camera);
         let moves = own.is_none() && states.iter().chain([&next]).filter_map(|d| d.camera).any(|c| !motion::same_camera(&c, &cam));
         let last = own.is_none() && !motion::same_camera(&cam, &self.ground.as_ref().map_or(cam, |g| g.camera));
@@ -1993,8 +2056,8 @@ impl Session {
 
     /// The light of the room at the shot's time: between two pictures, a second apart.
     fn room(&mut self, i: usize, rooms: &mut Rooms) -> Result<Option<Rc<crate::room::Room>>> {
-        let eye = self.camera_override;
         let sh = self.shot(i)?;
+        let eye = self.camera_override.or(sh.said.camera);
         let tl = sh.info.timeline;
         let f = sh.time.map_or(tl.start, |t| (t * tl.fps).round() as i64);
         let (a, next) = crate::room::moments(f, (tl.start, tl.end), tl.fps, |x| match &sh.source {
@@ -2031,12 +2094,19 @@ impl Session {
         let was = self.shot(i)?.time;
         let at = self.shot(i)?.info.timeline.time_of(frame);
         let mut d = FrameDeltas::default();
-        self.shot_mut(i)?.source.get_mut().sample(at, &mut d);
+        let sh = self.shot_mut(i)?;
+        sh.source.get_mut().sample(at, &mut d);
+        d.add(&sh.said);
         let pose = crate::room::pose_key(&d);
         let r = match rooms.seen.iter().find(|s| s.1 == pose && fits(&s.2, &s.3)) {
             Some(s) => s.3.clone(),
             None => {
-                self.set_time(at)?;
+                if let Err(e) = self.go(at) {
+                    if let Some(t) = was {
+                        let _ = self.go(t); // back to the time of the picture, whatever the card says
+                    }
+                    return Err(e);
+                }
                 let world = rooms.world.clone().ok_or_else(|| gpu_err("room light without a world"))?;
                 let sh = self.shots[i].as_mut().ok_or_else(|| input_err("no shot loaded"))?;
                 let own = sh.scene.camera;
@@ -2044,16 +2114,17 @@ impl Session {
                 let r = if crate::room::maybe(&sh.scene) {
                     // the path tracer sees the world itself, not the room of the last frame
                     sh.resident.write_room(None);
-                    sh.set_world_sun(false)?;
-                    let cfg = RenderRequest::pt(16, 16, 1).config(&sh.scene);
-                    taken.0 += 1;
-                    crate::room::take(&self.ctx, &mut sh.scene, &sh.resident, cfg, &world).map(Rc::new)
+                    sh.set_world_sun(false).and_then(|()| {
+                        let cfg = RenderRequest::pt(16, 16, 1).config(&sh.scene);
+                        taken.0 += 1;
+                        crate::room::take(&self.ctx, &mut sh.scene, &sh.resident, cfg, &world).map(Rc::new)
+                    })
                 } else {
                     Ok(world)
                 };
                 sh.scene.camera = own;
                 if let Some(t) = was.filter(|t| *t != at) {
-                    self.set_time(t)?;
+                    self.go(t)?;
                 }
                 r?
             }
@@ -2154,9 +2225,17 @@ impl Session {
             sh.scene.camera = c;
         }
         let view_cam = sh.scene.camera;
-        sh.face_strands(ctx, req)?;
-        if plan.is_none() {
-            sh.place_splats(ctx, req.width, req.height).map_err(gpu_err)?;
+        let ready = sh.face_strands(ctx, req).and_then(|()| {
+            // what a full card refused in the last step: until then the ray tree may hold bodies whose memory went back
+            sh.resident.commit(ctx).map_err(gpu_err)?;
+            if plan.is_none() {
+                sh.place_splats(ctx, req.width, req.height).map_err(gpu_err)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = ready {
+            sh.scene.camera = own_cam;
+            return Err(e);
         }
         sh.off_pose |= plan.is_some();
         let particles = !sh.source.clouds().is_empty();

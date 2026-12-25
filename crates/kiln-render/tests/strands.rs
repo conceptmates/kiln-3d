@@ -337,6 +337,8 @@ fn a_clear_sheet_hides_nothing_close_behind_it() {
     let Some(mut s) = session() else { return };
     let flat = "world color=1,1,1\nobj Skin mesh=skin mat=skin\nstrands Skin count=6000 length=0.001 width=0.00005 lean=30,0,0 mat=fur\n";
     let shade = "world color=0,0,0\nobj Floor mesh=skin mat=skin\nlight L sun strength=3 rot=0,60,0\nobj Card mesh=skin mat=card pos=0.0173,0,0.01004\n";
+    // in one plane, each with a turn of its own: seen at a slant, the distances differ by rounding or not at all
+    let slant = "world color=1,1,1\nobj P rot=0,30,0\nobj Skin parent=P mesh=skin mat=skin\n";
     let sheet = |mat: &str, pos: &str| format!("obj Sheet mesh=skin mat={mat} pos={pos}\n");
     let mut bad = vec![];
     for (what, scene, without, with, most) in [
@@ -353,6 +355,13 @@ fn a_clear_sheet_hides_nothing_close_behind_it() {
             String::new(),
             sheet("clear", "0,0,0"),
             0.01,
+        ),
+        (
+            "a clear sheet on a tilted skin",
+            slant,
+            String::new(),
+            "obj Sheet parent=P mesh=skin mat=clear rot=180,0,20\n".to_string(),
+            0.002,
         ),
         (
             "hair under glass, farther and close",

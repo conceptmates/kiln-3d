@@ -236,6 +236,32 @@ pub fn kiln_set_png_decoder(decode: KilnImageDecoder) {
     let _ = KILN_PNG_DECODER.set(decode);
 }
 
+/// kiln patch s04: a picture as it is drawn: width, height, RGBA8.
+pub type KilnPixels = (u32, u32, std::sync::Arc<Vec<u8>>);
+
+/// kiln patch s04: pictures that are kept once they are decoded. A picture file is asked for by what is in it.
+pub trait KilnPictures: Send + Sync {
+    /// The picture in `file` as `make` gives it; `way` stands for all else that `make` goes by. Several threads ask at once.
+    fn picture(&self, file: &[u8], way: u64, make: &dyn Fn() -> Result<(u32, u32, Vec<u8>), String>) -> Result<KilnPixels, String>;
+}
+
+thread_local! {
+    static KILN_PICTURES: std::cell::RefCell<Option<std::sync::Arc<dyn KilnPictures>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// kiln patch s04: what this thread loads in `f` asks `kept` for its pictures.
+pub fn kiln_with_pictures<T>(kept: Option<std::sync::Arc<dyn KilnPictures>>, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<std::sync::Arc<dyn KilnPictures>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            // the old one goes when the cell is free again: it may have work to do
+            drop(KILN_PICTURES.replace(self.0.take()));
+        }
+    }
+    let _back = Back(KILN_PICTURES.replace(kept));
+    f()
+}
+
 /// Dispatch loader by extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`, `.blend`).
 pub fn load_scene_bytes(scene: &mut Scene, bytes: &[u8], ext: &str, alias: &str) -> Result<Vec<usize>, String> {
     if scene.meshes.is_empty() && scene.objects.is_empty() && scene.textures.is_empty() {
@@ -776,27 +802,33 @@ fn load_gltf_core<'a>(
     let dec_ptr = decoded_images.as_mut_ptr() as usize;
     // kiln patch k168: what could not be read is told
     let unread = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let kiln_kept = KILN_PICTURES.with_borrow(|k| k.clone());
     let decode_one = |img_i: usize| {
+        let (most, is) = (if full.contains(&img_i) { 16384 } else { sizes[img_i] }, uses[img_i]);
+        let make = |b: &[u8]| decode_image_rgba(b).map(|(w, h, rgba)| crate::kiln_shrink::shrink(w, h, rgba, most, is));
+        // kiln patch s04: a picture that was decoded before is not decoded again
+        let picture = |b: &[u8]| match &kiln_kept {
+            Some(k) => k.picture(b, u64::from(most) | (is as u64) << 32, &|| make(b)),
+            None => make(b).map(|(w, h, rgba)| (w, h, std::sync::Arc::new(rgba))),
+        };
         let dec = match &img_sources[img_i] {
             ImgSource::BufRange(bi, off, len) => bin_src
                 .read_range(*bi, *off, *len)
                 .ok_or_else(|| "its bytes are not in the file".to_string())
-                .and_then(|b| decode_image_rgba(&b)),
-            ImgSource::Owned(v) => decode_image_rgba(v),
+                .and_then(|b| picture(&b)),
+            ImgSource::Owned(v) => picture(v),
             #[cfg(not(target_arch = "wasm32"))]
             ImgSource::File(p) => {
-                std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())).and_then(|b| decode_image_rgba(&b))
+                std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())).and_then(|b| picture(&b))
             }
             ImgSource::None => Err("its bytes are not in the file".into()),
         };
         let dec = dec.map_err(|e| unread.lock().unwrap_or_else(|p| p.into_inner()).insert(img_i, e));
-        if let Ok((w, h, rgba)) = dec {
-            let most = if full.contains(&img_i) { 16384 } else { sizes[img_i] };
-            let (cw, ch, crgba) = crate::kiln_shrink::shrink(w, h, rgba, most, uses[img_i]);
+        if let Ok((cw, ch, crgba)) = dec {
             // SAFETY: each index `img_i` exclusively writes `decoded_images[img_i]`.
             unsafe {
                 *(dec_ptr as *mut Option<(u32, u32, std::sync::Arc<Vec<u8>>)>).add(img_i) =
-                    Some((cw, ch, std::sync::Arc::new(crgba)));
+                    Some((cw, ch, crgba));
             }
         }
     };

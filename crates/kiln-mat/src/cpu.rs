@@ -36,6 +36,19 @@ pub struct At {
     pub rnd: f32,
     /// The material's own emission, for graphs that read it.
     pub emit: [f32; 3],
+    /// Its other values, for graphs that read them: the numbers on its line, without its pictures.
+    pub base: [f32; 3],
+    pub metal: f32,
+    pub rough: f32,
+    pub alpha: f32,
+}
+
+impl At {
+    /// Nowhere yet, with the numbers on the line of `m`.
+    pub fn of(m: &kiln_ir::Material) -> At {
+        let [r, g, b, alpha] = m.base;
+        At { emit: m.emit, base: [r, g, b], metal: m.metal, rough: m.rough, alpha, ..At::default() }
+    }
 }
 
 /// Colour of image `i` of the program at a place (V up); `true` = the nearest pixel, else smooth.
@@ -77,12 +90,28 @@ impl Program {
     /// assert_eq!(kiln_mat::compile(&g, &m).unwrap().emission(&at, 0.0, 0.0, &|_, _, _| [1.0; 4]), [1.0, 0.5, 0.0]);
     /// ```
     pub fn emission(&mut self, at: &At, seconds: f32, frame: f32, look: &Look) -> [f32; 3] {
+        let e = self.outputs(at, seconds, frame, look)[EMIT].0;
+        [e[0], e[1], e[2]]
+    }
+
+    /// How much of a point the graph makes glass at `seconds`, `frame`: its `transmission`.
+    ///
+    /// ```
+    /// let m = kiln_ir::Material::new(kiln_ir::Id(0), "");
+    /// let g = kiln_mat::graph("transmission = obj.x*(1 - metal)", &[]).unwrap();
+    /// let at = kiln_mat::At { obj: [0.5, 0.0, 0.0], metal: 0.5, ..Default::default() };
+    /// assert_eq!(kiln_mat::compile(&g, &m).unwrap().transmission(&at, 0.0, 0.0, &|_, _, _| [1.0; 4]), 0.25);
+    /// ```
+    pub fn transmission(&mut self, at: &At, seconds: f32, frame: f32, look: &Look) -> f32 {
+        self.outputs(at, seconds, frame, look)[TRANSMISSION].x()
+    }
+
+    fn outputs(&mut self, at: &At, seconds: f32, frame: f32, look: &Look) -> [V; 17] {
         for &(w, s) in &self.time {
             self.words[w as usize] = if s { seconds } else { frame }.to_bits();
         }
         let w = |i: usize| self.words.get(i).copied().unwrap_or(0);
-        let e = run(self, w(6) as usize, w(0), at, look)[EMIT].0;
-        [e[0], e[1], e[2]]
+        run(self, w(6) as usize, w(0), at, look)
     }
 }
 
@@ -101,6 +130,7 @@ const REGS: usize = 24;
 /// The bump's number among the outputs.
 const BUMP: usize = 4;
 const EMIT: usize = 5;
+const TRANSMISSION: usize = 10;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct V([f32; 4]);
@@ -922,6 +952,10 @@ fn run(prog: &Program, start: usize, count: u32, at: &At, look: &Look) -> [V; 17
                 4 | 5 | 7 => V::of(at.normal),
                 8 => s(at.rnd),
                 9 => V::of(at.place),
+                11 => V::of(at.base),
+                12 => s(at.metal),
+                13 => s(at.rough),
+                14 => s(at.alpha),
                 15 => V::of(at.emit),
                 16 => V::of(at.own_normal),
                 _ => V::default(),

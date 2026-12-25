@@ -72,7 +72,7 @@ opens it with `dlopen` from `KILN_OIDN` (or the loader path, on a Mac also Homeb
 build without the library still runs and `pt` falls back to Kiln's own denoiser. Measurement knobs (not for
 users): `KILN_OIDN_DEVICE=cpu` forces OIDN's CPU device, `KILN_OIDN_AUX=prefilter|raw|clean` picks how the albedo /
 normal reach OIDN (default `prefilter`, OIDN's own recipe; `raw` on Metal to save unified memory), `KILN_OIDN_MAX_MB` caps each filter's
-scratch memory (default 1024; after an out-of-memory error 512, 256, 128), `KILN_OIDN_FIT=1` starts lower when the card has less free (off: not proven to give the same picture), `KILN_OIDN_FAIL_MB=<n>` makes every cap above `n` MB run out of memory (tests), `JOLTEON_PROFILE=1` prints the denoise time and why OIDN is off. Path tracer experiments, all off until the slow test round has measured them: `KILN_PT_QMC=1` (k97), `KILN_PT_AUX=avg` (k98), `KILN_BLAS_REBUILD=<n>` (k99).
+scratch memory (default 1024; after an out-of-memory error 512, 256, 128), `KILN_OIDN_FIT=1` starts lower when the card has less free (off: not proven to give the same picture), `KILN_OIDN_FAIL_MB=<n>` makes every cap above `n` MB run out of memory (tests), `JOLTEON_PROFILE=1` prints the denoise time and why OIDN is off. Path tracer experiments, all off until the slow test round has measured them: `KILN_PT_QMC=1` (k97), `KILN_PT_AUX=avg` (k98), `KILN_BLAS_REBUILD=<n>` (k99). Ray trees of a loaded scene on Vulkan (k187): `KILN_TREE_TURN_MB=<n>` is the scratch that the trees of one turn share (256), `KILN_TREE_FAIL=<n>` refuses the n-th memory they ask for (tests).
 `kiln-render-bench --mode pt --denoise oidn|kiln|off --seed N --seeds N` renders the denoiser comparisons in
 [RESULTS.md](RESULTS.md).
 

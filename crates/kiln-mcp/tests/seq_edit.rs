@@ -425,11 +425,12 @@ fn time_of(s: &mut Srv, first: &str, id: u32) -> String {
 #[cfg(feature = "render")]
 fn seq_pt_says_its_time_and_fast_replaces_it() {
     let d = dir("seq_pt");
-    let shot = "kiln 1\nscene shot\ntimeline fps=24 frames=0..47\nrender mode=pt spp=400 res=640x360\n\
+    // long enough that it still runs after the first `wait` on a fast card: with 400 samples at 640x360 a Mac was through by then
+    let shot = "kiln 1\nscene shot\ntimeline fps=24 frames=0..47\nrender mode=pt spp=1024 res=1280x720\n\
         mat m base=0.8,0.2,0.1\nmesh c cube size=1 mat=m\nobj Box mesh=c\ncam Cam lens=35 pos=0,-4,1.2 rot=75,0,0\n\
         light Key area power=300 size=1 pos=-1,-1,3\n";
     std::fs::write(d.join("shot.kiln"), shot).unwrap();
-    let edit = "kiln 1\nseq fps=24 res=640x360\nstrip a scene=shot.kiln frames=0..47\n";
+    let edit = "kiln 1\nseq fps=24 res=1280x720\nstrip a scene=shot.kiln frames=0..47\n";
     std::fs::write(d.join("edit.kiln"), edit).unwrap();
     let mut s = Srv::start(&d, false);
     s.ok("scene", json!({"open": "edit.kiln"}));

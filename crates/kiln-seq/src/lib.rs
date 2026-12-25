@@ -607,9 +607,12 @@ pub fn render_kept(
         };
         let from = range[0] + keep.as_ref().map_or(0, |k| k.parts.done() as i32);
         srcs.expect(q, from..=range[1], scenes);
+        // a film without parts gets its name when it is whole: the program may end in the middle
+        let name = out.file_name().unwrap_or_default().to_string_lossy();
+        let whole = out.with_file_name(format!(".part.{name}"));
         let start = |keep: &Option<Keep>| {
             let next = keep.as_ref().map(|k| k.parts.next());
-            Encoder::start(&opts.tools.ffmpeg, &eo, next.as_deref().unwrap_or(out))
+            Encoder::start(&opts.tools.ffmpeg, &eo, next.as_deref().unwrap_or(&whole))
         };
         let mut enc = if from <= range[1] { Some(start(&keep)?) } else { None };
         let bg = q.bg.unwrap_or([0.0, 0.0, 0.0, 1.0]);
@@ -691,8 +694,10 @@ pub fn render_kept(
         let mut bytes = match (r, enc.map_or(Ok(0), Encoder::finish)) {
             (Ok(()), Ok(b)) => b,
             // the ffmpeg error explains a broken pipe better
-            (Err(_), Err(e)) | (Ok(()), Err(e)) => return Err(e),
-            (Err(e), Ok(_)) => return Err(e),
+            (Err(_), Err(e)) | (Ok(()), Err(e)) | (Err(e), Ok(_)) => {
+                let _ = std::fs::remove_file(&whole);
+                return Err(e);
+            }
         };
         if let Some(mut k) = keep.take() {
             k.parts.add(part).map_err(keep_err)?;
@@ -700,6 +705,11 @@ pub fn render_kept(
             let join = |p: &[_], to: &Path| film::join(&opts.tools.ffmpeg, p, f64::from(fps), &args, to);
             k.parts.finish(out, join).map_err(keep_err)?;
             bytes = std::fs::metadata(out).map_or(0, |m| m.len());
+        } else {
+            std::fs::rename(&whole, out).map_err(|e| {
+                let m = format!("{}: {e}; the film is in {}", out.display(), whole.display());
+                Error::new("E_FILE", m, "")
+            })?;
         }
         let finish_ms = ms(t_fin);
         let nf = made.max(1) as f64;

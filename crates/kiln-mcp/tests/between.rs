@@ -320,6 +320,32 @@ fn a_film_still_stops_and_queued_jobs_keep_their_order() {
     std::fs::remove_dir_all(&t.dir).unwrap();
 }
 
+/// A film has its name only when it is whole: while it is drawn, and when it breaks off, the one that was there stays.
+#[test]
+fn a_fast_film_has_its_name_only_when_it_is_whole() {
+    let mut t = start("whole");
+    let out = t.dir.join("film.mp4");
+    std::fs::write(&out, "old").unwrap();
+    for whole in [false, true] {
+        let mut w = t.work("film", 7.0, vec![1, 2, 3], Some("film.mp4"));
+        w.req.mode = NativeMode::Fast;
+        let id = t.job(w);
+        for f in 1..=if whole { 3 } else { 1 } {
+            assert_eq!(t.next(), f);
+            assert_eq!(std::fs::read(&out).unwrap(), b"old", "frame {f}");
+            if !whole {
+                assert_eq!(t.jobs.replace(&(t.dir.join("s.kiln"), 1, FRAMES)), [id]);
+            }
+            t.go.send(()).unwrap();
+        }
+        assert_eq!(matches!(t.state(id), JobState::Done(_)), whole);
+        let want = if whole { 3 * 8 * 4 * 4 } else { 3 };
+        assert_eq!(std::fs::read(&out).unwrap().len(), want);
+        assert_eq!(std::fs::read_dir(&t.dir).unwrap().count(), 1, "nothing else is left");
+    }
+    std::fs::remove_dir_all(&t.dir).unwrap();
+}
+
 /// A film whose liquid is simulated says so, and stops there when it is told to; the next job has its turn.
 #[test]
 fn a_stop_ends_a_simulation() {

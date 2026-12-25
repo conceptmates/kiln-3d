@@ -29,7 +29,7 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 | `kiln edit <scene.kiln> '<lines>' [check=fast\|blender] [frames=1,48]` | kiln-mcp | the MCP tool `edit` from a shell: same lines (`add`, `import`, `key`, `aim=`, `undo`, `try` / `use N`), same reply, same care for the file ([below](#edit-and-inspect-from-a-shell)) |
 | `kiln inspect <scene.kiln> what=<topic>[,..] [sel=<names>] [frame=N]` | kiln-mcp | the MCP tool `inspect` from a shell; `what=help` lists the topics |
 | `kiln guide [word]` | kiln-mcp | start here: one card with what you want and the line that does it, common mistakes, all words; `kiln guide cloth` explains one with lines that run. The same text as the MCP call `inspect what=help sel=<word>` |
-| `kiln mcp [--project scene.kiln]` | kiln-mcp | stdio MCP server (setup in [START.md](START.md#4-let-an-agent-do-it)) |
+| `kiln mcp [--project scene.kiln]` | kiln-mcp | stdio MCP server (setup in [START.md](START.md#4-let-an-agent-do-it)); ends when its client is gone, and what it was drawing ends with it (Linux and macOS) |
 | `kiln warm [scene.kiln \| --graphs]` | kiln-render | compiles the GPU kernels ahead, first those that most scenes need (a scene = only what that one needs; `--graphs` = also material graphs on blended surfaces); they stay in `~/.cache/jolteon` (macOS `~/Library/Caches/jolteon`) or `JOLTEON_SHADER_CACHE_DIR`, some 40 MB per version and driver, safe to delete |
 | `kiln doctor [--json]` | kiln-cli | what works on this machine, with fixes |
 | `kiln --version` | kiln-cli | version and built-in features |
@@ -103,7 +103,7 @@ scene as `r<rev>_<mode>_<frames>.png|mp4`. Without `--mode` a render uses the sc
 started with MCP `scene open=<new name>` say `mode=fast`; `mode=pt` is best quality. In a pt scene toon, ink and flat looks and
 stills at half size or less still render `fast`; `--mode pt` forces pt. A scene with neither goes native when that keeps the whole scene: `fast` for an EEVEE scene, `pt` for a
 Cycles one, and `blender` when the native renderer would drop something (the reply's `route:` line says which and
-why; as in the MCP tool). Native finals render `fast` at 32 samples.
+why; as in the MCP tool). Native finals render `fast` at 32 samples; a still at half size or less takes 8 and says that it is a quick look (`--spp` sets another number).
 In blender mode `--engine cycles` (and a Cycles scene without `--engine`) is Blender's Cycles, also when `KILN_CYCLES`
 is set; `--engine kiln-cycles` is the standalone Cycles build in `KILN_CYCLES` (Cycles XML, not Blender) and fails when
 the job could not run on it. The command prints `engine: Blender Cycles` (or the other name) on stderr.

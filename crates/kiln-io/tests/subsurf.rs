@@ -208,6 +208,11 @@ fn a_materials_bump_becomes_relief() {
         let z = if p[0] > 0.0 { 0.1 } else { 0.0 };
         assert!((p[2] - z).abs() < 1e-5, "{p:?}");
     }
+    // the numbers on the material's line
+    let own = "mat N { bump = rough*metal*0.4 } rough=0.5 metal=0.5\nmesh q plane size=2 mat=N\nobj a mesh=q disp=bump\n";
+    let (s, st) = run("base = #fff", own);
+    assert!(st.iter().all(|x| x.err.is_none()), "{st:?}");
+    assert!(mesh(&s, 0).0.prims[0].positions.iter().all(|p| (p[2] - 0.1).abs() < 1e-6));
     for (mat, say) in [
         ("base = #fff", "sets no bump"),
         ("bump = noise(obj, w=time)*0.1", "changes over time"),

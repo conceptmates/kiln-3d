@@ -1272,11 +1272,19 @@ fn run_native(
             };
             match parts.take() {
                 None => {
-                    let r = b.video(&w.frames, w.fps, &w.req, out, &mut each, between);
-                    if r.as_ref().is_err_and(|e| e.code == "E_STOPPED") {
-                        let _ = std::fs::remove_file(out);
+                    // its name comes when it is whole: the program ends in the middle when its client is gone
+                    let name = out.file_name().unwrap_or_default().to_string_lossy();
+                    let part = out.with_file_name(format!(".part.{name}"));
+                    let r = b.video(&w.frames, w.fps, &w.req, &part, &mut each, between);
+                    if r.is_err() {
+                        let _ = std::fs::remove_file(&part);
                     }
                     r?;
+                    std::fs::rename(&part, out).map_err(|e| {
+                        let mut e = io_err(out, e);
+                        e.msg = format!("{}; the film is in {}", e.msg, part.display());
+                        e
+                    })?;
                 }
                 Some(mut parts) => {
                     while n.get() < w.frames.len() {

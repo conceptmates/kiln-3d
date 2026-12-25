@@ -216,7 +216,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
     }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
+    crate::client::watch();
     let r = crate::rpc::serve(&mut srv, stdin.lock(), stdout);
+    crate::client::served();
     if let Err(e) = &r {
         eprintln!("kiln-mcp: {e}");
     }

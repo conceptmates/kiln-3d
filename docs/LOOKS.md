@@ -47,7 +47,7 @@ what they say.
 - `edit check=`, `inspect image=` and stills at half the scene's size or less stay fast. `mode=` on a render call wins.
 - A pt film of 12 frames or more answers with its time, measured on its first frames, and with what fast would take.
   The same frames with `mode=fast` stop it.
-- Video edits (`strip` lines) draw their scene shots with fast.
+- Video edits (`strip` lines) draw every shot in its scene's own mode; `mode=` on the render call wins. Contact sheets are fast.
 
 A new scene also has one lamp, `Key`, up to the left of the camera and turned to the place of the first thing. When an edit brings
 a sun, a sky picture (`hdri=`) or the first other lamp and nobody has set `Key`, it is taken out and the reply says so with the

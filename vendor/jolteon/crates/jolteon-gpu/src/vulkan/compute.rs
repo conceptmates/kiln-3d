@@ -484,6 +484,10 @@ impl CommandQueue {
             unsafe { self.ctx.raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.stamps, 2) };
             accel.encode_refit(cmd, refit, anew, (self.stamps, 3))
         });
+        accel.give_back_scratch();
+        if result.is_err() {
+            accel.touch(); // kiln patch k187: recorded, but never built
+        }
         if result.is_ok() {
             let mut ms = self.gpu_ms.get();
             for (m, (a, b)) in ms[1..].iter_mut().zip([(0, 2), (2, 3), (3, 1)]) {

@@ -38,6 +38,7 @@ pub mod blend;
 #[cfg(feature = "bridge")]
 pub mod bridge;
 pub mod carry;
+pub(crate) mod client;
 pub mod cli;
 pub mod comp;
 pub mod digest;

@@ -1200,18 +1200,27 @@ fn quick_work_stays_fast_in_a_pt_scene() {
     let (t, _) = s.call("render", json!({"res": "50%"}));
     assert!(
         t.starts_with("done fast ")
-            && t.contains("route: native fast (small still; full size renders pt)"),
+            && t.contains("route: native fast (small still; full size renders pt)")
+            && t.contains(" 8spp ")
+            && t.contains("\na quick look (8 samples), not the finished picture"),
         "{t}"
     );
+    // asked for by name it is what was asked for
+    let (t, _) = s.call("render", json!({"res": "50%", "mode": "fast", "spp": 32}));
+    assert!(t.contains(" 32spp ") && !t.contains("quick look"), "{t}");
     for a in [
         json!({"res": "80%", "wait": true}),
         json!({"res": "50%", "spp": 32, "wait": true}),
         json!({"res": "50%", "mode": "pt", "wait": true}),
         json!({"res": "50%", "frames": "1..4", "wait": true}),
+        json!({"res": "50%", "frames": "1..4", "out": "renders/run.png", "wait": true}),
     ] {
         let (t, _) = s.call("render", a.clone());
         assert!(t.contains(" pt stub"), "{a}: {t}");
     }
+    // a run of frames is a film, as PNGs too
+    let (t, _) = s.call("render", json!({"res": "50%", "frames": "1..4", "mode": "fast", "out": "renders/quick.png", "wait": true}));
+    assert!(t.contains(" 32spp ") && !t.contains("quick look"), "{t}");
     let (t, _) = s.call("edit", json!({"kiln": "render look=toon"}));
     assert!(t.contains("quality: finals render fast (toon look)"), "{t}");
     let (t, _) = s.call("render", json!({}));

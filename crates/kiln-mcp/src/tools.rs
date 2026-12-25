@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 mod reads;
 #[cfg(feature = "render")]
-pub(crate) use seqrender::{quicker, QUICK_SPP};
+pub(crate) use seqrender::quicker;
 mod seqrender;
+pub(crate) use seqrender::QUICK_SPP;
 pub use seqrender::seq_res;
 
 /// Tool names, in `tools/list` order.
@@ -2513,10 +2514,9 @@ left out, send again what is still wanted:";
             }
             None => false,
         };
-        let png = s(m, "out")?.is_some_and(|o| o.to_lowercase().ends_with(".png"));
         let [w, _] = resolution(&pr.scene, Some(&res)).map_err(|e| vec![e])?;
         let [full, _] = resolution(&pr.scene, None).map_err(|e| vec![e])?;
-        Ok((!clip || png) && !m.contains_key("spp") && w * 2 <= full)
+        Ok(!clip && !m.contains_key("spp") && w * 2 <= full)
     }
 
     /// The line that says how long a film of `n` frames takes, before the time is spent (measured on its first frames;
@@ -2939,10 +2939,12 @@ left out, send again what is still wanted:";
             _ => None,
         }
         .filter(|m| self.render_name == "kiln-render" && crate::first::is_new(*m));
+        // a small still is a look at work in progress, not a finished picture
+        let look = small && layers.is_none();
         let native = |mode| {
             let ask = crate::route::Ask {
                 mode: Some(mode),
-                spp,
+                spp: spp.or((look && mode == NativeMode::Fast).then_some(QUICK_SPP)),
                 denoise,
                 draft: false,
             };
@@ -2980,7 +2982,6 @@ left out, send again what is still wanted:";
                     .as_ref()
                     .map(|rv| crate::jobs::review_tail(&scene, &d.files, &frs, !still, &stills, rv))
                     .unwrap_or_default();
-                // a small still is a look at work in progress, not a finished picture
                 let real = self.render_name == "kiln-render";
                 let takes = |size, spp| match real {
                     true => crate::first::pt_takes(size, spp),
@@ -2988,6 +2989,7 @@ left out, send again what is still wanted:";
                 };
                 let best = match (&mut self.proj, small) {
                     (Some(pr), false) => pr.best(takes).map(|l| format!("\n{l}")),
+                    _ if look => Some(format!("\na quick look ({fast_spp} samples), not the finished picture: that is without res=")),
                     _ => None,
                 }
                 .unwrap_or_default();
@@ -3176,10 +3178,13 @@ left out, send again what is still wanted:";
         if ids.is_empty() {
             let all = self.jobs.get(&[]);
             let mut t = "no unfinished jobs".to_string();
-            for j in all.iter().rev().take(3).rev() {
+            let last = &all[all.len().saturating_sub(3)..];
+            for j in last {
                 t += "\n";
                 t += &j.line();
             }
+            // done before anybody waited: their pictures were not handed out yet
+            self.images = self.jobs.take_images(&last.iter().map(|j| j.id).collect::<Vec<_>>());
             return Ok(t);
         }
         let known: Vec<u32> = self.jobs.get(&[]).iter().map(|j| j.id).collect();
@@ -3494,6 +3499,9 @@ fn inline_reply<T>(
         if let Some(e) = too_long(kiln_io::liquid::simulating()) {
             return Err(e);
         }
+        if crate::client::gone() {
+            return Err(BackendError::new("E_BUSY", "the client is gone", ""));
+        }
     };
     match got {
         Ok(r) => r,
@@ -3779,6 +3787,20 @@ fn sel_keys(s: &Scene, sel: &str) -> Result<SelLines, Vec<ToolError>> {
 
 #[cfg(test)]
 mod tests {
+    /// A job that is done before anybody waits for it: `wait` brings its picture all the same, once.
+    #[test]
+    fn a_picture_that_was_quicker_than_wait_is_handed_over() {
+        let mut s = crate::Server::new(crate::Config::stub(".".into(), 0));
+        let id = s.jobs.add("blender".into(), 1);
+        s.jobs.set_image(id, vec![7]);
+        s.jobs.finish(id, Ok("-> a.png".into()));
+        for left in [vec![vec![7u8]], vec![]] {
+            let (t, e) = s.call("wait", &serde_json::json!({}));
+            assert!(!e && t.starts_with("no unfinished jobs\njob 1 done"), "{t}");
+            assert_eq!(s.take_images(), left);
+        }
+    }
+
     /// A server does not wait for a long simulation, a terminal does.
     #[test]
     fn a_long_simulation_holds_no_server() {

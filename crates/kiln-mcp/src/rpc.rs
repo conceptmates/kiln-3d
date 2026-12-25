@@ -159,7 +159,7 @@ pub(crate) fn watch(
 /// Wait for the jobs of `l` without holding the server, report progress, then answer.
 fn answer(l: Later, srv: &Mutex<&mut Server>, w: &Mutex<impl Write>) -> std::io::Result<()> {
     let jobs = lock(srv).jobs.clone();
-    let off = || l.off.load(Ordering::Relaxed);
+    let off = || l.off.load(Ordering::Relaxed) || crate::client::gone();
     watch(&jobs, &l.pending, REPORT, &off, &mut |done, total, text| {
         let Some(t) = &l.token else { return Ok(()) };
         let done = if done.fract() == 0.0 {
@@ -180,13 +180,16 @@ fn answer(l: Later, srv: &Mutex<&mut Server>, w: &Mutex<impl Write>) -> std::io:
     send(w, &r)
 }
 
-/// Serve until stdin closes. Calls that wait for jobs do not hold up the ones after them.
+/// Serve until stdin closes or nobody reads the answers any more. Calls that wait for jobs do not hold up the ones after them.
 pub fn serve(srv: &mut Server, r: impl BufRead, w: impl Write + Send) -> std::io::Result<()> {
     let (srv, w) = (Mutex::new(srv), Mutex::new(w));
     let mut open: Vec<(Value, Arc<AtomicBool>)> = vec![];
     std::thread::scope(|sc| {
         for line in r.lines() {
             let line = line?;
+            if crate::client::gone() {
+                break;
+            }
             if line.trim().is_empty() {
                 continue;
             }

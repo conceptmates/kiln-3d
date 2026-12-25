@@ -68,6 +68,7 @@ pub(crate) fn read(dir: &Path, key: u64) -> Option<MeshData> {
     }
     // used now: it stays longer than others
     let _ = std::fs::File::open(&p).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    tidy(dir, "geo", MOST);
     Some(d)
 }
 
@@ -89,17 +90,24 @@ pub(crate) fn write(dir: &Path, key: u64, d: &MeshData) {
         let _ = std::fs::remove_file(&part);
         return;
     }
-    tidy(dir, MOST);
+    tidy(dir, "geo", MOST);
 }
 
-/// Take the files that were not used for the longest time away until the rest is no more than `most` bytes.
-fn tidy(dir: &Path, most: u64) {
-    let mine = |p: &PathBuf| {
-        let word = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        p.extension().is_some_and(|e| e == "geo") && word.len() == 16 && word.bytes().all(|c| c.is_ascii_hexdigit())
-    };
-    let all = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(mine);
-    let mut all: Vec<_> = all.filter_map(|p| p.metadata().ok().and_then(|m| Some((m.modified().ok()?, m.len(), p)))).collect();
+/// Take the files of a cache (`<16 hex digits>.<ext>`) that were not used for the longest time away until the rest is no more
+/// than `most` bytes; also what a program that was killed while it wrote one has left behind (`<16 hex digits>.<number>.tmp`).
+pub fn tidy(dir: &Path, ext: &str, most: u64) {
+    let mut all = vec![];
+    for p in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+        let name = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.split_once('.'));
+        let Some((_, rest)) = name.filter(|(word, _)| word.len() == 16 && word.bytes().all(|c| c.is_ascii_hexdigit())) else { continue };
+        let Ok(m) = p.metadata() else { continue };
+        let Ok(used) = m.modified() else { continue };
+        if rest == ext {
+            all.push((used, m.len(), p));
+        } else if rest.ends_with(".tmp") && used.elapsed().is_ok_and(|t| t.as_secs() > 3600) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
     all.sort();
     let mut left: u64 = all.iter().map(|f| f.1).sum();
     // the newest one stays
@@ -165,11 +173,20 @@ mod tests {
             std::fs::File::open(name(&d, k)).unwrap().set_modified(old + std::time::Duration::from_secs(k)).unwrap();
         }
         std::fs::write(d.join("notes.geo"), vec![0; 9000]).unwrap();
+        // one was killed while it wrote, another one writes now
+        let part = |k: u64, hours: u64| {
+            let p = d.join(format!("{k:016x}.77.tmp"));
+            std::fs::write(&p, "half").unwrap();
+            std::fs::File::open(&p).unwrap().set_modified(old - std::time::Duration::from_secs(hours * 3600)).unwrap();
+            p
+        };
+        let (left, now) = (part(8, 1), part(9, 0));
         let one = std::fs::metadata(name(&d, 0)).unwrap().len();
         assert!(read(&d, 0).is_some(), "and is the newest now");
-        tidy(&d, 3 * one);
+        tidy(&d, "geo", 3 * one);
         assert_eq!([0, 1, 2, 3, 4].map(|k| name(&d, k).exists()), [true, false, false, true, true]);
-        tidy(&d, 0);
+        assert!(!left.exists() && now.exists());
+        tidy(&d, "geo", 0);
         assert!(name(&d, 0).exists() && !name(&d, 4).exists() && d.join("notes.geo").exists());
         std::fs::remove_dir_all(&d).unwrap();
     }

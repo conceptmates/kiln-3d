@@ -792,7 +792,10 @@ fn leaves_come_with_their_picture() {
     let args = ["make", "tree", "kind=fir", "detail=far", "-o"].map(String::from);
     let mut args = args.to_vec();
     args.push(file.display().to_string());
-    kiln_parts::cli::run(args);
+    assert_eq!(
+        kiln_parts::cli::run(args),
+        std::process::ExitCode::SUCCESS
+    );
     let doc = std::fs::read(&file).unwrap();
     let doc: serde_json::Value =
         serde_json::from_slice(kiln_io::glb::split(&doc).unwrap().0).unwrap();

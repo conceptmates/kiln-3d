@@ -812,7 +812,7 @@ pub(crate) mod tests {
             let mut most = before;
             for f in 1..12 {
                 let t = Tap { pos: [0.5, 0.0, 0.5], speed: [0.0, 0.0, -4.0], radius: 0.006 };
-                p.frame(1.0 / 24.0, &[STILL, at(f)], Some(&t).filter(|_| tap));
+                p.frame(1.0 / 24.0, &[STILL, at(f)], tap.then_some(&t));
                 most = most.max(high(&p));
             }
             println!("{from} m away, {way} m/s, stream {tap}: {before:.4} -> {most:.4} m");

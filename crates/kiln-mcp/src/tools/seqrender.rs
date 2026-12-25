@@ -406,7 +406,12 @@ impl Server {
                     let r = crate::jobs::caught(|| {
                         let mut scenes = edit_scenes(&jobs, timed.then_some((id, n)));
                         let film = timed.then_some((&*jobs, id, call.as_str()));
-                        Ok(final_job(&doc, &dir2, &out2, &opts, &mut scenes, items, inline, film))
+                        let made = final_job(&doc, &dir2, &out2, &opts, &mut scenes, items, inline, film);
+                        // the program ends with this film, and the card gets its memory back with it: see `jobs::end`
+                        if cfg!(target_os = "linux") && jobs.once.load(std::sync::atomic::Ordering::Relaxed) {
+                            std::mem::forget(scenes);
+                        }
+                        Ok(made)
                     });
                     done.store(true, std::sync::atomic::Ordering::Relaxed);
                     r.unwrap_or_else(|e| Err(e.into()))
@@ -437,8 +442,7 @@ impl Server {
     }
 }
 
-/// Samples of a fast film that are fine for a look.
-#[cfg(feature = "render")]
+/// Samples of a fast film, or of a small fast still, that are fine for a look.
 pub(crate) const QUICK_SPP: u32 = 8;
 
 /// What fewer samples save: the time of a fast picture goes with its samples.

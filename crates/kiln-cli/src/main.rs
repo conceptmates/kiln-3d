@@ -91,7 +91,11 @@ fn delegate(cmd: &str, rest: &[String]) -> Option<ExitCode> {
         #[cfg(not(feature = "viewer"))]
         "view" => not_built("viewer", cmd),
         #[cfg(feature = "seq")]
-        "seq" => kiln_seq::cli::run(rest, &mut kiln_mcp::gpu::EditScenes::printing()),
+        "seq" => {
+            let mut scenes = kiln_mcp::gpu::EditScenes::printing();
+            let code = kiln_seq::cli::run(rest, &mut scenes);
+            kiln_mcp::jobs::end(scenes, (0..=u8::MAX).find(|&n| ExitCode::from(n) == code).unwrap_or(1))
+        }
         #[cfg(not(feature = "seq"))]
         "seq" => not_built("seq", cmd),
         #[cfg(feature = "plugins")]

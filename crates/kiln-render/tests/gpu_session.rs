@@ -320,6 +320,72 @@ fn camera_override_and_pt_seed() {
     assert_eq!(s.render(&pt).unwrap().rgba, p7.rgba);
 }
 
+/// A scene that was loaded and never given a frame is drawn as its first frame: things and the camera stand where their keys have them
+/// then. A caller that says itself where they are is left alone.
+#[test]
+fn a_scene_that_was_only_loaded_shows_its_first_frame() {
+    let Some(mut s) = session_or_skip() else {
+        kiln_skip::skip("no GPU or no test scenes (set KILN_TEST_SCENES)");
+        return;
+    };
+    let scene = kiln_lang::parse(
+        "kiln 1\nscene t\ntimeline fps=24 frames=2..20\nworld color=0.3,0.35,0.4\nmat m base=0.7,0.3,0.2 rough=0.6\n\
+         mesh box cube size=1 mat=m\nobj A mesh=box pos=0,0,0.5\nobj B mesh=box pos=2,0,0.5\nlight Sun sun strength=3 rot=-45,0,30\n\
+         cam C lens=40 pos=0,-8,2 rot=80,0,0\nclip go\ntrack go A.pos linear 0:-2,0,0.5 20:0.6,0,0.5\ntrack go B.vis step 0:0 10:1\n\
+         track go C.pos linear 0:-1,-5,1.5 20:1,-5,1.5\n",
+    )
+    .unwrap();
+    let req = RenderRequest::fast(160, 90);
+    let mut look = |frame: Option<i64>| {
+        s.load(&scene, &mut kiln_render::Assets::new(".")).unwrap();
+        if let Some(f) = frame {
+            s.set_frame(f).unwrap();
+        }
+        s.render(&req).unwrap().rgba
+    };
+    let (only, first, last) = (look(None), look(Some(2)), look(Some(20)));
+    let off = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64;
+    assert!(off(&first, &last) > 3.0, "nothing moves in this scene");
+    assert!(off(&only, &first) < 0.5, "not its first frame: {}", off(&only, &first));
+    s.load(&scene, &mut kiln_render::Assets::new(".")).unwrap();
+    let mut cam = *s.scene_camera().unwrap();
+    cam.pos.x += 3.0;
+    s.apply_deltas(&FrameDeltas { camera: Some(cam), ..FrameDeltas::default() }).unwrap();
+    s.render(&req).unwrap();
+    assert_eq!(s.scene_camera().unwrap().pos.x, cam.pos.x, "the caller's camera went");
+    // until the next frame is set, through the pictures of the room's light and of motion blur too: all of frame 20, said at frame 4
+    let mut said = FrameDeltas::default();
+    let mut source = kiln_render::IrSource::new(&scene, &mut kiln_render::Assets::new("."), &Default::default()).unwrap();
+    source.sample(s.timeline().unwrap().time_of(20), &mut said);
+    assert!(!said.transforms.is_empty() && !said.visibility.is_empty() && said.camera.is_some());
+    let pt = RenderRequest { denoise: kiln_render::Denoise::Off, ..RenderRequest::pt(160, 90, 64) };
+    for (name, req, shutter) in [("fast", &req, None), ("pt", &pt, None), ("pt with motion blur", &pt, Some(0.5))] {
+        s.load(&scene, &mut kiln_render::Assets::new(".")).unwrap();
+        s.set_shutter(shutter);
+        let mut at = |f: i64, d: Option<&FrameDeltas>| {
+            s.set_frame(f).unwrap();
+            if let Some(d) = d {
+                s.apply_deltas(d).unwrap();
+            }
+            s.render(req).unwrap().rgba
+        };
+        let (own, want, got, back) = (at(4, None), at(20, None), at(4, Some(&said)), at(4, None));
+        let far = off(&own, &want);
+        assert!(far > 3.0 && off(&got, &want) < 0.3 * far, "{name}: {} from what the caller said, {far} is all of it", off(&got, &want));
+        assert!(off(&own, &back) < 0.5, "{name}: the next frame still has what the caller said: {}", off(&own, &back));
+    }
+    // only the camera is said and a thing still moves: each pose of the shutter has the caller's camera
+    s.load(&scene, &mut kiln_render::Assets::new(".")).unwrap();
+    s.set_shutter(Some(0.5));
+    s.set_frame(4).unwrap();
+    s.apply_deltas(&FrameDeltas { camera: said.camera, ..FrameDeltas::default() }).unwrap();
+    let got = s.render(&pt).unwrap().rgba;
+    s.set_frame(4).unwrap();
+    s.set_camera_override(said.camera);
+    let want = s.render(&pt).unwrap().rgba;
+    assert!(off(&got, &want) < 0.5, "the poses of the shutter lost the caller's camera: {}", off(&got, &want));
+}
+
 /// kiln patch k33 regression: sessions created, used and dropped on several threads at once, each thread
 /// exiting right after its drop. NVIDIA's driver deadlocked when `vkDestroyDevice` on one thread overlapped the
 /// exit cleanup of another thread that had used Vulkan, so the Vulkan device is now process-wide (NOTES k33).

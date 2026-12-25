@@ -44,6 +44,7 @@ mod lens;
 mod matgraph;
 pub mod motion;
 mod particles;
+mod pictures;
 mod room;
 mod session;
 mod share;
