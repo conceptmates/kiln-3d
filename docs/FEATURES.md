@@ -29,9 +29,13 @@
 - Free CC0 models, textures and skies from Poly Haven, found and placed by name.
 - [Scatter, array and grid](GEO.md), import of glTF, FBX, OBJ, STL, PLY and BVH, glTF export,
   `.blend` import through Blender.
+- [One light file for a game engine](CLI.md#a-file-for-a-game-engine) (`kiln export --game`): node materials as pictures, nothing
+  that nobody would see, and bones, shapes and clips that move as before. Godot 4.8 opens it with skeleton, clips and shapes to
+  bump into; not tried inside Unreal or Unity yet. `for=three` makes [a smaller one for a web page](THREEJS.md#a-game-file-in-a-page).
 - [Plugins](PLUGINS.md) in WebAssembly or Python.
 
 **Films**
+- A best-quality film [finds its own samples](CLI.md#kiln-tune): every stretch gets as few as people hardly tell from 64.
 - A [video editor](CLI.md#kiln-seq) in text: shots, titles, fades, speed ramps, freeze and reverse, music, sound that
   follows the motion, loudness for the web. Encoding runs on the graphics card.
 
@@ -48,7 +52,6 @@
 - Glass renders too dark in some scenes, in `pt` and `fast`.
 - In `pt`, flat (`unlit`) colours are lit by the sun.
 - Outlines and Line Art are drawn in `fast` and Blender only; `pt` leaves them out.
-- The video editor draws scene shots with `fast`. Render a shot with `pt` first and put the film in as a clip.
 - Cloth does not push solid bodies. There is no sculpting.
 - Without [Open Image Denoise](START.md#1-install) `pt` pictures keep some grain in soft shadows.
 - `pt` takes seconds to a minute per 1080p frame. The first frame of a new kind of scene also waits for the

@@ -262,6 +262,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
         textures,
         physics,
         code,
+        tune,
         extras,
         mat_defs,
     } = a;
@@ -271,7 +272,7 @@ pub fn diff(a: &Scene, b: &Scene) -> ChangeSet {
     if (fps, start, end) != (&b.timeline.fps, &b.timeline.start, &b.timeline.end) {
         out.push(Change::Timeline);
     }
-    if *render != b.render {
+    if (render, tune) != (&b.render, &b.tune) {
         out.push(Change::Render);
     }
     if *world != b.world || *physics != b.physics {

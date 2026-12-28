@@ -403,7 +403,7 @@ fn a_graph_reads_the_pictures_of_its_line() {
     for uv in [[0.0f32, 0.0], [0.7, 0.2], [0.25, 0.9]] {
         let (a, b) = (uv[0] * 3.0, (1.0 - uv[1]) * 2.0);
         let (s, c) = 0.4f32.sin_cos();
-        let want = [a * c - b * s + 0.3, 1.0 - (a * s + b * c + 0.1)];
+        let want = [a * c + b * s + 0.3, 1.0 - (b * c - a * s + 0.1)];
         assert!((of("bump = tex_uv.x", &m, uv) - want[0]).abs() < 1e-5);
         assert!((of("bump = tex_uv.y", &m, uv) - want[1]).abs() < 1e-5);
         assert!((of("bump = image(base_tex).color.x", &m, uv) - want[0] - 10.0 * want[1]).abs() < 1e-4);

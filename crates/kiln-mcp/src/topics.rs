@@ -36,8 +36,8 @@ pub const INDEX: &[(&str, &str)] = &[
         "simulated",
         "physics body cloth joint wind particles force rule smoke liquid",
     ),
-    ("film", "timeline seq strip sound time"),
-    ("file", "scene extra rm undo try use save"),
+    ("film", "timeline seq strip sound time tune"),
+    ("file", "scene extra rm undo try use save game"),
 ];
 
 pub const TOPICS: &[Topic] = &[
@@ -70,10 +70,17 @@ pub const TOPICS: &[Topic] = &[
     ),
     t(
         &["try", "use", "versions", "variants"],
-        "versions side by side, the scene stays: each `try <name>:` line starts one, its lines follow. `use 2` takes one, \
-         `use 1` later swaps it and keeps your edits. `try cams of=<obj>`: the usual shots of a thing.",
+        "versions side by side, the scene stays: each `try <name>:` starts one, its lines follow. `use 2` takes one, \
+         `use 1` later swaps it. `try cams of=<obj>`: its usual shots. Last line `use all out=box_*.glb game`: as files.",
         "mesh box cube size=1\nobj Box mesh=box\nlight Sun sun strength=3 rot=40,0,30\ntry noon: light Sun strength=6\n\
          try dusk: light Sun strength=1 temp=2500 rot=80,0,40",
+    ),
+    t(
+        &["game", "export", "engine", "unreal", "unity", "godot", "threejs", "lod", "draw_calls", "lag", "small_file"],
+        "the scene as one light .glb for an engine: `use scene out=car.glb game base`. Then, as the reply says: many draw \
+         calls: one. Wide place: cell=32 lod=3. Too many triangles: tris=5000. Too many MB: tex=1024 small. Web page \
+         (three.js): for=three. To bump into: solid=box. A door that opens: keep=door:Door*.",
+        "",
     ),
     t(
         &["add", "part", "asset", "assets", "furniture"],
@@ -91,7 +98,7 @@ pub const TOPICS: &[Topic] = &[
         "how the picture is made. mode=fast: quick, set in new scenes; pt: best, light bounces, slower; blender. shutter=0.5: motion blur of half a frame. \
          far=auto: what is far once, as a picture. \
          exposure in stops; not set, or auto: the camera measures it when the lamps do not fit.",
-        "render mode=pt spp=128 res=1280x720 exposure=0.3 shutter=0.5",
+        "render mode=pt res=1280x720 exposure=0.3 shutter=0.5",
     ),
     t(
         &["bloom", "glow"],
@@ -101,7 +108,7 @@ pub const TOPICS: &[Topic] = &[
     t(
         &["world", "sky", "background", "hdri", "environment", "sunset", "daylight"],
         "what surrounds the scene and lights it from all sides: a colour, or a sky picture (what=assets sel=hdri sunset, \
-         then `world hdri=polyhaven:<id>`), or a 360° photo: pano=<link or file>.",
+         then `world hdri=polyhaven:<id>`), or a photo: 360° pano=<link or file>, ordinary photo=<link or file> (sel=phone).",
         "world color=0.5,0.6,0.8 strength=0.6",
     ),
     t(
@@ -110,6 +117,13 @@ pub const TOPICS: &[Topic] = &[
          ground= is how high the camera stood: things at z=0 stand on it; without it all is far away. dome= metres to \
          where trees rise, pano_at=x,y the spot, rot=0,0,90 turns it. Your own: `cam pano=equirect`.",
         "world pano=\"field.exr\" ground=1.6",
+    ),
+    t(
+        &["phone", "snapshot"],
+        "a place from one ordinary photo, a phone's too: `world photo=beach.jpg horizon=0.45`, a link or a file, with its \
+         light and a camera that fits it. horizon= eye level (0 top, 1 bottom), lens= its mm, ground= how high it was held \
+         (1.6): things at z=0 stand on it; depth=<.npz of a depth program>: they go behind what stands in it. All round: pano=.",
+        "",
     ),
     t(
         &["fog", "mist", "haze", "beam", "beams", "shaft", "shafts", "godrays", "volumetric", "atmosphere"],
@@ -224,6 +238,14 @@ pub const TOPICS: &[Topic] = &[
         &["shot", "cut", "cuts"],
         "which camera sees which frames. (A hole in a shape: help fuse.)",
         "timeline fps=24 frames=1..96\ncam B pos=2,-2,1 rot=85,0,45\nshot one frames=1..48 cam=Cam\nshot two frames=49..96 cam=B",
+    ),
+    t(
+        &["tune", "tuning"],
+        "a pt film of 12 frames or more gets for each stretch the fewest samples people hardly tell from 64. inspect \
+         what=tune shows them; seen: the difference, up to 1 is allowed. What you name wins: `render spp=24`, for a \
+         stretch it found `tune B spp=24` (poses=1.5: finer blur). spp=auto, `rm tune B` take it back; `render tune=off` \
+         ends it all. Single pictures ignore tune lines.",
+        "render mode=pt\ntune A frames=1..48 spp=24",
     ),
     t(
         &["fuse", "common", "boolean", "hole"],

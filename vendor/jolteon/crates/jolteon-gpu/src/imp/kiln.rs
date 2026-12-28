@@ -547,6 +547,14 @@ impl ResidentScene {
         Ok(())
     }
 
+    /// kiln patch k211: another `SceneObject::kiln_vary` for object `oi`: a copy that moved has another number.
+    pub fn set_object_vary(&mut self, oi: usize, code: u32) {
+        let Ok(t) = self.tlas_of(oi) else { return };
+        let n = self.gpu_instance_count;
+        let flags = &mut self.gpu.instances.as_mut_slice::<GpuInstance>(n)[t].meta[1];
+        *flags = (*flags & ((1 << ROW_SHIFT) - 1)) | code << ROW_SHIFT;
+    }
+
     /// kiln patch k87: the strand objects that grow on object `oi`.
     fn strands_on(&self, oi: usize) -> Vec<usize> {
         self.strands.iter().flat_map(|b| &b.slots).filter(|s| s.body == oi && s.object != oi).map(|s| s.object).collect()

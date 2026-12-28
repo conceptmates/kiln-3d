@@ -128,3 +128,29 @@ fn a_render_says_what_the_picture_does() {
     assert!(!t.contains("one picture of"), "{t}");
     std::fs::remove_dir_all(d).ok();
 }
+
+/// The fog before the picture is in it, unless it is another one along the way or an agent wants it alive.
+#[test]
+fn says_where_the_fog_before_the_picture_is() {
+    let d = std::env::temp_dir().join(format!("kiln-far-fog-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let text = format!("kiln 1\n{SCENE}").replace("res=1000x500", "res=200x100 mode=fast far=100 WORD").replace("mesh Box", "world fog=0.001\nmesh Box");
+    let mut sv = Server::new(Config::stub(d.clone(), 0));
+    let mut ask = |word: &str, more: &str| {
+        std::fs::write(d.join("s.kiln"), text.replace("WORD", word) + more).unwrap();
+        sv.call("scene", &json!({"open": "s.kiln"}));
+        let t = sv.call("render", &json!({"frames": "0..24", "out": "a.mp4"})).0;
+        t + &sv.call("wait", &json!({})).0
+    };
+    assert!(ask("far_fog=still", "").contains("the fog before it is in the picture"));
+    assert!(ask("far_fog=live", "").contains("drawn in every frame, as asked"));
+    let t = ask("", "smoke Puff pos=0,5,0 radius=0.1 size=1,1,1\n");
+    assert!(t.contains("drawn in every frame, smoke is before it"), "{t}");
+    std::fs::remove_dir_all(d).ok();
+    // looks: noise is not a difference, a beam that moves is one
+    let look = |beam: usize| -> Vec<[f32; 4]> { (0..64 * 32).map(|i| [if i % 64 / 8 == beam { 0.6 } else { 0.5 } + 0.05 * (i % 2) as f32; 4]).collect() };
+    let (a, b, c) = (look(1), look(1).into_iter().map(|p| p.map(|x| x + 0.002)).collect::<Vec<_>>(), look(5));
+    let l = |px| far::Light { w: 64, h: 32, px };
+    assert!(far::apart(&l(&a), &l(&b), 0.5) < 0.01);
+    assert!(far::apart(&l(&a), &l(&c), 0.5) > 0.05);
+}

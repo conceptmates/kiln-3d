@@ -26,6 +26,7 @@ mod forest;
 mod gobo;
 pub mod params;
 mod eye;
+mod open;
 mod plant;
 pub mod rigs;
 pub mod scene;
@@ -69,7 +70,7 @@ pub fn list_text() -> String {
 
 /// Generator version: part of the name of every file that is kept (shapes, bark, leaves), so a change never uses a stale one.
 /// `cargo test -p kiln-parts` asks for a new one when a shape or a picture changes.
-pub const GEN_VERSION: &str = "kiln-parts/6 sculta/bdf8553+k03";
+pub const GEN_VERSION: &str = "kiln-parts/7 sculta/bdf8553+k03";
 
 /// Where part GLBs live, relative to the project (scene) directory.
 pub const PARTS_DIR: &str = "assets/parts";

@@ -364,7 +364,7 @@ fn row(l: &str) -> (String, String) {
     };
     let rig = |n: &str| n.split('.').next().unwrap_or(n).to_string();
     let of = match shape(&kw) {
-        _ if matches!(kw.as_str(), "cam" | "clip" | "shot" | "code") => String::new(),
+        _ if matches!(kw.as_str(), "cam" | "clip" | "shot" | "code" | "tune") => String::new(),
         Some(Shape::Named("strip") | Shape::Comp) | None => String::new(),
         Some(Shape::Named(_)) => name,
         Some(Shape::One | Shape::Extra) => name,

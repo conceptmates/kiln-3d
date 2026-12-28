@@ -3,9 +3,9 @@
 //! being written.
 
 use crate::error::{ErrorKind, RenderError, Result};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -116,6 +116,11 @@ fn enc_err(msg: impl Into<String>) -> RenderError {
     RenderError::new(ErrorKind::Encode, msg)
 }
 
+fn failed(status: ExitStatus, errors: &[u8]) -> RenderError {
+    let errors = String::from_utf8_lossy(errors);
+    enc_err(format!("ffmpeg exit {status}: {}", kiln_io::film::ffmpeg_said(&errors)))
+}
+
 impl Mp4Writer {
     /// Start ffmpeg writing `out`.
     pub fn start(out: &Path, width: u32, height: u32, opts: &VideoOptions) -> Result<Self> {
@@ -160,14 +165,25 @@ impl Mp4Writer {
             )));
         }
         let t = Instant::now();
-        self.tx
-            .as_ref()
-            .ok_or_else(|| enc_err("writer closed"))?
-            .send(rgba)
-            .map_err(|_| enc_err("ffmpeg writer stopped (see ffmpeg errors)"))?;
+        let tx = self.tx.as_ref().ok_or_else(|| enc_err("writer closed"))?;
+        if tx.send(rgba).is_err() {
+            return Err(self.ended());
+        }
         self.blocked_ms += t.elapsed().as_secs_f64() * 1000.0;
         self.frames += 1;
         Ok(())
+    }
+
+    /// Why ffmpeg takes no more frames. An encoder that does not start (a full card) ends it at the first one.
+    fn ended(&mut self) -> RenderError {
+        let mut errors = vec![];
+        if let Some(mut e) = self.child.stderr.take() {
+            let _ = e.read_to_end(&mut errors);
+        }
+        match self.child.wait() {
+            Ok(s) => failed(s, &errors),
+            Err(e) => enc_err(format!("ffmpeg wait: {e}")),
+        }
     }
 
     /// Close the stream and wait for the MP4.
@@ -180,12 +196,7 @@ impl Mp4Writer {
             .wait_with_output()
             .map_err(|e| enc_err(format!("ffmpeg wait: {e}")))?;
         if !out.status.success() {
-            let msg = String::from_utf8_lossy(&out.stderr);
-            return Err(enc_err(format!(
-                "ffmpeg exit {}: {}",
-                out.status,
-                msg.lines().last().unwrap_or("")
-            )));
+            return Err(failed(out.status, &out.stderr));
         }
         match wres {
             Some(Ok(Ok(()))) | None => {}
@@ -199,5 +210,19 @@ impl Mp4Writer {
             blocked_ms: self.blocked_ms,
             finish_ms: t.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// `false` stands for an ffmpeg whose encoder does not start: the frame that finds it gone says how it ended.
+    #[test]
+    fn a_frame_says_why_ffmpeg_ended() {
+        let o = VideoOptions { ffmpeg: "false".into(), ..Default::default() };
+        let mut w = Mp4Writer::start(Path::new("unused.mp4"), 64, 64, &o).unwrap();
+        let e = (0..1000).find_map(|_| w.push(vec![0; 64 * 64 * 4]).err()).unwrap();
+        assert!(e.message.starts_with("ffmpeg exit "), "{e}");
     }
 }

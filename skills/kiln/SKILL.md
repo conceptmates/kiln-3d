@@ -7,7 +7,8 @@ description: Make 3D pictures and films with Kiln, from a short text file and a 
 
 A scene is one `.kiln` text file. You write lines, Kiln checks them and renders a PNG or an MP4. No Blender needed.
 
-Not for: 3D that runs live in a web page, flat charts, or changing real photos.
+Not for: the code of a live web page or a game (Kiln makes the models for them: `kiln export --game`), flat charts, or changing
+real photos.
 
 ## Before you start
 
@@ -56,4 +57,5 @@ cam Cam pos=0,-3.4,1.5 rot=77,0,0 lens=40
 ## Where to read more (`docs/`)
 
 shapes and motion by code `CODE.md` · parts `PARTS.md` · materials and light `LOOKS.md` · camera `CAMERAS.md` · falling
-things and cloth `PHYSICS.md` · rain, smoke, sparks `PARTICLES.md` · bones `RIG.md` · every command `CLI.md`
+things and cloth `PHYSICS.md` · rain, smoke, sparks `PARTICLES.md` · bones `RIG.md` · every command, and
+one light file for a game engine or a web page (`kiln export --game`), `CLI.md`

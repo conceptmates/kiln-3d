@@ -27,6 +27,7 @@ const KEYWORDS: &[&str] = &[
     "track",
     "shot",
     "lineart",
+    "tune",
     "tex",
     "geo",
     "comp",
@@ -367,12 +368,12 @@ impl<'a> C<'a> {
                     }
                     None => key_hint(&st.kw, &key, &keys),
                 };
-                errs.push(Error::new(
-                    st.no,
-                    k.col,
-                    format!("unknown key '{}' for {}", k.text, st.kw),
-                    hint,
-                ));
+                let (msg, hint) = match st.kw.as_str() {
+                    // the keys last: the help reads them from here
+                    "tune" => (format!("tune has no {}=", k.text), format!("fewer samples: spp=12; keys: {}", keys.join(" "))),
+                    kw => (format!("unknown key '{}' for {kw}", k.text), hint),
+                };
+                errs.push(Error::new(st.no, k.col, msg, hint));
             } else {
                 match kv.entry(key) {
                     std::collections::hash_map::Entry::Occupied(e) => errs.push(Error::new(
@@ -649,6 +650,23 @@ fn need_name(st: &St, errs: &mut Vec<Error>) -> Option<String> {
             None
         }
     }
+}
+
+/// What a hand writes for a knob; `auto` = Kiln's, as if it was not written.
+fn by_hand(k: &kiln_tune::Knob, t: &Tok, no: usize) -> Result<Option<f32>, Error> {
+    if t.text == "auto" {
+        return Ok(None);
+    }
+    let v = if k.word == "spp" { p_int(t, no)? as f32 } else { p_num(t, no)? };
+    let [least, most] = k.hand;
+    if (least..=most).contains(&v) {
+        return Ok(Some(v));
+    }
+    let (msg, hint) = match k.word {
+        "poses" => (format!("poses={v} is no number of poses but a factor, {least} to {most}"), "poses=1.5 = half as many again as Kiln would take".to_string()),
+        w => (format!("{w}={v} is not from {least} to {most}"), format!("{}; {w}=auto leaves it to Kiln", k.says)),
+    };
+    Err(Error::new(no, t.col, msg, hint))
 }
 
 fn extra_pos(st: &St, from: usize, errs: &mut Vec<Error>, hint: &str) {
@@ -929,12 +947,18 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 }
                 r.res = c.res("res").unwrap_or(r.res);
                 r.pct = c.int("pct").map(|v| v.max(1) as u32).unwrap_or(r.pct);
-                if let Some(v) = c.int("spp") {
-                    r.spp = v.max(1) as u32;
+                // `auto`: as if it was not written
+                let spp = c.get("spp", |t, no| match t.text.as_str() {
+                    "auto" => Ok(None),
+                    _ => p_int(t, no).map(Some),
+                });
+                if let Some(v) = spp {
+                    r.spp = v.map_or(Render::default().spp, |v| v.max(1) as u32);
                     // only meaningful at the default value; kept false otherwise so print/parse
                     // round-trips exactly
-                    r.spp_set = r.spp == Render::default().spp;
+                    r.spp_set = v.is_some() && r.spp == Render::default().spp;
                 }
+                r.tune = c.en("tune", TUNE).map(|i| i == 1).or(r.tune);
                 if let Some(i) = c.en("denoise", DENOISERS) {
                     r.denoise = kiln_ir::Denoise::ALL[i];
                 }
@@ -985,6 +1009,9 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     _ => p_num(t, no).map(|v| (v > 0.0).then_some(v)),
                 });
                 r.far = far.unwrap_or(r.far);
+                if let Some(i) = c.en("far_fog", FAR_FOG) {
+                    r.far_fog = [None, Some(false), Some(true)][i];
+                }
                 let round = c.get("round", |t, no| match unquote(t, no)?.as_str() {
                     "auto" | "true" | "on" => Ok(Some(0.0)),
                     "off" | "false" => Ok(None),
@@ -1051,10 +1078,15 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 // `hdri=none` / `off` / `""` clear it (agent test v3 product tried all three)
                 let some = |h: &String| !matches!(h.trim().to_ascii_lowercase().as_str(), "" | "none" | "off" | "false");
                 w.hdri = c.text("hdri").filter(some);
-                for k in ["ground", "dome", "pano_at"] {
+                for k in ["lens", "horizon", "roll", "depth"] {
+                    c.needs(k, "photo", "photo=beach.jpg (an ordinary photo of a place; one that goes all round is pano=)");
+                }
+                c.needs("depth_ends", "depth", "depth=d.png (grey, 16 bits; these are the metres of black and white)");
+                let one = c.has("photo");
+                for k in ["ground", "dome", "pano_at"].into_iter().filter(|_| !one) {
                     c.needs(k, "pano", "pano=place.jpg (a 360 picture: .exr, .hdr, .jpg, .png, or a film: .mp4, p_####.jpg)");
                 }
-                if c.has("pano_at") {
+                if c.has("pano_at") && !one {
                     c.needs("pano_at", "ground", "ground=1.6 (how high the camera stood that took it, metres)");
                 }
                 let mut metres = |k: &str| {
@@ -1067,7 +1099,27 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 };
                 let (ground, dome) = (metres("ground"), metres("dome"));
                 let at = c.v2("pano_at");
-                w.pano = c.text("pano").filter(some).map(|file| kiln_ir::Pano { file, ground, dome, at });
+                w.pano = c.text("pano").filter(some).map(|file| kiln_ir::Pano { file, ground, dome, at, photo: None, depth: None });
+                let mut within = |k: &str, lo: f32, hi: f32, what: &str| {
+                    let v = c.num(k)?;
+                    if !(lo..=hi).contains(&v) {
+                        c.errs.push(Error::new(c.no, 0, format!("{k}={v}: {what}"), format!("{k}={lo} to {hi}")));
+                    }
+                    Some(v)
+                };
+                let lens = within("lens", 8.0, 2000.0, "mm, as on a 35 mm camera: 26 a phone, 100 near");
+                let horizon = within("horizon", -0.5, 1.5, "where eye level is in the photo: 0 its upper edge, 1 its lower edge");
+                let roll = within("roll", -20.0, 20.0, "how many degrees its horizon falls to the right").unwrap_or(0.0);
+                if let Some(file) = c.text("photo").filter(some) {
+                    if w.pano.is_some() {
+                        c.errs.push(Error::new(c.no, 0, "photo= and pano= both make the place", "keep one: add pano=none, or photo=none"));
+                    }
+                    let photo = Some(kiln_ir::Taken { lens, horizon, roll });
+                    let ends = c.v2("depth_ends");
+                    let depth = c.text("depth").filter(some).map(|file| kiln_ir::PhotoDepth { file, ends });
+                    // held at eye level
+                    w.pano = Some(kiln_ir::Pano { file, ground: ground.or(Some(1.6)), dome, at, photo, depth });
+                }
                 w.rot = c.ang3("rot").unwrap_or([0.0; 3]);
                 w.reflect = c.num("reflect");
                 w.room_light = c.boolean("room_light").unwrap_or(true);
@@ -1088,7 +1140,8 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 w.sky = c.boolean("sky").filter(|on| *on).map(|_| kiln_ir::Sky { air, dust, ozone, clouds });
                 let two = if w.hdri.is_some() { Some(("hdri", "none")) } else { w.sky.map(|_| ("sky", "false")) };
                 if let Some((k, off)) = two.filter(|_| w.pano.is_some()) {
-                    let e = Error::new(c.no, 0, format!("pano= and {k}= both make the sky"), format!("keep one: add {k}={off}, or pano=none"));
+                    let pic = if w.pano.as_ref().is_some_and(|p| p.photo.is_some()) { "photo" } else { "pano" };
+                    let e = Error::new(c.no, 0, format!("{pic}= and {k}= both make the sky"), format!("keep one: add {k}={off}, or {pic}=none"));
                     c.errs.push(e);
                 }
                 needs_density(&mut c, "fog", &["fog_color", "fog_aniso", "fog_min", "fog_max", "fog_height", "fog_base", "fog_over", "fog_noise", "fog_noise_size", "fog_wind"], "fog=0.05");
@@ -2115,6 +2168,32 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     ext,
                     extras,
                 });
+            }
+            "tune" => {
+                let Some(name) = need_name(st, &mut errs) else { continue };
+                extra_pos(st, 1, &mut errs, "tune <name> frames=1..48 spp=24");
+                if s.tune.iter().any(|t| t.name == name) {
+                    errs.push(Error::new(st.no, st.pos[0].col, format!("duplicate tune name '{name}'"), "one line for each stretch"));
+                    continue;
+                }
+                let mut c = C::new(st, &names, &mut errs);
+                let said = c.has("frames");
+                let frames = c.irange("frames");
+                let set = kiln_tune::KNOBS.iter().filter_map(|k| {
+                    let v = c.get(k.word, |t, no| by_hand(k, t, no))??;
+                    Some((k.word.to_string(), v))
+                });
+                let set = set.collect();
+                match frames {
+                    Some((a, b)) if a <= b => s.tune.push(kiln_ir::Stretch { name, frames: [a, b], set }),
+                    Some((a, b)) => c.errs.push(Error::new(st.no, st.kw_col, format!("frames={a}..{b} runs backwards"), format!("frames={b}..{a}"))),
+                    None if !said => {
+                        let own = "the .tune file beside the scene has the frames of Kiln's stretches";
+                        let hint = format!("tune {} frames=1..48 spp=24; {own}", crate::edit::name(&name));
+                        c.errs.push(Error::new(st.no, st.kw_col, format!("tune {name} needs frames="), hint));
+                    }
+                    None => {}
+                }
             }
             "tex" => {
                 let Some(tid) = id(Kind::Texture) else {

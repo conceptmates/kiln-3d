@@ -7,6 +7,26 @@ use kiln_ir::Scene;
 use std::borrow::Cow;
 use std::path::Path;
 
+/// Said when plants of `hosts` get their colours by chance: that looks like confetti, real ones turn in groves.
+pub fn grove_lines(s: &Scene, hosts: &[String]) -> String {
+    let plant = |name: &str| {
+        let o = s.objects.iter().find(|o| o.name == name)?;
+        let kiln_ir::ObjKind::Mesh(m) = &o.kind else { return None };
+        let part = s.mesh(m.mesh)?.extras.get("part")?.as_str()?;
+        Some(matches!(part.split('?').next()?, "tree" | "bush" | "fern" | "tuft"))
+    };
+    let mut out = String::new();
+    for o in s.objects.iter().filter(|o| hosts.contains(&o.name)) {
+        for n in o.geo.iter().flat_map(|g| &g.nodes).filter(|n| n.kind == "place") {
+            let tinted = matches!(n.arg("tint"), Some(kiln_ir::GeoArg::Num(v)) if v.first().is_some_and(|x| *x > 0.0));
+            if tinted && n.arg("tint_by").is_none() && kiln_geo::place::names(n).iter().any(|x| plant(x) == Some(true)) {
+                out += &format!("\ngeo {}: tint= colours the plants by chance; tint_by=place gives groves, as in a real wood", o.name);
+            }
+        }
+    }
+    out
+}
+
 /// `s` with its geo graphs evaluated, plus per-graph stats (empty when `s` has none).
 ///
 /// `code` blocks run first; when one has a mistake the scene stays without what they make (edits are refused before

@@ -211,7 +211,7 @@ geo Wood place on=Ridge inst=Fir count=20000 mask=grass min=4 fade=300,3000
 `scatter` is Blender's node and matches it copy by copy. `place` is for how things really stand: apart from each other,
 on the right slopes, in patches, clear of the road, fewer but larger far away.
 ```
-geo Forest place on=Hill inst=Oak:3,Birch,Fir density=0.1 min=3 size=0.7..1.3 slope=0..32 fade=40,300 tint=0.4
+geo Forest place on=Hill inst=Oak:3,Birch,Fir density=0.1 min=3 size=0.7..1.3 slope=0..32 fade=40,300 tint=0.4 tint_by=place
 geo Stones place on=Hill inst=StoneA,StoneB density=2 slope=0..45 size=0.3..1.6 sink=0.05 align=0.6 patch=6,0.8
 geo Grass place on=Lawn inst=TuftA,TuftB,TuftC density=60 mask="lawn.png" avoid=Path:0.1,House:0.3 fade=8,60
 ```
@@ -229,6 +229,7 @@ geo Grass place on=Lawn inst=TuftA,TuftB,TuftC density=60 mask="lawn.png" avoid=
 | `near=Trunk:0.8` | gather at an object or at the copies of another line: thick there, none beyond that many metres |
 | `fade=NEAR,FAR` | past NEAR metres from the camera fewer copies, each larger, so the cover stays; none past FAR |
 | `tint` | 0 to 1: each copy in one of 6 colours near the material's own |
+| `tint_by` | who gets which colour: `chance` (default) or `place`, best for trees, bushes and grass: groves of about 40 m, in which most copies are alike, as in a real wood. `tint_by=place,8` makes them 8 m wide (grass). Lines with `place` share their groves |
 | `seed` | another draw |
 
 Copies share their mesh. Every turn about the vertical is random, on top of the `rot=` of what is placed (`rot=180,0,0` on a leaf

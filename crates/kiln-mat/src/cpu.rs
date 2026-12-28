@@ -15,6 +15,7 @@ use crate::{ops, Program};
 use std::array::from_fn;
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::ops::{Add, Mul, Neg, Sub};
+use std::sync::LazyLock;
 
 /// What a graph may ask about a point of a surface nobody looks at yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -36,18 +37,19 @@ pub struct At {
     pub rnd: f32,
     /// The material's own emission, for graphs that read it.
     pub emit: [f32; 3],
-    /// Its other values, for graphs that read them: the numbers on its line, without its pictures.
-    pub base: [f32; 3],
+    /// Its own colour with alpha, metal and roughness, likewise.
+    pub base: [f32; 4],
     pub metal: f32,
     pub rough: f32,
-    pub alpha: f32,
+    /// Where red and green of a normal map point, in the world; without them `normalmap` gives the smooth normal.
+    pub tan: [f32; 3],
+    pub bitan: [f32; 3],
 }
 
 impl At {
-    /// Nowhere yet, with the numbers on the line of `m`.
+    /// Nowhere yet, with the numbers on the line of `m`, without its pictures.
     pub fn of(m: &kiln_ir::Material) -> At {
-        let [r, g, b, alpha] = m.base;
-        At { emit: m.emit, base: [r, g, b], metal: m.metal, rough: m.rough, alpha, ..At::default() }
+        At { emit: m.emit, base: m.base, metal: m.metal, rough: m.rough, ..At::default() }
     }
 }
 
@@ -81,6 +83,37 @@ impl Program {
 }
 
 impl Program {
+    /// What the graph sets at a point, by the numbers of [`crate::spec::CHANNELS`]; `None` for what it leaves alone. The
+    /// emission is colour times strength; `bump` is not among them ([`Program::bump`]).
+    ///
+    /// ```
+    /// let m = kiln_ir::Material::new(kiln_ir::Id(0), "");
+    /// let g = kiln_mat::graph("rough = obj.x*2; metal = rough*0.5", &[]).unwrap();
+    /// let at = kiln_mat::At { obj: [0.25, 0.0, 0.0], rough: 0.5, ..Default::default() };
+    /// let o = kiln_mat::compile(&g, &m).unwrap().surface(&at, &|_, _, _| [1.0; 4]);
+    /// assert_eq!((o[0], o[2].map(|v| v[0])), (None, Some(0.5)));
+    /// ```
+    pub fn surface(&self, at: &At, look: &Look) -> [Option<[f32; 4]>; 17] {
+        let w = |i: usize| self.words.get(i).copied().unwrap_or(0);
+        let main = run(self, w(6) as usize, w(0), at, look);
+        let alpha = (w(2) > 0).then(|| run(self, w(1) as usize, w(2), at, look)[ALPHA].0);
+        from_fn(|i| match i {
+            6 => None,
+            // each has a program of its own, but not in one from `whole`
+            BUMP if self.has_bump() => None,
+            ALPHA if alpha.is_some() => alpha,
+            EMIT => (self.channels >> EMIT & 3 != 0).then_some(main[i].0),
+            _ => (self.channels >> i & 1 != 0).then_some(main[i].0),
+        })
+    }
+
+    /// Sets the clock of the graph.
+    pub fn clock(&mut self, seconds: f32, frame: f32) {
+        for &(w, s) in &self.time {
+            self.words[w as usize] = if s { seconds } else { frame }.to_bits();
+        }
+    }
+
     /// The light the graph gives off at a point at `seconds`, `frame`: colour times strength.
     ///
     /// ```
@@ -107,9 +140,7 @@ impl Program {
     }
 
     fn outputs(&mut self, at: &At, seconds: f32, frame: f32, look: &Look) -> [V; 17] {
-        for &(w, s) in &self.time {
-            self.words[w as usize] = if s { seconds } else { frame }.to_bits();
-        }
+        self.clock(seconds, frame);
         let w = |i: usize| self.words.get(i).copied().unwrap_or(0);
         run(self, w(6) as usize, w(0), at, look)
     }
@@ -130,6 +161,7 @@ const REGS: usize = 24;
 /// The bump's number among the outputs.
 const BUMP: usize = 4;
 const EMIT: usize = 5;
+const ALPHA: usize = 7;
 const TRANSMISSION: usize = 10;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -363,7 +395,12 @@ fn grad(h: u32, [x, y, z, w]: [f32; 4], dim: usize) -> f32 {
 fn snoise(p: V, dim: usize) -> f32 {
     // the remainder is slow, and below that number it is `x` itself
     let near = |x: f32| if x.abs() < 100_000.0 { x + 0.0 } else { x % 100_000.0 + if x.abs() >= 1_000_000.0 { 0.5 } else { 0.0 } };
-    let p = p.map(near).cut(dim).0;
+    let p = p.map(near).cut(dim);
+    if dim == 3 { snoise3(p) } else { snoise_any(p, dim) }
+}
+/// Corner by corner, in any dimension.
+fn snoise_any(p: V, dim: usize) -> f32 {
+    let p = p.0;
     let fl = p.map(f32::floor);
     let c = fl.map(|x| x as i32 as u32);
     let f: [f32; 4] = from_fn(|i| p[i] - fl[i]);
@@ -376,6 +413,47 @@ fn snoise(p: V, dim: usize) -> f32 {
         r += w * grad(h, from_fn(|k| f[k] - o[k] as f32), dim);
     }
     r * [0.25, 0.6616, 0.982, 0.8344][dim - 1]
+}
+/// The same in 3D, which most noise is, with the eight corners side by side: a processor does four or eight of them in one go.
+fn snoise3(p: V) -> f32 {
+    fn turn<const K: u32>(x: &mut [u32; 8], y: &[u32; 8]) {
+        for i in 0..8 {
+            x[i] = (x[i] ^ y[i]).wrapping_sub(y[i].rotate_left(K));
+        }
+    }
+    let p: [f32; 3] = from_fn(|k| p.0[k]);
+    let fl = p.map(f32::floor);
+    let c = fl.map(|x| x as i32 as u32);
+    let f: [f32; 3] = from_fn(|k| p[k] - fl[k]);
+    let t = f.map(|f| f * f * f * (f * (f * 6.0 - 15.0) + 10.0));
+    // `hash` of three words
+    let s = 0xdead_beef_u32.wrapping_add(3 << 2).wrapping_add(13);
+    let side = |k: usize| -> [u32; 8] { from_fn(|i| s.wrapping_add(c[k]).wrapping_add((i as u32 >> k) & 1)) };
+    let (mut a, mut b, mut h) = (side(0), side(1), side(2));
+    turn::<14>(&mut h, &b);
+    turn::<11>(&mut a, &h);
+    turn::<25>(&mut b, &a);
+    turn::<16>(&mut h, &b);
+    turn::<4>(&mut a, &h);
+    turn::<14>(&mut b, &a);
+    turn::<24>(&mut h, &b);
+    // `grad`
+    let from = |k: usize| -> [f32; 8] { from_fn(|i| f[k] - ((i >> k) & 1) as f32) };
+    let (x, y, z) = (from(0), from(1), from(2));
+    let mut g = [0.0f32; 8];
+    for i in 0..8 {
+        let h = h[i] & 15;
+        let u = if h < 8 { x[i] } else { y[i] };
+        let vt = if h == 12 || h == 14 { x[i] } else { z[i] };
+        let v = if h < 4 { y[i] } else { vt };
+        g[i] = f32::from_bits(u.to_bits() ^ (h & 1) << 31) + f32::from_bits(v.to_bits() ^ (h & 2) << 30);
+    }
+    let w = |k: usize, i: usize| if (i >> k) & 1 != 0 { t[k] } else { 1.0 - t[k] };
+    let mut r = 0.0;
+    for (i, g) in g.iter().enumerate() {
+        r += w(0, i) * w(1, i) * w(2, i) * g;
+    }
+    r * 0.982
 }
 
 struct Octaves {
@@ -431,27 +509,35 @@ fn fractal(p0: V, dim: usize, o: &Octaves) -> f32 {
     }
     value
 }
-fn noise_off(seed: f32, dim: usize) -> V {
-    let n = if dim == 1 { 1 } else { 2 };
-    V(from_fn(|i| if i < dim { 100.0 + hashf([seed, i as f32, 0.0, 0.0], n) * 100.0 } else { 0.0 }))
+/// How far apart the parts of a noise lie that must not look alike.
+fn noise_off(seed: usize, dim: usize) -> V {
+    static ALL: LazyLock<[[V; 4]; 6]> = LazyLock::new(|| {
+        from_fn(|seed| {
+            from_fn(|d| {
+                let n = if d == 0 { 1 } else { 2 };
+                V(from_fn(|i| if i <= d { 100.0 + hashf([seed as f32, i as f32, 0.0, 0.0], n) * 100.0 } else { 0.0 }))
+            })
+        })
+    });
+    ALL[seed][dim - 1]
 }
 /// w = factor, xyz = colour (only when asked for).
 fn noise_tex(mut p: V, dim: usize, color: bool, distort: f32, o: &Octaves) -> V {
     if distort != 0.0 {
-        let d = V(from_fn(|i| if i < dim { snoise(p + noise_off(i as f32, dim), dim) } else { 0.0 }));
+        let d = V(from_fn(|i| if i < dim { snoise(p + noise_off(i, dim), dim) } else { 0.0 }));
         p = p + d * distort;
     }
-    let s0 = if dim == 1 { 0.0 } else { dim as f32 - 1.0 };
+    let s0 = dim - 1;
     let v: [f32; 3] = from_fn(|i| match i {
         0 => fractal(p, dim, o),
-        _ if color => fractal(p + noise_off(s0 + i as f32, dim), dim, o),
+        _ if color => fractal(p + noise_off(s0 + i, dim), dim, o),
         _ => 0.0,
     });
     V([v[0], v[1], v[2], v[0]])
 }
 
 // ---- Voronoi, dimension 1 to 4 ----
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Vor {
     dim: usize,
     /// 0 F1, 1 F2, 2 smooth F1, 3 distance to edge, 4 n-sphere radius
@@ -479,6 +565,114 @@ fn far(a: V, b: V, metric: u32, e: f32, bound: bool) -> f32 {
     }
 }
 fn octave(co: V, q: &Vor) -> (f32, V, V) {
+    match (q.dim, q.feature) {
+        (3, 2) => octave3::<125>(co, q),
+        (3, 0 | 1 | 3) => octave3::<27>(co, q),
+        _ => octave_any(co, q),
+    }
+}
+/// The cells round one, x first.
+struct Round<const N: usize>;
+impl<const N: usize> Round<N> {
+    const TO: [[i32; N]; 3] = {
+        let w = if N == 125 { 5 } else { 3 };
+        let mut to = [[0; N]; 3];
+        let mut i = 0;
+        while i < N {
+            let k = i as i32;
+            to[0][i] = k % w - w / 2;
+            to[1][i] = k / w % w - w / 2;
+            to[2][i] = k / (w * w) - w / 2;
+            i += 1;
+        }
+        to
+    };
+}
+/// [`cell`] of many cells at once.
+fn cells<const N: usize>(at: [[i32; N]; 3]) -> [[f32; N]; 3] {
+    let mut u = at.map(|a| a.map(|x| (x as u32).wrapping_mul(1_664_525).wrapping_add(1_013_904_223)));
+    let [x, y, z] = &mut u;
+    for i in 0..N {
+        let (mut a, mut b, mut c) = (x[i], y[i], z[i]);
+        a = a.wrapping_add(b.wrapping_mul(c));
+        b = b.wrapping_add(c.wrapping_mul(a));
+        c = c.wrapping_add(a.wrapping_mul(b));
+        [a, b, c] = [a, b, c].map(|x| x ^ ((x as i32) >> 16) as u32);
+        a = a.wrapping_add(b.wrapping_mul(c));
+        b = b.wrapping_add(c.wrapping_mul(a));
+        c = c.wrapping_add(a.wrapping_mul(b));
+        (x[i], y[i], z[i]) = (a, b, c);
+    }
+    u.map(|a| a.map(|x| (x & 0x7fff_ffff) as f32 * (1.0 / 2_147_483_647.0)))
+}
+/// In 3D all cells are looked at side by side; `N` is 27, or 125 for the smooth one. Gives what [`octave_any`] gives.
+fn octave3<const N: usize>(co: V, q: &Vor) -> (f32, V, V) {
+    let to = &Round::<N>::TO;
+    let cf = co.map(f32::floor);
+    let lp = co - cf;
+    let c = cf.0.map(|x| x as i32);
+    let color: [[f32; N]; 3] = cells(from_fn(|k| to[k].map(|x| c[k].wrapping_add(x))));
+    // the point in each cell, from the cell of `co`
+    let p: [[f32; N]; 3] = from_fn(|k| from_fn(|i| to[k][i] as f32 + color[k][i] * q.rnd));
+    let of = |v: &[[f32; N]; 3], i: usize| V([v[0][i], v[1][i], v[2][i], 0.0]);
+    let bound = q.feature == 0 || q.feature == 3;
+    let mut d = [0.0f32; N];
+    if q.metric == 0 || q.feature == 3 {
+        for i in 0..N {
+            let (x, y, z) = (p[0][i] - lp.0[0], p[1][i] - lp.0[1], p[2][i] - lp.0[2]);
+            d[i] = x * x + y * y + z * z;
+        }
+        if !bound {
+            d = d.map(f32::sqrt);
+        }
+    } else {
+        d = from_fn(|i| far(of(&p, i), lp, q.metric, q.exp, bound));
+    }
+    if q.feature == 2 {
+        let (mut dist, mut mean, mut pos) = (0.0f32, V::default(), V::default());
+        for (i, &near) in d.iter().enumerate() {
+            let hx = sat(0.5 + 0.5 * (dist - near) / q.smooth);
+            let h = if i == 0 { 1.0 } else { hx * hx * (3.0 - 2.0 * hx) };
+            // too far off to change anything
+            if h == 0.0 {
+                continue;
+            }
+            let k = q.smooth * h * (1.0 - h);
+            dist = mix(dist, near, h) - k;
+            let k = V::all(k / (1.0 + 3.0 * q.smooth));
+            mean = vmix(mean, of(&color, i), h) - k;
+            pos = vmix(pos, of(&p, i), h) - k;
+        }
+        return (dist, mean, pos + cf);
+    }
+    let mut best = [(f32::MAX, N / 2); 2];
+    for (i, d) in d.into_iter().enumerate() {
+        if d < best[0].0 {
+            best = [(d, i), best[0]];
+        } else if d < best[1].0 {
+            best[1] = (d, i);
+        }
+    }
+    let first = of(&p, best[0].1);
+    if q.feature == 3 {
+        let vc = first - lp;
+        // to the plane halfway to each other point
+        let edge: [f32; N] = from_fn(|i| {
+            let v: [f32; 3] = from_fn(|k| p[k][i] - lp.0[k]);
+            let e: [f32; 3] = from_fn(|k| v[k] - vc.0[k]);
+            let l2 = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+            let s = 1.0 / l2.sqrt();
+            let m: [f32; 3] = from_fn(|k| (vc.0[k] + v[k]) * 0.5 * (e[k] * s));
+            if l2 > 0.0001 { m[0] + m[1] + m[2] } else { f32::MAX }
+        });
+        return (edge.into_iter().fold(f32::MAX, f32::min), V::default(), V::default());
+    }
+    let (d, i) = best[q.feature as usize];
+    let dist = if q.feature == 1 { d } else { far(first, lp, q.metric, q.exp, false) };
+    (dist, of(&color, i), of(&p, i) + cf)
+}
+/// Cell by cell, in any dimension.
+fn octave_any(co: V, q: &Vor) -> (f32, V, V) {
     let cf = co.map(f32::floor);
     let lp = co - cf;
     let c = cf.0.map(|x| x as i32);
@@ -934,7 +1128,7 @@ fn run(prog: &Program, start: usize, count: u32, at: &At, look: &Look) -> [V; 17
             }
         };
         let (a, b, c) = (arg(0), arg(1), arg(2));
-        let x: [f32; 8] = from_fn(|i| arg(3 + i).x());
+        let x: [f32; 8] = if na > 3 { from_fn(|i| arg(3 + i).x()) } else { [0.0; 8] };
         let place = |dim: usize| {
             let [px, py, pz, _] = a.0;
             let p = if dim == 1 { V([b.x(), 0.0, 0.0, 0.0]) } else { V([px, py, pz, b.x()]).cut(dim) };
@@ -950,12 +1144,13 @@ fn run(prog: &Program, start: usize, count: u32, at: &At, look: &Look) -> [V; 17
                 3 => V::of(at.pos),
                 // looked at from straight above
                 4 | 5 | 7 => V::of(at.normal),
+                6 => V::of(at.tan),
                 8 => s(at.rnd),
                 9 => V::of(at.place),
-                11 => V::of(at.base),
+                11 => V::of([at.base[0], at.base[1], at.base[2]]),
                 12 => s(at.metal),
                 13 => s(at.rough),
-                14 => s(at.alpha),
+                14 => s(at.base[3]),
                 15 => V::of(at.emit),
                 16 => V::of(at.own_normal),
                 _ => V::default(),
@@ -1094,7 +1289,13 @@ fn run(prog: &Program, start: usize, count: u32, at: &At, look: &Look) -> [V; 17
                     p * cs + ax.cross(p) * sn + ax * (ax.dot(p) * (1.0 - cs))
                 }
             }
-            ops::NMAP => V::of(at.normal),
+            ops::NMAP if at.tan == [0.0; 3] => V::of(at.normal),
+            ops::NMAP => {
+                let k = b.x().max(0.0);
+                let m = a.map(|x| 2.0 * (x - 0.5)).0;
+                let v = (V::of(at.tan) * m[0] + V::of(at.bitan) * m[1]) * k + V::of(at.normal) * mix(1.0, m[2], sat(k));
+                if v.len() > 0.0 { v.dir() } else { V::of(at.normal) }
+            }
             ops::FRESNEL => s(fresnel(1.0, a.x().max(1e-5))),
             ops::FACING => s(0.0),
             ops::NOISE => {
@@ -1148,6 +1349,40 @@ fn run(prog: &Program, start: usize, count: u32, at: &At, look: &Look) -> [V; 17
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Places near and far, on corners and between them.
+    fn places() -> impl Iterator<Item = V> {
+        (0..4000u32).map(|i| {
+            let x: [f32; 3] = from_fn(|k| hashf([i as f32, k as f32, 7.0, 0.0], 3) - 0.5);
+            let wide = [1.0, 7.0, 300.0, 90_000.0][i as usize % 4];
+            let p = x.map(|x| x * wide);
+            V::of(if i % 9 == 0 { p.map(f32::round) } else { p })
+        })
+    }
+
+    /// The quick ways for 3D give every bit of what the plain ones give.
+    #[test]
+    fn side_by_side_is_the_same_as_one_by_one() {
+        for p in places() {
+            assert_eq!(snoise3(p).to_bits(), snoise_any(p, 3).to_bits(), "noise at {:?}", p.0);
+        }
+        for feature in 0..4 {
+            for (metric, exp) in [(0, 1.0), (1, 1.0), (2, 1.0), (3, 0.7)] {
+                for (rnd, smooth) in [(1.0, 0.5), (0.6, 0.1), (0.0, 0.25)] {
+                    let q = Vor { dim: 3, feature, metric, smooth, exp, rnd };
+                    for p in places().step_by(7) {
+                        let (a, b) = (octave3_of(p, &q), octave_any(p, &q));
+                        // the fourth number is none of the results
+                        let bits = |r: (f32, V, V)| (r.0.to_bits(), [r.1, r.2].map(|v| [0, 1, 2].map(|k| (v.0[k] + 0.0).to_bits())));
+                        assert_eq!(bits(a), bits(b), "{q:?} at {:?}: {a:?}, {b:?}", p.0);
+                    }
+                }
+            }
+        }
+    }
+    fn octave3_of(p: V, q: &Vor) -> (f32, V, V) {
+        if q.feature == 2 { octave3::<125>(p, q) } else { octave3::<27>(p, q) }
+    }
 
     /// `tests/cases.txt`: per line a name, a graph that sets `emit`, and points `x y z r g b` as Cycles 5.3.1 renders them
     /// (made by tools/mat_points.py).

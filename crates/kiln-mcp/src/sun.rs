@@ -238,7 +238,7 @@ fn wind(d: f64) -> &'static str {
 /// ```
 /// use kiln_mcp::sun::taken;
 /// let (line, ask) = taken("world time=golden strength=0.5").unwrap().unwrap();
-/// assert_eq!(line, "world strength=0.5 hdri=none pano=none sky=true");
+/// assert_eq!(line, "world strength=0.5 hdri=none pano=none photo=none sky=true");
 /// assert_eq!(taken("world time=GOLDEN strength=2").unwrap().unwrap().1, ask);
 /// assert!(taken("world color=1,1,1").unwrap().is_none() && taken("obj Box time=1").unwrap().is_none());
 /// let hint = |t: &str| taken(t).unwrap_err().hint;
@@ -261,11 +261,11 @@ pub fn taken(st: &str) -> Result<Option<(String, Ask)>, ToolError> {
             _ => keep.push(t.text.as_str()),
         }
     }
-    if any && keep.iter().any(|t| ["hdri=", "sky=", "pano="].iter().any(|k| t.starts_with(k))) {
-        return Err(bad("time= and sun= make the sky themselves", "leave hdri=, sky= and pano= out"));
+    if any && keep.iter().any(|t| ["hdri=", "sky=", "pano=", "photo="].iter().any(|k| t.starts_with(k))) {
+        return Err(bad("time= and sun= make the sky themselves", "leave hdri=, sky=, pano= and photo= out"));
     }
     if any {
-        keep.extend(["hdri=none", "pano=none", "sky=true"]);
+        keep.extend(["hdri=none", "pano=none", "photo=none", "sky=true"]);
     }
     Ok(any.then(|| (keep.join(" "), a)))
 }
@@ -335,7 +335,7 @@ pub fn apply(s: &mut Scene, was: &Scene, ask: &Ask) -> Result<String, ToolError>
         notes.push(format!("took hdri {h} away"));
     }
     if let Some(p) = &was.world.pano {
-        notes.push(format!("took pano {} away", p.file));
+        notes.push(format!("took {} {} away", if p.photo.is_some() { "photo" } else { "pano" }, p.file));
     }
     s.world.hdri = None;
     s.world.sky.get_or_insert_default();

@@ -233,8 +233,8 @@ pub const TOLD: &[(&str, &str, &str)] = &[
     ("render", "frames frame duration", "`{st}; timeline frames={range}` || the film's length is timeline frames=<first>..<last>; for one call frames= is a word of the render tool"),
     ("render", "bloom glow", "`{st}; bloom threshold=1 strength=0.2{on}` || a bloom line: threshold= what glows, strength= how much"),
     ("render", "tonemapping tonemap colormanagement", "view=agx, filmic or standard"),
-    ("render", "quality", "mode=pt is the best; more samples: spp=256"),
-    ("render", "antialias antialiasing aa msaa", "more samples make edges smooth: spp=128"),
+    ("render", "quality", "mode=pt is the best; one picture: spp=256 in the render call"),
+    ("render", "antialias antialiasing aa msaa", "more samples make edges smooth: spp=128 in the render call"),
     ("render", "background backgroundcolor clearcolor", "`{st}; world color={col}` || the background is the world: world color="),
     ("render", "dof depthoffield", "it is the camera's: fstop=2.8 and focus=<metres> on its line"),
     ("render", "vignette", "`{st}; comp Edge vignette amount={num}` || `{st}; comp Edge vignette amount=0.2{on}` || comp Edge vignette amount="),
@@ -261,7 +261,7 @@ pub const TOLD: &[(&str, &str, &str)] = &[
     ("", "grade colorgrade colorgrading colorcorrection post postprocess", "render look=contrast|cinematic|realistic; or comp Colour hsv sat=, 1 is as it is"),
     ("", "gravity", "z is up in Kiln: physics gravity=0,0,-9.81"),
     ("", "tonemapping", "render view=agx, filmic or standard"),
-    ("", "renderer postprocessing", "render mode=pt spp=128 is the best picture"),
+    ("", "renderer postprocessing", "render mode=pt is the best picture"),
     ("", "perspectivecamera", "a camera is cam {n} pos= aim= lens=; its fov= is across the wider side, three.js measures up"),
 ];
 

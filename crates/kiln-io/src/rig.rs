@@ -393,17 +393,35 @@ fn skin(data: &mut MeshData, p: &Posed, t2a: &M4, map: &[Option<u32>]) {
 /// Shape keys before skinning (Blender order): `w` per target.
 pub(crate) fn morph(data: &mut MeshData, w: &[f32]) {
     for pr in &mut data.prims {
-        for (t, m) in pr.targets.iter().enumerate() {
-            let k = w.get(t).copied().unwrap_or(0.0);
-            if k == 0.0 {
-                continue;
-            }
-            for (p, d) in pr.positions.iter_mut().zip(&m.positions) {
-                *p = bm::add(*p, bm::scale(*d, k));
-            }
-        }
-        pr.targets.clear();
+        let targets = std::mem::take(&mut pr.targets);
+        push(&mut pr.positions, &targets, w);
     }
+}
+
+fn push(at: &mut [[f32; 3]], targets: &[kiln_ir::MorphData], w: &[f32]) {
+    for (m, k) in targets.iter().zip(w).filter(|x| *x.1 != 0.0) {
+        for (p, d) in at.iter_mut().zip(&m.positions) {
+            *p = bm::add(*p, bm::scale(*d, *k));
+        }
+    }
+}
+
+/// `data` with its shape keys at `w`, only what a skin moves and rays meet: points, triangles, joints. A baked sea has a key
+/// for every frame, and a copy of the whole mesh had them all.
+pub(crate) fn morphed(data: &MeshData, w: &[f32]) -> MeshData {
+    let one = |p: &kiln_ir::PrimData| {
+        let mut at = p.positions.clone();
+        push(&mut at, &p.targets, w);
+        kiln_ir::PrimData {
+            mode: p.mode,
+            positions: at,
+            indices: p.indices.clone(),
+            joints: p.joints.clone(),
+            weights: p.weights.clone(),
+            ..Default::default()
+        }
+    };
+    MeshData { prims: data.prims.iter().map(one).collect() }
 }
 
 /// Constraint stack of an object's `con` lines, with target matrices (world).

@@ -102,13 +102,7 @@ impl State {
             key: crate::out::fnv(&format!("{}\n{}", cam.unwrap_or_default(), pr.text())),
             to: None,
             at: vec![],
-            req: FrameReq {
-                mode,
-                w,
-                h,
-                spp,
-                denoise: pr.scene.render.denoise,
-            },
+            req: FrameReq::new(mode, [w, h], spp, pr.scene.render.denoise),
             known: self.known.clone(),
         }
     }

@@ -65,6 +65,10 @@ pub struct Sheet {
     pub frame: i32,
     /// From where to where the camera sees, metres: what it leaves out is not in the picture either.
     pub clip: [f32; 2],
+    /// The camera along the way: a few frames and where it is in them.
+    pub way: Vec<(i32, D3)>,
+    /// The fog before the picture is in it, none is drawn there.
+    pub fog_in: bool,
 }
 
 impl Sheet {
@@ -77,6 +81,11 @@ impl Sheet {
     pub fn shows(&self, d: D3) -> bool {
         let z = dot(d, self.fwd);
         z > 0.0 && (dot(d, self.right) / z).abs() < self.half[0] && (dot(d, self.up) / z).abs() < self.half[1]
+    }
+
+    /// The same view from another place, in another frame.
+    pub fn from(&self, (frame, eye): (i32, D3)) -> Sheet {
+        Sheet { frame, eye, ..self.clone() }
     }
 
     fn depth(&self, p: D3) -> f64 {
@@ -118,12 +127,14 @@ impl Boxes {
 
 /// What the scene does while the shot runs: its keys, and what moves.
 pub struct Moves {
-    tracks: Vec<Track>,
+    pub(crate) tracks: Vec<Track>,
     moving: HashSet<Id>,
     /// Lamps that change.
     pub lamps: Vec<String>,
     /// What is no object changes too: a material, the world.
     pub looks: bool,
+    /// Nothing but cameras moves or changes.
+    calm: bool,
 }
 
 impl Moves {
@@ -153,7 +164,9 @@ impl Moves {
         };
         let moving: HashSet<Id> = s.objects.iter().filter(|o| moves(o)).map(|o| o.id).collect();
         let lamps = s.objects.iter().filter(|o| matches!(o.kind, ObjKind::Light(_)) && moving.contains(&o.id)).map(|o| o.name.clone()).collect();
-        Moves { tracks, moving, lamps, looks }
+        let camera = |i: &Id| s.object(*i).is_some_and(|o| matches!(o.kind, ObjKind::Camera(_)));
+        let calm = keyed.iter().chain(&moving).all(camera);
+        Moves { tracks, moving, lamps, looks, calm }
     }
 
     /// This object is drawn in every frame.
@@ -169,17 +182,17 @@ impl Moves {
 }
 
 /// The camera in one frame.
-struct View {
+pub(crate) struct View {
     at: D3,
     /// To the right, up and ahead.
-    axes: [D3; 3],
+    pub axes: [D3; 3],
     /// Its corners, for one metre ahead.
-    corners: [[f64; 2]; 4],
+    pub corners: [[f64; 2]; 4],
     /// Pixels for one metre to the side, one metre ahead.
     px: f64,
 }
 
-fn view(s: &Scene, m: &Moves, w: &Mat4, k: &Camera, id: Id, frame: i32, res: [u32; 2]) -> Result<View, String> {
+pub(crate) fn view(s: &Scene, m: &Moves, w: &Mat4, k: &Camera, id: Id, frame: i32, res: [u32; 2]) -> Result<View, String> {
     if k.proj != Proj::Persp || k.stereo.is_some() {
         return Err("it needs a plain camera with a lens".into());
     }
@@ -242,7 +255,12 @@ pub fn plan(s: &Scene, m: &Moves, frames: &[i32], res: [u32; 2], far: f32, asset
     let step = views.windows(2).zip(frames.windows(2)).filter(|(_, f)| f[1] == f[0] + 1).map(|(v, _)| slide(v[0].at, v[1].at)).fold(0.0, f64::max);
     let need = over / (2.0 * SLIDE);
     let frame = frames[frames.len() / 2];
-    let mut f = Sheet { cut: f64::from(far), eye, right, up, fwd, half: [0.0; 2], res: [0; 2], over, step, need, frame, clip: k.clip };
+    let mut f = Sheet { cut: f64::from(far), eye, right, up, fwd, half: [0.0; 2], res: [0; 2], over, step, need, frame, clip: k.clip, way: vec![], fog_in: false };
+    // a shot of one frame has its picture taken right there
+    if views.len() > 1 {
+        let places: &[usize] = if m.calm { &[0, 3] } else { &[0, 1, 2, 3] };
+        f.way = places.iter().map(|i| i * (views.len() - 1) / 3).map(|i| (frames[i], views[i].at)).collect();
+    }
     if far <= 0.0 {
         f.cut = (need * 1.02).max(LEAST);
         let mut boxes = Boxes::default();
@@ -494,6 +512,9 @@ fn sheet(s: &mut Scene, f: &Sheet, fill: Fill) {
         Fill::Flat(k) => k,
         Fill::Picture(file, k) => {
             m.extras.insert("kiln_full".into(), true.into());
+            if f.fog_in {
+                m.extras.insert("kiln_fog_in".into(), true.into());
+            }
             m.tex.push(Tex { slot: TexSlot::Base, src: AssetRef::parse(file), uv: 0, xf: None, wrap: Wrap::Clamp, filter: Filter::Linear });
             k
         }
@@ -581,6 +602,49 @@ pub fn paint(seen: &Light, fog: Option<(&Light, &Light)>) -> (Vec<u8>, f32) {
         }
     });
     (out, times)
+}
+
+/// How much two looks at the same evenly lit sheet through the fog differ where they differ most, as a part of what is
+/// seen there; `usual` is how bright the picture is. Noise is left out: the looks are compared in pieces, not in pixels.
+pub fn apart(a: &Light, b: &Light, usual: f32) -> f32 {
+    let (nx, ny) = (a.w.div_ceil(PIECE), a.h.div_ceil(PIECE));
+    let mean = |l: &Light, x: usize, y: usize| {
+        let (mut sum, mut n) = (0.0, 0.0);
+        for j in y * PIECE..((y + 1) * PIECE).min(l.h) {
+            for i in x * PIECE..((x + 1) * PIECE).min(l.w) {
+                sum += luma(l.px[j * l.w + i]);
+                n += 1.0;
+            }
+        }
+        sum / n
+    };
+    let mut most = 0.0_f32;
+    for y in 0..ny {
+        for x in 0..nx {
+            let (p, q) = (mean(a, x, y), mean(b, x, y));
+            most = most.max((p - q).abs() / (0.5 * (p + q) + 0.25 * usual).max(1e-6));
+        }
+    }
+    most
+}
+
+const PIECE: usize = 16;
+
+fn luma(p: [f32; 4]) -> f32 {
+    0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
+}
+
+/// How bright the picture is on the whole.
+pub fn usual(l: &Light) -> f32 {
+    l.px.iter().map(|p| luma(*p)).sum::<f32>() / l.px.len().max(1) as f32
+}
+
+/// What of the air between the camera and the picture cannot be in the picture.
+pub fn alive(s: &Scene) -> Option<&'static str> {
+    if s.objects.iter().any(|o| o.visible && o.phys.as_ref().is_some_and(|p| p.smoke.is_some())) {
+        return Some("smoke");
+    }
+    s.world.sky.as_ref().and_then(|k| k.clouds.as_ref()).map(|_| "a layer of clouds")
 }
 
 /// Is there air that takes light on the way?

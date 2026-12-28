@@ -1,8 +1,12 @@
 //! GLB/glTF reading: JSON-only fast path for import, full load (buffers) for mesh/clip/image data,
 //! and `#fragment` resolution for asset references.
 use crate::Error;
+use gltf::accessor::Item;
 use gltf::Document;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::SystemTime;
@@ -116,9 +120,29 @@ fn fix_texcoords(
     }
 }
 
+/// The extensions Kiln reads itself and the `gltf` crate does not know.
+const READ_HERE: [&str; 4] = ["EXT_texture_webp", WHOLE, SEEN, crate::three::LISTS];
+
+/// The extension that lets a mesh hold whole numbers.
+const WHOLE: &str = "KHR_mesh_quantization";
+
+/// The extension that hides a node, and with it everything under it.
+pub(crate) const SEEN: &str = "KHR_node_visibility";
+
+/// What a surface looks like: a file without it still has all its shapes, so none of these is a reason to refuse one.
+const LOOKS: &str = "KHR_materials_";
+
+/// Clips that change anything of a file, not only places, turns, sizes and shapes.
+const POINTER: &str = "KHR_animation_pointer";
+
 /// Rewrite glTF JSON the `gltf` crate rejects but Kiln reads; `None` when nothing needs it.
 /// - `EXT_texture_webp` textures without a core `source` (Blender's WebP export) take the WebP image
 ///   as their source, and the extension is no longer listed as required.
+/// - `KHR_mesh_quantization` (whole numbers in a mesh, as gltfpack writes them) is no longer listed as required:
+///   Kiln reads them itself. `KHR_node_visibility` (a node that is not drawn) neither.
+/// - `KHR_materials_*` are no longer listed as required: Kiln reads most of them, and leaves out the others as it does in files
+///   that only use them.
+/// - Channels of `KHR_animation_pointer` go, and clips that have no other: they name no node.
 /// - A negative `texCoord` (Blender exports `-1` for Generated / Object texture coordinates) becomes
 ///   0; the original is kept in the material's extras under [`NEG_TEXCOORD`] and import reports it.
 ///
@@ -132,22 +156,46 @@ fn fix_texcoords(
 /// assert_eq!(m.pbr_metallic_roughness().base_color_texture().unwrap().tex_coord(), 0);
 /// assert!(m.extras().as_ref().unwrap().get().contains(r#""KILN_negative_texCoord":{"baseColorTexture":-1}"#));
 /// assert!(kiln_io::glb::sanitize(br#"{"asset":{"version":"2.0"}}"#).unwrap().is_none());
+/// let small = br#"{"asset":{"version":"2.0"},"extensionsRequired":["KHR_mesh_quantization"]}"#;
+/// assert!(kiln_io::glb::parse_json(small).is_ok());
+/// let paint = br#"{"asset":{"version":"2.0"},"extensionsRequired":["KHR_materials_clearcoat","KHR_animation_pointer"],
+///   "nodes":[{}],"bufferViews":[{"buffer":0,"byteLength":4}],"buffers":[{"byteLength":4}],
+///   "accessors":[{"count":1,"type":"SCALAR","componentType":5126,"bufferView":0,"min":[0],"max":[0]}],
+///   "animations":[{"samplers":[{"input":0,"output":0}],"channels":[{"sampler":0,"target":{"path":"pointer",
+///   "extensions":{"KHR_animation_pointer":{"pointer":"/materials/0/emissiveFactor"}}}}]}]}"#;
+/// assert_eq!(kiln_io::glb::parse_json(paint).unwrap().animations().count(), 0);
+/// let packed = br#"{"asset":{"version":"2.0"},"extensionsRequired":["KHR_draco_mesh_compression"]}"#;
+/// assert!(kiln_io::glb::parse_json(packed).is_err());
 /// ```
 pub fn sanitize(json: &[u8]) -> Result<Option<Vec<u8>>, Error> {
     use serde_json::Value;
-    if find(json, b"EXT_texture_webp").is_none() && !has_neg_texcoord(json) {
+    let has = |e: &str| find(json, e.as_bytes()).is_some();
+    let needs = find(json, b"\"extensionsRequired\"").map_or(&json[..0], |i| json[i..].split(|c| *c == b']').next().unwrap_or_default());
+    if find(needs, LOOKS.as_bytes()).is_none() && !has(POINTER) && !READ_HERE.iter().any(|e| has(e)) && !has_neg_texcoord(json) {
         return Ok(None);
     }
     let mut v: Value = serde_json::from_slice(json).map_err(|e| Error::Gltf(e.to_string()))?;
     let mut changed = false;
-    // Kiln decodes WebP itself; the `gltf` crate refuses any required extension it does not know
+    // the `gltf` crate refuses any required extension it does not know
     if let Some(r) = v
         .get_mut("extensionsRequired")
         .and_then(Value::as_array_mut)
     {
         let n = r.len();
-        r.retain(|e| e != "EXT_texture_webp");
+        let known = |e: &str| READ_HERE.contains(&e) || e == POINTER || e.starts_with(LOOKS);
+        r.retain(|e| !e.as_str().is_some_and(known));
         changed |= r.len() != n;
+    }
+    if let Some(all) = v.get_mut("animations").and_then(Value::as_array_mut).filter(|_| has(POINTER)) {
+        for a in all.iter_mut() {
+            let Some(c) = a.get_mut("channels").and_then(Value::as_array_mut) else { continue };
+            c.retain(|c| c.pointer("/target/node").is_some());
+        }
+        all.retain(|a| a.get("channels").and_then(Value::as_array).is_some_and(|c| !c.is_empty()));
+        if all.is_empty() {
+            v.as_object_mut().expect("it has animations").remove("animations");
+        }
+        changed = true;
     }
     if let Some(ts) = v.get_mut("textures").and_then(Value::as_array_mut) {
         for t in ts.iter_mut().filter_map(Value::as_object_mut) {
@@ -192,8 +240,7 @@ pub fn sanitize(json: &[u8]) -> Result<Option<Vec<u8>>, Error> {
 /// println!("{} nodes", doc.nodes().count());
 /// ```
 pub fn read_doc(path: &Path) -> Result<Document, Error> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).map_err(io(path))?;
+    let mut f = File::open(path).map_err(io(path))?;
     let mut head = [0u8; 20];
     let n = f.read(&mut head).map_err(io(path))?;
     if n == 20 && &head[..4] == MAGIC && u32_at(&head, 16) == CHUNK_JSON {
@@ -204,6 +251,114 @@ pub fn read_doc(path: &Path) -> Result<Document, Error> {
     let mut all = head[..n].to_vec();
     f.read_to_end(&mut all).map_err(io(path))?;
     parse_json(split(&all)?.0)
+}
+
+/// These bytes of an open file.
+fn piece(mut f: &File, at: &Range<u64>) -> std::io::Result<Vec<u8>> {
+    let n = at.end - at.start;
+    let mut b = Vec::with_capacity(n as usize);
+    f.seek(SeekFrom::Start(at.start))?;
+    f.take(n).read_to_end(&mut b)?;
+    if (b.len() as u64) < n {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(b)
+}
+
+/// A `.glb` or `.gltf` of which only the document is read. Its data stays in the file until it is asked for: one picture of a
+/// scene of hundreds of megabytes costs its own bytes and no more.
+///
+/// ```no_run
+/// let h = kiln_io::glb::Head::open(std::path::Path::new("scene.glb")).unwrap();
+/// let (bytes, mime) = h.image(0).unwrap();
+/// ```
+pub struct Head {
+    pub path: PathBuf,
+    pub doc: Document,
+    file: File,
+    /// Where the BIN chunk lies in the file.
+    bin: Option<Range<u64>>,
+}
+
+impl Head {
+    /// Open the file and read its document. The chunks of a `.glb` are found as [`split`] finds them, from their heads alone.
+    pub fn open(path: &Path) -> Result<Head, Error> {
+        let io = io(path);
+        let bad = |m: &str| Error::Gltf(format!("bad GLB: {m}"));
+        let mut file = File::open(path).map_err(&io)?;
+        let mut head = vec![];
+        (&mut file).take(20).read_to_end(&mut head).map_err(&io)?;
+        if !head.starts_with(MAGIC) {
+            file.read_to_end(&mut head).map_err(&io)?;
+            return Ok(Head { path: path.to_path_buf(), doc: parse_json(&head)?, file, bin: None });
+        }
+        if head.len() < 20 {
+            return Err(bad("truncated header"));
+        }
+        let total = (u32_at(&head, 8) as u64).min(file.metadata().map_err(&io)?.len());
+        let (mut json, mut bin) = (None, None);
+        let mut at = 12;
+        while at + 8 <= total {
+            let c = piece(&file, &(at..at + 8)).map_err(&io)?;
+            let data = at + 8..at + 8 + u32_at(&c, 0) as u64;
+            if data.end > total {
+                return Err(bad("chunk past end"));
+            }
+            at = data.end;
+            match u32_at(&c, 4) {
+                CHUNK_JSON if json.is_none() => json = Some(data),
+                CHUNK_BIN if bin.is_none() => bin = Some(data),
+                _ => {}
+            }
+        }
+        let json = piece(&file, &json.ok_or_else(|| bad("no JSON chunk"))?).map_err(&io)?;
+        Ok(Head { path: path.to_path_buf(), doc: parse_json(&json)?, file, bin })
+    }
+
+    /// The BIN chunk, or `at` of it.
+    fn data(&self, at: Option<Range<usize>>) -> Result<Vec<u8>, Error> {
+        let bin = self.bin.clone().ok_or_else(|| Error::Gltf("GLB has no BIN chunk".into()))?;
+        let at = match at {
+            Some(r) => bin.start + r.start as u64..bin.start + r.end as u64,
+            None => bin.clone(),
+        };
+        if at.end > bin.end {
+            return Err(Error::Gltf("a buffer view goes past the BIN chunk".into()));
+        }
+        piece(&self.file, &at).map_err(io(&self.path))
+    }
+
+    /// Raw bytes and MIME type of image `i`, as [`Asset::image`] gives them.
+    pub fn image(&self, i: usize) -> Result<(Vec<u8>, String), Error> {
+        image_of(&self.doc, &self.path, i, |b, at| match b.source() {
+            gltf::buffer::Source::Bin => self.data(Some(at)),
+            gltf::buffer::Source::Uri(uri) => {
+                let all = read_uri(self.path.parent().unwrap_or(Path::new(".")), uri)?;
+                Ok(all.get(at).ok_or_else(|| Error::Gltf(format!("{uri} is shorter than its buffer")))?.to_vec())
+            }
+        })
+    }
+}
+
+/// Raw bytes and MIME type of image `i` of `doc`; `part` gives a stretch of a buffer.
+fn image_of(
+    doc: &Document,
+    path: &Path,
+    i: usize,
+    part: impl Fn(gltf::Buffer, Range<usize>) -> Result<Vec<u8>, Error>,
+) -> Result<(Vec<u8>, String), Error> {
+    let img = doc.images().nth(i).ok_or_else(|| Error::Ref(format!("no image {i}")))?;
+    match img.source() {
+        gltf::image::Source::View { view, mime_type } => {
+            let at = view.offset()..view.offset() + view.length();
+            Ok((part(view.buffer(), at)?, mime_type.to_string()))
+        }
+        gltf::image::Source::Uri { uri, mime_type } => {
+            let dir = path.parent().unwrap_or(Path::new("."));
+            let mime = mime_type.map(str::to_string).unwrap_or_else(|| mime_of(uri).to_string());
+            Ok((read_uri(dir, uri)?, mime))
+        }
+    }
 }
 
 /// A fully loaded glTF asset: document plus buffer bytes.
@@ -245,16 +400,12 @@ impl Asset {
     /// assert_eq!(a.buffers.len(), a.doc.buffers().count());
     /// ```
     pub fn open(path: &Path) -> Result<Asset, Error> {
-        let bytes = std::fs::read(path).map_err(io(path))?;
-        let (json, bin) = split(&bytes)?;
-        let doc = parse_json(json)?;
+        let h = Head::open(path)?;
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut buffers = Vec::new();
-        for b in doc.buffers() {
+        for b in h.doc.buffers() {
             let data = match b.source() {
-                gltf::buffer::Source::Bin => bin
-                    .ok_or_else(|| Error::Gltf("GLB has no BIN chunk".into()))?
-                    .to_vec(),
+                gltf::buffer::Source::Bin => h.data(None)?,
                 gltf::buffer::Source::Uri(uri) => read_uri(dir, uri)?,
             };
             if data.len() < b.length() {
@@ -268,8 +419,8 @@ impl Asset {
             buffers.push(data);
         }
         Ok(Asset {
-            path: path.to_path_buf(),
-            doc,
+            path: h.path,
+            doc: h.doc,
             buffers,
         })
     }
@@ -282,27 +433,64 @@ impl Asset {
     /// assert!(!bytes.is_empty() && mime.starts_with("image/"));
     /// ```
     pub fn image(&self, i: usize) -> Result<(Vec<u8>, String), Error> {
-        let img = self
-            .doc
-            .images()
-            .nth(i)
-            .ok_or_else(|| Error::Ref(format!("no image {i}")))?;
-        match img.source() {
-            gltf::image::Source::View { view, mime_type } => {
-                let b = &self.buffers[view.buffer().index()];
-                Ok((
-                    b[view.offset()..view.offset() + view.length()].to_vec(),
-                    mime_type.to_string(),
-                ))
-            }
-            gltf::image::Source::Uri { uri, mime_type } => {
-                let dir = self.path.parent().unwrap_or(Path::new("."));
-                let mime = mime_type
-                    .map(str::to_string)
-                    .unwrap_or_else(|| mime_of(uri).to_string());
-                Ok((read_uri(dir, uri)?, mime))
-            }
+        image_of(&self.doc, &self.path, i, |b, at| Ok(self.buffers[b.index()][at].to_vec()))
+    }
+
+    /// What the whole numbers in an accessor of a mesh are parts of: the largest of their type, or 1 when they stand
+    /// for themselves, which only `KHR_mesh_quantization` allows.
+    pub(crate) fn whole(&self, acc: &gltf::Accessor) -> f32 {
+        use gltf::accessor::DataType::*;
+        if !acc.normalized() && self.doc.extensions_used().any(|e| e == WHOLE) {
+            return 1.0;
         }
+        match acc.data_type() {
+            I8 => i8::MAX.into(),
+            U8 => u8::MAX.into(),
+            I16 => i16::MAX.into(),
+            U16 => u16::MAX.into(),
+            U32 | F32 => 1.0,
+        }
+    }
+
+    /// The places, directions or texture places in an accessor of a mesh, each through `f`, from any type a file may
+    /// hold them in. Empty without an accessor, or when it holds something else.
+    pub(crate) fn numbers<const N: usize, R>(
+        &self,
+        acc: Option<gltf::Accessor>,
+        f: impl Fn([f32; N]) -> R,
+    ) -> Vec<R>
+    where
+        [f32; N]: Item,
+        [i8; N]: Item,
+        [u8; N]: Item,
+        [i16; N]: Item,
+        [u16; N]: Item,
+    {
+        use gltf::accessor::DataType::*;
+        let Some(acc) = acc.filter(|x| x.dimensions().multiplicity() == N) else { return vec![] };
+        match acc.data_type() {
+            F32 => self.all(acc).map_or(vec![], |it| it.map(f).collect()),
+            I8 => self.parts::<i8, N, R>(acc, f),
+            U8 => self.parts::<u8, N, R>(acc, f),
+            I16 => self.parts::<i16, N, R>(acc, f),
+            U16 => self.parts::<u16, N, R>(acc, f),
+            U32 => vec![],
+        }
+    }
+
+    fn all<T: Item>(&self, acc: gltf::Accessor) -> Option<gltf::accessor::Iter<'_, T>> {
+        gltf::accessor::Iter::new(acc, |b: gltf::Buffer| self.buffers.get(b.index()).map(Vec::as_slice))
+    }
+
+    fn parts<T: Into<f32>, const N: usize, R>(&self, acc: gltf::Accessor, f: impl Fn([f32; N]) -> R) -> Vec<R>
+    where
+        [T; N]: Item,
+    {
+        let one = self.whole(&acc);
+        // the lowest of a type is one more than its largest: also -1
+        let low = if one > 1.0 { -1.0 } else { f32::MIN };
+        let it = self.all::<[T; N]>(acc);
+        it.map_or(vec![], |it| it.map(|v| f(v.map(|x| (x.into() / one).max(low)))).collect())
     }
 }
 
@@ -569,6 +757,8 @@ pub struct Assets {
     pub(crate) measured: HashMap<String, Arc<Vec<crate::fit::Part>>>,
     /// And as they were read for it: the export takes them.
     pub(crate) meshes: HashMap<String, kiln_ir::MeshData>,
+    /// Pictures made here, by the name they go by as files ([`crate::bake`]).
+    pub(crate) made: HashMap<String, Vec<u8>>,
     /// For a first load: a renderer lets the files go ([`Assets::keep`]) as soon as the scene is made from them.
     pub once: bool,
     map: HashMap<PathBuf, Arc<Asset>>,
@@ -631,6 +821,7 @@ impl Assets {
             reel: None,
             measured: HashMap::new(),
             meshes: HashMap::new(),
+            made: HashMap::new(),
             once: false,
             map: HashMap::new(),
             seen: Mutex::default(),
@@ -764,6 +955,59 @@ mod tests {
         assert_eq!(name(&mut a), "One");
         a.keep([]);
         assert_eq!(name(&mut a), "Another");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Opened from the heads of its chunks, a file is what it is when all of it is read: also with a chunk of a kind nobody
+    /// knows, with bytes after its end, and as a `.gltf`; broken ones are refused with the same words.
+    #[test]
+    fn a_file_is_opened_in_pieces() {
+        let dir = std::env::temp_dir().join(format!("kiln-pieces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = |uri: &str| {
+            let j = format!(
+                r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":8{uri}}}],"bufferViews":[{{"buffer":0,"byteOffset":3,"byteLength":4}}],"images":[{{"name":"a","bufferView":0,"mimeType":"image/png"}},{{"uri":"b.jpg"}}]}}"#
+            );
+            format!("{j:<width$}", width = j.len().next_multiple_of(4)).into_bytes()
+        };
+        let glb = |chunks: &[(u32, &[u8])], more: usize| {
+            let mut b = MAGIC.to_vec();
+            b.extend(2u32.to_le_bytes());
+            b.extend((12 + chunks.iter().map(|c| 8 + c.1.len()).sum::<usize>() as u32).to_le_bytes());
+            for (ty, data) in chunks {
+                b.extend((data.len() as u32).to_le_bytes());
+                b.extend(ty.to_le_bytes());
+                b.extend(*data);
+            }
+            b.extend(vec![9; more]);
+            b
+        };
+        let (json, bin) = (doc(""), [0u8, 1, 2, 3, 4, 5, 6, 7]);
+        let (j, b, odd) = ((CHUNK_JSON, &json[..]), (CHUNK_BIN, &bin[..]), (7, &[8u8; 12][..]));
+        std::fs::write(dir.join("b.jpg"), "jpg").unwrap();
+        let p = dir.join("a.glb");
+        for all in [glb(&[j, b], 0), glb(&[odd, j, odd, b, odd], 0), glb(&[b, j], 5), glb(&[j, b, b], 1)] {
+            std::fs::write(&p, &all).unwrap();
+            let (a, h) = (Asset::open(&p).unwrap(), Head::open(&p).unwrap());
+            assert_eq!(a.buffers, [split(&all).unwrap().1.unwrap()]);
+            assert_eq!(a.image(0).unwrap(), (vec![3, 4, 5, 6], "image/png".into()));
+            for i in 0..3 {
+                assert_eq!(h.image(i).map_err(|e| e.to_string()), a.image(i).map_err(|e| e.to_string()));
+            }
+        }
+        let whole = glb(&[j, b], 0);
+        for all in [&whole[..17], &whole[..whole.len() - 3], &glb(&[b], 0), &glb(&[], 9), b"{"] {
+            std::fs::write(&p, all).unwrap();
+            let why = split(all).and_then(|x| parse_json(x.0)).err().unwrap().to_string();
+            assert_eq!(Head::open(&p).err().unwrap().to_string(), why);
+            assert_eq!(Asset::open(&p).err().unwrap().to_string(), why);
+        }
+        std::fs::write(&p, glb(&[j], 0)).unwrap();
+        assert!(Asset::open(&p).err().unwrap().to_string().contains("no BIN chunk"));
+        let g = dir.join("a.gltf");
+        std::fs::write(&g, doc(r#","uri":"data:application/octet-stream;base64,AAECAwQFBgc=""#)).unwrap();
+        assert_eq!(Head::open(&g).unwrap().image(0).unwrap(), Asset::open(&g).unwrap().image(0).unwrap());
+        assert_eq!(Head::open(&g).unwrap().image(0).unwrap().0, [3, 4, 5, 6]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

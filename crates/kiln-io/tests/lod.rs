@@ -27,6 +27,8 @@ fn level(s: &mut kiln_ir::Scene) -> Option<kiln_geo::lod::Report> {
 }
 
 const CAM: &str = "cam C pos=0,0,0 rot=90,0,0 lens=50\nrender res=1920x1080\n";
+/// More than the ball has 2 km away, where it is 3 pixels wide: 80, and by the rounding of a system's `sin` a few less.
+const DOT: usize = 100;
 
 #[test]
 fn far_copies_get_lighter_meshes() {
@@ -36,7 +38,7 @@ fn far_copies_get_lighter_meshes() {
     let n: Vec<usize> = (0..10).map(|i| tris(&s, &format!("B{i}"))).collect();
     assert!(n.windows(2).all(|w| w[1] <= w[0]), "{n:?}");
     // 3 m away a triangle covers many pixels: as it is; 2 km away the ball is a dot
-    assert!(n[0] == 32_768 && n[3] < 8_000 && n[9] < 80, "{n:?}");
+    assert!(n[0] == 32_768 && n[3] < 8_000 && n[9] < DOT, "{n:?}");
     // objects at one distance share a mesh
     let of = |k: &str| match &s.objects.iter().find(|o| o.name == k).expect("o").kind {
         ObjKind::Mesh(m) => m.mesh,
@@ -54,7 +56,7 @@ fn a_mesh_with_strands_stays_whole() {
     far.strands = fur.unwrap_or_else(|e| panic!("{e:?}")).objects[0].strands.clone();
     assert_eq!(far.strands.len(), 1);
     level(&mut s).expect("heavy enough");
-    assert!(tris(&s, "B9") == 32_768 && tris(&s, "B20") < 80);
+    assert!(tris(&s, "B9") == 32_768 && tris(&s, "B20") < DOT);
 }
 
 #[test]

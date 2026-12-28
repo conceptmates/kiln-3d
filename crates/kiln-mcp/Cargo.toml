@@ -26,6 +26,7 @@ bridge = ["dep:kiln-bridge", "dep:kiln-cycles"]
 kiln-ir = { path = "../kiln-ir" }
 kiln-lang = { path = "../kiln-lang" }
 kiln-io = { path = "../kiln-io" }
+kiln-tune = { path = "../kiln-tune" }
 # `inspect frames=` reads the particles of a bake
 kiln-phys = { path = "../kiln-phys" }
 kiln-oracle = { path = "../kiln-oracle" }

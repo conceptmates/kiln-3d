@@ -71,6 +71,18 @@ pub struct FrameReq {
     pub spp: u32,
     /// `pt` denoiser (ignored by fast).
     pub denoise: kiln_ir::Denoise,
+    /// `pt`: percent of the moments of the open shutter that Kiln would take.
+    pub poses: u16,
+    /// `pt`, a frame of a tuned film: it has grain of its own while the camera moves, so that the eye takes the mean of a few
+    /// frames. Otherwise every picture has the same.
+    pub own_grain: bool,
+}
+
+impl FrameReq {
+    /// A picture as Kiln takes it by itself.
+    pub fn new(mode: NativeMode, [w, h]: [u32; 2], spp: u32, denoise: kiln_ir::Denoise) -> FrameReq {
+        FrameReq { mode, w, h, spp, denoise, poses: 100, own_grain: false }
+    }
 }
 
 /// What a `pt` reply says about its denoiser: the one that `ran`, and in a line of its own why it was not the OIDN
@@ -144,13 +156,13 @@ pub trait RenderBackend {
     }
     /// The next frame is drawn as if it were the first, with nothing left in it of those before.
     fn afresh(&mut self) {}
-    /// Encode frames to an MP4, calling `each(frame, image)` once per rendered frame (progress,
-    /// stills, inline preview) before it is encoded, and `between` after it.
+    /// Encode frames to an MP4, each as `req` says for it (all of one size), calling `each(frame, image)` once per rendered
+    /// frame (progress, stills, inline preview) before it is encoded, and `between` after it.
     fn video(
         &mut self,
         frames: &[i32],
         fps: f32,
-        req: &FrameReq,
+        req: &dyn Fn(i32) -> FrameReq,
         out: &Path,
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         between: &mut Between,
@@ -166,6 +178,25 @@ pub trait RenderBackend {
     }
     /// See [`RenderBackend::film_start`]; `ok`: all frames were made.
     fn film_end(&mut self, _ok: bool) {}
+    /// Can the test pictures of a tuned film be made here? They need Open Image Denoise.
+    fn can_test(&self) -> bool {
+        false
+    }
+    /// What is known of these frames of the synced scene before they are drawn ([`kiln_tune::Ask::Rows`]).
+    fn rows(&mut self, _frames: &[i32], _req: &FrameReq) -> Result<Vec<kiln_tune::Row>, BackendError> {
+        Err(no_test())
+    }
+    /// What the search asks for besides the rows, of the synced scene; `req` is what the film is drawn with but for the settings.
+    /// A [`kiln_tune::Ask::Film`] that comes again as a [`RenderBackend::film_frame`] is not drawn twice.
+    fn test(&mut self, _ask: &kiln_tune::Ask, _req: &FrameReq) -> Result<kiln_tune::Got, BackendError> {
+        Err(no_test())
+    }
+    /// The film is done, or given up: what was kept for it goes.
+    fn tested(&mut self) {}
+    /// Card and program: in one word, for what was tested, and in a few, for the seconds it took.
+    fn machine(&self) -> [String; 2] {
+        [self.backend(), self.backend()]
+    }
     /// Make these layers with the next frames, or none ([`crate::layerfile`]).
     fn layers(&mut self, ask: Option<&crate::layerfile::Ask>) -> Result<(), BackendError> {
         match ask {
@@ -197,6 +228,10 @@ pub trait RenderBackend {
     fn png(&self, img: &Image) -> Vec<u8> {
         png_stored(img)
     }
+}
+
+fn no_test() -> BackendError {
+    BackendError::new("E_TUNE", "this renderer makes no test pictures", "render tune=off")
 }
 
 /// A Blender-identical render request (`mode=blender`).
@@ -276,13 +311,13 @@ impl RenderBackend for StubRender {
         &mut self,
         frames: &[i32],
         _fps: f32,
-        req: &FrameReq,
+        req: &dyn Fn(i32) -> FrameReq,
         out: &Path,
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         between: &mut Between,
     ) -> Result<(), BackendError> {
         for f in frames {
-            let img = self.frame(*f, req)?;
+            let img = self.frame(*f, &req(*f))?;
             each(*f, &img)?;
             match between(self) {
                 Err(e) if e.code == CUT => break,
@@ -335,7 +370,7 @@ impl RenderBackend for NoRender {
         &mut self,
         _: &[i32],
         _: f32,
-        _: &FrameReq,
+        _: &dyn Fn(i32) -> FrameReq,
         _: &Path,
         _: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         _: &mut Between,

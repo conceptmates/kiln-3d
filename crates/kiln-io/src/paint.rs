@@ -20,7 +20,7 @@ type V3 = [f32; 3];
 /// Widest picture made.
 const MAX: usize = 4096;
 /// Texels between two pieces of a new layout, and how far colours run over the edge of a piece.
-const GUTTER: usize = 4;
+pub(crate) const GUTTER: usize = 4;
 /// Standard deviation of the noise behind dirt.
 const SPREAD: f32 = 0.168;
 /// Texels across the radius of the finest detail.
@@ -113,7 +113,7 @@ fn nearest_in(q: V3, t: &[V3; 3]) -> V3 {
     [1.0 - (vb + vc) * d, vb * d, vc * d]
 }
 
-fn blend(t: &[V3; 3], w: V3) -> V3 {
+pub(crate) fn blend(t: &[V3; 3], w: V3) -> V3 {
     add(add(mul(t[0], w[0]), mul(t[1], w[1])), mul(t[2], w[2]))
 }
 
@@ -455,7 +455,7 @@ impl Coat<'_> {
 // ---------------------------------------------------------------- layout
 
 /// Does the part's UV set give every place its own texels? The share of the square it fills, if so.
-fn own_layout(d: &PrimData, areas: &[f32]) -> Option<f32> {
+pub(crate) fn own_layout(d: &PrimData, areas: &[f32]) -> Option<f32> {
     const N: usize = 512;
     if d.uv0.len() != d.positions.len() || d.uv0.is_empty() {
         return None;
@@ -492,7 +492,7 @@ fn own_layout(d: &PrimData, areas: &[f32]) -> Option<f32> {
 }
 
 /// Every pixel of an `n` wide square whose middle is in the triangle.
-fn cover(u: &[[f32; 2]; 3], n: usize, mut f: impl FnMut(usize, usize)) {
+pub(crate) fn cover(u: &[[f32; 2]; 3], n: usize, mut f: impl FnMut(usize, usize)) {
     let p = u.map(|c| [c[0] * n as f32 - 0.5, c[1] * n as f32 - 0.5]);
     let e = |a: [f32; 2], b: [f32; 2], x: f32, y: f32| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
     let area = e(p[0], p[1], p[2][0], p[2][1]);
@@ -519,13 +519,13 @@ fn cover(u: &[[f32; 2]; 3], n: usize, mut f: impl FnMut(usize, usize)) {
 // ---------------------------------------------------------------- pictures
 
 /// An RGBA picture, first row on top.
-struct Img {
-    w: usize,
-    h: usize,
-    px: Vec<[u8; 4]>,
+pub(crate) struct Img {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<[u8; 4]>,
 }
 
-fn decode(bytes: &[u8]) -> Result<Img, String> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<Img, String> {
     let (w, h, px) = if crate::webp::is_webp(bytes) {
         crate::webp::decode(bytes)?
     } else {
@@ -546,12 +546,7 @@ struct Look {
 impl Look {
     /// The stored values (not linear), 0..1.
     fn at(&self, uv: [f32; 2]) -> [f32; 4] {
-        let [mut u, mut v] = uv;
-        if let Some(x) = self.xf {
-            let (s, c) = x.rotation.sin_cos();
-            let (a, b) = (u * x.scale[0], v * x.scale[1]);
-            (u, v) = (a * c - b * s + x.offset[0], a * s + b * c + x.offset[1]);
-        }
+        let [u, v] = self.xf.map_or(uv, |x| x.at(uv));
         let (w, h) = (self.img.w as i64, self.img.h as i64);
         let (x, y) = (u * w as f32 - 0.5, v * h as f32 - 0.5);
         let (i, j) = (x.floor(), y.floor());
@@ -577,7 +572,7 @@ impl Look {
     }
 }
 
-fn linear(c: f32) -> f32 {
+pub(crate) fn linear(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -585,7 +580,7 @@ fn linear(c: f32) -> f32 {
     }
 }
 
-fn byte(v: f32) -> u8 {
+pub(crate) fn byte(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
@@ -757,8 +752,8 @@ fn draw(coats: &[Coat], near: Option<&Near>, d: &PrimData, old: &PrimData, tris:
                             }
                             Makes::Moved => raw.map(byte),
                             Makes::Turned => {
-                                let a = frame(tri, &was[i].map(|k| old.uv0[k as usize]), nn);
-                                let b = frame(tri, &index[i].map(|k| d.uv0[k as usize]), nn);
+                                let a = frame(&tri.p, &was[i].map(|k| old.uv0[k as usize]), nn);
+                                let b = frame(&tri.p, &index[i].map(|k| d.uv0[k as usize]), nn);
                                 let m = [0, 1, 2].map(|k| raw[k] * 2.0 - 1.0);
                                 let v = add(add(mul(a.0, m[0]), mul(a.1, m[1])), mul(nn, m[2]));
                                 let v = unit([dot(v, b.0), dot(v, b.1), dot(v, nn)]);
@@ -834,7 +829,7 @@ fn tile(d: &PrimData) -> [f32; 2] {
     [0, 1].map(|k| (lo(k) + 1e-3).floor())
 }
 
-fn weights(u: &[[f32; 2]; 3], q: [f32; 2]) -> V3 {
+pub(crate) fn weights(u: &[[f32; 2]; 3], q: [f32; 2]) -> V3 {
     let e = |a: [f32; 2], b: [f32; 2]| (b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0]);
     let (a, b, c) = (e(u[1], u[2]), e(u[2], u[0]), e(u[0], u[1]));
     let s = a + b + c;
@@ -845,8 +840,8 @@ fn weights(u: &[[f32; 2]; 3], q: [f32; 2]) -> V3 {
 }
 
 /// Directions on the object that a normal map's red and green mean (green is up in the picture, against v).
-fn frame(t: &Tri, u: &[[f32; 2]; 3], n: V3) -> (V3, V3) {
-    let (e1, e2) = (sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0]));
+pub(crate) fn frame(p: &[V3; 3], u: &[[f32; 2]; 3], n: V3) -> (V3, V3) {
+    let (e1, e2) = (sub(p[1], p[0]), sub(p[2], p[0]));
     let (d1, d2) = ([u[1][0] - u[0][0], u[1][1] - u[0][1]], [u[2][0] - u[0][0], u[2][1] - u[0][1]]);
     let det = d1[0] * d2[1] - d2[0] * d1[1];
     let s = if det < 0.0 { -1.0 } else { 1.0 };
@@ -1339,13 +1334,13 @@ mod tests {
         let t = Tri { prim: 0, p, n: [0.0, 0.0, 1.0] };
         let n = [0.0, 0.0, 1.0];
         // u to the right, v down the picture: red is +x, green (up) is +y
-        let (x, y) = frame(&t, &[[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]], n);
+        let (x, y) = frame(&t.p, &[[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]], n);
         assert!(dot(x, [1.0, 0.0, 0.0]) > 0.999 && dot(y, [0.0, 1.0, 0.0]) > 0.999, "{x:?} {y:?}");
         // turned by a quarter: u goes up, v to the right
-        let (x, y) = frame(&t, &[[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]], n);
+        let (x, y) = frame(&t.p, &[[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]], n);
         assert!(dot(x, [0.0, 1.0, 0.0]) > 0.999 && dot(y, [-1.0, 0.0, 0.0]) > 0.999, "{x:?} {y:?}");
         // mirrored
-        let (x, y) = frame(&t, &[[1.0, 1.0], [0.0, 1.0], [1.0, 0.0]], n);
+        let (x, y) = frame(&t.p, &[[1.0, 1.0], [0.0, 1.0], [1.0, 0.0]], n);
         assert!(dot(x, [-1.0, 0.0, 0.0]) > 0.999 && dot(y, [0.0, 1.0, 0.0]) > 0.999, "{x:?} {y:?}");
     }
 

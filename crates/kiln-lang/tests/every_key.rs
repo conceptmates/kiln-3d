@@ -76,6 +76,8 @@ shot one frames=1..20 cam=Cam
 shot two frames=21..40 cam=Cam2
 shot three frames=41..47 cam=Cam scene=other.kiln src=10
 lineart Lines source=scene edges=contour,crease
+tune Dive frames=1..20 spp=24 # by hand
+tune Rest frames=21..47
 geo Trees scatter on=Floor inst=B density=1 seed=3
 geo Row array inst=B count=4 step=1,0,0
 geo Tiles grid inst=B nx=2 ny=2 size=2,2
@@ -139,6 +141,11 @@ const WITH: &[(&str, &str, &str)] = &[
     ("world", "clouds_", "sky=true clouds=few"),
     ("world", "clouds", "sky=true"),
     ("world", "pano_at", "pano=a.jpg ground=1.6"),
+    ("world", "lens", "photo=a.jpg"),
+    ("world", "horizon", "photo=a.jpg"),
+    ("world", "roll", "photo=a.jpg"),
+    ("world", "depth_ends", "photo=a.jpg depth=a.png"),
+    ("world", "depth", "photo=a.jpg"),
     ("world", "ground", "pano=a.jpg"),
     ("world", "dome", "pano=a.jpg"),
 ];

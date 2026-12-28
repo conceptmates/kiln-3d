@@ -47,7 +47,14 @@ Then ask your agent for a picture or a film. Needs Rust 1.99+, ffmpeg, and Linux
 
 ## New in this version
 
-24 December 2026, over 800 changes since the last one.
+29 December 2026.
+
+- **Files for games:** [`kiln export --game`](docs/CLI.md#a-file-for-a-game-engine) writes one light file for a game engine or a web page: few draw calls, lighter meshes for far away, shapes to bump into. Opened in Godot, three.js and Babylon.js so far.
+- **Your photo as a place:** [`world photo=`](docs/PICTURES.md#a-place-from-one-ordinary-photo) puts a scene into an ordinary photo, with light and ground from it and a camera that fits.
+- **Films that find their own samples:** Kiln [tests](docs/CLI.md#kiln-tune) how few look the same as 64 and draws with those. A frame of our product shots took 0.46 s, with 64 samples 2.6 s; other scenes gain less or nothing.
+- **Many versions at once:** up to 24 in one edit, and [all of them as files](docs/CAMERAS.md#all-of-them-as-files) if you like.
+
+24 December 2026, over 800 changes:
 
 - **Water and fire:** [liquids](docs/LIQUID.md) that pour and fill a glass, [smoke and flames](docs/SMOKE.md) with a camp fire ready to use.
 - **Nature:** trees, bushes, ferns, moss, stones and forest floor as [ready parts](docs/PARTS.md), [land](docs/GEO.md#land-terrain), [fur, hair and grass](docs/LOOKS.md), feathers.

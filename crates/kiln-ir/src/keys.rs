@@ -1,6 +1,6 @@
 //! Keys that change nothing: a track may name any object and any property, so what no renderer can show is said aloud.
 use crate::moves::MoveKind;
-use crate::{Id, Light, LightKind, ObjKind, Object, Proj, Prop, Scene, Track};
+use crate::{Ibm, Id, Light, LightKind, MeshSrc, ObjKind, Object, Proj, Prop, Scene, Skin, Track};
 use std::collections::HashSet;
 
 /// What the keys of a thing move besides itself.
@@ -112,6 +112,18 @@ pub fn works(s: &Scene, t: &Track) -> bool {
     s.object(t.target).is_some_and(|o| why(s, o, t, &|i| held(s).of(i)).is_none())
 }
 
+/// A thing whose mesh hangs on joints that have no file: they alone say where it is, so a place of its own does nothing.
+fn stays(s: &Scene, k: &Skin) -> Vec<String> {
+    let still = |o: &&Object| {
+        let ObjKind::Mesh(m) = &o.kind else { return false };
+        // a primitive has no joint numbers and stands at its own place, and so does what hangs on the thing
+        let prim = s.mesh(m.mesh).is_some_and(|m| matches!(m.src, MeshSrc::Prim(_)));
+        m.skin == Some(k.id) && o.xf.pos != [0.0; 3] && !prim && s.objects.iter().all(|c| c.parent != Some(o.id))
+    };
+    let said = |o: &Object| format!("{0}: the joints of skin {1} move it, so its pos does nothing; key what they hang on, or `obj {0} pos=0,0,0`", o.name, k.name);
+    s.objects.iter().filter(|o| k.ibm == Ibm::Rest && still(o)).map(said).collect()
+}
+
 /// Keys (and lamp words) that change nothing, a sentence for each.
 ///
 /// ```
@@ -164,6 +176,7 @@ pub fn idle(s: &Scene) -> Vec<String> {
             }
         }
     }
+    out.extend(s.skins.iter().flat_map(|k| stays(s, k)));
     out.sort();
     out.dedup();
     out
@@ -186,6 +199,28 @@ mod tests {
         s.clips.push(Clip { id, name: "c".into(), src: None, bind: vec![], tracks, extras: Extras::default() });
         assert!(idle(&s)[0].contains("hidden"), "{:?}", idle(&s));
         s.clips[0].tracks.push(key(Prop::Vis, vec![1.0]));
+        assert!(idle(&s).is_empty(), "{:?}", idle(&s));
+    }
+
+    /// The place of a thing with a skin does nothing. That of its root does: it says where in the mesh the joints turn.
+    #[test]
+    fn a_figure_is_moved_by_its_joints() {
+        let mut s = Scene::new("t");
+        let rig = s.add_object(Object::new(Id(0), "Rig"));
+        let hip = s.add_object(Object { parent: Some(rig), ..Object::new(Id(0), "Hip") });
+        let (mesh, skin) = (s.alloc_id(), s.alloc_id());
+        s.skins.push(Skin { id: skin, name: "Sk".into(), joints: vec![hip], root: Some(rig), ibm: Ibm::Rest });
+        let kind = ObjKind::Mesh(crate::MeshInst { mesh, skin: Some(skin), morph: vec![], outline: None });
+        s.add_object(Object { kind, ..Object::new(Id(0), "Body") });
+        assert!(idle(&s).is_empty(), "{:?}", idle(&s));
+        s.objects[0].xf.pos = [2.0, 0.0, 0.5];
+        assert!(idle(&s).is_empty(), "{:?}", idle(&s));
+        s.objects[2].xf.pos[0] = 1.0;
+        let n = idle(&s);
+        assert!(n.len() == 1 && n[0].contains("`obj Body pos=0,0,0`"), "{n:?}");
+        // what hangs on it goes where it is
+        let body = s.objects[2].id;
+        s.add_object(Object { parent: Some(body), ..Object::new(Id(0), "Hat") });
         assert!(idle(&s).is_empty(), "{:?}", idle(&s));
     }
 

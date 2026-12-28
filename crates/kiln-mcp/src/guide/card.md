@@ -49,7 +49,7 @@ rain, smoke, fire: add preset=campfire; particles, force, rule
 water, milk, honey: liquid Water pos=0,0,0.2 pour=0.2
 title, sound, join (own file): strip t text="THE END" frames=1..48 ch=2; seq, sound, time, finish
 length: timeline fps=24 frames=1..96
-also: extra, try, save, paint, graph, shader
+also: extra, try, save, paint, graph, shader, tune
 
 USUAL MISTAKES
 Light at the camera. Equal lights. World too bright. Hero small.

@@ -212,9 +212,32 @@ fn the_estimate_counts_the_shots_to_come() {
         Ok(())
     };
     let all: Vec<i32> = (0..12).collect();
-    g.video(&all, 24.0, &req, &d.join("b.mp4"), &mut keep, &mut |_| Ok(false)).unwrap();
+    g.video(&all, 24.0, &|_| req, &d.join("b.mp4"), &mut keep, &mut |_| Ok(false)).unwrap();
     let film = edit(&d, "image=b4.png frames=0..0", &[0], &Options::default(), &mut kiln_seq::NoScenes);
     assert_eq!(diff(&r.stills[0], &film[0]), (0.0, 0));
+}
+
+/// What an edit takes of its scenes is known before one of them is loaded: which moments, how long the shutter is open.
+#[test]
+fn the_pictures_an_edit_takes() {
+    let d = dir("shown");
+    std::fs::write(d.join("s.kiln"), scene("slide")).unwrap();
+    let t = "kiln 1\nscene main\ntimeline fps=24 frames=5..30\nrender shutter=0.2\ncam Cam\ncam Close\nseq fps=24 res=320x180\n\
+             strip a scene=main cam=Close frames=1..4\nstrip b scene=s.kiln frames=5..8 speed=0.5\nstrip c color=#ffffff frames=9..9\n\
+             strip d scene=main cam=Close frames=10..11 trim=12 speed=2\nstrip e scene=main frames=12..12\n";
+    let doc = kiln_lang::seq::parse_doc(t).unwrap();
+    let shown = |[a, z]: [i32; 2]| kiln_seq::sources::shown(&doc.seq, doc.scene.as_ref(), &d, a..=z).unwrap();
+    let all = shown([1, 12]);
+    let who: Vec<_> = all.iter().map(|s| (s.file.clone(), s.cam.as_deref())).collect();
+    assert_eq!(who, [(None, Some("Close")), (Some(d.join("s.kiln")), None), (None, None)]);
+    let near = |a: &[[f64; 2]], b: &[[f64; 2]]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (0..2).all(|i| (a[i] - b[i]).abs() < 1e-6));
+    let close = [[5.0, 0.2], [6.0, 0.2], [7.0, 0.2], [8.0, 0.2], [17.0, 0.4], [19.0, 0.4]];
+    assert!(near(&all[0].pictures, &close), "{:?}", all[0].pictures);
+    assert!(near(&all[1].pictures, &[[0.0, 0.25], [0.5, 0.25], [1.0, 0.25], [1.5, 0.25]]), "{:?}", all[1].pictures);
+    assert!(near(&all[2].pictures, &[[5.0, 0.2]]), "{:?}", all[2].pictures);
+    // some frames of the edit
+    let some = shown([6, 9]);
+    assert_eq!(some.iter().map(|s| s.pictures.len()).collect::<Vec<_>>(), [0, 3, 0]);
 }
 
 /// The pictures of a film as the file shows them, 8 bit grey, and the seconds of its sound.
@@ -231,6 +254,50 @@ fn watch(d: &Path, file: &str) -> (Vec<Vec<u8>>, f64) {
     (raw.chunks((SIZE[0] * SIZE[1]) as usize).map(<[u8]>::to_vec).collect(), secs)
 }
 
+/// A pt scene without samples of its own is tested before the edit shows it, for all its strips at once, and once for all edits.
+#[test]
+fn a_scene_is_tested_before_its_first_picture() {
+    if !required() {
+        return;
+    }
+    let d = dir("tuned");
+    // light from all sides, nothing that shines and a slow box: far fewer samples than 64 show all of it
+    let calm = "kiln 1\nscene main\ntimeline fps=24 frames=0..24\nrender mode=pt res=640x360 shutter=0.5\n\
+        world color=0.6,0.6,0.6 strength=1\nmat grey base=0.6,0.6,0.6 rough=1\nmat clay base=0.7,0.6,0.5 rough=1\n\
+        mesh slab cube size=1 mat=grey\nmesh box cube size=1 mat=clay\nobj Floor mesh=slab pos=0,0,-0.05 scale=40,40,0.1\n\
+        obj Box mesh=box pos=0,0,0.5 scale=0.5,0.5,0.5\ncam Cam lens=35 pos=0,-4,1.2 rot=80,0,0\n\
+        clip go\ntrack go Box.pos linear 0:-0.5,0,0.5 24:0.5,0,0.5\n";
+    std::fs::write(d.join("s.kiln"), calm).unwrap();
+    std::fs::write(d.join("t.kiln"), scene("rig").replace("spp=8 res=320x180", "res=640x360 spp=24 tune=auto")).unwrap();
+    // the second strip shows its part three times as fast: the shutter is open for more of the scene
+    let t = "kiln 1\nseq fps=24 res=640x360\nstrip a scene=s.kiln frames=0..11\nstrip b scene=s.kiln frames=12..15 trim=12 speed=3\n\
+             strip c scene=t.kiln frames=16..27\n";
+    std::fs::write(d.join("e.kiln"), t).unwrap();
+    let draw = |out: &str| {
+        let told = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let log = told.clone();
+        let mut scenes = EditScenes::telling(Box::new(move |c| {
+            log.borrow_mut().push(c.done);
+            Ok(())
+        }));
+        let r = kiln_seq::render_file(&d.join("e.kiln"), &d.join(out), &Options::default(), &mut scenes).unwrap();
+        assert_eq!(*told.borrow(), (1..=28).collect::<Vec<_>>());
+        (r.scenes, scenes.said())
+    };
+    let (label, said) = draw("a.mp4");
+    println!("{label}{said}");
+    assert!(label.starts_with("pt spp=") && label.contains(" by tune; denoise ") && label.contains(", pt spp=24; denoise "), "{label}");
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(lines[1].starts_with("tuned: ") && lines[1].ends_with("; inspect what=tune"), "{said}");
+    assert!(lines.last().unwrap().starts_with("t.kiln: not tuned: spp=24 is written in the scene"), "{said}");
+    let book = std::fs::read_to_string(d.join("s.tune")).unwrap();
+    assert!(book.contains("\nfilm frames=0..21 640x360 24fps ") && book.contains("\ntune A frames=0..21 spp=") && book.contains("| check f"), "{book}");
+    assert!(!d.join("t.tune").exists() && !d.join("e.tune").exists());
+    // nothing new to find out: the notebook stays as it is
+    let again = draw("b.mp4");
+    assert_eq!((again.0, std::fs::read_to_string(d.join("s.tune")).unwrap()), (label, book));
+}
+
 /// A film that is stopped twice and asked for again is the film rendered in one go: every picture once, in order, with
 /// its sound.
 #[test]
@@ -244,9 +311,10 @@ fn a_stopped_film_goes_on() {
     assert!(std::process::Command::new("ffmpeg").current_dir(&d).args(tone).status().unwrap().success());
     let text = "kiln 1\nseq fps=24 res=320x180\nstrip a scene=s.kiln frames=0..24\nsound t file=tone.wav frames=0..24\n";
     let doc = kiln_lang::seq::parse_doc(text).unwrap();
-    let opts = Options::default();
+    // pictures to hand back: one of a part that is there when the film goes on, one of the last part
+    let opts = Options { grab: vec![2, 20], ..Default::default() };
     let mut scenes = EditScenes::default();
-    kiln_seq::render(&doc, &d, &d.join("whole.mp4"), &opts, &mut scenes).unwrap();
+    let whole = kiln_seq::render(&doc, &d, &d.join("whole.mp4"), &opts, &mut scenes).unwrap();
     let out = d.join("film.mp4");
     // stopped after 5 and after 4 more, then to the end
     for (frames, kept) in [(5, 0), (4, 5), (99, 9)] {
@@ -263,7 +331,11 @@ fn a_stopped_film_goes_on() {
             Err(e) => {
                 assert_eq!((e.code, out.exists()), ("E_STOPPED", false), "{e}");
             }
-            Ok(r) => assert_eq!((r.kept, r.frames, frames), (9, 25, 99)),
+            Ok(r) => {
+                assert_eq!((r.kept, r.frames, frames), (9, 25, 99));
+                assert_eq!(r.stills.iter().map(|s| s.frame).collect::<Vec<_>>(), [2, 20]);
+                assert!(r.stills.iter().zip(&whole.stills).all(|(a, b)| diff(a, b) == (0.0, 0)));
+            }
         }
     }
     assert!(!kiln_io::film::folder(&out).exists(), "the parts are gone");

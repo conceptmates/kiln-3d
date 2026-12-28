@@ -155,10 +155,12 @@ pub fn snap(x: f32) -> f32 {
 /// ```
 pub fn trs_to_ir(t: [f32; 3], r: [f32; 4], s: [f32; 3], cl: bool, pcl: bool) -> Transform {
     let q = quat_node_g2b(r.map(|x| x as f64), cl, pcl);
+    // a mesh in whole numbers has a size of some hundredths of a millimetre, of which rounding would take a part one sees
+    let size = |x: f32| if x.abs() < 0.01 { x } else { snap(x) };
     Transform {
         pos: pos_node_g2b(t, pcl).map(snap),
         rot: euler_snapped(q),
-        scale: scale_swap(s).map(snap),
+        scale: scale_swap(s).map(size),
     }
 }
 

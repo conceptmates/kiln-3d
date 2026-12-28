@@ -333,6 +333,16 @@ impl IrSource {
         let t = kiln_io::times::step("share");
         crate::share::share(gltf.snapshot_mut());
         drop(t);
+        if crate::open::any(scene) {
+            crate::open::leaves(&mut gltf.snapshot_mut().scene);
+            // trees and bushes: all of a kind are one thing, whatever their seed, size and detail
+            let mut things: Vec<crate::vary::Thing> = vec![None; gltf.snapshot().scene.objects.len()];
+            for &(oi, ni) in gltf.object_nodes() {
+                let Some(ObjKind::Mesh(mi)) = scene.objects.get(ni).map(|o| &o.kind) else { continue };
+                things[oi] = scene.mesh(mi.mesh).and_then(crate::open::thing);
+            }
+            gltf.number(&things);
+        }
         let t = kiln_io::times::step("strands and the rest");
         gltf.attach_graphs(&ex.graphs, assets, &kept);
         drop(kept);
@@ -525,6 +535,11 @@ impl IrSource {
     /// `world room_light=` (k132).
     pub(crate) fn room_light(&self) -> bool {
         self.prev.world.room_light
+    }
+
+    /// `world photo=`: a part of the sky is a wide lamp for `fast`, so that things throw a soft shadow (k210).
+    pub(crate) fn sky_lamp(&self) -> bool {
+        self.prev.world.pano.as_ref().is_some_and(|p| p.photo.is_some())
     }
 
     /// The stereo pair of the camera at `time`.
@@ -826,6 +841,16 @@ impl IrSource {
                 }
             }
         }
+        // leaves that see less sky have copies of their material (`open.rs`)
+        if !e.deltas.materials.is_empty() {
+            let all = &self.gltf.snapshot().scene;
+            let mut more = vec![];
+            for (c, _) in crate::open::shaded(all) {
+                let of = e.deltas.materials.iter().filter(|d| all.materials[d.0 as usize].name == all.materials[c].name);
+                more.extend(of.map(|d| (c as u32, d.1)));
+            }
+            e.deltas.materials.extend(more);
+        }
         e.plain = plain_now.map(|()| scene.clone());
         Ok(e)
     }
@@ -864,6 +889,11 @@ impl IrSource {
         self.plain = plain;
         let keys = std::mem::take(&mut self.lens.keys);
         self.lens = Lens::new(scene, keys);
+    }
+
+    /// [`GltfScene::number_moved`], after [`IrSource::commit_locals`].
+    pub(crate) fn number_moved(&mut self) -> Vec<(usize, u32)> {
+        self.gltf.number_moved()
     }
 
     /// The materials glow as the edit has it, for the next edit to start from.
@@ -1020,6 +1050,18 @@ mod tests {
         }
     }
 
+    /// A solid plate of two large triangles beside a ball of a thousand small ones, which points spread over the list all miss.
+    #[test]
+    fn a_large_solid_part_among_small_triangles_is_found() {
+        for (end, want) in [(9, true), (3, false)] {
+            let text = format!("kiln 1\nscene s\nmat G {{ transmission = pos.x < {end} }}\nmesh ball sphere mat=G\nmesh plate plane mat=G\nobj Ball mesh=ball\nobj Plate mesh=plate pos=5,0,0\ncam C pos=0,-5,0 rot=90,0,0\n");
+            let s = kiln_lang::parse(&text).unwrap();
+            let src = IrSource::new(&s, &mut Assets::new("."), &IrOptions::default()).unwrap();
+            let flags = src.snapshot().scene.materials.iter().find(|m| m.name == "G").unwrap().pbr.flags;
+            assert_eq!(flags & jolteon_ir::LOBE_ALL_GLASS != 0, want, "{text}");
+        }
+    }
+
     /// `kiln view` tells the session that the camera moved, looks from elsewhere, and comes back with the next frame.
     #[test]
     fn a_camera_that_was_edited_is_part_of_every_frame() {
@@ -1092,6 +1134,56 @@ mod tests {
                 &mut Assets::new(".")
             )
             .is_err());
+    }
+
+    /// `mat vary=`: a copy has its number from its place, also when an edit moves it there.
+    #[test]
+    fn a_moved_copy_has_the_number_of_its_place() {
+        let at = |x: f32| {
+            let t = format!(
+                "kiln 1\nscene s\nmat M vary=1\nmesh m cube mat=M\nobj A mesh=m\nobj B mesh=m pos=1.5,0,0\nobj Hub pos={x},0,0\n\
+                 obj C mesh=m parent=Hub\ncam Cam pos=0,-5,0 rot=90,0,0\n"
+            );
+            kiln_lang::parse(&t).unwrap()
+        };
+        let load = |s: &Scene| IrSource::new(s, &mut Assets::new("."), &IrOptions::default()).unwrap();
+        let numbers = |s: &IrSource| s.snapshot().scene.objects.iter().map(|o| o.kiln_vary).collect::<Vec<_>>();
+        let (here, there) = (at(3.0), at(40.0));
+        let (mut src, want) = (load(&here), numbers(&load(&there)));
+        assert_ne!(numbers(&src), want, "does the place matter?");
+        let e = src.plan(&there, &kiln_ir::diff(&here, &there), &mut Assets::new(".")).unwrap();
+        src.commit_locals(&e.locals).unwrap();
+        assert_eq!(src.number_moved().len(), 1);
+        assert_eq!(numbers(&src), want);
+        assert!(src.number_moved().is_empty());
+    }
+
+    /// Leaves that see less sky have copies of their material: an edit in place reaches them too.
+    #[test]
+    fn an_edit_of_a_leaf_reaches_its_copies() {
+        let mut s = scene();
+        let leaf = s.alloc_id();
+        s.materials.push(kiln_ir::Material::new(leaf, "leaf"));
+        let face = kiln_ir::PrimData {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uv0: vec![[66.1, 0.1], [66.9, 0.1], [66.5, 0.9]],
+            colors: vec![[1.0; 4]; 3],
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        };
+        s.meshes[0].src = MeshSrc::Inline(Box::new(kiln_ir::MeshData { prims: vec![face] }));
+        s.meshes[0].mats = vec![leaf];
+        s.meshes[0].extras.insert("part".into(), "tree?kind=oak".into());
+        let src = IrSource::new(&s, &mut Assets::new("."), &IrOptions::default()).unwrap();
+        assert_eq!(crate::open::shaded(&src.snapshot().scene).len(), 1);
+        let mut to = s.clone();
+        let mut tx = to.begin();
+        tx.material(leaf).unwrap().base = [0.1, 0.5, 0.7, 1.0];
+        let cs = tx.commit().unwrap();
+        let e = src.plan(&to, &cs, &mut Assets::new(".")).unwrap();
+        let got: Vec<_> = e.deltas.materials.iter().map(|d| d.1.base_color).collect();
+        assert_eq!((e.count, got), (1, vec![Some([0.1, 0.5, 0.7]); 2]));
     }
 
     /// Strand lengths are metres in the scene: a new scale of the body or of what it hangs on needs new strands, a new

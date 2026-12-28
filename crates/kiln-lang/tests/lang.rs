@@ -101,12 +101,25 @@ fn errors_point_at_the_problem() {
     );
     assert_eq!(
         e("objct A"),
-        vec!["1:1: unknown statement 'objct' (did you mean 'obj'? statements: kiln scene timeline render bloom world extra ramp shader mat mesh obj light cam skin clip track shot lineart tex geo comp bone pose ik con physics body cloth joint strands smoke liquid paint particles force rule move code)"]
+        vec!["1:1: unknown statement 'objct' (did you mean 'obj'? statements: kiln scene timeline render bloom world extra ramp shader mat mesh obj light cam skin clip track shot lineart tune tex geo comp bone pose ik con physics body cloth joint strands smoke liquid paint particles force rule move code)"]
     );
     assert_eq!(
         e("light S sun power=3"),
         vec!["1:13: sun uses strength= (Blender W/m²) or lux= (e.g. strength=4)"]
     );
+    // stretches of a film
+    let t = |l: &str| e(l).join("\n");
+    assert_eq!(t("tune B frames=1..9 quality=2"), "1:20: tune has no quality= (fewer samples: spp=12; keys: frames spp poses)");
+    assert_eq!(t("tune B frames=1..9 poses=32"), "1:26: poses=32 is no number of poses but a factor, 0.25 to 2 (poses=1.5 = half as many again as Kiln would take)");
+    assert_eq!(t("tune B frames=1..9 spp=0"), "1:24: spp=0 is not from 1 to 1024 (samples of a pt frame; spp=auto leaves it to Kiln)");
+    // more than the renderer takes would stop the film at that stretch
+    assert!(t("tune B frames=1..9 spp=1025").starts_with("1:24: spp=1025 is not from 1 to 1024 ("));
+    assert!(parse("kiln 1\nscene s\ntune B frames=1..9 spp=1024\n").is_ok());
+    let own = "the .tune file beside the scene has the frames of Kiln's stretches";
+    assert_eq!(t("tune B spp=24"), format!("1:1: tune B needs frames= (tune B frames=1..48 spp=24; {own})"));
+    assert_eq!(t("tune B frames=9..1"), "1:1: frames=9..1 runs backwards (frames=1..9)");
+    assert_eq!(t("tune B frames=1..9\ntune B frames=10..19"), "2:6: duplicate tune name 'B' (one line for each stretch)");
+    assert!(t("render quality=high").contains("a pt film without it finds its own"));
     assert_eq!(
         e("obj Box cube"),
         vec!["1:9: unexpected 'cube' (obj takes key=value; for a primitive declare `mesh box cube` and use mesh=box)"]
@@ -847,6 +860,11 @@ fn the_far_picture_parses_and_prints() {
     let (some, text) = far("far=120").unwrap();
     assert!(some == Some(120.0) && text.contains(" far=120"), "{text}");
     assert!(far("far=away").is_err());
+    let fog = |v: &str| parse(&format!("kiln 1\nscene s\nrender far=auto {v}\n")).map(|s| (s.render.far_fog, print(&s)));
+    assert_eq!(fog("far_fog=auto").unwrap().0, None);
+    let (still, text) = fog("far_fog=still").unwrap();
+    assert!(still == Some(true) && text.contains(" far_fog=still"), "{text}");
+    assert_eq!(fog("far_fog=live").unwrap().0, Some(false));
 }
 
 /// `base=gold` is written back as its numbers; keys on the line win over the metal's own roughness.
@@ -1097,4 +1115,30 @@ fn none_takes_the_material_and_the_parent_off() {
     // in a list of materials it is a name nobody knows
     let e = kiln_lang::parse(&format!("{head}obj A mesh=box mat=Red,none")).unwrap_err();
     assert!(e[0].msg.contains("unknown mat 'none'"), "{e:?}");
+}
+
+/// `tune=`, `spp=auto` and `tune` lines come out as they went in; an older scene prints as before.
+#[test]
+fn stretches_of_a_film() {
+    let go = |t: &str| kiln_lang::print(&kiln_lang::parse(t).unwrap());
+    let render = |t: &str| go(t).lines().find(|l| l.starts_with("render")).unwrap().to_string();
+    assert!(!render("render mode=pt").contains("tune"));
+    for on in ["auto", "off"] {
+        let l = render(&format!("render mode=pt tune={on}"));
+        assert!(l.contains(&format!(" tune={on}")) && render(&l) == l, "{l}");
+    }
+    assert!(render("render spp=64").contains(" spp=64") && !render("render spp=auto").contains("spp"));
+    let s = kiln_lang::parse("render spp=auto").unwrap();
+    assert_eq!((s.render.spp, s.render.spp_set), (64, false));
+
+    let t = go("tune \"the dive\" frames=300..420 spp=32 poses=1.5\ntune B samples=24 range=-3..9\ntune C frames=1..2 spp=auto");
+    let said: Vec<&str> = t.lines().filter(|l| l.starts_with("tune")).collect();
+    let (dive, b, c) = (said[0], said[1], said[2]);
+    assert!(dive == "tune \"the dive\" frames=300..420 spp=32 poses=1.5", "{dive}");
+    assert_eq!((b, c, go(&t)), ("tune B frames=-3..9 spp=24", "tune C frames=1..2", t.clone()));
+
+    // a changed stretch is a change, and one key changes alone
+    let (a, z) = (kiln_lang::parse(&t).unwrap(), kiln_lang::parse(&t.replace("spp=24", "spp=16")).unwrap());
+    assert_eq!(kiln_ir::diff(&a, &z).changes, [kiln_ir::Change::Render]);
+    assert_eq!(kiln_lang::edit::patch_line(dive, "tune \"the dive\" poses=1").unwrap().matches("spp=32").count(), 1);
 }

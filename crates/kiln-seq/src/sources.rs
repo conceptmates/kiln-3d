@@ -308,6 +308,94 @@ impl Shot {
     }
 }
 
+/// What `frames` of an edit take of its scenes, for each of the `shots`. `of`: the one a strip shows.
+fn taken(q: &Sequence, frames: impl Iterator<Item = i32>, of: &[Option<usize>], shots: &[Shot]) -> Vec<Vec<[f64; 2]>> {
+    let mut cur = vec![None; of.len()];
+    let mut need = vec![vec![]; shots.len()];
+    for l in frames.flat_map(|f| crate::timeline::layers(q, f)) {
+        let Some(shot) = of[l.strip] else { continue };
+        let (at, open) = shots[shot].time(&l);
+        if cur[l.strip].replace([at, open]) != Some([at, open]) {
+            need[shot].push([at, open]);
+        }
+    }
+    need
+}
+
+/// What an edit does to the pictures of `shot` that brings their noise out: it shows them larger, or brighter.
+fn louder(q: &Sequence, of: &[Option<usize>], shot: usize) -> Option<String> {
+    let bright = |a: &Strip| matches!(a.kind, StripKind::Adjust { gain, lift, sat } if gain > 1.2 || lift > 0.05 || sat > 1.5);
+    let mine = q.strips.iter().zip(of).filter(|(_, o)| **o == Some(shot)).map(|(s, _)| s);
+    mine.into_iter().find_map(|s| {
+        if s.scale > 1.2 {
+            return Some(format!("strip {} shows it {} times as large", s.name, s.scale));
+        }
+        let over = |a: &&Strip| a.ch > s.ch && a.frames[0] <= s.frames[1] && s.frames[0] <= a.frames[1];
+        q.strips.iter().filter(over).find(|a| bright(a)).map(|a| format!("strip {} brightens it", a.name))
+    })
+}
+
+/// Tells the renderer what the frames `a` to `z` of an edit show of each of its scenes, and what of that is left to draw: the
+/// frames from `from` on and, once more, `back`. An earlier render made those before `from`.
+fn tell(
+    q: &Sequence,
+    [a, z]: [i32; 2],
+    from: i32,
+    back: &[i32],
+    of: &[Option<usize>],
+    shots: &[Shot],
+    scenes: &mut dyn SceneRender,
+) {
+    let (all, made) = (taken(q, a..=z, of, shots), taken(q, a..from, of, shots));
+    let left = taken(q, back.iter().copied().chain(from..=z), of, shots);
+    for (i, s) in shots.iter().enumerate().filter(|(i, _)| !left[*i].is_empty()) {
+        // one alone is the plain picture of an edit that was stopped while it was tested: nothing to go on with
+        scenes.shows(s.id, &all[i], made[i].len() > 1, louder(q, of, i).as_deref());
+        scenes.expect(s.id, &left[i]);
+    }
+}
+
+/// A scene as the strips of an edit show it.
+#[derive(Clone, Debug)]
+pub struct Shown {
+    pub scene: Scene,
+    /// Where its paths start from.
+    pub dir: PathBuf,
+    /// Its file; `None`: it stands in the edit.
+    pub file: Option<PathBuf>,
+    /// The camera the strips name.
+    pub cam: Option<String>,
+    /// As in [`SceneRender::expect`].
+    pub pictures: Vec<[f64; 2]>,
+    /// As in [`SceneRender::shows`].
+    pub louder: Option<String>,
+}
+
+/// The scenes in an edit, in the order they are loaded, and what `frames` of the edit take of each. Only their files are read.
+pub fn shown(q: &Sequence, own: Option<&Scene>, dir: &Path, frames: impl Iterator<Item = i32>) -> Result<Vec<Shown>> {
+    let mut keys = vec![];
+    let (mut of, mut shots, mut all) = (vec![], vec![], vec![]);
+    for st in &q.strips {
+        let StripKind::Scene { scene: name, cam } = &st.kind else {
+            of.push(None);
+            continue;
+        };
+        let known = keys.iter().position(|k| *k == (name, cam));
+        of.push(Some(known.unwrap_or(keys.len())));
+        if known.is_none() {
+            let (scene, sdir) = strip_scene(st, own, dir)?;
+            shots.push(Shot { id: keys.len(), start: scene.timeline.start, shutter: f64::from(scene.shutter()) });
+            let file = name.ends_with(".kiln").then(|| dir.join(name));
+            all.push(Shown { scene, dir: sdir, file, cam: cam.clone(), pictures: vec![], louder: None });
+            keys.push((name, cam));
+        }
+    }
+    for (i, (s, pictures)) in all.iter_mut().zip(taken(q, frames, &of, &shots)).enumerate() {
+        (s.pictures, s.louder) = (pictures, louder(q, &of, i));
+    }
+    Ok(all)
+}
+
 /// All strip sources of a sequence.
 pub struct Sources {
     srcs: Vec<Source>,
@@ -672,8 +760,11 @@ impl Sources {
                         Some(i) => *i,
                         None => {
                             let (s, sdir) = strip_scene(st, scene, dir)?;
+                            let id = scenes.load(&s, &sdir, [gpu.w, gpu.h], opts)?;
+                            let other = sname.ends_with(".kiln").then(|| dir.join(sname));
+                            scenes.comes_from(id, other.as_deref().or(opts.file.as_deref()), cam.as_deref());
                             me.shots.push(Shot {
-                                id: scenes.load(&s, &sdir, [gpu.w, gpu.h], opts)?,
+                                id,
                                 start: s.timeline.start,
                                 shutter: f64::from(s.shutter()),
                             });
@@ -694,26 +785,12 @@ impl Sources {
         Ok(me)
     }
 
-    /// Tell the renderer which pictures `frames` of the edit take, before the first one.
-    pub fn expect(&self, q: &Sequence, frames: std::ops::RangeInclusive<i32>, scenes: &mut dyn SceneRender) {
-        let mut cur = vec![None; self.srcs.len()];
-        let mut need = vec![(0, [f64::MAX, f64::MIN]); self.shots.len()];
-        for l in frames.flat_map(|f| crate::timeline::layers(q, f)) {
-            let Source::Scene { shot, .. } = self.srcs[l.strip] else {
-                continue;
-            };
-            let s = &self.shots[shot];
-            let (at, open) = s.time(&l);
-            if cur[l.strip].replace((at, open)) != Some((at, open)) {
-                let (n, [a, b]) = need[shot];
-                need[shot] = (n + 1, [a.min(at - open), b.max(at + open)]);
-            }
-        }
-        for (s, (n, span)) in self.shots.iter().zip(need) {
-            if n > 0 {
-                scenes.expect(s.id, n, span);
-            }
-        }
+    /// Tell the renderer which pictures the frames `range` of the edit take, before the first one. An earlier render made those
+    /// before `from`; `back` are the ones among them that are drawn once more.
+    pub fn expect(&self, q: &Sequence, range: [i32; 2], from: i32, back: &[i32], scenes: &mut dyn SceneRender) {
+        let of = |s: &Source| if let Source::Scene { shot, .. } = s { Some(*shot) } else { None };
+        let of: Vec<_> = self.srcs.iter().map(of).collect();
+        tell(q, range, from, back, &of, &self.shots, scenes);
     }
 
     /// Update the textures the frame's layers need (render, decode, upload).
@@ -862,6 +939,63 @@ fn ms(t: Instant) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of an edit that goes on the renderer hears all pictures of a scene, then those that are left.
+    #[test]
+    fn an_edit_that_goes_on_names_all_its_pictures() {
+        #[derive(Default)]
+        struct Hears(Vec<String>);
+        fn frames(p: &[[f64; 2]]) -> Vec<i32> {
+            p.iter().map(|p| p[0] as i32).collect()
+        }
+        impl SceneRender for Hears {
+            fn load(&mut self, _: &Scene, _: &Path, _: [u32; 2], _: &Options) -> Result<usize> {
+                Ok(0)
+            }
+            fn shows(&mut self, shot: usize, all: &[[f64; 2]], begun: bool, _: Option<&str>) {
+                self.0.push(format!("{shot} shows {:?} {begun}", frames(all)));
+            }
+            fn expect(&mut self, shot: usize, left: &[[f64; 2]]) {
+                self.0.push(format!("{shot} draws {:?}", frames(left)));
+            }
+            fn picture(&mut self, _: usize, _: f64, _: f64, _: bool) -> Result<crate::scenes::Picture> {
+                Ok(Default::default())
+            }
+        }
+        let t = "kiln 1\nstrip a scene=a.kiln frames=1..4\nstrip b scene=b.kiln frames=5..6\n\
+                 strip c scene=a.kiln frames=7..8 trim=10\n";
+        let q = kiln_lang::seq::parse_doc(t).unwrap().seq;
+        let shots = [3, 7].map(|id| Shot { id, start: 0, shutter: 0.5 });
+        let heard = |from, back: &[i32]| {
+            let mut h = Hears::default();
+            tell(&q, [1, 8], from, back, &[Some(0), Some(1), Some(0)], &shots, &mut h);
+            h.0
+        };
+        let b = ["7 shows [0, 1] false", "7 draws [0, 1]"];
+        assert_eq!(heard(1, &[]), ["3 shows [0, 1, 2, 3, 10, 11] false", "3 draws [0, 1, 2, 3, 10, 11]", b[0], b[1]]);
+        // two frames are there, the second one is handed back once more
+        assert_eq!(heard(3, &[2]), ["3 shows [0, 1, 2, 3, 10, 11] true", "3 draws [1, 2, 3, 10, 11]", b[0], b[1]]);
+        // nothing is left of the second scene
+        assert_eq!(heard(7, &[]), ["3 shows [0, 1, 2, 3, 10, 11] true", "3 draws [10, 11]"]);
+        assert!(heard(9, &[]).is_empty());
+    }
+
+    #[test]
+    fn what_brings_noise_out() {
+        let says = |line: &str| {
+            let t = format!("kiln 1\nstrip a scene=a.kiln frames=1..100\nstrip b scene=b.kiln frames=101..200\n{line}\n");
+            let q = kiln_lang::seq::parse_doc(&t).unwrap().seq;
+            let of: Vec<_> = (0..q.strips.len()).map(|i| (i < 2).then_some(i)).collect();
+            [louder(&q, &of, 0), louder(&q, &of, 1)].map(Option::unwrap_or_default)
+        };
+        assert_eq!(says("strip Lift adjust gain=2.5 frames=90..100 ch=3"), ["strip Lift brightens it", ""]);
+        assert_eq!(says("strip Lift adjust lift=0.1 frames=1..200 ch=3"), ["strip Lift brightens it"; 2]);
+        assert_eq!(says("strip Lift adjust gain=0.8 sat=0 frames=1..200 ch=3"), [""; 2]);
+        let of = "strip c color=#000000 frames=1..200 ch=2 scale=3";
+        assert_eq!(says(of), [""; 2]);
+        let q = kiln_lang::seq::parse_doc("kiln 1\nstrip a scene=a.kiln frames=1..100 scale=2\n").unwrap().seq;
+        assert_eq!(louder(&q, &[Some(0)], 0).as_deref(), Some("strip a shows it 2 times as large"));
+    }
 
     /// Films with a note to turn or mirror them, as phones write it: the size and the first row of what is decoded.
     fn turned(card: bool) {

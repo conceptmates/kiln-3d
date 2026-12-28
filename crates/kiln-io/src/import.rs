@@ -2,11 +2,11 @@
 //! asset references (`scene.glb#Node`, `#skin:Name`, `#anim:Name`), loaded on demand by [`crate::load`].
 use crate::conv;
 use crate::glb::{self, frag_for};
-use crate::{extras, Error};
+use crate::{extras, three::LISTS, Error};
 use gltf::Document;
 use kiln_ir::*;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Import options.
@@ -100,7 +100,12 @@ impl Names {
         if self.0.insert(base.to_string()) {
             return base.to_string();
         }
-        (1..)
+        self.numbered(base, 1)
+    }
+
+    /// `base` with the first free number from `i` on.
+    fn numbered(&mut self, base: &str, i: usize) -> String {
+        (i..)
             .map(|i| format!("{base}.{i:03}"))
             .find(|n| self.0.insert(n.clone()))
             .unwrap()
@@ -138,7 +143,35 @@ pub fn import_gltf(path: &Path, opts: &ImportOpts) -> Result<Imported, Error> {
     if o.name.is_none() {
         o.name = path.file_stem().map(|s| s.to_string_lossy().into_owned());
     }
-    import_doc(&doc, &o)
+    import_with(&doc, &o, &places(path, &doc)?)
+}
+
+/// Most objects one node becomes.
+const COPIES: usize = 20_000;
+
+/// The places where a node shows its mesh, by the number of the node (`EXT_mesh_gpu_instancing`).
+type Places = HashMap<usize, Vec<Transform>>;
+
+fn places(path: &Path, doc: &Document) -> Result<Places, Error> {
+    let mut out = Places::new();
+    if !doc.extensions_used().any(|e| e == LISTS) {
+        return Ok(out);
+    }
+    // they lie beside the meshes, not in the JSON
+    let a = glb::Asset::open(path)?;
+    for n in a.doc.nodes() {
+        let Some(of) = n.extension_value(LISTS).and_then(|v| v["attributes"].as_object()) else { continue };
+        let acc = |k: &str| a.doc.accessors().nth(of.get(k)?.as_u64()? as usize);
+        let at = a.numbers::<3, _>(acc("TRANSLATION"), |v| v);
+        let turn = a.numbers::<4, _>(acc("ROTATION"), |v| v);
+        let size = a.numbers::<3, _>(acc("SCALE"), |v| v);
+        let one = |k: usize| {
+            let turn = turn.get(k).copied().unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            conv::trs_to_ir(at.get(k).copied().unwrap_or_default(), turn, size.get(k).copied().unwrap_or([1.0; 3]), false, false)
+        };
+        out.insert(n.index(), (0..at.len().max(turn.len()).max(size.len())).map(one).collect());
+    }
+    Ok(out)
 }
 
 pub(crate) fn raw_extras(r: &Option<Box<serde_json::value::RawValue>>) -> Extras {
@@ -164,7 +197,7 @@ const KEPT_ATTR: [&str; 10] = [
     "_SWAY",
 ];
 
-const SUPPORTED_EXT: [&str; 12] = [
+const SUPPORTED_EXT: [&str; 13] = [
     "EXT_texture_webp",
     "KHR_lights_punctual",
     "KHR_materials_emissive_strength",
@@ -177,6 +210,7 @@ const SUPPORTED_EXT: [&str; 12] = [
     "KHR_materials_anisotropy",
     "KHR_materials_diffuse_transmission",
     "KHR_mesh_quantization",
+    glb::SEEN,
 ];
 
 /// Import an already parsed document.
@@ -192,8 +226,18 @@ const SUPPORTED_EXT: [&str; 12] = [
 /// let o = &r.scene.objects[0];
 /// assert_eq!((o.name.as_str(), o.xf.pos), ("Box", [0.0, 0.0, 1.0]));
 /// assert_eq!(r.scene.meshes[0].src, kiln_ir::MeshSrc::Ref(kiln_ir::AssetRef::parse("a.glb#Box")));
+/// // a hidden node hides what hangs on it
+/// let doc = glb::parse_json(br#"{"asset":{"version":"2.0"},"extensionsRequired":["KHR_node_visibility"],
+///   "scenes":[{"nodes":[0,2]}],"nodes":[{"children":[1],"extensions":{"KHR_node_visibility":{"visible":false}}},{},
+///   {"extensions":{"KHR_node_visibility":{"visible":true}}}]}"#).unwrap();
+/// let r = import_doc(&doc, &ImportOpts::default()).unwrap();
+/// assert_eq!(r.scene.objects.iter().map(|o| o.visible).collect::<Vec<_>>(), [false, false, true]);
 /// ```
 pub fn import_doc(doc: &Document, opts: &ImportOpts) -> Result<Imported, Error> {
+    import_with(doc, opts, &Places::new())
+}
+
+fn import_with(doc: &Document, opts: &ImportOpts, places: &Places) -> Result<Imported, Error> {
     let null = Value::Null;
     let ex = opts.extras.as_ref().unwrap_or(&null);
     let mut cx = Cx {
@@ -221,7 +265,7 @@ pub fn import_doc(doc: &Document, opts: &ImportOpts) -> Result<Imported, Error> 
         cx.drop("gltf.mesh.primitive.extras");
     }
     for e in doc.extensions_used() {
-        if !SUPPORTED_EXT.contains(&e) {
+        if !SUPPORTED_EXT.contains(&e) && (e != LISTS || places.is_empty()) {
             cx.drop(format!("gltf.ext.{e}"));
         }
     }
@@ -283,9 +327,10 @@ pub fn import_doc(doc: &Document, opts: &ImportOpts) -> Result<Imported, Error> 
     if doc.scenes().count() > 1 {
         cx.drop("gltf.scenes (only the default scene)");
     }
-    let mut stack: Vec<(gltf::Node, Option<Id>, bool)> =
-        roots.into_iter().rev().map(|n| (n, None, false)).collect();
-    while let Some((n, parent, pcl)) = stack.pop() {
+    // a node, what it hangs on, whether that is a camera or a light, and whether it is hidden
+    let mut stack: Vec<(gltf::Node, Option<Id>, bool, bool)> =
+        roots.into_iter().rev().map(|n| (n, None, false, false)).collect();
+    while let Some((n, parent, pcl, hidden)) = stack.pop() {
         if cx.node_obj[n.index()].is_some() {
             cx.drop("gltf.node (instanced twice)");
             continue;
@@ -304,6 +349,8 @@ pub fn import_doc(doc: &Document, opts: &ImportOpts) -> Result<Imported, Error> 
         o.parent = parent;
         o.xf = conv::trs_to_ir(t, r, sc, cl, pcl);
         o.extras = raw_extras(n.extras());
+        o.visible = !hidden && n.extension_value(glb::SEEN).is_none_or(|v| v["visible"] != false);
+        let hidden = !o.visible;
         if let Some(c) = n.camera() {
             o.kind = ObjKind::Camera(camera(&c, aspect));
             if n.mesh().is_some() || n.light().is_some() {
@@ -388,10 +435,22 @@ pub fn import_doc(doc: &Document, opts: &ImportOpts) -> Result<Imported, Error> 
             });
         }
         cx.node_obj[n.index()] = Some(id);
+        // a mesh at many places: an object for each, in the one that has the name
+        let many = places.get(&n.index()).filter(|_| matches!(o.kind, ObjKind::Mesh(_)));
+        let kind = many.map(|_| std::mem::replace(&mut o.kind, ObjKind::Empty));
         s.objects.push(o);
+        for (k, xf) in many.into_iter().flatten().enumerate().take(COPIES) {
+            let mut c = Object::new(s.alloc_id(), &onames.numbered(&nm, k + 1));
+            (c.parent, c.xf, c.visible) = (Some(id), *xf, !hidden);
+            c.kind.clone_from(kind.as_ref().expect("a mesh"));
+            s.objects.push(c);
+        }
+        if let Some(all) = many.map(Vec::len).filter(|n| *n > COPIES) {
+            cx.drop(format!("gltf.node.places ({nm}: {COPIES} of {all} are read)"));
+        }
         let kids: Vec<_> = n.children().collect();
         for c in kids.into_iter().rev() {
-            stack.push((c, Some(id), cl));
+            stack.push((c, Some(id), cl, hidden));
         }
     }
     if cx.node_obj.iter().any(Option::is_none) {

@@ -25,10 +25,10 @@ pub(crate) const THIN: f64 = 0.75;
 /// so with one colour the crowns differ by up to 12 %: fitted in pt until they agree where the steps change.
 pub(crate) fn tone(kind: Kind, detail: usize) -> f64 {
     match (kind, detail) {
-        (Kind::Oak, 0) => 0.88,
-        (Kind::Birch, 0) => 1.06,
+        (Kind::Oak, 0) => 0.893,
+        (Kind::Birch, 0) => 1.032,
         (Kind::Oak, 2) => 0.955,
-        (Kind::Birch, 2) => 0.96,
+        (Kind::Birch, 2) => 0.938,
         _ => 1.0,
     }
 }
@@ -192,7 +192,7 @@ impl Sprig {
     }
 
     /// Square metres of leaf on it.
-    fn area(&self, kind: Kind) -> f64 {
+    pub(crate) fn area(&self, kind: Kind) -> f64 {
         let l: f64 = self.leaves.iter().map(|a| a.l * a.l).sum();
         l * size(kind).1 * 2.0 * half(kind)
     }
@@ -213,17 +213,29 @@ impl Sprig {
         let turn = |v: P3| add(mul(d, v[0]), add(mul(s, v[1]), mul(n, v[2])));
         let (_, wide, square) = size(kind);
         let give = m.on().give[0];
-        // corners from foot to tip, then widened until they cover what the leaf does
+        // each half from foot to tip, then widened until they cover what the leaf does
         let side: &[[f64; 2]] = match (far, kind) {
             (true, _) => &[[0.5, 0.5]],
-            (_, Kind::Birch) => &[[0.20, 0.47], [0.50, 0.40]],
-            _ => &[[0.34, 0.30], [0.72, 0.43]],
+            _ => &[[0.20, 0.47], [0.50, 0.40]],
         };
-        let (mut last, mut has) = ([0.0; 2], 0.0);
-        for q in side.iter().chain(&[[1.0, 0.0]]) {
-            has += (q[0] - last[0]) * (q[1] + last[1]) / 2.0;
-            last = *q;
-        }
+        // an oak leaf is known by its lobes: each a triangle on the midrib, not opposite each other
+        let lobes = (!far && kind == Kind::Oak).then_some([
+            &[[0.50, 0.42, 0.40], [1.0, 0.80, 0.50]],
+            &[[0.40, 0.32, 0.36], [1.0, 0.70, 0.50]],
+        ]);
+        let has = if let Some(l) = &lobes {
+            let one = |l: &[[f64; 3]]| {
+                l.iter().fold((0.0, 0.0), |(from, a), q| (q[0], a + (q[0] - from) * q[2] / 2.0)).1
+            };
+            (one(l[0]) + one(l[1])) / 2.0
+        } else {
+            let (mut last, mut has) = ([0.0; 2], 0.0);
+            for q in side.iter().chain(&[[1.0, 0.0]]) {
+                has += (q[0] - last[0]) * (q[1] + last[1]) / 2.0;
+                last = *q;
+            }
+            has
+        };
         let fit = half(kind) / has;
         // light and dark leaves together are as light as the colour that was asked for; it is sRGB, light adds up in linear
         let own = || self.leaves.iter().step_by(few);
@@ -232,10 +244,12 @@ impl Sprig {
         });
         let step = tone(kind, if far { 2 } else { 1 });
         let even = (light / all / step).powf(-1.0 / 2.3);
-        // the few cover what all of them do; big leaves lie less on each other, so they need a little less
+        // the few cover what all of them do; big leaves lie less on each other, so they need a little less, and the birch's
+        // shapes a little more to cover what its cards do
         let less = match (far, kind) {
             (true, Kind::Oak) => 0.945,
             (true, _) => 0.96,
+            (_, Kind::Birch) => 1.04,
             _ => 1.0,
         };
         let grown = (less * self.leaves.iter().map(|a| a.l * a.l).sum::<f64>() / all).sqrt();
@@ -260,6 +274,23 @@ impl Sprig {
                 )
             };
             let (b, e) = (v(0.0, 0.0), v(1.0, 0.0));
+            if let Some(lobes) = &lobes {
+                let mut all = vec![];
+                for (w, half) in [1.0, -1.0].into_iter().zip(lobes) {
+                    let mut from = b;
+                    for q in *half {
+                        let to = if q[0] == 1.0 { e } else { v(q[0], 0.0) };
+                        let tip = v(q[1], q[2] * w);
+                        let f = if w > 0.0 { [from, to, tip] } else { [tip, to, from] };
+                        all.push(f);
+                        from = to;
+                    }
+                }
+                for f in all {
+                    face(&mut m.m, &f, 0);
+                }
+                continue;
+            }
             let halves = [1.0, -1.0].map(|w| {
                 let mut f = vec![b, e];
                 f.extend(side.iter().rev().map(|q| v(q[0], q[1] * w)));

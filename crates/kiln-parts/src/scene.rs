@@ -138,6 +138,8 @@ pub fn slot_material(slot: &crate::Slot, name: &str) -> Material {
     m.translucency = slot.thin;
     m.specular = slot.shine;
     m.vertex_color = slot.vcol;
+    // a wood of copies goes from lighter to darker groves
+    m.vary = f32::from(u8::from(matches!(slot.name, "leaf" | "bark")));
     if slot.emit > 0.0 {
         m.emit = l;
         m.emit_strength = slot.emit;

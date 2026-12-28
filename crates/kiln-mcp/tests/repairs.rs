@@ -77,7 +77,7 @@ impl RenderBackend for Eye {
         &mut self,
         _: &[i32],
         _: f32,
-        _: &FrameReq,
+        _: &dyn Fn(i32) -> FrameReq,
         _: &Path,
         _: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         _: &mut Between,
@@ -412,7 +412,7 @@ fn readable_is_said_of_one_scene_only() {
 fn a_film_on_several_hosts_gets_the_same_exposure() {
     let dir = folder("hosts", &[("s.kiln", ROOM)]);
     let (mut s, _) = eye(&dir, dark, false);
-    let (ev, said) = s.film_exposure();
+    let (ev, said) = s.film_exposure(None);
     assert!(ev == Some(1.5) && said.contains("exposure 1.5"), "{said}");
     assert_eq!(read(&dir), ROOM);
     std::fs::remove_dir_all(&dir).unwrap();

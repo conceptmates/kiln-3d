@@ -980,6 +980,11 @@ fn load_gltf_core<'a>(
             if let Some(ti) = et.get("index").and_then(|v| v.as_usize()) {
                 mtex.emissive = register_tex(scene, ti, true);
             }
+            // kiln patch k189: the picture of what only shines has its place too; all pictures of a material share one, the first that names it
+            let others = [mtex.base_color, mtex.metallic_roughness, mtex.normal].iter().any(Option::is_some);
+            if let Some(tt) = et.get("extensions").and_then(|e| e.get("KHR_texture_transform")).filter(|_| !others) {
+                mtex.uv_transform = parse_uv_transform(tt);
+            }
         }
         if let Some(am) = mj.get("alphaMode").and_then(|v| v.as_str()) {
             match am {
@@ -1900,7 +1905,8 @@ fn parse_uv_transform(tt: &JVal) -> UvTransform {
     if let Some(s) = tt.get("scale").and_then(|v| v.as_arr()) {
         if s.len() >= 2 { uv.scale = [s[0].as_f32().unwrap_or(1.0), s[1].as_f32().unwrap_or(1.0)]; }
     }
-    if let Some(r) = tt.get("rotation").and_then(|v| v.as_f32()) { uv.rotation = r; }
+    // kiln patch k189: glTF turns counter-clockwise as the picture lies, and its v goes down
+    if let Some(r) = tt.get("rotation").and_then(|v| v.as_f32()) { uv.rotation = -r; }
     uv
 }
 

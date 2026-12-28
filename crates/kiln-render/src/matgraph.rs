@@ -53,7 +53,7 @@ pub(crate) fn attach(mats: &[Material], assets: &kiln_io::glb::Assets, js: &mut 
         let (reads, pic) = (|bits: u32| p.words[7] & bits != 0, |s| m.tex(s).is_some());
         let unsure = reads(1 | 8) && (pic(TexSlot::Base) || m.vertex_color) || reads(2 | 4) && pic(TexSlot::Mr) || reads(16) && pic(TexSlot::Emit);
         // glass at every point looked at: in fast mode a ray goes on through its own far walls (k188)
-        let all = (varies && !unsure).then(|| looks(&p, m, js, &ids, |p, at, t, look| p.transmission(at, t, t * 24.0, look)));
+        let all = (varies && !unsure).then(|| looks(&p, m, js, &ids, &by_area(m, js), |p, at, t, look| p.transmission(at, t, t * 24.0, look)));
         let all = all.is_some_and(|l| !l.is_empty() && l.iter().all(|x| *x > 0.3));
         let graph = Arc::new(KilnGraph {
             words: p.words,
@@ -128,16 +128,68 @@ const LOOKS: usize = 128;
 /// In fog the path tracer aims rays at what glows (k115), by this number; it steers rays and changes no light. What glows
 /// only in spots that no point met still counts, faintly.
 fn light(p: &kiln_mat::Program, m: &Material, js: &JScene, ids: &[u32]) -> f32 {
-    let l = looks(p, m, js, ids, |p, at, t, look| p.emission(at, t, t * 24.0, look).iter().fold(0.0f32, |a, c| a.max(*c)));
+    let l = looks(p, m, js, ids, &[], |p, at, t, look| p.emission(at, t, t * 24.0, look).iter().fold(0.0f32, |a, c| a.max(*c)));
     (l.iter().sum::<f32>() / l.len().max(1) as f32).max(1e-3)
 }
 
-/// `f` at points spread over the meshes of `m`, each at another time: the program, the place, the seconds, its pictures.
+/// Triangles of `m` spread evenly over the area of all that shows it, each with its object before it. Among thousands of small
+/// triangles the points of [`looks`] hardly ever meet a few large ones.
+fn by_area(m: &Material, js: &JScene) -> Vec<(usize, usize)> {
+    const POINTS: usize = 64;
+    let named: Vec<bool> = js.materials.iter().map(|j| j.name == m.name).collect();
+    let is = |i: &u32| named.get(*i as usize) == Some(&true);
+    // the area of a mesh up to the end of each triangle, added up once however many objects show it: all of it for those that
+    // have `m` themselves, else its triangles with `m`
+    let mut sums = std::collections::HashMap::<(usize, bool), Vec<f64>>::new();
+    let (mut parts, mut total) = (vec![], 0.0);
+    for (i, o) in js.objects.iter().enumerate() {
+        let Some(mesh) = js.meshes.get(o.mesh_idx) else { continue };
+        if o.material_override.as_ref().is_some_and(|x| !is(x)) {
+            continue;
+        }
+        let whole = o.material_override.is_some();
+        let sum = sums.entry((o.mesh_idx, whole)).or_insert_with(|| {
+            let corner = |v: u32| mesh.positions.get(v as usize).copied().unwrap_or(Vec3::ZERO);
+            let mut sum = 0.0;
+            let upto = |(t, v): (usize, &[u32; 3])| {
+                if whole || mesh.tri_materials.get(t).is_some_and(is) {
+                    let [a, b, c] = v.map(corner);
+                    sum += f64::from((b - a).cross(c - a).len());
+                }
+                sum
+            };
+            mesh.indices.iter().enumerate().map(upto).collect()
+        });
+        // how much larger the object makes it, the mean over its three axes
+        let long = |x, y, z| f64::from(o.transform.transform_vector(Vec3::new(x, y, z)).len());
+        let (x, y, z) = (long(1.0, 0.0, 0.0), long(0.0, 1.0, 0.0), long(0.0, 0.0, 1.0));
+        let scale = (x * y + y * z + z * x) / 3.0;
+        let area = sum.last().map_or(0.0, |s| s * scale);
+        if area > 0.0 && area.is_finite() {
+            total += area;
+            parts.push((total, i, scale));
+        }
+    }
+    let one = |k: usize| {
+        let at = total * (k as f64 + 0.5) / POINTS as f64;
+        let &(end, i, scale) = parts.get(parts.partition_point(|p| p.0 < at))?;
+        let o = &js.objects[i];
+        let sum = &sums[&(o.mesh_idx, o.material_override.is_some())];
+        // above 0, or it would be the first triangle also where that one has another material
+        let at = (sum.last()? - (end - at) / scale).max(f64::MIN_POSITIVE);
+        Some((i, sum.partition_point(|s| *s < at)))
+    };
+    (0..POINTS).filter_map(one).collect()
+}
+
+/// `f` at points spread over the meshes of `m`, each at another time: the program, the place, the seconds, its pictures. Then at
+/// one in each triangle of `more` (`by_area`).
 fn looks(
     p: &kiln_mat::Program,
     m: &Material,
     js: &JScene,
     ids: &[u32],
+    more: &[(usize, usize)],
     f: impl Fn(&mut kiln_mat::Program, &kiln_mat::At, f32, &kiln_mat::Look) -> f32,
 ) -> Vec<f32> {
     let named: Vec<bool> = js.materials.iter().map(|j| j.name == m.name).collect();
@@ -171,14 +223,18 @@ fn looks(
             [c.x, c.y, c.z, c.w]
         })
     };
-    let point = |k: usize| {
+    let listed = |k: usize| {
         let at = k * total / LOOKS;
         let (before, i) = parts[parts.partition_point(|p| p.0 <= at) - 1];
-        let (o, mesh) = (&js.objects[i], &js.meshes[js.objects[i].mesh_idx]);
+        let o = &js.objects[i];
         let t = match (&o.material_override, &found[o.mesh_idx]) {
             (None, Some(of)) => of[at - before],
-            _ => (at - before) * step(mesh),
+            _ => (at - before) * step(&js.meshes[o.mesh_idx]),
         };
+        (i, t)
+    };
+    let point = |(k, (i, t)): (usize, (usize, usize))| {
+        let (o, mesh) = (&js.objects[i], &js.meshes[js.objects[i].mesh_idx]);
         let ends = mesh.indices[t].map(|v| v as usize);
         // each at another place in its triangle, so that a few large ones are looked at all over
         let (a, b) = ((k as f32 * 0.754_877_7).fract(), (k as f32 * 0.569_840_3).fract());
@@ -203,7 +259,7 @@ fn looks(
             rnd: kiln_mat::object_random(&o.name),
             ..kiln_mat::At::of(m)
         };
-        f(&mut p, &at, k as f32 * 0.37, &look)
+        f(&mut p, &at, (k % LOOKS) as f32 * 0.37, &look)
     };
-    (0..LOOKS).map(point).collect()
+    (0..LOOKS).map(listed).chain(more.iter().copied()).enumerate().map(point).collect()
 }

@@ -77,7 +77,7 @@ pub fn takes(m: &Material, channel: &str) -> bool {
 /// let mut s = kiln_ir::Scene::new("s");
 /// s.materials.push(m);
 /// assert_eq!(kiln_ir::matgraph::idle_channels(&s), ["mat leaf: rough from its graph does nothing: an unlit material takes base and alpha"]);
-/// (s.materials[0].unlit, s.materials[0].vary) = (false, 1.0);
+/// (s.materials[0].unlit, s.materials[0].vary) = (false, 0.5);
 /// assert_eq!(kiln_ir::matgraph::idle_channels(&s), ["mat leaf: vary= leaves the gloss alone: its graph sets rough"]);
 /// ```
 pub fn idle_channels(s: &crate::Scene) -> Vec<String> {
@@ -97,7 +97,8 @@ pub fn idle_channels(s: &crate::Scene) -> Vec<String> {
         let g = m.graph.as_ref()?;
         // `loose()`, `laid()` and `dust()` pass on the gloss of the line: nothing to say
         let own = g.nodes.iter().any(|n| n.kind == "mat_rough" || n.args.iter().any(|a| a.1 == MatArg::Text("mr_tex".into())));
-        let set = m.vary > 0.0 && !own && g.out("rough").is_some();
+        // vary=1 is what Kiln writes itself, for the sake of the copies
+        let set = m.vary > 0.0 && m.vary < 1.0 && !own && g.out("rough").is_some();
         set.then(|| format!("mat {}: vary= leaves the gloss alone: its graph sets rough", m.name))
     };
     s.materials.iter().filter_map(line).chain(s.materials.iter().filter_map(gloss)).collect()

@@ -166,5 +166,6 @@ in it: `kiln warm --graphs` compiles those too, minutes of CPU time on NVIDIA. O
 - `image()` takes a picture file, not a picture inside a GLB (that one goes on the line as `base_tex=`).
 - Not in the language: vertex colours on their own (`base` has them), Gabor noise, translucency. Real relief from `bump` is on the
   object: `disp=bump` ([GEO.md](GEO.md)).
-- glTF has no node graphs: an export writes the plain values and says which graphs it left out.
+- glTF has no node graphs: an export writes the plain values and says which graphs it left out. For a game engine
+  `kiln export --game` draws them into pictures ([CLI.md](CLI.md#a-file-for-a-game-engine)).
 - Standalone Cycles (`KILN_CYCLES`) has no nodes for graphs; Blender mode with `--engine cycles` does.

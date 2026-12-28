@@ -24,7 +24,7 @@ pub struct Parts {
 
 impl Parts {
     /// As one `.glb`: all buffers behind each other in one.
-    fn glb(mut self) -> Result<Vec<u8>, Error> {
+    pub(crate) fn glb(mut self) -> Result<Vec<u8>, Error> {
         let mut starts = Vec::with_capacity(self.bufs.len());
         let mut len = 0usize;
         for b in &self.bufs {
@@ -146,6 +146,8 @@ struct W {
     bufs: Vec<Vec<u8>>,
     views: Vec<Value>,
     acc: Vec<Value>,
+    /// Times of keys that are in the file: tracks with the same ones share them.
+    times: HashMap<Vec<u32>, usize>,
     /// Leave out what hangs on what in a plant (`_PIVOT`, `_SWAY`): no renderer reads it.
     bare: bool,
     /// Leave pictures in their files.
@@ -193,6 +195,16 @@ impl W {
         }
         self.acc.push(a);
         self.acc.len() - 1
+    }
+
+    fn times(&mut self, data: &[f32]) -> usize {
+        let key: Vec<u32> = data.iter().map(|x| x.to_bits()).collect();
+        if let Some(i) = self.times.get(&key) {
+            return *i;
+        }
+        let i = self.floats(data, 1, "SCALAR", true, None);
+        self.times.insert(key, i);
+        i
     }
 
     fn joints(&mut self, data: &[[u16; 4]]) -> usize {
@@ -255,6 +267,11 @@ fn recolor(j: &mut Value, m: &Mesh, mat_idx: &HashMap<Id, usize>) {
 fn mesh_json(w: &mut W, m: &Mesh, data: &MeshData, mat_idx: &HashMap<Id, usize>) -> Value {
     let mut prims = Vec::new();
     for (i, p) in data.prims.iter().enumerate() {
+        let mut p = std::borrow::Cow::Borrowed(p);
+        if w.refer && p.mode == 4 && p.normals.len() != p.positions.len() {
+            // a file may leave this to its reader, but the renderer lets such faces all look up
+            load::flat(p.to_mut());
+        }
         let mut attr = Map::new();
         let tgt = Some(34962);
         attr.insert(
@@ -463,7 +480,10 @@ impl Images<'_> {
         if let Some(i) = self.index.get(&key) {
             return Ok(*i);
         }
-        let (bytes, mime, name) = if r.frag.is_empty() {
+        let (bytes, mime, name) = if let Some(b) = self.assets.made.get(&r.file) {
+            let name = r.file.rsplit_once('.').map_or(r.file.as_str(), |n| n.0);
+            (b.clone(), glb::mime_of(&r.file).to_string(), name.to_string())
+        } else if r.frag.is_empty() {
             let p = self.assets.path(&r.file);
             let io = |e: std::io::Error| Error::Io(p.display().to_string(), e.to_string());
             let stem = Path::new(&r.file)
@@ -816,7 +836,7 @@ pub fn parts(s: &Scene, assets: &mut Assets) -> Result<(Exported, Parts), Error>
     written(s, assets, true)
 }
 
-fn written(s: &Scene, assets: &mut Assets, refer: bool) -> Result<(Exported, Parts), Error> {
+pub(crate) fn written(s: &Scene, assets: &mut Assets, refer: bool) -> Result<(Exported, Parts), Error> {
     // physics: simulated here (or read from the bake cache), so no native route renders it unbaked
     let own: Vec<Id> = s.clips.iter().map(|c| c.id).collect();
     let t = crate::times::step("physics");
@@ -1126,7 +1146,7 @@ fn written(s: &Scene, assets: &mut Assets, refer: bool) -> Result<(Exported, Par
                 }
             };
             let times: Vec<f32> = times.iter().map(|x| x / fps).collect();
-            let input = w.floats(&times, 1, "SCALAR", true, None);
+            let input = w.times(&times);
             let (n, ty) = match path {
                 "weights" => (1, "SCALAR"),
                 "rotation" => (4, "VEC4"),

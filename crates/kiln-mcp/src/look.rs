@@ -1956,9 +1956,8 @@ fn augment(
                 {
                     add.push("alpha=mask".into());
                 }
-                // a graph describes the surface itself
-                let graph = toks.get(2).is_some_and(|t| t.text.starts_with('{') || (t.text.contains('(') && crate::text::kv(&t.text).is_none()));
-                if !lit && !graph && !has(&["x", "mr_tex", "vary"]) {
+                // also with a graph or a gloss picture: copies differ, and those keep their own gloss
+                if !lit && !has(&["x", "vary"]) {
                     add.push(VARY.into());
                 }
             }
@@ -2058,7 +2057,7 @@ pub fn apply_all(s: &Scene, look: &str, planes: &[String], dir: &std::path::Path
                     {
                         kv.push("alpha=mask".into());
                     }
-                    if !lit && m.vary == 0.0 && m.graph.is_none() && m.extras.is_empty() && m.tex(TexSlot::Mr).is_none() {
+                    if !lit && m.vary == 0.0 && m.extras.is_empty() {
                         kv.push(VARY.into());
                     }
                 }

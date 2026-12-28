@@ -24,6 +24,13 @@ pub const USAGE: &str = "usage: kiln render <scene.kiln> [--mode fast|pt|blender
     Kiln program needs the card; KILN_KEEP=5m asks for it every time (macOS, Linux)
   --hosts local,mini: the frames of an .mp4 on several machines; hosts: $KILN_HOME/hosts or ssh names (docs/CLI.md)";
 
+/// Usage of `kiln tune`.
+const TUNE: &str = "usage: kiln tune <scene.kiln> [--frames 0..299] [--res WxH|N%] [--cam Name] [--again]
+  finds out with how few samples people hardly tell a pt film of the scene from one with 64, and draws no film
+  a video edit: every pt scene in it, the frames the edit shows
+  a film of 12 frames or more makes these tests itself; it begins with what stands in <scene>.tune beside the scene
+  --again: test it anew";
+
 /// Parsed `kiln render` arguments: the scene and the MCP `render` arguments.
 #[derive(Debug, PartialEq)]
 pub struct Args {
@@ -55,6 +62,15 @@ pub fn parse(raw: &[String], cwd: &std::path::Path) -> Result<Args, String> {
             "--layers" => "layers",
             "--layers-as" => "layers_as",
             "--parts" => "parts",
+            // not in the usage: `kiln tune` says it
+            "--tests" => {
+                tool.entry("tune").or_insert(Value::String("only".into()));
+                continue;
+            }
+            "--again" if raw.iter().any(|a| a == "--tests") => {
+                tool.insert("tune".into(), Value::String("again".into()));
+                continue;
+            }
             f if f.starts_with('-') => return Err(format!("unknown flag {f}")),
             _ => {
                 if scene.replace(x.clone()).is_some() {
@@ -101,7 +117,7 @@ pub fn parse(raw: &[String], cwd: &std::path::Path) -> Result<Args, String> {
         };
         tool.insert(key.into(), Value::String(v));
     }
-    let scene = scene.ok_or("render needs a scene file")?;
+    let scene = scene.ok_or("a scene file is missing")?;
     if kiln_cycles {
         match tool.get("mode").and_then(Value::as_str) {
             None => {
@@ -156,6 +172,11 @@ fn running(t: &str) -> bool {
     states(t).any(|s| s == "queued" || s == "running")
 }
 
+/// `kiln tune ...`: the tests before a film, without the film.
+pub fn tune(raw: &[String]) -> ExitCode {
+    run(&std::iter::once("--tests".to_string()).chain(raw.iter().cloned()).collect::<Vec<_>>())
+}
+
 /// `kiln render ...`: does not come back when it drew here, see [`kiln_mcp::jobs::end`].
 pub fn run(raw: &[String]) -> ExitCode {
     match once(raw, None) {
@@ -167,8 +188,9 @@ pub fn run(raw: &[String]) -> ExitCode {
 /// `kiln render ...` with the renderer of the one before it, if any: the renderer and the exit code. `Err`: nothing was
 /// drawn in this program (a wrong argument, `--help`, or a program that keeps its scene drew it).
 pub fn once(raw: &[String], kept: Option<Kept>) -> Result<(Option<Kept>, u8), ExitCode> {
+    let (name, usage) = if raw.iter().any(|a| a == "--tests") { ("tune", TUNE) } else { ("render", USAGE) };
     if raw.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{USAGE}");
+        println!("{usage}");
         return Err(ExitCode::SUCCESS);
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -176,7 +198,7 @@ pub fn once(raw: &[String], kept: Option<Kept>) -> Result<(Option<Kept>, u8), Ex
     let (rest, keep) = match crate::keep::asked(raw, std::env::var("KILN_KEEP").ok().as_deref()) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("kiln render: {e}\n{USAGE}");
+            eprintln!("kiln {name}: {e}\n{usage}");
             return Err(ExitCode::from(2));
         }
     };
@@ -185,7 +207,7 @@ pub fn once(raw: &[String], kept: Option<Kept>) -> Result<(Option<Kept>, u8), Ex
     let a = match parse(raw, &cwd) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("kiln render: {e}\n{USAGE}");
+            eprintln!("kiln {name}: {e}\n{usage}");
             return Err(ExitCode::from(2));
         }
     };
@@ -227,8 +249,10 @@ pub fn here(a: Args, srv: &mut kiln_mcp::Server) -> u8 {
         eprintln!("{}", kiln_mcp::out::errors(&e));
         return 2;
     }
-    // loading prints the warnings about the scene; the errors were caught above
-    let _ = crate::load(&a.scene);
+    // the errors were caught above; a file that holds only an edit has no scene
+    let doc = crate::read(&a.scene).ok().and_then(|t| kiln_lang::seq::parse_doc(&t).ok());
+    doc.and_then(|d| d.scene).iter().for_each(crate::warn);
+    let tests = a.tool.contains_key("tune");
     #[cfg(feature = "oidn")]
     let default_denoiser = !a.tool.contains_key("denoise");
     // the renderer itself says when it has to be prepared first
@@ -254,7 +278,10 @@ pub fn here(a: Args, srv: &mut kiln_mcp::Server) -> u8 {
     if states(&t).any(|s| s == "failed") {
         return 1;
     }
-    kiln_mcp::cli::seen(std::path::Path::new(&a.scene));
+    // tests show nobody a picture
+    if !tests {
+        kiln_mcp::cli::seen(std::path::Path::new(&a.scene));
+    }
     if let Some(l) = kiln_mcp::cli::held(std::path::Path::new(&a.scene)) {
         println!("{l}");
     }
@@ -351,6 +378,18 @@ mod tests {
         let j = "job 1 done 9s blender eevee (kiln-bridge) 1f -> x.png; blender-bridge spp=64; warm; 9s/f";
         assert_eq!(renderer(j), Some("Blender EEVEE"));
         assert_eq!(renderer("job 2 done 4.1s pt -> renders/x.png"), None);
+    }
+
+    #[test]
+    fn tests_are_a_render_without_a_file() {
+        let tune = |v: &[&str]| parse(&s(v), Path::new("/w")).map(|a| a.tool["tune"].as_str().unwrap().to_string());
+        assert_eq!(tune(&["--tests", "a.kiln", "--frames", "0..299"]), Ok("only".into()));
+        for v in [["--tests", "a.kiln", "--again"], ["--tests", "--again", "a.kiln"]] {
+            assert_eq!(tune(&v), Ok("again".into()));
+        }
+        // a film is never drawn as if nothing was known
+        assert_eq!(tune(&["a.kiln", "--again"]), Err("unknown flag --again".into()));
+        assert!(!parse(&s(&["a.kiln"]), Path::new("/w")).unwrap().tool.contains_key("tune"));
     }
 
     #[test]

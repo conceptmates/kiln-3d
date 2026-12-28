@@ -60,13 +60,15 @@ fn the_pattern_sticks_to_the_object() {
     }
 }
 
-/// Three equal balls get three brightnesses, a pair stays a pair.
+/// Three equal balls get three brightnesses, a pair stays a pair. Neighbours are much alike (the number comes from the place), but
+/// not where one grove ends and the next begins, 16 m from the middle for balls of this size.
 #[test]
 fn only_three_or_more_equal_copies_differ() {
     let Some(mut s) = session() else { return };
     let row = |third: &str| {
         format!(
-            "obj Left mesh=ball pos=-1.1,0,0\nobj Mid mesh=ball\nobj Right mesh={third} pos=1.1,0,0\ncam C pos=0,0,8 rot=0,0,0 ortho=3.3"
+            "obj Left mesh=ball pos=14.9,0,0\nobj Mid mesh=ball pos=16,0,0\nobj Right mesh={third} pos=17.1,0,0\n\
+             cam C pos=16,0,8 rot=0,0,0 ortho=3.3"
         )
     };
     for (mode, req) in modes() {

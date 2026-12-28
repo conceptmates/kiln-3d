@@ -43,6 +43,7 @@ mod lamps;
 mod lens;
 mod matgraph;
 pub mod motion;
+mod open;
 mod particles;
 mod pictures;
 mod room;
@@ -70,8 +71,8 @@ pub fn oidn_status() -> std::result::Result<String, String> {
 pub use kiln_io::glb::Assets;
 pub use room::RoomStats;
 pub use session::{
-    is_software_device, preparing, prepared_secs, Cover, Cut, Layer, LayerPx, MemoryStats, MotionStats, RenderRequest, SequenceReport,
-    Session, ShotId, ShotInfo, LAYERS, MAX_SIDE, RANKS,
+    is_software_device, preparing, prepared_secs, Ahead, Cover, Cut, Layer, LayerPx, MemoryStats, MotionStats, RenderRequest, Secs,
+    SequenceReport, Session, ShotId, ShotInfo, Sum, LAYERS, MAX_SIDE, RANKS,
 };
 pub use still::{StillStats, StillSum, Tile};
 pub use source::{

@@ -78,9 +78,84 @@ pub fn kiln_extract_world_sun(pix: &mut [Vec3], w: usize, h: usize, rot_rad: f32
     (e.x.max(e.y).max(e.z) > 0.0 && dsum.dot(dsum) > 0.0).then(|| KilnWorldSun { dir_to_sun: dsum.normalize(), irradiance: e })
 }
 
+/// Kiln patch k210: how wide the lamp of [`kiln_extract_sky_lamp`] is, degrees, and how far from straight above it may stand.
+pub const KILN_SKY_LAMP: f32 = 100.0;
+const KILN_SKY_LAMP_LEAN: f32 = 40.0;
+
+/// Kiln patch k210: `fast` sees no shadow of a sky, so things on a cloudy day float. A part of the light, all that is equal in
+/// a wide circle around where most of it comes from, is taken out of `pix` (as in [`kiln_extract_world_sun`]) and comes back
+/// as a lamp as wide as that circle: the same light, with a soft shadow under things.
+///
+/// ```
+/// use jolteon_cpu::env::kiln_extract_sky_lamp;
+/// use jolteon_ir::Vec3;
+/// let (w, h) = (128, 64);
+/// // an even sky over black ground
+/// let mut pix: Vec<Vec3> = (0..w * h).map(|i| Vec3::splat(if i < w * h / 2 { 1.0 } else { 0.0 })).collect();
+/// let lamp = kiln_extract_sky_lamp(&mut pix, w, h, 0.0).unwrap();
+/// assert!(lamp.dir_to_sun.z > 0.999);
+/// // 100 degrees of it: the square of the sine of 50 of the light on flat ground
+/// assert!((lamp.irradiance.x / std::f32::consts::PI - 0.587).abs() < 0.02, "{lamp:?}");
+/// assert!(pix[0].x < 0.01 && pix[w * 31].x == 1.0);
+/// ```
+pub fn kiln_extract_sky_lamp(pix: &mut [Vec3], w: usize, h: usize, rot_rad: f32) -> Option<KilnWorldSun> {
+    let at = |i: usize| {
+        let (theta, phi) = (((i / w) as f32 + 0.5) / h as f32 * PI, ((i % w) as f32 + 0.5) / w as f32 * TAU - rot_rad);
+        let st = theta.sin();
+        (Vec3::new(st * phi.cos(), st * phi.sin(), theta.cos()), st * (TAU / w as f32) * (PI / h as f32))
+    };
+    let half = w * (h / 2);
+    let mut to = Vec3::ZERO;
+    for (i, p) in pix[..half].iter().enumerate() {
+        let (d, omega) = at(i);
+        to += d * (p.luminance() * d.z * omega);
+    }
+    let side = to.x.hypot(to.y);
+    let lean = side.atan2(to.z).min(KILN_SKY_LAMP_LEAN.to_radians());
+    let part = lean.sin() / side.max(1e-12);
+    let axis = Vec3::new(to.x * part, to.y * part, lean.cos());
+    let near = (KILN_SKY_LAMP / 2.0).to_radians().cos();
+    let (mut all, mut even) = (0.0f32, Vec3::ZERO);
+    let on: Vec<(usize, f32)> = (0..half)
+        .filter_map(|i| {
+            let (d, omega) = at(i);
+            let c = d.dot(axis);
+            (c > near).then_some((i, c * omega))
+        })
+        .collect();
+    for &(i, c) in &on {
+        all += c;
+        even += pix[i] * c;
+    }
+    even = even / all.max(1e-12);
+    let mut e = Vec3::ZERO;
+    for (i, c) in on {
+        let l = Vec3::new(pix[i].x.min(even.x), pix[i].y.min(even.y), pix[i].z.min(even.z));
+        pix[i] = pix[i] - l;
+        e += l * c;
+    }
+    (e.x.max(e.y).max(e.z) > 1e-4).then_some(KilnWorldSun { dir_to_sun: axis, irradiance: e })
+}
+
+/// Kiln patch k210: `sh` (its first two bands, as `fast` uses them) gives flat ground the light that `pix` really has for it.
+fn kiln_level_sh(sh: &mut [Vec3; 9], pix: &[Vec3], w: usize, h: usize) {
+    let mut real = Vec3::ZERO;
+    for y in 0..h / 2 {
+        let theta = (y as f32 + 0.5) / h as f32 * PI;
+        let row = pix[y * w..(y + 1) * w].iter().fold(Vec3::ZERO, |a, p| a + *p);
+        real += row * (theta.sin() * theta.cos() * (TAU / w as f32) * (PI / h as f32));
+    }
+    let has = sh[0] * (0.25 / 0.282095) + sh[2] * (0.5 / 0.488603);
+    let k = |real: f32, has: f32| if has > 1e-6 { (real / has).clamp(0.5, 2.0) } else { 1.0 };
+    let k = Vec3::new(k(real.x, has.x), k(real.y, has.y), k(real.z, has.z));
+    for v in sh {
+        *v = Vec3::new(v.x * k.x, v.y * k.y, v.z * k.z);
+    }
+}
+
 impl BakedEnv {
     pub fn build(cfg: &EnvConfig) -> Self {
-        Self::build_inner(cfg, None).0
+        Self::build_inner(cfg, None, false).0
     }
 
     /// Kiln patch k19: [`BakedEnv::build`] with EEVEE's world sun extraction: the specular mips and SH (the world
@@ -94,10 +169,16 @@ impl BakedEnv {
     /// assert!(sun.is_none() && env.spec_mips.len() == 5);
     /// ```
     pub fn build_kiln(cfg: &EnvConfig, sun_threshold: f32) -> (Self, Option<KilnWorldSun>) {
-        Self::build_inner(cfg, Some(sun_threshold))
+        let (env, sun, _) = Self::build_inner(cfg, Some(sun_threshold), false);
+        (env, sun)
     }
 
-    fn build_inner(cfg: &EnvConfig, sun_threshold: Option<f32>) -> (Self, Option<KilnWorldSun>) {
+    /// Kiln patch k210: [`BakedEnv::build_kiln`] with a part of the sky as a wide lamp ([`kiln_extract_sky_lamp`]), the third.
+    pub fn build_kiln_lamp(cfg: &EnvConfig, sun_threshold: f32) -> (Self, Option<KilnWorldSun>, Option<KilnWorldSun>) {
+        Self::build_inner(cfg, Some(sun_threshold), true)
+    }
+
+    fn build_inner(cfg: &EnvConfig, sun_threshold: Option<f32>, sky_lamp: bool) -> (Self, Option<KilnWorldSun>, Option<KilnWorldSun>) {
         let exposure_scale = 2.0f32.powf(cfg.exposure_ev);
         let bg_blur = cfg.bg_blur.clamp(0.0, 1.0);
         let bg_exposure_scale = 2.0f32.powf(cfg.bg_exposure_ev);
@@ -184,10 +265,13 @@ impl BakedEnv {
         }
 
         // kiln patch k19: world lighting from the HDRI clamped at the sun threshold.
-        let mut sun = None;
+        let (mut sun, mut lamp) = (None, None);
         let clamped = sun_threshold.map(|t| {
             let mut c = pixels.clone();
             sun = kiln_extract_world_sun(&mut c, width, height, rotation_rad, t);
+            if sky_lamp {
+                lamp = kiln_extract_sky_lamp(&mut c, width, height, rotation_rad);
+            }
             c
         });
         let light_pix: &[Vec3] = clamped.as_deref().unwrap_or(&pixels);
@@ -201,6 +285,9 @@ impl BakedEnv {
         let mut sh_l2 = bake_sh_l2(sh_w, sh_h, small.as_deref().unwrap_or(light_pix), rotation_rad);
         if sun_threshold.is_some() {
             kiln_limit_sh_l1(&mut sh_l2);
+        }
+        if sky_lamp {
+            kiln_level_sh(&mut sh_l2, light_pix, width, height);
         }
 
         // 3. Build 2D Piecewise-Constant CDF weighted by L * (mean sin(theta) over the row)
@@ -261,6 +348,7 @@ impl BakedEnv {
                 bg_exposure_scale,
             },
             sun,
+            lamp,
         )
     }
 
@@ -1363,6 +1451,33 @@ pub fn is_env_image_path(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lamp of a sky and what is left of it give flat ground the light of the whole sky, and only the lighting of `fast`
+    /// loses it: what `pt` and a mirror see stays.
+    #[test]
+    fn the_lamp_of_a_sky_and_the_rest_are_the_whole_sky() {
+        for preset in [EnvPreset::ArchOvercast, EnvPreset::ClearDaySky, EnvPreset::StudioSoft] {
+            for rotation_deg in [0.0, 70.0] {
+                let cfg = EnvConfig { preset: preset.clone(), rotation_deg, ..EnvConfig::default() };
+                let (whole, _) = BakedEnv::build_kiln(&cfg, 1e9);
+                let (env, sun, lamp) = BakedEnv::build_kiln_lamp(&cfg, 1e9);
+                let lamp = lamp.expect("a lamp");
+                assert!(sun.is_none() && env.pixels == whole.pixels && env.cond_cdf == whole.cond_cdf);
+                let (w, h) = (env.width, env.height);
+                let real: f32 = (0..w * h / 2)
+                    .map(|i| {
+                        let theta = ((i / w) as f32 + 0.5) / h as f32 * PI;
+                        env.pixels[i].y * theta.sin() * theta.cos() * (TAU / w as f32) * (PI / h as f32)
+                    })
+                    .sum();
+                let rest = 0.25 * env.sh_l2[0].y / 0.282095 + 0.5 * env.sh_l2[2].y / 0.488603;
+                let by_lamp = lamp.irradiance.y * lamp.dir_to_sun.z;
+                assert!(((rest + by_lamp) / real - 1.0).abs() < 0.03, "{preset:?}: {rest} + {by_lamp}, not {real}");
+                // it is the larger part, or things float
+                assert!(by_lamp > 0.3 * real, "{preset:?}: {by_lamp} of {real}");
+            }
+        }
+    }
 
     /// The weights by the row are those by the pixel, for every cone and size a map gets.
     #[test]

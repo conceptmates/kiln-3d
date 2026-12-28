@@ -49,6 +49,7 @@ pub const SHAPES: &[(&str, Shape)] = &[
     ("clip", Shape::Named("clip")),
     ("shot", Shape::Named("shot")),
     ("lineart", Shape::Named("lineart")),
+    ("tune", Shape::Named("tune")),
     ("code", Shape::Named("code")),
     // strips and sounds share one name space (crate::seq)
     ("strip", Shape::Named("strip")),

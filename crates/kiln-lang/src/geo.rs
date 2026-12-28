@@ -344,7 +344,7 @@ pub fn help() -> String {
     format!(
         "geo <obj> <recipe> ...: Geometry Nodes on obj (result replaces its mesh; Blender's hashes, so seeds match)\n\
          \x20 scatter on=Ground inst=Pine density=4 seed=3 scale=0.8..1.2 rot_z=rand|deg align=z|normal\n\
-         \x20 place on=Ground inst=Oak:3,Birch density=0.2 min=2 size=0.7..1.3 slope=0..30 avoid=Road:1.5 near=Rock:0.8 fade=30,200 (also count tilt align sink height mask patch tint seed)\n\
+         \x20 place on=Ground inst=Oak:3,Birch density=0.2 min=2 size=0.7..1.3 slope=0..30 avoid=Road:1.5 near=Rock:0.8 fade=30,200 (also count tilt align sink height mask patch seed); trees, bushes, grass: tint=0.4 tint_by=place (groves of 40 m, grass tint_by=place,8)\n\
          \x20 terrain size=4000 seed=7 form=ridge|peaks|hills|valley|island|plain rock=cliff snow=0.6 (also height from erode grass sun wind detail cells); place mask=grass|snow|scree|rock grows on it\n\
          \x20 array inst=Post count=10 step=1,0,0 start=x,y,z scale= rot_z= seed=\n\
          \x20 grid inst=Tile nx=5 ny=5 size=10,10 scale= rot_z= seed=\n\

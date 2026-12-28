@@ -234,4 +234,26 @@ use 3
 ```
 
 `try cams of=Rabbit` writes the usual shots of a thing (full, medium, closeup, from below, wide from above, profile; `n=` up to 9).
-Lines before the first `try` belong to every version. Up to 9 on a sheet. A version whose lines change nothing shows the scene as it is, to compare with.
+Lines before the first `try` belong to every version. Up to 24 in one edit, all on one sheet; from 10 on the reply says only what differs between them.
+A version whose lines change nothing shows the scene as it is, to compare with.
+
+### All of them as files
+
+`use .. out=` as the last line of the edit writes the versions as files, in the same call or a later one. The scene stays as it is.
+
+```
+try oak: mat Body base_tex=oak.jpg
+try red: mat Body base=0.6,0.05,0.04 rough=0.4
+try steel: mat Body base=0.6,0.6,0.62 metal=1 rough=0.3
+use all out=crates/crate_*.glb game base tris=500
+```
+
+| part | what it says |
+|---|---|
+| `use all`, `use 2`, `use 1,4..6` | which versions |
+| `use scene` | no version, the scene itself as it is now: `use scene out=yard.glb game cell=32` |
+| `out=` | `*` is the name of the version, or its number when it has none. Without a `*` the names are put at the end of the file name, when there are several |
+| `.glb` | the file `kiln export` writes; with `game` the light one for a game engine and its [words](CLI.md#a-file-for-a-game-engine) |
+| `.png` | a quick picture in the size of the scene |
+
+A file the scene itself is made of is never written over.

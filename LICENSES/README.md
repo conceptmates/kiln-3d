@@ -10,6 +10,7 @@ its source. The texts:
 | [MIT](MIT-iShape.txt) | i_overlay, i_triangle, i_float, i_shape, i_tree, i_key_sort (iShape-Rust): clean outlines and their triangles, linked by `crates/kiln-curves` |
 | [BSD-3-Clause](BSD-3-Clause-Cycles.txt) | panoramic cameras after Cycles' `kernel/camera/projection.h`: `crates/kiln-ir/src/camera.rs` and `shaders.metal` (k93); the noise of uneven fog in `shaders.metal` (k86), after Cycles' `util/hash.h` and `kernel/svm/noise.h`, from Open Shading Language; its Perlin noise, by way of Cycles, in `kiln_mat.metal` (m01) and `crates/kiln-mat/src/cpu.rs` |
 | [BSD-3-Clause](BSD-3-Clause-exrs.txt) | the crate `exr` (exrs contributors): picture layers as OpenEXR, linked by `crates/kiln-files` (and `crates/kiln-cycles`) |
+| [MIT](MIT-ColorVideoVDP.txt) | how much worse people find a picture: `crates/kiln-tune/src/people.rs`, a port of the still part of ColorVideoVDP 0.5.8 (2024 Graphics and Displays group, University of Cambridge) |
 | [BSD-2-Clause](BSD-2-Clause-pbrt-v3.txt) | pbrt-v3 (1998-2015 Matt Pharr, Greg Humphreys and Wenzel Jakob), on which Cycles' hair (k87) is based |
 | [MIT](MIT-three.js.txt) | the Hilbert table in `examples/three/lines_colors.kiln` (2010-2026 three.js authors) |
 | [MIT](MIT-sky.txt) | the clear air of `world sky=true` in `crates/kiln-io/src/air.rs` (2022 Fernando García Liñán, 2011-2025 Blender Authors): a port of Blender's `intern/sky/source/sky_multiple_scattering.cpp` |

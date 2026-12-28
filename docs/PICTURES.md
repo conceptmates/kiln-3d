@@ -6,10 +6,11 @@ Kiln has no search of its own. You, or your agent, find a picture, look at it an
 mat Oak tex=https://example.org/oak-table.jpg size=1.5 by="Ann Lee" licence="CC BY 4.0" page=https://example.org/photo/1
 mat Wall tex=photos/wall.jpg
 world pano=https://example.org/garden-360.jpg
+world photo=https://example.org/beach.jpg horizon=0.45
 add photo=https://example.org/coast.jpg name=Coast far=4000
 ```
 
-These are lines for `edit`. In the scene file they become plain keys (`base_tex=`, and `pano=` with the file in the project).
+These are lines for `edit`. In the scene file they become plain keys (`base_tex=`, and `pano=` or `photo=` with the file in the project).
 
 | Key | Meaning |
 |---|---|
@@ -25,6 +26,52 @@ These are lines for `edit`. In the scene file they become plain keys (`base_tex=
 Picture files from 256 KB on are kept decoded in `.kiln-cache/pictures` beside the scene (1 GB at most for all scenes of that folder
 together, those not used for the longest time go), found by what is in them: the next program has them at once. The folder can be
 deleted at any time.
+
+## A place from one ordinary photo
+
+`world photo=<link or file>` puts the scene into a photo as a phone takes it: a beach, a street, a room, a table. It is the
+background, the ground that takes shadows, the light, and it brings the camera that fits it.
+
+| Key | Meaning |
+|---|---|
+| `horizon=` | eye level in the photo, 0 its upper and 1 its lower edge. Not given: where the sky ends in a straight line over most of the width (sea, plain), else the middle, and the reply says it is a guess. Level lines that run away from you (roofs, tables, a road) meet at eye level. It is the one number worth looking for: with a wrong one things seem to stand on a slope |
+| `lens=` | mm as on a 35 mm camera. Not given: what the camera wrote into the photo, else 28, as most phones have about |
+| `ground=` | how high the camera was held, 1.6 m without it. It gives the scale: people at 1.6, a table top about 0.3 to 0.5 above it. Things at z = 0 stand on the ground of the photo |
+| `roll=` | degrees, when the photo was held askew. The reply says how much a straight skyline falls |
+| `depth=` | a file from a depth program that says how far away each pixel is (`.npz` or `.npy` with an array `depth`, `.exr`, or a grey `.png` of 16 bits with `depth_ends=0.5,40`, the metres of black and white). Things can then go behind what stands in the photo. See below |
+| `rot=0,0,90` | turns the photo and its light |
+| `dome=` | metres to where trees or walls rise |
+
+**The camera.** A scene without a camera gets the one of the photo, and so does the one of a new scene that nobody has moved. Any
+other stays, and the reply has the line for it. Only the side in the photo is real: turn and zoom inside it, travel under a metre.
+What lies beside it is made of its soft colours, good for light and mirrors, not for the eye; the reply says when a camera sees it.
+
+**The light.** Where it comes from and a part of its colour are taken from the photo. How strong it is cannot be seen in one, but
+cameras choose their exposure so that it comes out about the same: in photos taken inside eight 360° pictures whose light is known
+it was 4.4 W/m² on flat ground, from 2.9 to 9.2, however dark the ground was. That much Kiln gives, more over snow, less where
+nothing in the photo is bright; what the photo does not show comes from above. `world strength=` changes it for the things; the
+photo stays as bright as it is. Things throw a soft shadow in it, in `fast` too (chrome in `fast` shows the shadow lamp; use `pt`). Whether there was a sun has to be seen: look at the shadows in the photo. The reply has the turn of a
+`light Sun sun` for each way they can fall, and the soft light steps back for it, to a third at least.
+
+**At night** the light comes from lamps, and Kiln takes only a part of their colour. Turn the soft light down and add the main lamp
+yourself: its colour from the ground under it, its shadows as they fall in the photo. A street under yellow lamps, about as bright in the
+photo as one by day:
+
+```kiln
+world photo=street.jpg strength=0.4
+light Lamp sun strength=6 angle=20 color=1,0.5,0.22 rot=65,0,-70
+```
+
+A grey ball in it had 171,138,112 on top, in the real light of that street 187,147,116, and without these numbers 181,171,161. A darker
+photo needs less of both: 0.1 and 2 in the same street taken two stops darker, 0.2 and no lamp in a field with lights far away.
+
+**Behind things in the photo.** A photo does not say how far away a tree or a table in it is, and Kiln does not guess it. Programs
+such as MoGe and Depth Pro do, and `depth=` reads their file. Its size may be wrong: Kiln looks for the flat ground in it, and `ground=`
+then gives the metres. That ground also says where eye level is when neither you nor the sky does, and a `.npz` with `fovx` gives
+the lens. What stands on the ground becomes a surface with the photo's own pixels, for the camera and mirrors only: it hides
+things behind it, but takes and throws no shadow. Its edges are as good as those in the file, about two pixels.
+
+**What does not work.** Without `depth=` things cannot go behind what stands in the photo. Stairs, slopes and heaps are flat ground to Kiln.
 
 ## Far land from one photo
 

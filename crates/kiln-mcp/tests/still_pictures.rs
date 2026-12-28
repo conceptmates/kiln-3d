@@ -29,7 +29,7 @@ fn pictures_are_joined_as_the_film_is_and_the_reply_says_so() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let scene = Arc::new(kiln_lang::parse(SCENE).unwrap());
-    let req = FrameReq { mode: NativeMode::Pt, w: 160, h: 96, spp: 8, denoise: kiln_ir::Denoise::Off };
+    let req = FrameReq::new(NativeMode::Pt, [160, 96], 8, kiln_ir::Denoise::Off);
     let frames: Vec<i32> = (0..6).collect();
 
     let jobs = Arc::new(Jobs::default());
@@ -52,6 +52,7 @@ fn pictures_are_joined_as_the_film_is_and_the_reply_says_so() {
             reply: None,
             review: None,
             probe: None,
+            tune: None,
         });
         match &jobs.wait(&[id], Duration::from_secs(600))[0].state {
             JobState::Done(t) => t.clone(),
@@ -76,7 +77,7 @@ fn pictures_are_joined_as_the_film_is_and_the_reply_says_so() {
         film.push(img.clone());
         Ok(())
     };
-    b.video(&frames, 30.0, &req, &dir.join("film.mp4"), &mut each, &mut |_| Ok(false)).unwrap();
+    b.video(&frames, 30.0, &|_| req, &dir.join("film.mp4"), &mut each, &mut |_| Ok(false)).unwrap();
     let file = |n: &str| std::fs::read(dir.join(n)).unwrap();
     for (f, img) in film.iter().enumerate() {
         assert!(file(&format!("f_{f:04}.png")) == b.png(img), "frame {f}");

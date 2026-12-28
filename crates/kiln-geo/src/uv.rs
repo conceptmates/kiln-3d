@@ -291,7 +291,7 @@ pub fn dense(p: &PrimData, scale: V3, dense: f32, free: usize, max: usize) -> (P
         let place = pack(&pieces, free / k);
         let n = (span(&pieces, &place) + free / k) * k;
         if n <= max as f32 || k < 1e-6 {
-            break (place, (n.ceil() as usize).next_power_of_two().clamp(256, max));
+            break (place, (n.ceil() as usize).next_power_of_two().clamp(256.min(max), max));
         }
         k *= (max as f32 / n * 0.995).min(0.995);
     };

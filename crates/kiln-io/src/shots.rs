@@ -457,8 +457,7 @@ impl<'a> World<'a> {
                     b.shape = b.shape.bent(d);
                 } else {
                     let ObjKind::Mesh(mi) = &o.kind else { continue };
-                    let mut d = (**d).clone();
-                    rig::morph(&mut d, &self.key(b.id, Prop::Morph).unwrap_or_else(|| mi.morph.clone()));
+                    let mut d = rig::morphed(d, &self.key(b.id, Prop::Morph).unwrap_or_else(|| mi.morph.clone()));
                     if self.skin(&mut d, mi.skin) {
                         m = math::IDENTITY;
                     }

@@ -428,7 +428,7 @@ fn seq_pt_says_its_time_and_fast_replaces_it() {
     // long enough that it still runs after the first `wait` on a fast card: with 400 samples at 640x360 a Mac was through by then
     let shot = "kiln 1\nscene shot\ntimeline fps=24 frames=0..47\nrender mode=pt spp=1024 res=1280x720\n\
         mat m base=0.8,0.2,0.1\nmesh c cube size=1 mat=m\nobj Box mesh=c\ncam Cam lens=35 pos=0,-4,1.2 rot=75,0,0\n\
-        light Key area power=300 size=1 pos=-1,-1,3\n";
+        light Key area power=300 size=1 pos=-1,-1,3\ntune A frames=0..5 spp=2 poses=1.5\n";
     std::fs::write(d.join("shot.kiln"), shot).unwrap();
     let edit = "kiln 1\nseq fps=24 res=1280x720\nstrip a scene=shot.kiln frames=0..47\n";
     std::fs::write(d.join("edit.kiln"), edit).unwrap();
@@ -454,7 +454,38 @@ fn seq_pt_says_its_time_and_fast_replaces_it() {
     assert!(!d.join("renders/r0_edit.mp4").exists());
     // the mode on the call wins, and so do its samples
     let r = s.ok("render", json!({"mode": "pt", "spp": 4, "frames": "0..9", "wait": true}));
-    assert!(r.contains("scene strips pt spp=4; denoise "), "{r}");
+    assert!(r.contains("scene strips pt spp=4, A poses=1.5; denoise "), "{r}");
+}
+
+/// `kiln tune` for an edit: its scenes are tested as the edit shows them, and the film of it has that later.
+#[test]
+#[ignore = "GPU + NVENC/VideoToolbox: cargo test -- --include-ignored (through the GPU lock)"]
+#[cfg(feature = "render")]
+fn seq_tests_without_a_film() {
+    let d = dir("seq_tune");
+    let shot = "kiln 1\nscene shot\ntimeline fps=24 frames=0..47\nrender mode=pt res=640x360 tune=auto\n\
+        mat m base=0.8,0.2,0.1\nmesh c cube size=1 mat=m\nobj Box mesh=c\ncam Cam lens=35 pos=0,-4,1.2 rot=75,0,0\n\
+        light Key area power=300 size=1 pos=-1,-1,3\nclip go\ntrack go Box.rot linear 0:0,0,0 47:0,0,90\n";
+    std::fs::write(d.join("shot.kiln"), shot).unwrap();
+    let edit = "kiln 1\nseq fps=24 res=640x360\nstrip a scene=shot.kiln cam=Cam frames=0..23\n";
+    std::fs::write(d.join("edit.kiln"), edit).unwrap();
+    let mut s = Srv::start(&d, false);
+    s.ok("scene", json!({"open": "edit.kiln"}));
+    let r = s.ok("render", json!({"tune": "only", "wait": true}));
+    println!("TESTS {r}");
+    assert!(r.contains(" done ") && r.contains(" tests of edit 24f 640x360") && r.contains("\nshot.kiln cam=Cam: "), "{r}");
+    assert!(!d.join("renders").exists() && !d.join("edit.tune").exists());
+    if r.contains("only films with denoise=oidn are tested") {
+        kiln_skip::skip("Open Image Denoise is not here");
+        return;
+    }
+    let book = std::fs::read_to_string(d.join("shot.tune")).unwrap();
+    assert!(book.contains("\nfilm frames=0..23 640x360 24fps ") && book.contains(" cam=Cam"), "{book}");
+    let r = s.ok("render", json!({"tune": "only", "wait": true}));
+    assert!(r.contains("\nshot.kiln cam=Cam: ") && std::fs::read_to_string(d.join("shot.tune")).unwrap() == book, "{r}");
+    let r = s.ok("render", json!({"out": "a.mp4", "wait": true}));
+    println!("FILM {r}");
+    assert!(d.join("a.mp4").exists() && std::fs::read_to_string(d.join("shot.tune")).unwrap() == book, "{r}");
 }
 
 /// 10 s 1080p with 2 live scene shots: wall time and fps (prints the reply).

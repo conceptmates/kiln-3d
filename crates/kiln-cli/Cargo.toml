@@ -49,3 +49,4 @@ rustix = { version = "1.1.6", features = ["fs", "net", "process", "stdio"] }
 [dev-dependencies]
 kiln-comp = { path = "../kiln-comp" }
 kiln-skip = { path = "../kiln-skip" }
+kiln-tune = { path = "../kiln-tune" }

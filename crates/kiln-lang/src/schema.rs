@@ -55,7 +55,10 @@ pub(crate) const MODES: &[&str] = &["fast", "pt", "blender"];
 pub(crate) const ENGINES: &[&str] = &["eevee", "cycles", "workbench"];
 /// `still=`: as [`kiln_ir::Render::still`].
 pub(crate) const STILL: &[&str] = &["off", "auto"];
+pub(crate) const TUNE: &[&str] = &["off", "auto"];
 pub(crate) const DENOISERS: &[&str] = &["oidn", "kiln", "off"];
+/// `render far_fog=`.
+pub(crate) const FAR_FOG: &[&str] = &["auto", "live", "still"];
 pub(crate) const ALPHAS: &[&str] = &["opaque", "mask", "blend"];
 /// `mat shadow=`: the shadow of glass.
 pub(crate) const MAT_SHADOWS: &[&str] = &["full", "clear"];
@@ -292,6 +295,7 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("res", T::Res),
                 ("pct", T::Int),
                 ("spp", T::Int),
+                ("tune", T::Enum(TUNE)),
                 ("denoise", T::Enum(DENOISERS)),
                 ("shutter", T::Num),
                 ("still", T::Enum(STILL)),
@@ -299,6 +303,7 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("bounces", T::Nums),
                 ("transparent", T::Bool),
                 ("far", T::Text),
+                ("far_fog", T::Enum(FAR_FOG)),
                 ("round", T::Text),
                 ("view", T::Text),
                 ("look", T::Text),
@@ -343,6 +348,12 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("ground", T::Num),
                 ("dome", T::Num),
                 ("pano_at", T::V2),
+                ("photo", T::Str),
+                ("lens", T::Num),
+                ("horizon", T::Num),
+                ("roll", T::Num),
+                ("depth", T::Str),
+                ("depth_ends", T::V2),
                 ("rot", T::Ang3),
                 ("reflect", T::Num),
                 ("room_light", T::Bool),
@@ -587,6 +598,14 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("x", T::Json),
             ]),
             aliases: &[("thickness", "radius"), ("colour", "color")],
+        },
+        Schema {
+            kw: "tune",
+            // the words are kiln-tune's: a new knob needs nothing here
+            keys: std::iter::once(("frames".to_string(), T::IRange))
+                .chain(kiln_tune::KNOBS.iter().map(|k| (k.word.to_string(), if k.word == "spp" { T::Int } else { T::Num })))
+                .collect(),
+            aliases: &[("samples", "spp"), ("range", "frames")],
         },
         Schema {
             kw: "geo",

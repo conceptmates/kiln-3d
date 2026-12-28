@@ -990,6 +990,8 @@ HitInfo hw_further(instance_acceleration_structure accel, float3 o, float3 d, fl
                           verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) break;
         }
     }
+    // kiln patch k213: a light ray that asks neither for solid things nor for glass is that of `hw_occluded`: whatever stops it will do
+    if (shadow_ray && (mask & (MASK_OPAQUE_SHADOW | MASK_TRANS_SHADOW)) == 0u && best.inst_id != INVALID_PRIM) return best;
     // Where two things lie in one place an `intersector` meets one only, either of them, and the next one begins behind both. Two questions more
     // look for the other one. They stand here one after the other: written as one loop, one path-traced picture in 1,000 had a wrong block.
     intersection_params p;
@@ -7314,7 +7316,8 @@ kernel void kernel_realtime(
             float2 l_px = float2(fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y))),
                                  fract(52.9829189f * fract(0.06711056f * float(gid.x + 17u) + 0.00583715f * float(gid.y + 31u))));
             float2 l_ign = fract(l_px + frame_f * float2(0.7548777f, 0.5698403f));
-            for (uint layer = 0u; layer < 4u && (fp.opts.x & 4096u) != 0u; ++layer) {
+            // kiln patch k212: past four faces of glass: the first is mostly the far side of this one, right behind the start (`kiln_refract`)
+            for (uint layer = 0u; layer < 5u && (fp.opts.x & 4096u) != 0u; ++layer) {
                 HitInfo th;
                 uint4 km_rec = uint4(0u); // kiln patch m03
                 if ((km_on & 6u) != 0u) {

@@ -8,7 +8,7 @@ const KILN: &str = env!("CARGO_BIN_EXE_kiln");
 const FILM: &str = "kiln 1
 scene film
 timeline fps=24 frames=1..20
-render mode=fast res=64x36
+render mode=fast res=64x36 far=auto
 mat red base=0.8,0.1,0.1 base_tex=\"tex.png\"
 mesh box cube size=1 mat=red
 obj Box mesh=box
@@ -43,7 +43,7 @@ impl Net {
         script(
             &d.join("weak"),
             &format!(
-                "#!/bin/sh\n[ \"$2\" = --probe ] && exec {KILN} \"$@\"\n{KILN} farm-part \"$2\" \"$3\" ${{4%%..*}} \"$5\" \"$6\" \"$7\" \"$8\" \"$9\"\necho 'E_NO_GPU: it broke' >&2; exit 1\n"
+                "#!/bin/sh\n[ \"$2\" = --probe ] && exec {KILN} \"$@\"\nf=$2 o=$3 r=${{4%%..*}}; shift 4\n{KILN} farm-part \"$f\" \"$o\" \"$r\" \"$@\"\necho 'E_NO_GPU: it broke' >&2; exit 1\n"
             ),
         );
         std::fs::write(
@@ -95,6 +95,7 @@ fn a_broken_host_gives_its_frames_back_and_a_second_start_does_the_rest() {
     let pieces: Vec<&str> = said.lines().filter(|l| l.contains("farm-part") && !l.contains("--probe")).collect();
     assert!(!pieces.is_empty() && pieces.iter().all(|l| l.contains("KILN_PARTS=2")), "{said}");
     assert!(out.starts_with("done fast 20 frames @24fps 64x36"), "{out}");
+    assert!(out.contains("\n! far= is off with --hosts"), "{out}");
     assert!(err.contains("host none: out: kiln not found there"), "{err}");
     assert!(n.d.join("p/o.mp4").is_file());
     let f = n.frames();
@@ -117,6 +118,66 @@ fn a_broken_host_gives_its_frames_back_and_a_second_start_does_the_rest() {
     assert_eq!(count(), 19);
 }
 
+/// What a film is drawn with is found out once, by the fastest machine that can, and stands beside the scene.
+#[test]
+fn one_host_finds_out_what_a_film_needs() {
+    use kiln_tune::notebook::{Block, Line, Notebook};
+    let n = Net::new("farm_tune");
+    if Command::new("rsync").arg("--version").output().is_err() {
+        kiln_skip::skip("rsync is not installed");
+        return;
+    }
+    let (d, p) = (n.d.display(), n.d.join("p"));
+    let scene = FILM.replace("render mode=fast res=64x36 far=auto", "render mode=pt res=480x270 tune=auto");
+    std::fs::write(p.join("film.kiln"), &scene).unwrap();
+    // the tests themselves need a card: this one has the result ready
+    let line = |name: &str, a, b, spp| Line { name: name.into(), frames: [a, b], set: kiln_tune::Set::plain().with("spp", spp), ..Line::default() };
+    let lines = vec![line("A", 1, 8, 12.0), line("B", 9, 20, 16.0)];
+    let found = Block { frames: [1, 20], size: [480, 270], fps: 24.0, key: 7, lines, machine: "m".into(), ..Block::default() };
+    let book = |blocks| Notebook { film: "film.kiln".into(), blocks, unread: 0, old: false };
+    std::fs::write(n.d.join("found"), book(vec![found.clone()]).text()).unwrap();
+    let host = |name: &str, tests: &str| {
+        std::fs::create_dir_all(n.d.join("far").join(name)).unwrap();
+        let all = format!("#!/bin/sh\ncase $2 in\n--probe) {KILN} \"$@\" | sed 's/-$/oidn/';;\n--tune) {tests};;\n*) exec {KILN} \"$@\";;\nesac\n");
+        script(&n.d.join(name), &all);
+    };
+    // as `kiln tune` ends there: the reason stands in its reply
+    host("bad", "echo 'job 1 running 0/20f 10.0s tests' >&2; echo 'job 1 failed tests of pt 20f 480x270: E_GPU: not tuned: the card is gone'; exit 1");
+    let said = "job 1 done 1.0s tests of pt 20f 480x270\\ntuned: 1.2 s a frame, plain about 5.0; 2 stretches, seen 0.9 of 1\\ntune film.kiln 480x270, by Kiln\\n! an old line";
+    host("fast", &format!("echo \"$*\" >> {d}/tests; cp {d}/found \"${{3%.kiln}}.tune\"; printf '{said}\\n'"));
+    host("slow", "exit 1");
+    std::fs::write(n.d.join("home/hosts"), format!("slow kiln={d}/slow\nfast kiln={d}/fast speed=2\nbad kiln={d}/bad speed=3\n")).unwrap();
+
+    let (ok, out, err) = n.render(&["--hosts", "slow,fast,bad", "-o", "o.mp4"]);
+    assert!(ok && out.starts_with("done pt 20 frames @24fps 480x270"), "{out}{err}");
+    assert!(err.contains("host bad: E_GPU: the card is gone") && err.contains(", pt 480x270 spp=12..16 by tune, "), "{err}");
+    assert!(out.ends_with("\ntuned on fast: 1.2 s a frame, plain about 5.0; 2 stretches, seen 0.9 of 1\n"), "{out}");
+    let tests = || std::fs::read_to_string(n.d.join("tests")).unwrap();
+    assert!(tests().lines().count() == 1 && tests().contains("/film.kiln --frames 1..20 --res 480x270 --denoise oidn"), "{}", tests());
+    // the notebook has the key of the scene here, the scene is as it was, and every machine had the lines
+    let mine = Notebook::read(&p.join("film.tune")).unwrap();
+    assert!(mine.blocks[0].key != 7 && mine == book(vec![Block { key: mine.blocks[0].key, ..found }]), "{mine:?}");
+    assert_eq!(std::fs::read_to_string(p.join("film.kiln")).unwrap(), scene);
+    let copy = std::fs::read_to_string(n.frames().join("scene/film.kiln")).unwrap();
+    assert!(copy.ends_with("\ntune hosts0 frames=1..8 spp=12 poses=1\ntune hosts1 frames=9..20 spp=16 poses=1\n"), "{copy}");
+    // nothing of it stays, here or there
+    assert!(std::fs::read_dir(&p).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".tune-")));
+    for h in ["slow", "fast", "bad"] {
+        assert!(std::fs::read_dir(n.d.join("far").join(h).join(".cache/kiln-farm")).unwrap().next().is_none(), "{h}");
+    }
+
+    // the same film again: known, and all of its frames are there
+    let (ok, out, err) = n.render(&["--hosts", "slow", "-o", "o.mp4"]);
+    assert!(ok && err.contains("20 are there already") && out.ends_with("\ntuned earlier; inspect what=tune\n"), "{out}{err}");
+    let (ok, out, err) = n.render(&["--hosts", "slow", "-o", "o.mp4", "--spp", "4"]);
+    assert!(ok && err.contains(" spp=4, ") && out.contains("\nnot tuned: this call names spp=4; "), "{out}{err}");
+    // no machine can test: the film is plain
+    std::fs::remove_file(p.join("film.tune")).unwrap();
+    let (ok, out, err) = n.render(&["--hosts", "bad,slow", "-o", "plain.mp4"]);
+    assert!(ok && err.contains(" spp=64, ") && out.contains("\n! not tuned: slow: ") && out.ends_with("; the film is drawn plain\n"), "{out}{err}");
+    assert!(tests().lines().count() == 1 && !p.join("film.tune").exists());
+}
+
 #[test]
 fn wrong_words_are_errors() {
     let n = Net::new("farm_words");
@@ -127,6 +188,8 @@ fn wrong_words_are_errors() {
         (&["--hosts", "good", "--mode", "blender"], "--mode pt or --mode fast"),
         (&["--hosts", "good", "--frames", "1,5"], "one range"),
         (&["--hosts", "good=0"], "a number above 0"),
+        (&["--hosts", "good", "--cam", "Close"], "--cam Close: no such camera"),
+        (&["--hosts", "good", "--layers-as", "png"], "--layers-as does not go with --hosts"),
         (&["--hosts"], "needs names"),
     ] {
         let (ok, out, err) = n.render(a);

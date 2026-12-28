@@ -238,11 +238,12 @@ pub struct Encoder {
 }
 
 fn enc_err(msg: impl Into<String>) -> Error {
-    Error::new(
-        "E_ENCODE",
-        msg,
-        format!("check `ffmpeg -encoders` lists {}", default_codec()),
-    )
+    let msg = msg.into();
+    let hint = match kiln_io::film::card_full(&msg) {
+        Some(h) => h.to_string(),
+        None => format!("check `ffmpeg -encoders` lists {}", default_codec()),
+    };
+    Error::new("E_ENCODE", msg, hint)
 }
 
 impl Encoder {
@@ -317,7 +318,7 @@ impl Encoder {
             return Err(enc_err(format!(
                 "ffmpeg exit {}: {}",
                 out.status,
-                msg.lines().last().unwrap_or("")
+                kiln_io::film::ffmpeg_said(&msg)
             )));
         }
         match w {
@@ -326,5 +327,15 @@ impl Encoder {
             Some(Err(_)) => return Err(enc_err("writer thread panicked")),
         }
         Ok(std::fs::metadata(&self.out).map(|m| m.len()).unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_encoder_without_memory_is_told_from_a_missing_one() {
+        let hint = |m: &str| super::enc_err(m).hint;
+        assert!(hint("ffmpeg exit 1: OpenEncodeSessionEx failed: out of memory (10)").contains("memory is full"));
+        assert!(hint("ffmpeg exit 1: No capable devices found").starts_with("check `ffmpeg -encoders`"));
     }
 }

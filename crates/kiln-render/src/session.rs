@@ -11,10 +11,10 @@ use crate::room::RoomStats;
 use crate::still::{self, Ground, Grid, Raw, StillStats, Tile, Tiny};
 use crate::source::{FrameDeltas, LightState, SceneSource, Timeline};
 use crate::video::{Mp4Writer, VideoOptions, VideoReport};
-use jolteon_cpu::env::{BakedEnv, KilnWorldSun};
+use jolteon_cpu::env::{BakedEnv, KilnWorldSun, KILN_SKY_LAMP};
 use jolteon_gpu::upload::{pack_fog, pack_fog_again, pack_lights, pack_materials, MeshMaterials};
 use jolteon_gpu::{
-    kiln_motion_split, render_realtime_motion_gpu, render_realtime_step_gpu, render_scene_gpu_motion, smear_asked, smear_poses,
+    render_realtime_motion_gpu, render_realtime_step_gpu, render_scene_gpu_motion, smear_asked, smear_poses,
     render_scene_gpu_uploaded, render_scene_gpu_uploaded_glare, GlareHook, GpuContext, GpuRealtimeSession,
     GpuUploadedScene, KilnMotion, ResidentScene,
 };
@@ -74,6 +74,11 @@ pub struct RenderRequest {
     pub audit: bool,
     /// `pt` denoiser (default: OIDN when the `oidn` feature and the library are there, else Kiln's own).
     pub denoise: kiln_ir::Denoise,
+    /// `pt`: moments of the open shutter, percent of what the motion asks for (100, the default).
+    pub poses: u16,
+    /// `pt`, a tuned film: of the two counts of moments that fit the samples the smaller one, when it is three quarters of the
+    /// wish and 16 or more.
+    pub fewer: bool,
 }
 
 impl RenderRequest {
@@ -93,6 +98,8 @@ impl RenderRequest {
             exposure_ev: None,
             audit: false,
             denoise: kiln_ir::Denoise::Oidn,
+            poses: 100,
+            fewer: false,
         }
     }
 
@@ -294,6 +301,13 @@ impl Src {
             Src::Ir(s) => s.room_light(),
         }
     }
+    /// `world photo=`: a part of the sky is a wide lamp for `fast` (k210).
+    fn sky_lamp(&self) -> bool {
+        match self {
+            Src::Dyn(_) => false,
+            Src::Ir(s) => s.sky_lamp(),
+        }
+    }
     fn gas(&self) -> &[crate::gas::Bound] {
         match self {
             Src::Dyn(_) => &[],
@@ -339,9 +353,13 @@ struct Shot {
     scene: Scene,
     resident: ResidentScene,
     info: ShotInfo,
-    /// k36: index and power of the EEVEE world sun appended at upload (k19), and whether it is lit on the GPU.
-    world_sun: Option<(usize, f32)>,
+    /// k36: index and power of the EEVEE world sun appended at upload (k19) and of the wide lamp of a photo's sky (k210), and
+    /// whether they are lit on the GPU.
+    world_sun: Vec<(usize, f32)>,
     world_sun_on: bool,
+    /// The materials of leaves that see less sky (`open.rs`) with how much less, and whether the GPU has them so.
+    shade: Vec<(usize, f32)>,
+    shade_on: bool,
     /// Time, camera and picture height the particles on the GPU were written for.
     particles_at: Option<crate::particles::Seen>,
     /// The time the particles were last written for.
@@ -525,9 +543,9 @@ impl Shot {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .filter(|n| *n > 0)
-                    .unwrap_or(n);
+                    .unwrap_or((n * u32::from(req.poses)).div_ceil(100));
                 let n = smear_poses(smear_asked(), req.spp, px)
-                    .unwrap_or_else(|| kiln_motion_split(req.spp, n).0);
+                    .unwrap_or_else(|| motion::moments(req.spp, n, req.fewer));
                 if kiln_io::times::on() {
                     eprintln!("BLUR {px:.1} px, beside the picture {beside:.1} px, light changes: {lit}, fog or smoke: {}: {n} moments", !still);
                 }
@@ -812,14 +830,27 @@ impl Shot {
     /// as Cycles does), so with the sun lit the bright region would count twice (hero: +10-25% radiance, hard
     /// shadow). Zeroing its power keeps light indices and buffer sizes; the CDF gives it ~no picks.
     fn set_world_sun(&mut self, on: bool) -> Result<()> {
-        if let Some((li, power)) = self.world_sun {
-            if self.world_sun_on != on {
+        if !self.world_sun.is_empty() && self.world_sun_on != on {
+            for &(li, power) in &self.world_sun {
                 self.scene.lights[li].power = if on { power } else { 0.0 };
-                self.resident
-                    .write_lights(&pack_lights(&self.scene).0)
-                    .map_err(gpu_err)?;
-                self.world_sun_on = on;
             }
+            self.resident
+                .write_lights(&pack_lights(&self.scene).0)
+                .map_err(gpu_err)?;
+            self.world_sun_on = on;
+        }
+        Ok(())
+    }
+
+    /// Leaves of Kiln's trees know how much sky they see, for `fast` alone: `pt` finds out with its rays, and an occlusion
+    /// picture darkens its first bounce once more.
+    fn set_shade(&mut self, on: bool) -> Result<()> {
+        if !self.shade.is_empty() && self.shade_on != on {
+            for (m, less) in &self.shade {
+                self.scene.materials[*m].textures.occlusion_strength = if on { *less } else { 0.0 };
+            }
+            self.resident.write_materials(&self.materials()).map_err(gpu_err)?;
+            self.shade_on = on;
         }
         Ok(())
     }
@@ -869,7 +900,16 @@ pub struct Session {
     keep_rooms: bool,
     lay: layers::Layers,
     /// The sky of the last load, made ready for lighting: most edits that load a scene again leave it as it is.
-    sky: RefCell<Option<(EnvConfig, BakedEnv, Option<KilnWorldSun>)>>,
+    sky: RefCell<Option<Sky>>,
+}
+
+/// A sky with the lamps that `fast` has for its sun (k19) and for a part of the rest (k210), if the scene wants that.
+struct Sky {
+    of: EnvConfig,
+    env: BakedEnv,
+    sun: Option<KilnWorldSun>,
+    lamp: Option<KilnWorldSun>,
+    wants_lamp: bool,
 }
 
 /// Do both make the same [`BakedEnv`], bit for bit?
@@ -893,6 +933,9 @@ fn same_sky(a: &EnvConfig, b: &EnvConfig) -> bool {
 mod layers;
 pub(crate) use layers::Named;
 pub use layers::{Cover, Layer, LayerPx, LAYERS, RANKS};
+#[path = "trial.rs"]
+mod trial;
+pub use trial::{Ahead, Secs, Sum};
 
 type SharedComp = Rc<RefCell<kiln_comp::Comp>>;
 
@@ -1255,27 +1298,30 @@ impl Session {
         scene.kiln_fog.time = snap.timeline.time_of(snap.timeline.start) as f32;
         // EEVEE's World > Sun (Blender defaults: threshold 10, angle 0.526 deg, shadows on): world radiance
         // above the threshold lights the scene as a shadowed sun instead of through the probes (NOTES k19).
+        let shade = crate::open::shaded(&scene);
         let _all = kiln_io::times::step("upload");
         let t = kiln_io::times::step("sky");
         let mut kept = self.sky.borrow_mut();
-        if !kept.as_ref().is_some_and(|k| same_sky(&k.0, &scene.env)) {
+        let wants_lamp = source.sky_lamp();
+        if !kept.as_ref().is_some_and(|k| k.wants_lamp == wants_lamp && same_sky(&k.of, &scene.env)) {
             *kept = None; // its memory first
-            let (env, sun) = BakedEnv::build_kiln(&scene.env, 10.0);
-            *kept = Some((scene.env.clone(), env, sun));
+            let (env, sun, lamp) = if wants_lamp {
+                BakedEnv::build_kiln_lamp(&scene.env, 10.0)
+            } else {
+                let (env, sun) = BakedEnv::build_kiln(&scene.env, 10.0);
+                (env, sun, None)
+            };
+            *kept = Some(Sky { of: scene.env.clone(), env, sun, lamp, wants_lamp });
         }
-        let (_, env, sun) = kept.as_ref().expect("made above");
+        let Sky { env, sun, lamp, .. } = kept.as_ref().expect("made above");
         drop(t);
-        let mut world_sun = None;
-        if let Some(s) = *sun {
+        let mut world_sun = vec![];
+        // a face turned to a lamp so wide gets 0.87 of its strength
+        for (s, name, wide, gets) in [(sun, "kiln_world_sun", 0.526, 1.0), (lamp, "kiln_sky_lamp", KILN_SKY_LAMP, 0.87)] {
+            let Some(s) = s else { continue };
             let m = s.irradiance.x.max(s.irradiance.y).max(s.irradiance.z);
-            world_sun = Some((scene.lights.len(), m));
-            scene.lights.push(Light::sun(
-                "kiln_world_sun",
-                s.dir_to_sun,
-                s.irradiance / m,
-                m,
-                0.526,
-            ));
+            world_sun.push((scene.lights.len(), m / gets));
+            scene.lights.push(Light::sun(name, s.dir_to_sun, s.irradiance / m, m / gets, wide));
         }
         scene.kiln_lut = source.lut();
         let clouds = source.clouds();
@@ -1329,6 +1375,8 @@ impl Session {
             info,
             world_sun,
             world_sun_on: true,
+            shade,
+            shade_on: true,
             particles_at: None,
             particles_time: None,
             gas_at: None,
@@ -1365,6 +1413,7 @@ impl Session {
             Ok(mut e) => {
                 src.set_ir(scene, e.plain.take());
                 src.set_glow(&e.deltas.materials);
+                let numbers = if e.locals.is_empty() { vec![] } else { src.number_moved() };
                 let look = e.look.take().map(|l| {
                     let lights = src.relight(l);
                     let s = &src.snapshot().scene;
@@ -1374,6 +1423,11 @@ impl Session {
                 });
                 if !self.keep_rooms {
                     self.shot_mut(i)?.rooms.iter_mut().for_each(|r| r.seen.clear());
+                }
+                let sh = self.shot_mut(i)?;
+                for (o, code) in numbers {
+                    sh.scene.objects[o].kiln_vary = code;
+                    sh.resident.set_object_vary(o, code);
                 }
                 let seen = look.is_some();
                 if let Some(all) = look {
@@ -1646,6 +1700,7 @@ impl Session {
     /// GPU skinning/morphs + BLAS refit, TLAS rebuild, light/material buffer writes, camera). What it does not name stands as the
     /// timeline has it, in a shot that was only loaded at its first frame. It holds until the time is set the next time: then what the
     /// timeline moves is as the timeline has it, and what it does not move (a camera that stands, a colour) stays as it was said.
+    /// An edit ([`Session::apply`]) that moves something or changes a lamp or a camera sets the time again.
     pub fn apply_deltas(&mut self, d: &FrameDeltas) -> Result<()> {
         let (i, keep) = (self.active_index()?, self.keep_rooms);
         self.first_frame(i)?;
@@ -2114,7 +2169,7 @@ impl Session {
                 let r = if crate::room::maybe(&sh.scene) {
                     // the path tracer sees the world itself, not the room of the last frame
                     sh.resident.write_room(None);
-                    sh.set_world_sun(false).and_then(|()| {
+                    sh.set_world_sun(false).and_then(|()| sh.set_shade(false)).and_then(|()| {
                         let cfg = RenderRequest::pt(16, 16, 1).config(&sh.scene);
                         taken.0 += 1;
                         crate::room::take(&self.ctx, &mut sh.scene, &sh.resident, cfg, &world).map(Rc::new)
@@ -2186,6 +2241,7 @@ impl Session {
             .as_mut()
             .ok_or_else(|| input_err("no shot loaded"))?;
         sh.set_world_sun(req.mode != Mode::Pt)?;
+        sh.set_shade(req.mode != Mode::Pt)?;
         // The scene's compositor graph (it holds the bloom too), on the linear image before exposure and the view
         // transform, as Blender's compositor. A graph that cannot run fails the render.
         let graph = match sh.source.comp().filter(|_| !lay.making) {

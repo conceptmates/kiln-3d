@@ -5,17 +5,22 @@ use kiln_render::{Assets, RenderRequest, Session};
 
 const R: u32 = 96;
 
-/// A wall that fills the picture, `reps` pictures wide and high, lit by the world only: the picture `two.webp` in `dir`.
+/// The middle row of a wall that fills the picture, lit by the world only: the picture `two.webp` in `dir` is its colour, unless `keys` use it.
 fn row(s: &mut Session, dir: &std::path::Path, keys: &str, req: &RenderRequest) -> Vec<[u8; 3]> {
+    wall(s, dir, keys, req)[(R / 2 * R) as usize..][..R as usize].to_vec()
+}
+
+fn wall(s: &mut Session, dir: &std::path::Path, keys: &str, req: &RenderRequest) -> Vec<[u8; 3]> {
+    let colour = if keys.contains("two.webp") { "" } else { "base_tex=\"two.webp\"" };
     let t = format!(
-        "kiln 1\nscene t\ntimeline fps=24 frames=0..0\nrender view=Standard\nworld color=1,1,1\nmat m rough=1 spec=0 base_tex=\"two.webp\" {keys}\n\
+        "kiln 1\nscene t\ntimeline fps=24 frames=0..0\nrender view=Standard\nworld color=1,1,1\nmat m {keys} rough=1 spec=0 {colour}\n\
          mesh p plane size=2 mat=m\nobj P mesh=p rot=90,0,0\ncam Cam ortho=2 pos=0,-3,0 rot=90,0,0\n"
     );
     let scene = kiln_lang::parse(&t).unwrap_or_else(|e| panic!("{e:?}\n{t}"));
     let id = s.load(&scene, &mut Assets::new(dir)).expect("load");
     let f = s.render_frame(0, req).expect("render").rgba;
     s.unload(id).expect("unload");
-    (0..R).map(|x| ((R / 2 * R + x) * 4) as usize).map(|i| [f[i], f[i + 1], f[i + 2]]).collect()
+    f.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2]]).collect()
 }
 
 fn session() -> Option<Session> {
@@ -73,6 +78,25 @@ fn filter_and_wrap_are_the_scenes() {
             let v = row(&mut s, &dir, &format!("base_tex_filter=nearest base_tex_wrap={wrap} base_tex_xf=-1,0,0,3,1"), &req);
             let got: String = (0..6).map(|k| v[(2 * k + 1) * R as usize / 12]).map(|c| if red(c) { 'r' } else if blue(c) { 'b' } else { '?' }).collect();
             assert_eq!(got, want, "{m:?} {wrap}");
+        }
+    }
+}
+
+/// A turn is counter-clockwise as the picture lies, as in glTF and Blender (k189): of red left and blue right, the wall shows red
+/// above and blue below after a quarter.
+#[test]
+fn a_turned_picture_lies_as_in_gltf() {
+    let Some(mut s) = session() else { return };
+    let dir = picture("turned", &[255, 0, 0, 0, 0, 255]);
+    for req in [RenderRequest::fast(R, R), RenderRequest { denoise: kiln_ir::Denoise::Off, ..RenderRequest::pt(R, R, 16) }] {
+        let shines = "base=0,0,0 emit=1,1,1 emit_tex=\"two.webp\" emit_tex_filter=nearest emit_tex_xf=0,0,90,1,1";
+        for mat in ["base_tex_filter=nearest base_tex_xf=0,0,90,1,1", "{ base = base*1 } base_tex_filter=nearest base_tex_xf=0,0,90,1,1", shines] {
+            let v = wall(&mut s, &dir, mat, &req);
+            let at = |x: u32, y: u32| v[(y * R + x) as usize];
+            for x in [R / 8, R / 2, R * 7 / 8] {
+                let (up, down) = (at(x, R / 4), at(x, R * 3 / 4));
+                assert!(up[0] > 180 && up[2] < 40 && down[2] > 180 && down[0] < 40, "{:?} {mat} {x}: {up:?} {down:?}", req.mode);
+            }
         }
     }
 }

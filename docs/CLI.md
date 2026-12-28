@@ -11,9 +11,11 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 | `kiln print <scene.kiln> [--all] [-o out.kiln]` | kiln-lang | canonical text |
 | `kiln info <scene.kiln>` | kiln-ir | counts, timeline, render settings |
 | `kiln export <scene.kiln> -o <out.glb\|obj\|stl\|ply\|sequence.json>` | kiln-io, kiln-files | glTF + `extras.json`, or the meshes of the first frame |
+| `kiln export <scene.kiln> -o <out.glb> --game [words]` | kiln-io | one light file for a game engine, its materials as plain pictures ([below](#a-file-for-a-game-engine)) |
 | `kiln sel <scene.kiln> <selector>` | kiln-ir | what a selector picks |
 | `kiln render <scene.kiln> [--mode fast\|pt\|blender] [--engine cycles\|eevee\|kiln-cycles] [--frames 0..59\|0,30] [--res WxH\|N%] [-o out.png\|out.mp4] [--stills 0,30] [--layers all\|depth,object,...] [--layers-as exr\|png\|exr,png] [--denoise oidn\|kiln\|off]` | kiln-mcp backends: kiln-render, kiln-bridge, kiln-cycles | one PNG per still, an MP4 for several frames; waits and prints the result line |
-| `kiln render <film.kiln> --hosts local,mini [--mode fast\|pt] [--frames a..b] [--res ..] [--spp N] [-o out.mp4]` | kiln-cli | one film on several machines ([below](#one-film-on-several-machines)) |
+| `kiln render <film.kiln> --hosts local,mini [--mode fast\|pt] [--frames a..b] [--res ..] [--spp N] [--cam Name] [-o out.mp4]` | kiln-cli | one film on several machines ([below](#one-film-on-several-machines)) |
+| `kiln tune <film.kiln> [--frames a..b] [--res WxH\|N%] [--cam Name] [--again]` | kiln-mcp | with how few samples a pt film still looks as it does with 64 ([below](#kiln-tune)) |
 | `kiln render <scene.kiln> --keep ...`, `kiln keep [stop]` | kiln-cli | the scene stays loaded for the next render ([below](#keep-the-scene-loaded)); what is held, and let go of it |
 | `kiln cam <scene.kiln> [Cam] [check\|places\|sheet\|use N]` | kiln-io | what a camera shows and one fix; problems over time; other places for a shot ([CAMERAS.md](CAMERAS.md)) |
 | `kiln sim <scene.kiln> [--json] [--fresh] [--all]` | kiln-phys | bakes rigid bodies and cloth; contacts, rest, overlap, stretch, time ([PHYSICS.md](PHYSICS.md)) |
@@ -26,7 +28,7 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 | `kiln blender render\|script\|bench\|check <scene.kiln> ...` | kiln-bridge | Blender-identical mode; one JSON object on stdout |
 | `kiln blender geo-import <file.blend>` | kiln-bridge | its Geometry Nodes modifiers as `geo` lines (or what kiln-geo lacks); JSON ([GEO.md](GEO.md)) |
 | `kiln blender import <file.blend> -o <scene.kiln> [--frame N]` | kiln-bridge + kiln-io | Blender exports the scene (glTF + extras; card materials get alpha, Backfacing→Transparent becomes back-face cull), kiln-io imports it; writes `scene.kiln`, `scene.glb`, `scene.extras.json`; JSON with every drop and why ([SHORTS.md](SHORTS.md)) |
-| `kiln edit <scene.kiln> '<lines>' [check=fast\|blender] [frames=1,48]` | kiln-mcp | the MCP tool `edit` from a shell: same lines (`add`, `import`, `key`, `aim=`, `undo`, `try` / `use N`), same reply, same care for the file ([below](#edit-and-inspect-from-a-shell)) |
+| `kiln edit <scene.kiln> '<lines>' [check=fast\|blender] [frames=1,48]` | kiln-mcp | the MCP tool `edit` from a shell: same lines (`add`, `import`, `key`, `aim=`, `undo`, `try` / `use N`, [`use all out=`](CAMERAS.md#all-of-them-as-files) for files), same reply, same care for the file ([below](#edit-and-inspect-from-a-shell)) |
 | `kiln inspect <scene.kiln> what=<topic>[,..] [sel=<names>] [frame=N]` | kiln-mcp | the MCP tool `inspect` from a shell; `what=help` lists the topics |
 | `kiln guide [word]` | kiln-mcp | start here: one card with what you want and the line that does it, common mistakes, all words; `kiln guide cloth` explains one with lines that run. The same text as the MCP call `inspect what=help sel=<word>` |
 | `kiln mcp [--project scene.kiln]` | kiln-mcp | stdio MCP server (setup in [START.md](START.md#4-let-an-agent-do-it)); ends when its client is gone, and what it was drawing ends with it (Linux and macOS) |
@@ -117,7 +119,8 @@ the frames that are there (at most the last minute, or 12 frames when they take 
 file it uses, the settings or Kiln itself changed, it starts at the first frame. The output file appears when the film is
 complete, an older one stays until then, and the parts are removed. Films in Blender mode run in one go.
 Over MCP: `wait jobs=2 timeout=0` says how far a job is and what is left, `wait jobs=2 stop=true` ends it after the frame it
-is at, the same `render` goes on, and `scene open` names unfinished films in `renders/`. A `wait` holds up no other call, and
+is at, the same `render` goes on, and `scene open` names unfinished films in `renders/`. `wait` without a number also tells,
+once, of every job that ended before it was asked, with the three newest pictures. A `wait` holds up no other call, and
 a client that sends a `progressToken` gets `notifications/progress`.
 `KILN_MCP_BACKEND=stub` swaps in the test backends. Exit 0 on success, 1 when the render fails, 2 on bad
 arguments or a scene that does not parse.
@@ -195,6 +198,54 @@ moves a character that is in the scene. Bones are matched by their names (`Hips`
 `clip` line, a rig of `bone` lines gets as few `pose` keys as keep the motion within half a degree, and its `ik` lines on
 those bones go to `influence=0`.
 
+### A file for a game engine
+
+`kiln export X.kiln -o X.glb --game [words]` (for an agent with the tools `use scene out=X.glb game [words]`, the last line of
+an `edit`) writes one light `.glb`: plain glTF 2.0 without errors in the official checker,
+the format that Unreal, Unity, Godot, Bevy and three.js read (tried so far: Godot 4.8, three.js r180 and Babylon.js 9.40). What stands still together becomes
+one node with one mesh: one draw call per material. What one sees through (glass, `alpha=blend`) stays a node of its own,
+because engines sort it by node. Many copies of something big share one mesh, also when each of them came out of a library
+with lines of its own. Nothing unused goes along, no triangle that would move a picture by less than a quarter of a
+pixel, no picture sharper than the screen, no photo at a quality for printing (JPEG 92, normals 96). Things with physics lie
+where they come to rest, and characters with a rig of `bone` lines stand as at that frame.
+
+Materials made of nodes ([MATERIALS.md](MATERIALS.md)) become what every engine knows: numbers where a thing is one colour, a
+small picture that repeats where the pattern follows the UVs, and pictures on a layout of their own for the rest: colour,
+roughness and metal, bumps, light. The reply says what is in the file, what each picture is for and what was left out. When
+the file is heavy (over 500 KB) or takes many draw calls, it names what weighs most and the words below that make it lighter.
+
+A body from a file with a skeleton or shapes can still move: bones, shapes and clips keep their names, and a clip its length.
+Its clips may as well lie in other files, as studios keep them; `frame=N` makes a still of it. A triangle goes only if nobody
+would miss it in any pose of the clips, nor with every joint turned by up to 30 degrees, a key only if those beside it say the
+same, and a bone that stands still in every clip has no keys at all. `tris=` counts bodies too; `lod=` and `solid=` are for what
+stands, and `base` leaves a body its own origin.
+
+```
+kiln export chair.kiln -o chair.glb --game base tris=3000 solid=box
+kiln export fridge.kiln -o fridge.glb --game base keep=door:Door* without=x_*
+kiln export city.kiln -o city.glb --game cell=32 lod=3 solid=box
+kiln export city.kiln -o city.glb --game for=three cell=32 one
+```
+
+| Word | What it does |
+|---|---|
+| `base` | the middle under the thing is its origin, the ground is zero: for things the game puts somewhere |
+| `keep=[NAME:]SELECTOR` | these stay a node of their own (all of them as one, `NAME`): a door, a lid, a wheel |
+| `without=SELECTOR` | these stay out |
+| `each` | every object without a parent is a node of its own |
+| `tris=N` | at most so many triangles, round surfaces lose theirs first; the reply says by how many pixels that shows from near. Without it as many as the size of the thing needs |
+| `lod=N` | so many lighter meshes for far away, each with half the triangles of the one before or less (`MSFT_lod`, nodes `_LOD1`..; `extras.lod_metres` says from where on). three.js needs [a few lines of your page](THREEJS.md#a-game-file-in-a-page) for them |
+| `cell=METRES` | a wide place in squares of this size, a node each: a game draws only those in view, and with `lod=` far ones get light. 32 is good for a long street or a town; where most of a place stands in one square the reply says that it does not help |
+| `solid=box`, `solid=hull` | shapes to bump into, a box round every part or convex pieces: numbers in `extras.colliders` (`at`, `size`, `turn`, or points; metres, y up). Where a node stands at many places (`for=three`), `extras.places` has them |
+| `for=godot`, `for=unreal` | the same shapes as meshes with the names these two look for (`-convcolonly`; `UBX_`, `UCX_`) |
+| `for=three` | for a web page with three.js or Babylon.js, which read more than plain glTF: a smaller file. Points and directions are whole numbers (no point moves by more than a quarter of a millimetre), copies of one thing are one node with a list of places, so one draw call, PNG pictures are WebP without loss, and photos one step lighter (JPEG 88, normals 92). Both read it by themselves, without a decoder; other engines may refuse it |
+| `one` | all solid materials on one set of pictures: one draw call |
+| `tex=PIXELS`, `dense=N` | widest picture (2048), texels a metre (by the size of the thing); a picture it makes or shrinks has sides that are powers of two |
+| `small` | UVs, weights and turns in half the bytes (two for a number, plain glTF) |
+| `frame=N`, `lights` | the scene as at this frame, without clips; its lamps too |
+
+The same words may go to a hundred scenes: a name that one of them does not have is said in the reply and is no error.
+
 ### One film on several machines
 
 `kiln render film.kiln --hosts local,mini -o film.mp4` renders a scene, or a video edit with its sound, on this machine
@@ -214,6 +265,11 @@ the same Kiln on every machine: a `kiln` built from other sources is refused, be
 - **Stop and go on:** finished frames are PNGs in `film.frames-<key>/` next to the film. The same command renders only the
   frames that are missing. The key changes with the scene, its files, the settings and the renderer, so old and new frames
   never mix. The folder stays after the film; delete it when you no longer need it.
+- **`render still=auto` and `far=`:** `still=auto` works within every stretch, whose first frame is always traced whole.
+  `far=` is off, because its picture needs the whole shot; the answer says so.
+- **Samples:** `tune` lines of the scenes count on every machine; `--spp` wins over them. How few samples a pt film needs
+  ([`kiln tune`](#kiln-tune)) is tested once, before the first frame, on the fastest machine (without numbers the first one), and all
+  of them draw with what it found. The result stands beside your scene, so the next film begins with it.
 - **A machine that fails** twice in a row is out and the others get its frames. When nobody is left the command says why,
   machine by machine, and exits with 1.
 
@@ -229,6 +285,36 @@ local   speed=1
 `/` starts at the home folder), `dir=` the work folder (default `.cache/kiln-farm`), `speed=` the same as `mini=2` (the number in the command wins),
 `env=` a variable to set (repeat it for more), `wrap=` a command in front of kiln, for a machine with a queue. With `pt`
 every machine needs Open Image Denoise, or say `--denoise kiln`.
+
+## `kiln tune`
+
+A `pt` film of 12 frames or more is drawn with as few samples as people hardly tell from 64. Kiln tests that by itself, before the
+first frame and before some stretches of the film. A number you name wins (`--spp`, or `spp=` in the `render` line), and
+`render tune=off` in the scene switches it off.
+
+`kiln tune film.kiln` makes these tests alone and draws no film. The next film begins with the result.
+
+- **What is compared:** parts of a few frames, drawn with 8 to 48 samples and with 64, by a measure that was fitted to what
+  people see. `seen 0.8` is the result: up to 1 is allowed, which most people do not tell from 64. A film of fewer than 240 frames
+  is too short for a search: it starts with 24 samples and gets more when a comparison fails.
+- **Which film:** `--frames a..b` (default: the whole timeline), `--res WxH|N%` and `--cam Name`, as the film will be drawn. Every size
+  and camera has a result of its own, and so have an edit that plays the scene faster or slower and a film whose light Kiln
+  measured; a part of the film uses that of the whole. `--again` tests anew.
+- **Where it stands:** in `film.tune` beside the scene, one line for each stretch of frames, named A, B and so on. The next film
+  takes what stands there and compares only what was not compared yet on its kind of card. When the scene was changed, it compares
+  a frame of every stretch and goes on from there, or tests anew if there are more than ten stretches or one of them had needed all
+  64 samples. A new Kiln with other limits tests anew too. `kiln inspect film.kiln what=tune` shows the result at any time.
+- **Your word counts:** a `tune` line in the scene wins over the result. `kiln edit film.kiln 'tune B spp=24'` writes it, with the
+  frames that `film.tune` has for B; in the file it is the whole line, `tune B frames=413..790 spp=24` (1 to 1024 samples).
+  `render spp=32` is for all other frames and `--spp` for every frame; nothing is tested then. What was changed by hand in
+  `film.tune` itself is not read.
+- **A video edit:** `kiln tune edit.kiln` tests every pt scene in it: the frames the edit shows, through the camera its strips name.
+  The result stands beside each scene. A scene that the edit shows larger or brighter (`scale=` or the `gain=` of an `adjust` strip
+  above 1.2, `finish=`) keeps its samples: that brings out noise which tests of the scene do not see.
+- **Not tested:** films of fewer than 12 frames, single pictures, numbered PNGs (they use a result that is there), `denoise=` other
+  than `oidn` or a machine without it, `transparent=true`, stereo cameras, `--layers` and scenes whose `comp` lines use depth or
+  other layers, and sizes whose shorter side is under 96 pixels or under about a fifth of the longer one. They have the samples of
+  the `render` line. `kiln tune` says which it was, and so does a film of 12 frames or more.
 
 ## `kiln seq`
 
@@ -310,7 +396,8 @@ sound v1 file=vo.flac frames=20..80 vol=20:0,30:1 pan=-0.3
   `spp=` and `denoise=`, motion blur, rigs, physics, `code` and `comp` lines. Shots of one edit can differ. `--mode`,
   `--spp` and `--denoise` win over all scenes. Slow motion is rendered at the moments in between, in pt too. A pt edit prints how
   long it takes after its second picture, and so does a fast one of more than a minute. Fast renders 32 samples a picture;
-  `--spp 8` is about four times quicker.
+  `--spp 8` is about four times quicker. A pt scene that names no `spp=` is tested before the edit shows its first picture: the
+  frames the edit shows, through its camera. The result stands beside the scene ([`kiln tune`](#kiln-tune)).
 
   ```sh
   kiln seq render edit.kiln film.mp4                      # every shot as its scene says

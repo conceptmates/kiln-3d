@@ -106,6 +106,7 @@ const LINES: &[(&str, &str, &str, &str)] = &[
         "lineart Ink radius=0.01",
         "rm lineart Ink",
     ),
+    ("", "tune Dive frames=3..9 spp=24", "tune Dive spp=32", "rm tune Dive"),
     (
         "",
         "geo Rod array inst=Ball count=3 step=1,0,0",

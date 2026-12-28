@@ -98,7 +98,11 @@ pub fn conv(e: BridgeError) -> BackendError {
             };
             BackendError::new("E_BRIDGE", cap(m), "")
         }
-        other => BackendError::new("E_BRIDGE", cap(other.to_string()), ""),
+        other => {
+            let m = other.to_string();
+            let hint = kiln_io::film::card_full(&m).unwrap_or("");
+            BackendError::new("E_BRIDGE", cap(m), hint)
+        }
     }
 }
 

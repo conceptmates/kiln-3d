@@ -228,9 +228,10 @@ fn scratch_caps(cap: Option<c_int>, free: Option<u64>, images: u64) -> Vec<c_int
 /// Card memory OIDN takes beside images and scratch (its CUDA context and the networks), roughly, in MB.
 const FIXED_MB: u64 = 300;
 
-/// kiln patch k96: `probe`'s message says that the device ran out of memory (worth another try later).
+/// kiln patch k96: `why` says that the device ran out of memory (worth another try later). On an NVIDIA card with hardly any
+/// room OIDN also ends with its error 1, "CUTLASS error".
 pub(crate) fn is_out_of_memory(why: &str) -> bool {
-    why.contains("out of memory")
+    why.contains("out of memory") || why.contains("CUTLASS error")
 }
 
 /// How the aux images reach the beauty filter (`KILN_OIDN_AUX`).
@@ -308,7 +309,7 @@ fn each_row(px: &mut [Vec3], w: usize, f: impl Fn(usize, &mut [Vec3]) + Sync) {
 
 /// kiln patch k184: the `inputScale` that OIDN finds for a whole HDR picture: it brings the mean brightness, on a log scale, of blocks of
 /// 16 x 16 pixels to 0.18. Pieces need the one of their picture, or each would get its own and their edges would show.
-fn auto_scale(px: &[Vec3], w: usize, h: usize) -> f32 {
+pub(crate) fn auto_scale(px: &[Vec3], w: usize, h: usize) -> f32 {
     let (nw, nh) = (w.div_ceil(16), h.div_ceil(16));
     let (mut sum, mut n) = (0.0f64, 0u32);
     for by in 0..nh {
@@ -401,7 +402,7 @@ impl Oidn {
         }
         let text = if msg.is_null() { String::new() } else { unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned() };
         let text = format!("OIDN error {code}: {text}");
-        Err(if code == ERROR_OUT_OF_MEMORY { Fail::Memory(text) } else { Fail::Other(text) })
+        Err(if code == ERROR_OUT_OF_MEMORY || is_out_of_memory(&text) { Fail::Memory(text) } else { Fail::Other(text) })
     }
 
     fn release_frame(&self, f: Frame) {
@@ -743,6 +744,7 @@ mod tests {
         assert_eq!(scratch_caps(Some(256), None, 142), all[2..]);
         assert_eq!(scratch_caps(Some(64), None, 142), [64]);
         assert!(is_out_of_memory("x: device error: out of memory: y") && !is_out_of_memory("not found"));
+        assert!(is_out_of_memory("OIDN error 1: CUTLASS error"));
     }
 
     /// With an OIDN device present, a noisy flat HDR image comes back much smoother at the same mean, through

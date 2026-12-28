@@ -234,6 +234,54 @@ struct Node {
     n: u32,
 }
 
+/// An item while the tree is made: its centre goes with it, so that sorting reads memory in order.
+#[derive(Clone, Copy)]
+struct Item {
+    c: V3,
+    i: u32,
+}
+
+/// Items above which the two halves of a tree are made at the same time.
+const APART: usize = 20_000;
+
+/// Make the tree over `it`, whose first slot is `s`, and return its box: boxes are put together from below.
+fn split(nodes: &mut Vec<Node>, boxes: &[Aabb], it: &mut [Item], s: usize, cores: usize) -> Aabb {
+    let ni = nodes.len();
+    let n = it.len();
+    nodes.push(Node { bb: Aabb::EMPTY, a: s as u32, n: n as u32 });
+    let mut cb = Aabb::EMPTY;
+    if n > 4 {
+        it.iter().for_each(|x| cb.grow(x.c));
+    }
+    if cb.size().iter().all(|&x| x <= 0.0) {
+        let mut bb = Aabb::EMPTY;
+        it.iter().for_each(|x| bb.union(&boxes[x.i as usize]));
+        nodes[ni].bb = bb;
+        return bb;
+    }
+    let (ax, mid) = (cb.axis(), n / 2);
+    it.select_nth_unstable_by(mid, |x, y| x.c[ax].total_cmp(&y.c[ax]));
+    let (l, r) = it.split_at_mut(mid);
+    let (mut bb, right, ri);
+    if cores > 1 && mid > APART {
+        let mut far = Vec::with_capacity(r.len() / 2 + 1);
+        (bb, right) = std::thread::scope(|t| {
+            let h = t.spawn(|| split(&mut far, boxes, r, s + mid, cores / 2));
+            let near = split(nodes, boxes, l, s, cores / 2);
+            (near, h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+        });
+        ri = nodes.len();
+        nodes.extend(far.into_iter().map(|n| if n.n == 0 { Node { a: n.a + ri as u32, ..n } } else { n }));
+    } else {
+        bb = split(nodes, boxes, l, s, 1);
+        ri = nodes.len();
+        right = split(nodes, boxes, r, s + mid, 1);
+    }
+    bb.union(&right);
+    nodes[ni] = Node { bb, a: ri as u32, n: 0 };
+    bb
+}
+
 /// Binary BVH over item boxes (median split on the longest centroid axis, leaves of <= 4 items).
 #[derive(Clone, Debug, Default)]
 pub struct Bvh {
@@ -256,44 +304,13 @@ impl Bvh {
     /// assert_eq!(hits, vec![3, 4]);
     /// ```
     pub fn build(bounds: &[Aabb]) -> Bvh {
-        let mut b = Bvh {
-            nodes: Vec::with_capacity(bounds.len() / 2 + 1),
-            items: (0..bounds.len() as u32).collect(),
-            boxes: bounds.to_vec(),
-        };
-        if !bounds.is_empty() {
-            let cents: Vec<V3> = bounds.iter().map(|x| x.center()).collect();
-            b.split(bounds, &cents, 0, bounds.len());
+        let mut it: Vec<Item> = bounds.iter().enumerate().map(|(i, b)| Item { c: b.center(), i: i as u32 }).collect();
+        let mut nodes = Vec::with_capacity(bounds.len() / 2 + 1);
+        if !it.is_empty() {
+            let cores = if it.len() > 2 * APART { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) } else { 1 };
+            split(&mut nodes, bounds, &mut it, 0, cores);
         }
-        b
-    }
-
-    fn split(&mut self, bounds: &[Aabb], cents: &[V3], s: usize, e: usize) -> usize {
-        let mut bb = Aabb::EMPTY;
-        let mut cb = Aabb::EMPTY;
-        for &it in &self.items[s..e] {
-            bb.union(&bounds[it as usize]);
-            cb.grow(cents[it as usize]);
-        }
-        let ni = self.nodes.len();
-        self.nodes.push(Node {
-            bb,
-            a: s as u32,
-            n: (e - s) as u32,
-        });
-        if e - s <= 4 || cb.size().iter().all(|&x| x <= 0.0) {
-            return ni;
-        }
-        let ax = cb.axis();
-        let mid = (s + e) / 2;
-        self.items[s..e].select_nth_unstable_by(mid - s, |x, y| {
-            cents[*x as usize][ax].total_cmp(&cents[*y as usize][ax])
-        });
-        self.split(bounds, cents, s, mid);
-        let r = self.split(bounds, cents, mid, e);
-        self.nodes[ni].a = r as u32;
-        self.nodes[ni].n = 0;
-        ni
+        Bvh { nodes, items: it.iter().map(|x| x.i).collect(), boxes: bounds.to_vec() }
     }
 
     /// Bounds of everything.
@@ -307,24 +324,30 @@ impl Bvh {
 
     /// Visit every item whose box overlaps or touches `q` (see [`Bvh::build`]).
     pub fn query(&self, q: &Aabb, f: &mut dyn FnMut(usize)) {
-        if self.nodes.is_empty() {
+        let near = |b: &Aabb| b.overlaps(q, -1e-6);
+        if !self.nodes.first().is_some_and(|n| near(&n.bb)) {
             return;
         }
-        let mut stack = vec![0usize];
-        while let Some(i) = stack.pop() {
+        // a tree of halves is at most 32 deep, and one child of each node on the way waits
+        let mut wait = [0u32; 64];
+        let mut top = 1;
+        while top > 0 {
+            top -= 1;
+            let i = wait[top] as usize;
             let n = &self.nodes[i];
-            if !n.bb.overlaps(q, -1e-6) {
-                continue;
-            }
             if n.n > 0 {
                 for &it in &self.items[n.a as usize..(n.a + n.n) as usize] {
-                    if self.boxes[it as usize].overlaps(q, -1e-6) {
+                    if near(&self.boxes[it as usize]) {
                         f(it as usize);
                     }
                 }
             } else {
-                stack.push(n.a as usize);
-                stack.push(i + 1);
+                for c in [n.a, i as u32 + 1] {
+                    if near(&self.nodes[c as usize].bb) {
+                        wait[top] = c;
+                        top += 1;
+                    }
+                }
             }
         }
     }
@@ -470,16 +493,62 @@ fn seg_tri(a: V3, b: V3, t: &[V3; 3], n: V3, eps: f32) -> bool {
 /// assert!(!tri_tri(&a, &touching, 1e-4));
 /// ```
 pub fn tri_tri(a: &[V3; 3], b: &[V3; 3], eps: f32) -> bool {
+    let normal = |t: &[V3; 3]| cross(sub(t[1], t[0]), sub(t[2], t[0]));
+    // most pairs lie on one side of each other's plane: asked first, without a root
+    let parted = |t: &[V3; 3], n: V3, o: &[V3; 3]| {
+        let d = o.map(|p| dot(sub(p, t[0]), n));
+        d.iter().any(|x| *x < 0.0) && d.iter().any(|x| *x > 0.0)
+    };
+    let (na, nb) = (normal(a), normal(b));
+    let (by_b, by_a) = (parted(b, nb, a), parted(a, na, b));
+    if !by_a && !by_b {
+        return false;
+    }
     let unit = |n: V3| {
         let l = dot(n, n).sqrt();
         (l > 1e-20).then(|| [n[0] / l, n[1] / l, n[2] / l])
     };
-    let (Some(na), Some(nb)) = (
-        unit(cross(sub(a[1], a[0]), sub(a[2], a[0]))),
-        unit(cross(sub(b[1], b[0]), sub(b[2], b[0]))),
-    ) else {
+    let (Some(na), Some(nb)) = (unit(na), unit(nb)) else {
         return false;
     };
-    (0..3).any(|i| seg_tri(a[i], a[(i + 1) % 3], b, nb, eps))
-        || (0..3).any(|i| seg_tri(b[i], b[(i + 1) % 3], a, na, eps))
+    by_b && (0..3).any(|i| seg_tri(a[i], a[(i + 1) % 3], b, nb, eps))
+        || by_a && (0..3).any(|i| seg_tri(b[i], b[(i + 1) % 3], a, na, eps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Numbers that look random and are the same each time.
+    fn some(n: usize, size: f32) -> Vec<[V3; 3]> {
+        let mut x = 7u32;
+        let mut next = move || {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 8) as f32 / (1 << 24) as f32
+        };
+        (0..n)
+            .map(|_| {
+                let c = [next(), next(), next()];
+                [0; 3].map(|_| [0, 1, 2].map(|k| c[k] + size * (next() - 0.5)))
+            })
+            .collect()
+    }
+
+    /// The tree finds what looking at every item finds, also when its halves were made side by side.
+    #[test]
+    fn the_tree_misses_nothing() {
+        for (n, size) in [(1, 1.0), (4, 0.5), (5, 0.5), (700, 0.1), (60_000, 0.01)] {
+            let t = some(n, size);
+            let boxes: Vec<Aabb> = t.iter().map(|t| Aabb::of(t)).collect();
+            let tree = Bvh::build(&boxes);
+            assert!(boxes.iter().all(|b| b.min.iter().zip(&tree.bounds().min).all(|(a, b)| a >= b)));
+            for q in some(20, 0.3).iter().map(|t| Aabb::of(t)) {
+                let mut got = vec![];
+                tree.query(&q, &mut |i| got.push(i));
+                got.sort_unstable();
+                let want: Vec<usize> = (0..n).filter(|i| boxes[*i].overlaps(&q, -1e-6)).collect();
+                assert_eq!(got, want);
+            }
+        }
+    }
 }

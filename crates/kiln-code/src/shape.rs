@@ -912,8 +912,15 @@ fn fresh(a: &Arc<Body>, op: &Op, tools: &[Arc<Body>], key: u64) -> R<Done> {
                 Solid::Fuse => BoolOp::Union,
                 Solid::Common => BoolOp::Intersect,
             };
-            let ts: Vec<PolyMesh> = tools.iter().map(|t| t.poly(false)).collect();
-            let m = a.poly(false);
+            // the cut keeps what comes from different faces apart, also on one plane, and every further cut goes through the
+            // splinters: for it all faces are one, and `take` finds what a new triangle lay on
+            let one = |b: &Body| {
+                let mut m = b.poly(false);
+                m.faces.iter_mut().for_each(|f| f.lineage = 1);
+                m
+            };
+            let ts: Vec<PolyMesh> = tools.iter().map(|t| one(t)).collect();
+            let m = one(a);
             let r = match kind {
                 // what all of them share: one after the other
                 Solid::Common => ts.iter().try_fold(m, |m, t| {

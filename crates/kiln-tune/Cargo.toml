@@ -1,0 +1,10 @@
+[package]
+name = "kiln-tune"
+description = "Finds the cheapest settings for each stretch of a film that people hardly tell from the plain ones"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dev-dependencies]
+png = "0.18"

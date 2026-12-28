@@ -885,7 +885,7 @@ impl MetalCommandQueue {
         if self.pending.borrow().len() >= 32 {
             self.finish()?;
         }
-        self.submit(passes, false)
+        self.submit(passes)
     }
 
     /// kiln patch k165: count the card's time for `cmd`, which has finished; two at once count once.
@@ -907,7 +907,7 @@ impl MetalCommandQueue {
         self.gpu_ms.get()[0]
     }
 
-    /// Wait for everything committed by [`Self::dispatch_2d_chain_later`]; the first error it met.
+    /// Wait for everything committed by [`Self::submit`], in that order (so [`Self::count`] sees each one's time); the first error it met.
     fn finish(&self) -> Result<(), String> {
         let mut result = Ok(());
         for cmd in self.pending.take() {
@@ -925,11 +925,11 @@ impl MetalCommandQueue {
     }
 
     fn submit_chain(&self, passes: &[(&MetalComputePipeline, &[MetalArg<'_>], usize, usize)]) -> Result<(), String> {
-        let now = self.submit(passes, true);
+        let now = self.submit(passes);
         self.finish().and(now)
     }
 
-    fn submit(&self, passes: &[(&MetalComputePipeline, &[MetalArg<'_>], usize, usize)], wait: bool) -> Result<(), String> {
+    fn submit(&self, passes: &[(&MetalComputePipeline, &[MetalArg<'_>], usize, usize)]) -> Result<(), String> {
         let _pool = AutoreleasePool::new();
         unsafe {
             let cmd = msg0_id(self.raw, sel("commandBuffer"));
@@ -963,16 +963,7 @@ impl MetalCommandQueue {
 
             msg0_void(enc, sel("endEncoding"));
             msg0_void(cmd, sel("commit"));
-            if !wait {
-                self.pending.borrow_mut().push(msg0_id(cmd, sel("retain")));
-                return Ok(());
-            }
-            msg0_void(cmd, sel("waitUntilCompleted"));
-            self.count(cmd, false);
-            let error = msg0_id(cmd, sel("error"));
-            if !error.is_null() {
-                return Err(format!("Metal compute failed: {}", nserror_to_string(error)));
-            }
+            self.pending.borrow_mut().push(msg0_id(cmd, sel("retain")));
             Ok(())
         }
     }

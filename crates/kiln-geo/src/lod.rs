@@ -3,13 +3,14 @@
 //! chosen once per shot, so nothing pops; copies with the same level share one mesh.
 //!
 //! A level comes from joining vertices, cheapest first. What a join costs is a distance in metres:
-//! how far the surface moves (quadrics), or how far the texture slides, the shading turns or the
-//! colour shifts on it, whichever is most. Vertices never move, so UVs, colours and normals stay
-//! exact, seams and outlines hold. Crowds of small separate pieces (leaves, needles, hair) are
+//! how far the surface moves (quadrics), or how far the texture slides, or how much the shading turns or the
+//! colour shifts and on how wide a place, whichever is most, at the point that goes and wherever a new edge crosses
+//! an old one. Vertices never move, so UVs, colours and normals stay exact, seams and outlines hold. A mesh that joints or shapes bend is held to its error in every pose given
+//! ([`Work::posed`]). Crowds of small separate pieces (leaves, needles, hair) are
 //! thinned out instead: a random part stays and grows to cover the same area.
 use crate::displace::Eye;
 use crate::geom::{add, cross, dot, len, mul, norm, sub, V3};
-use kiln_ir::{Id, MeshData, MeshSrc, ObjKind, PrimData, Scene};
+use kiln_ir::{Id, MeshData, MeshSrc, MorphData, ObjKind, PrimData, Scene};
 use rayon::prelude::*;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -84,6 +85,43 @@ impl Ord for Join {
     }
 }
 
+/// Most edges of a fan that are held against each other.
+const EDGES: usize = 24;
+/// Most places a side of an outline remembers: the farthest from it.
+const PASSED: usize = 64;
+
+/// How far `p` is from the line between `a` and `b`.
+fn off(p: V3, a: V3, b: V3) -> f32 {
+    let (e, d) = (sub(b, a), sub(p, a));
+    len(sub(d, mul(e, (dot(d, e) / dot(e, e).max(1e-30)).clamp(0.0, 1.0))))
+}
+
+fn pair(p: u32, q: u32) -> (u32, u32) {
+    (p.min(q), p.max(q))
+}
+
+/// Where an outline goes on from a place with the neighbours `near`, on the other side than `q`.
+fn onward(near: &[(u32, u32)], q: u32) -> Option<u32> {
+    near.iter().find(|x| x.1 == 1 && x.0 != q).map(|x| x.0)
+}
+
+/// A place on an edge as it was: from one vertex to another, and how far along.
+#[derive(Clone, Copy)]
+struct Spot(usize, usize, f32);
+
+impl Spot {
+    fn of<const N: usize>(self, g: impl Fn(usize) -> [f32; N]) -> [f32; N] {
+        let (a, b) = (g(self.0), g(self.1));
+        std::array::from_fn(|k| a[k] + (b[k] - a[k]) * self.2)
+    }
+}
+
+/// The same at `f` of triangle `c`.
+fn mix<const N: usize>(c: [usize; 3], f: [f32; 3], g: impl Fn(usize) -> [f32; N]) -> [f32; N] {
+    let v = c.map(g);
+    std::array::from_fn(|k| v[0][k] * f[0] + v[1][k] * f[1] + v[2][k] * f[2])
+}
+
 /// What a join does: the vertex each vertex of `p` turns into, and its cost.
 struct Plan {
     cost: f32,
@@ -99,7 +137,10 @@ pub struct Work<'a> {
     pos: Vec<V3>,
     normal: Vec<V3>,
     uv: Vec<[f32; 2]>,
+    uv1: Vec<[f32; 2]>,
     color: Vec<[f32; 4]>,
+    /// places of all vertices in other poses
+    poses: Vec<Vec<V3>>,
     prim_of: Vec<u16>,
     /// place of each vertex
     at: Vec<u32>,
@@ -114,6 +155,10 @@ pub struct Work<'a> {
     /// separate piece each place belongs to
     piece: Vec<u32>,
     pieces: Vec<Piece>,
+    /// how much more an outline or a hard edge counts
+    hard: f32,
+    /// where an outline ran before, by the two places of the side that is there now
+    past: HashMap<(u32, u32), Vec<V3>>,
 }
 
 /// A separate piece: middle, radius, area and a random number of its own.
@@ -143,6 +188,59 @@ fn root(p: &mut [u32], mut i: u32) -> u32 {
     i
 }
 
+/// Its vertices anew: number `of[i]` becomes number `i`. The triangles still mean the old numbers.
+///
+/// ```
+/// let mut p = kiln_ir::PrimData { positions: vec![[0.0; 3], [1.0; 3]], ..Default::default() };
+/// kiln_geo::lod::pick(&mut p, &[1, 0, 1]);
+/// assert_eq!(p.positions, [[1.0; 3], [0.0; 3], [1.0; 3]]);
+/// ```
+pub fn pick(p: &mut PrimData, of: &[u32]) {
+    let (indices, faces) = (std::mem::take(&mut p.indices), std::mem::take(&mut p.faces));
+    *p = PrimData { indices, faces, ..picked(p, of) };
+}
+
+/// The vertices [`pick`] would leave, as a mesh of its own that has no triangles yet.
+pub fn picked(p: &PrimData, of: &[u32]) -> PrimData {
+    fn one<T: Copy + Default>(v: &[T], of: &[u32]) -> Vec<T> {
+        let get = |i: &u32| v.get(*i as usize).copied().unwrap_or_default();
+        if v.is_empty() { vec![] } else { of.iter().map(get).collect() }
+    }
+    let shape = |t: &MorphData| MorphData { positions: one(&t.positions, of), normals: one(&t.normals, of), tangents: one(&t.tangents, of) };
+    PrimData {
+        mode: p.mode,
+        positions: one(&p.positions, of),
+        normals: one(&p.normals, of),
+        tangents: one(&p.tangents, of),
+        uv0: one(&p.uv0, of),
+        uv1: one(&p.uv1, of),
+        uv_extra: p.uv_extra.iter().map(|u| one(u, of)).collect(),
+        colors: one(&p.colors, of),
+        pivot: one(&p.pivot, of),
+        sway: one(&p.sway, of),
+        joints: one(&p.joints, of),
+        weights: one(&p.weights, of),
+        targets: p.targets.iter().map(shape).collect(),
+        indices: vec![],
+        faces: vec![],
+    }
+}
+
+/// What moves vertex `i`, its joints and shapes, as one number; 0 = nothing.
+pub fn held(p: &PrimData, i: usize) -> u32 {
+    if p.joints.is_empty() && p.targets.is_empty() {
+        return 0;
+    }
+    let mut h = 0x811c_9dc5u32;
+    let mut add = |x: u32| h = (h ^ x).wrapping_mul(0x0100_0193).rotate_left(13);
+    p.joints.get(i).into_iter().flatten().for_each(|j| add(u32::from(*j)));
+    p.weights.get(i).into_iter().flatten().for_each(|w| add(w.to_bits()));
+    for t in &p.targets {
+        [&t.positions, &t.normals].into_iter().filter_map(|v| v.get(i)).flatten().for_each(|x| add((x + 0.0).to_bits()));
+    }
+    h.max(1)
+}
+
 /// Can this mesh have levels? (Triangles only, nothing that moves its vertices.)
 pub fn fits(d: &MeshData) -> bool {
     !d.prims.is_empty()
@@ -162,6 +260,12 @@ pub fn count(d: &MeshData) -> usize {
 
 impl<'a> Work<'a> {
     pub fn new(src: &'a MeshData) -> Work<'a> {
+        Work::posed(src, vec![])
+    }
+
+    /// The same for a mesh that joints or shapes bend: `poses` are the places of its vertices, all primitives in a row, in
+    /// moments that differ. The surface errs no more in them than as it is.
+    pub fn posed(src: &'a MeshData, poses: Vec<Vec<V3>>) -> Work<'a> {
         let n: usize = src.prims.iter().map(|p| p.positions.len()).sum();
         let mut w = Work {
             src,
@@ -169,7 +273,9 @@ impl<'a> Work<'a> {
             pos: Vec::with_capacity(n),
             normal: Vec::with_capacity(n),
             uv: Vec::with_capacity(n),
+            uv1: Vec::with_capacity(n),
             color: Vec::with_capacity(n),
+            poses,
             prim_of: Vec::with_capacity(n),
             at: vec![],
             tris: vec![],
@@ -181,6 +287,8 @@ impl<'a> Work<'a> {
             heap: BinaryHeap::new(),
             piece: vec![],
             pieces: vec![],
+            hard: 1.0,
+            past: HashMap::new(),
         };
         for (i, p) in src.prims.iter().enumerate() {
             let b = w.pos.len() as u32;
@@ -192,8 +300,9 @@ impl<'a> Work<'a> {
                     .map(|j| v.get(j).copied().unwrap_or_default())
                     .collect::<Vec<_>>()
             };
-            w.normal.extend(pad(&p.normals));
+            w.normal.extend(pad(&p.normals).into_iter().map(norm));
             w.uv.extend((0..k).map(|j| p.uv0.get(j).copied().unwrap_or_default()));
+            w.uv1.extend((0..k).map(|j| p.uv1.get(j).copied().unwrap_or_default()));
             w.color
                 .extend((0..k).map(|j| p.colors.get(j).copied().unwrap_or([1.0; 4])));
             w.prim_of.extend(std::iter::repeat_n(i as u16, k));
@@ -208,6 +317,7 @@ impl<'a> Work<'a> {
                     .filter(|t| t.iter().all(|v| ((*v - b) as usize) < k)),
             );
         }
+        w.poses.retain(|p| p.len() == w.pos.len());
         let (at, places) = crate::subsurf::weld_places(&w.pos);
         w.at = at;
         w.place = vec![[0.0; 3]; places];
@@ -248,16 +358,16 @@ impl<'a> Work<'a> {
 
     /// Vertices that agree in everything become one, so a flat face split in triangles is free.
     fn same(&mut self) {
-        let mut seen: HashMap<[u32; 11], u32> = HashMap::with_capacity(self.pos.len());
+        let mut seen: HashMap<[u32; 13], u32> = HashMap::with_capacity(self.pos.len());
         let mut to: Vec<u32> = Vec::with_capacity(self.pos.len());
         for v in 0..self.pos.len() {
             let n = self.normal[v].map(|x| (x * 1024.0).round().to_bits());
             let c = self.color[v].map(f32::to_bits);
-            let u = self.uv[v].map(f32::to_bits);
+            let (u, u1) = (self.uv[v].map(f32::to_bits), self.uv1[v].map(f32::to_bits));
             let p = &self.src.prims[self.prim_of[v] as usize];
             // more UV sets: leave the vertex alone
-            let own = if p.uv1.is_empty() && p.uv_extra.is_empty() {
-                0
+            let own = if p.uv_extra.is_empty() {
+                held(p, v - self.base[self.prim_of[v] as usize] as usize)
             } else {
                 v as u32 + 1
             };
@@ -269,6 +379,8 @@ impl<'a> Work<'a> {
                 n[2],
                 u[0],
                 u[1],
+                u1[0],
+                u1[1],
                 c[0],
                 c[1] ^ c[3].rotate_left(7),
                 c[2],
@@ -428,8 +540,8 @@ impl<'a> Work<'a> {
             // not on the edge: the vertex of q that looks most like it
             let like = |b: &u32| {
                 let (a, b) = (a as usize, *b as usize);
-                let u = (self.uv[a][0] - self.uv[b][0]).hypot(self.uv[a][1] - self.uv[b][1]);
-                len(sub(self.normal[a], self.normal[b])) + 8.0 * u
+                let on = |uv: &[[f32; 2]]| (uv[a][0] - uv[b][0]).hypot(uv[a][1] - uv[b][1]);
+                len(sub(self.normal[a], self.normal[b])) + 8.0 * (on(&self.uv) + on(&self.uv1))
             };
             let b = self.fans[q as usize]
                 .iter()
@@ -442,14 +554,16 @@ impl<'a> Work<'a> {
         let l = len(sub(b, a));
         // the best triangle for the old point of each vertex: error, how far outside
         let mut best: Vec<(f32, f32)> = vec![(0.0, f32::MAX); to.len()];
-        let mut left = false;
+        let mut shade = 0.0f32;
+        // the edges that go, and the triangles that come
+        let (mut gone, mut come) = (Vec::with_capacity(8), Vec::with_capacity(8));
         for t in &self.fans[p as usize] {
             let c = self.tris[*t as usize];
+            let k = c.iter().position(|v| self.at[*v as usize] == p)?;
+            gone.push((c[k] as usize, c[(k + 1) % 3] as usize));
             if c.iter().any(|v| self.at[*v as usize] == q) {
                 continue;
             }
-            left = true;
-            let k = c.iter().position(|v| self.at[*v as usize] == p)?;
             let i = to.iter().position(|x| x.0 == c[k])?;
             let old = self.face(*t);
             let (x, y) = (c[(k + 1) % 3] as usize, c[(k + 2) % 3] as usize);
@@ -471,56 +585,177 @@ impl<'a> Work<'a> {
             let v = dot(cross(sub(py, a), sub(b, a)), n);
             let w = 1.0 - u - v;
             let out = -(u.min(v).min(w)).min(0.0);
+            let corners = [to[i].1 as usize, x, y];
+            let at = Spot(c[k] as usize, c[k] as usize, 0.0);
+            shade = shade.max(self.shade(at, corners, [u, v, w], l.max(ln.sqrt()) / (1.0 + out)));
+            come.push((corners, new, ln));
             if out < best[i].1 {
                 let f = [u, v, w].map(|x| x.max(0.0));
                 let s = f[0] + f[1] + f[2];
                 let fall = dot(sub(a, b), mul(new, 1.0 / ln)).abs();
-                let c = [to[i].1 as usize, x, y];
-                let slide = self.slide(to[i].0, c, f.map(|x| x / s), l, ln);
+                let slide = self.slide(at, corners, f.map(|x| x / s), l, ln);
                 best[i] = (slide.max(fall), out);
             }
         }
-        if !left {
+        if come.is_empty() {
             return None;
         }
-        let slide = best.iter().map(|x| x.0).fold(0.0, f32::max) + self.slid[p as usize];
+        let turned = self.turned(sub(b, a), &gone, &come, l);
+        let border = if to.len() > 1 { self.border(p, q, &near, l)? } else { 0.0 };
+        let slide = best.iter().map(|x| x.0).fold(shade.max(turned).max(border), f32::max) + self.slid[p as usize];
         let mut k = self.quads[p as usize];
         k.plus(&self.quads[q as usize]);
+        let rim = if rims > 0 { self.rim(p, q, &near) } else { 0.0 };
+        let hard = if rims > 0 || to.len() > 1 { self.hard } else { 1.0 };
         Some(Plan {
             // the worst place is about twice as far off as the mean
-            cost: (2.0 * k.dist(b)).max(slide),
+            cost: (2.0 * k.dist(b)).max(slide).max(rim) * hard,
             slide,
             to,
         })
     }
 
-    /// How far the picture on the surface moves at vertex `v`, now at `f` of triangle `c`, in metres.
-    fn slide(&self, v: u32, c: [usize; 3], f: [f32; 3], l: f32, twice: f32) -> f32 {
-        let v = v as usize;
-        let mix =
-            |g: &dyn Fn(usize) -> f32| -> f32 { c.iter().zip(f).map(|(i, w)| g(*i) * w).sum() };
-        let mut o = 0.0f32;
-        let prim = &self.src.prims[self.prim_of[v] as usize];
-        if !prim.normals.is_empty() {
-            let n = norm([0, 1, 2].map(|k| mix(&|i| self.normal[i][k])));
-            o = o.max(len(sub(n, self.normal[v])) * l * 0.25);
+    /// How far an outline gets from where it ran at first when `p` goes to `q` along it. The planes say little of that where the
+    /// triangles on it are wide and flat: those lie in their plane wherever the outline goes.
+    fn rim(&self, p: u32, q: u32, near: &[(u32, u32)]) -> f32 {
+        let Some(r) = onward(near, q) else { return 0.0 };
+        let (a, b) = (self.place[q as usize], self.place[r as usize]);
+        let ran = [q, r].into_iter().filter_map(|x| self.past.get(&pair(p, x))).flatten();
+        ran.chain([&self.place[p as usize]]).map(|c| off(*c, a, b)).fold(0.0, f32::max)
+    }
+
+    /// What changes when `p` goes to `q` and takes borders with it, between materials, pictures or ways to shade. One that runs from
+    /// `q` over `p` gets straight there, as far off as `p` was. Any other swings round, and all it passes over changes sides. The planes
+    /// say nothing of either where both sides lie in one.
+    fn border(&self, p: u32, q: u32, near: &[(u32, u32)], l: f32) -> Option<f32> {
+        // the triangles on the edge to a place, and their corners at `p`
+        let sides = |r: u32| -> Option<[(u32, u32); 2]> {
+            let mut on = self.shared(p, r).map(|t| (t, self.corner(t, p)));
+            let one = on.next()?;
+            Some([one, on.next().unwrap_or(one)])
+        };
+        let differ = |[(_, a), (t, b)]: [(u32, u32); 2]| -> Option<f32> {
+            if self.prim_of[a as usize] != self.prim_of[b as usize] {
+                return None;
+            }
+            let c = self.tris[t as usize];
+            let k = c.iter().position(|v| *v == b)?;
+            let c = [b, c[(k + 1) % 3], c[(k + 2) % 3]].map(|v| v as usize);
+            let (at, f, ln) = (Spot(a as usize, a as usize, 0.0), [1.0, 0.0, 0.0], len(self.face(t)));
+            Some(self.slide(at, c, f, l, ln).max(self.shade(at, c, f, l.max(ln.sqrt()))))
+        };
+        let along = sides(q)?;
+        let [x, y] = along.map(|s| s.1);
+        let (mut o, mut on) = (0.0f32, 0);
+        for (r, _) in near.iter().filter(|r| r.0 != q) {
+            let s = sides(*r)?;
+            let (a, b) = (s[0].1, s[1].1);
+            if a == b {
+                continue;
+            }
+            if (a, b) != (x, y) && (b, a) != (x, y) {
+                o = o.max(differ(s)?);
+                continue;
+            }
+            on += 1;
+            let q = self.place[q as usize];
+            let (e, d) = (sub(self.place[*r as usize], q), sub(self.place[p as usize], q));
+            let d = sub(d, mul(e, (dot(d, e) / dot(e, e).max(1e-30)).clamp(0.0, 1.0)));
+            let [i, j] = s.map(|(t, _)| {
+                let n = norm(self.face(t));
+                len(sub(d, mul(n, dot(d, n))))
+            });
+            o = o.max(i.min(j).min(differ(s).unwrap_or(f32::MAX)));
         }
-        if !prim.uv0.is_empty() {
-            let d = [0, 1].map(|k| mix(&|i| self.uv[i][k]) - self.uv[v][k]);
-            let [a, b, c] = c.map(|i| self.uv[i]);
+        Some(if on > 1 { o.max(differ(along)?) } else { o })
+    }
+
+    /// The most that changes where an edge that comes crosses one that goes, when the tip of a fan moves by `by`. Two triangles whose
+    /// middle edge turns over keep all their points, but between them the surface, bent, runs another way.
+    fn turned(&self, by: V3, gone: &[(usize, usize)], come: &[([usize; 3], V3, f32)], l: f32) -> f32 {
+        let mut o = 0.0f32;
+        for (c, n, ln) in come.iter().step_by(come.len().div_ceil(EDGES)) {
+            let b = sub(self.pos[c[1]], self.pos[c[0]]);
+            for (v, x) in gone.iter().step_by(gone.len().div_ceil(EDGES)) {
+                let a = sub(self.pos[*x], self.pos[*v]);
+                let k = dot(cross(a, b), *n);
+                let (t, u) = (dot(cross(by, b), *n) / k, dot(cross(by, a), *n) / k);
+                let inside = |x: f32| x > 0.01 && x < 0.99;
+                if inside(t) && inside(u) && self.prim_of[*v] == self.prim_of[c[0]] {
+                    let (at, f) = (Spot(*v, *x, t), [1.0 - u, u, 0.0]);
+                    o = o.max(self.slide(at, *c, f, l, *ln)).max(self.shade(at, *c, f, l.max(ln.sqrt())));
+                }
+            }
+        }
+        o
+    }
+
+    /// How much the shading turns and the colour shifts where triangle `c` takes the place of one that had `v` as its tip, times
+    /// `wide` metres. `f` is the old place of `v` on `c`. What both show changes evenly, so the most is there; when that is outside,
+    /// it is where the old side leaves `c`, and as much less. How long the join is says nothing: a slant that was held by a narrow ring
+    /// of triangles runs over the whole floor once the ring is gone, however narrow it was.
+    fn shade(&self, v: Spot, c: [usize; 3], f: [f32; 3], wide: f32) -> f32 {
+        let prim = &self.src.prims[self.prim_of[v.0] as usize];
+        let mut o = 0.0f32;
+        if !prim.normals.is_empty() {
+            let at = |i: usize| self.normal[i];
+            o = len(sub(norm(mix(c, f, at)), norm(v.of(at)))) * 0.25;
+        }
+        if !prim.colors.is_empty() {
+            let at = |i: usize| self.color[i];
+            o = mix(c, f, at).into_iter().zip(v.of(at)).map(|(a, b)| (a - b).abs()).fold(o, f32::max);
+        }
+        o * wide
+    }
+
+    /// How far a picture on the surface moves at `v`, now at `f` of triangle `c`, in metres.
+    fn slide(&self, v: Spot, c: [usize; 3], f: [f32; 3], l: f32, twice: f32) -> f32 {
+        let mut o = 0.0f32;
+        let prim = &self.src.prims[self.prim_of[v.0] as usize];
+        for (uv, on) in [(&self.uv, &prim.uv0), (&self.uv1, &prim.uv1)] {
+            if on.is_empty() {
+                continue;
+            }
+            let (new, old) = (mix(c, f, |i| uv[i]), v.of(|i| uv[i]));
+            let d = (new[0] - old[0]).hypot(new[1] - old[1]);
+            let at = c.map(|i| self.pos[i]);
+            let [a, b, c] = c.map(|i| uv[i]);
             let flat = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+            // metres of surface for one picture
             let size = if flat > 1e-12 {
                 (twice / flat).sqrt()
             } else {
-                0.0
+                // the picture has no width here: along its longest side, and at one point any move is too far
+                let most = |x: [f32; 3]| x.into_iter().fold(0.0, f32::max);
+                let on = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+                let wide = most([on(a, b), on(b, c), on(c, a)]);
+                let long = most([(0, 1), (1, 2), (2, 0)].map(|(i, j)| len(sub(at[i], at[j]))));
+                long / wide.max(1e-12)
             };
-            o = o.max(d[0].hypot(d[1]) * size.min(l * 1e4));
+            // a move by rounding alone is none
+            if d > 1e-6 {
+                o = o.max(d * size.min(l * 1e4));
+            }
         }
-        if !prim.colors.is_empty() {
-            let d = [0, 1, 2, 3].map(|k| (mix(&|i| self.color[i][k]) - self.color[v][k]).abs());
-            o = o.max(d.into_iter().fold(0.0, f32::max) * l);
+        // bent: how far the surface is off, and how far this place of it goes astray
+        let off = |at: &[V3]| {
+            let p = c.map(|i| at[i]);
+            let e = sub(v.of(|i| at[i]), mix(c, f, |i| at[i]));
+            (dot(e, norm(cross(sub(p[1], p[0]), sub(p[2], p[0])))).abs(), len(e))
+        };
+        if !self.poses.is_empty() {
+            let still = off(&self.pos).1;
+            for (fall, far) in self.poses.iter().map(|p| off(p)) {
+                o = o.max(fall).max((far - still).abs());
+            }
         }
         o
+    }
+
+    /// From now on outlines and hard edges err this many times less than what lies between them. Where an error shows, it shows
+    /// there first: letters lose their strokes long before a round surface looks flat.
+    pub fn hold_edges(&mut self, times: f32) {
+        self.hard = times;
     }
 
     /// Join until the next join would cost more than `err` metres.
@@ -545,6 +780,18 @@ impl<'a> Work<'a> {
                     q,
                 });
                 continue;
+            }
+            if let Some(r) = onward(&self.around(p), q) {
+                let mut ran = vec![self.place[p as usize]];
+                for x in [q, r] {
+                    ran.extend(self.past.remove(&pair(p, x)).unwrap_or_default());
+                }
+                if ran.len() > PASSED {
+                    let (a, b) = (self.place[q as usize], self.place[r as usize]);
+                    ran.sort_by(|x, y| off(*y, a, b).total_cmp(&off(*x, a, b)));
+                    ran.truncate(PASSED);
+                }
+                self.past.insert(pair(q, r), ran);
             }
             let fan = std::mem::take(&mut self.fans[p as usize]);
             for t in fan {
@@ -581,8 +828,15 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// The mesh as it is now, small separate pieces thinned out for an error of `err`.
-    pub fn mesh(&self, err: f32) -> MeshData {
+    /// Triangles that [`Work::mesh`] makes with `err`.
+    pub fn left(&self, err: f32) -> usize {
+        let grow = self.thinned(err);
+        let on = |t: &[u32; 3]| grow[self.piece[self.at[t[0] as usize] as usize] as usize] > 0.0;
+        self.tris.iter().zip(&self.alive).filter(|(t, alive)| **alive && on(t)).count()
+    }
+
+    /// How much larger each separate piece gets where small ones of a crowd are thinned out for an error of `err`; 0 goes.
+    fn thinned(&self, err: f32) -> Vec<f32> {
         // pieces under 3 pixels (err is half of one) in a crowd: keep a part, larger
         let full = err * 6.0;
         // a long thin piece counts by its area: a needle vanishes across long before it does along
@@ -607,20 +861,22 @@ impl<'a> Work<'a> {
                 }
             }
         }
-        let grow: Vec<f32> = self
-            .pieces
-            .iter()
-            .map(|p| {
-                if !crowd || !small(p) {
-                    return 1.0;
-                }
-                let s = sums[&class(p)];
-                if p.luck >= part(p) || s[1] <= 0.0 {
-                    return 0.0;
-                }
-                (s[0] / s[1]).sqrt()
-            })
-            .collect();
+        let one = |p: &Piece| {
+            if !crowd || !small(p) {
+                return 1.0;
+            }
+            let s = sums[&class(p)];
+            if p.luck >= part(p) || s[1] <= 0.0 {
+                return 0.0;
+            }
+            (s[0] / s[1]).sqrt()
+        };
+        self.pieces.iter().map(one).collect()
+    }
+
+    /// The mesh as it is now, small separate pieces thinned out for an error of `err`.
+    pub fn mesh(&self, err: f32) -> MeshData {
+        let grow = self.thinned(err);
         let mut per: Vec<Vec<[u32; 3]>> = vec![vec![]; self.src.prims.len()];
         for (t, on) in self.tris.iter().zip(&self.alive) {
             let piece = self.piece[self.at[t[0] as usize] as usize];
@@ -664,6 +920,15 @@ impl<'a> Work<'a> {
                 colors: pick(&keep, *base, &p.colors),
                 pivot: pick(&keep, *base, &p.pivot),
                 sway: pick(&keep, *base, &p.sway),
+                joints: pick(&keep, *base, &p.joints),
+                weights: pick(&keep, *base, &p.weights),
+                targets: (p.targets.iter())
+                    .map(|t| MorphData {
+                        positions: pick(&keep, *base, &t.positions),
+                        normals: pick(&keep, *base, &t.normals),
+                        tangents: pick(&keep, *base, &t.tangents),
+                    })
+                    .collect(),
                 indices,
                 ..Default::default()
             }
@@ -937,6 +1202,167 @@ mod tests {
             assert!(worst < e * 3.0, "{e}: {worst} off with {n} triangles");
             assert!(slid < 1e-4, "{e}: uv {slid}");
             assert!((area(&s) / area(&d) - 1.0).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn a_picture_that_turns_back_stays() {
+        // a strip of three pairs of points, its picture given along x; that may be a second one beside one that lies even
+        let strip = |x: [f32; 3], u: [f32; 3], [v, second]: [bool; 2]| {
+            let mut p = PrimData::default();
+            for (x, u) in x.into_iter().zip(u) {
+                for y in [0.0, 1.0] {
+                    p.positions.push([x, y, 0.0]);
+                    p.normals.push([0.0, 0.0, 1.0]);
+                    p.uv0.push([u, if v { y } else { 0.0 }]);
+                }
+            }
+            if second {
+                p.uv1 = std::mem::take(&mut p.uv0);
+                p.uv0 = p.positions.iter().map(|p| [p[0], p[1]]).collect();
+            }
+            p.indices = vec![0, 2, 3, 0, 3, 1, 2, 4, 5, 2, 5, 3];
+            count(&at(&MeshData { prims: vec![p] }, 0.01))
+        };
+        for v in [[true, false], [false, false], [true, true], [false, true]] {
+            // mirrored in the middle: without it the picture shrinks to a line, or to a point
+            assert_eq!(strip([-1.0, 0.0, 1.0], [1.0, 0.0, 1.0], v), 4, "{v:?}");
+            // faster on one side than on the other
+            assert_eq!(strip([-1.0, 0.0, 1.0], [0.0, 0.1, 1.0], v), 4, "{v:?}");
+            // even all along, also where the points are not
+            assert_eq!(strip([-1.0, 0.0, 1.0], [0.0, 0.5, 1.0], v), 2, "{v:?}");
+            assert_eq!(strip([-1.0, 0.5, 1.0], [0.0, 0.75, 1.0], v), 2, "{v:?}");
+            // one colour from the picture everywhere
+            assert_eq!(strip([-1.0, 0.0, 1.0], [0.5, 0.5, 0.5], v), 2, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_fold_runs_as_it_did() {
+        // flat as it lies; bent, all but the outline comes up, so in two corners the edge across a square decides where it folds
+        let d = sheet(4, 0.0);
+        let p = &d.prims[0];
+        let up = |p: &V3| [p[0], p[1], if p[0].min(p[1]) > 0.1 && p[0].max(p[1]) < 0.9 { 0.2 } else { 0.0 }];
+        let high = |d: &MeshData, x: f32, y: f32| -> f32 {
+            let p = &d.prims[0];
+            let on = |t: &[u32; 3]| {
+                let [a, b, c] = t.map(|i| p.positions[i as usize]);
+                let side = |a: V3, b: V3| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+                let f = [side(b, c), side(c, a), side(a, b)];
+                let s = f[0] + f[1] + f[2];
+                f.iter().all(|f| f / s > -1e-4).then(|| (0..3).map(|k| f[k] / s * up(&[a, b, c][k])[2]).sum())
+            };
+            p.indices.as_chunks::<3>().0.iter().find_map(on).unwrap()
+        };
+        let mut w = Work::posed(&d, vec![p.positions.iter().map(up).collect()]);
+        w.to(0.001);
+        let s = w.mesh(0.001);
+        assert!(count(&s) < count(&d), "{}", count(&s));
+        for (i, j) in (0..=40).flat_map(|i| (0..=40).map(move |j| (i, j))) {
+            let (x, y) = (i as f32 / 40.0, j as f32 / 40.0);
+            let (was, now) = (high(&d, x, y), high(&s, x, y));
+            assert!((was - now).abs() < 0.002, "{x} {y}: {was} to {now} with {} triangles", count(&s));
+        }
+    }
+
+    #[test]
+    fn a_plate_keeps_its_place_between_narrow_seams() {
+        // a floor of plates with a seam of 2 cm between them, all in one plane: every point of a plate is one of a seam as well. Seams
+        // and plates differ by their material, by where they lie in one picture, or by how they shade
+        let x: Vec<f32> = (0..4).flat_map(|i| [i as f32, i as f32 + 0.5, i as f32 + 0.98]).collect();
+        let n = x.len();
+        for how in ["material", "picture", "shading"] {
+            let mut d = MeshData { prims: vec![PrimData::default(); if how == "material" { 2 } else { 1 }] };
+            for (i, j) in (0..n - 1).flat_map(|i| (0..n - 1).map(move |j| (i, j))) {
+                let seam = i % 3 == 2 || j % 3 == 2;
+                let p = &mut d.prims[usize::from(seam && how == "material")];
+                let k = p.positions.len() as u32;
+                for (i, j) in [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)] {
+                    p.positions.push([x[i], x[j], 0.0]);
+                    p.normals.push(if seam && how == "shading" { [0.6, 0.0, 0.8] } else { [0.0, 0.0, 1.0] });
+                    if how != "shading" {
+                        p.uv0.push([x[i] / 10.0 + if seam && how == "picture" { 0.5 } else { 0.0 }, x[j] / 10.0]);
+                    }
+                }
+                p.indices.extend([k, k + 1, k + 2, k, k + 2, k + 3]);
+            }
+            let s = at(&d, 0.004);
+            assert!(count(&s) * 2 < count(&d), "{how}: {}", count(&s));
+            // what covers a place, as often as it is covered
+            let on = |d: &MeshData, x: f32, y: f32| -> Vec<bool> {
+                let mut o = vec![];
+                for (m, p) in d.prims.iter().enumerate() {
+                    for t in p.indices.as_chunks::<3>().0 {
+                        let c = t.map(|i| p.positions[i as usize]);
+                        let side = |a: V3, b: V3| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+                        if side(c[0], c[1]) > 0.0 && side(c[1], c[2]) > 0.0 && side(c[2], c[0]) > 0.0 {
+                            let i = t[0] as usize;
+                            o.push(m == 1 || p.normals[i][0] > 0.3 || (how == "picture" && p.uv0[i][0] - p.positions[i][0] / 10.0 > 0.3));
+                        }
+                    }
+                }
+                o
+            };
+            for (i, j) in (0..61).flat_map(|i| (0..61).map(move |j| (i, j))) {
+                let (x, y) = (0.0037 + i as f32 * 0.0651, 0.0049 + j as f32 * 0.0649);
+                assert_eq!(on(&s, x, y), on(&d, x, y), "{how} at {x} {y}, {} of {} triangles", count(&s), count(&d));
+            }
+        }
+    }
+
+    #[test]
+    fn a_slant_stays_as_narrow_as_it_is() {
+        // a floor of a metre with a line on it, dark and slanted as at the foot of a wall, and a straight ring 2 mm beside it
+        let x = [0.0, 0.1, 0.2, 0.3, 0.4, 0.498, 0.5, 0.502, 0.6, 0.7, 0.8, 0.9, 1.0];
+        let (n, line) = (x.len() as u32, 6);
+        for (slant, dark) in [(true, false), (false, true)] {
+            let mut p = PrimData::default();
+            for (j, i) in (0..n).flat_map(|j| (0..n).map(move |i| (j, i))) {
+                p.positions.push([x[i as usize], j as f32 / (n - 1) as f32, 0.0]);
+                p.normals.push(if slant && i == line { [0.6, 0.0, 0.8] } else { [0.0, 0.0, 1.0] });
+                if dark {
+                    p.colors.push([if i == line { 0.2 } else { 1.0 }; 4]);
+                }
+                if i + 1 < n && j + 1 < n {
+                    let a = j * n + i;
+                    p.indices.extend([a, a + 1, a + n + 1, a, a + n + 1, a + n]);
+                }
+            }
+            let d = MeshData { prims: vec![p] };
+            let s = at(&d, 0.002);
+            let p = &s.prims[0];
+            assert!(count(&s) * 3 < count(&d), "{}", count(&s));
+            for t in p.indices.as_chunks::<3>().0 {
+                let c = t.map(|i| i as usize);
+                let wide = c.iter().map(|i| p.positions[*i][0]).fold([f32::MAX, f32::MIN], |a, x| [a[0].min(x), a[1].max(x)]);
+                let same = c.iter().all(|i| p.normals[*i] == p.normals[c[0]] && (!dark || p.colors[*i] == p.colors[c[0]]));
+                assert!(same || wide[1] - wide[0] < 0.003, "{slant} {dark}: from {wide:?}");
+            }
+        }
+    }
+
+    /// The triangles of a round plate are wide and all in one plane: its outline alone says how far off a lighter one is.
+    #[test]
+    fn a_round_plate_stays_as_round_as_asked() {
+        let n = 512u32;
+        let on = |i: u32| (i as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
+        let p = PrimData {
+            positions: std::iter::once([0.0; 3]).chain((0..n).map(on).map(|(y, x)| [0.5 * x, 0.5 * y, 0.0])).collect(),
+            normals: vec![[0.0, 0.0, 1.0]; n as usize + 1],
+            indices: (0..n).flat_map(|i| [0, i + 1, (i + 1) % n + 1]).collect(),
+            ..Default::default()
+        };
+        let d = MeshData { prims: vec![p] };
+        for err in [0.02, 0.005, 0.001] {
+            let s = at(&d, err);
+            let p = &s.prims[0];
+            let mut sides: HashMap<(u32, u32), u32> = HashMap::new();
+            for t in p.indices.as_chunks::<3>().0 {
+                (0..3).for_each(|k| *sides.entry(pair(t[k], t[(k + 1) % 3])).or_default() += 1);
+            }
+            let middle = |(a, b): (u32, u32)| mul(add(p.positions[a as usize], p.positions[b as usize]), 0.5);
+            let off = sides.iter().filter(|s| *s.1 == 1).map(|s| 0.5 - len(middle(*s.0))).fold(0.0, f32::max);
+            assert!(off < err * 1.01 && off > err * 0.2, "{err}: {off} off with {} triangles", count(&s));
         }
     }
 

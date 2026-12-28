@@ -83,7 +83,7 @@ impl RenderBackend for Slow {
         &mut self,
         frames: &[i32],
         _: f32,
-        req: &FrameReq,
+        req: &dyn Fn(i32) -> FrameReq,
         out: &Path,
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         between: &mut Between,
@@ -91,7 +91,7 @@ impl RenderBackend for Slow {
         let mut all = vec![];
         std::fs::write(out, b"begun").unwrap();
         for f in frames {
-            let img = self.frame(*f, req)?;
+            let img = self.frame(*f, &req(*f))?;
             self.drawn.send(*f).unwrap();
             self.go.recv_timeout(LONG).unwrap();
             each(*f, &img)?;
@@ -154,13 +154,7 @@ impl Test {
             video: frames.len() > 1,
             frames,
             fps: 24.0,
-            req: FrameReq {
-                mode: NativeMode::Pt,
-                w: 8,
-                h: 4,
-                spp: 1,
-                denoise: kiln_ir::Denoise::Oidn,
-            },
+            req: FrameReq::new(NativeMode::Pt, [8, 4], 1, kiln_ir::Denoise::Oidn),
             out: out.map(|n| self.dir.join(n)),
             keep_image: true,
             inline: false,
@@ -170,6 +164,7 @@ impl Test {
             reply: None,
             review: None,
             probe: None,
+            tune: None,
         }
     }
 

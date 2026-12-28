@@ -150,6 +150,8 @@ pub struct Options {
     pub comp_scene: Option<PathBuf>,
     /// Frame rate (default: the `seq` line, the scene, or 30).
     pub fps: Option<f32>,
+    /// The file of the edit, for what belongs beside a scene that stands in it ([`SceneRender::comes_from`]).
+    pub file: Option<PathBuf>,
 }
 
 impl Options {
@@ -451,7 +453,8 @@ pub fn render_file(path: &Path, out: &Path, opts: &Options, scenes: &mut dyn Sce
     let call = format!("kiln seq render {} {}", path.display(), out.display());
     let parts = kept(&doc, &text, &dir, out, opts, &call)?;
     let keep = parts.map(|parts| Keep { parts, stop: &|| false });
-    render_kept(&doc, &dir, out, opts, scenes, keep)
+    let opts = Options { file: Some(path.into()), ..opts.clone() };
+    render_kept(&doc, &dir, out, &opts, scenes, keep)
 }
 
 fn ms(t: Instant) -> f64 {
@@ -532,10 +535,11 @@ pub fn kept(doc: &Doc, text: &str, dir: &Path, out: &Path, opts: &Options, call:
     if n < film::PART_FRAMES || !doc.seq.strips.iter().any(shot) {
         return Ok(None);
     }
-    // the counter and the stills to hand back change nothing in the file
-    let o = Options { progress: Progress::default(), grab: vec![], ..opts.clone() };
+    // the counter, the stills to hand back and the name of the edit change nothing in the film
+    let o = Options { progress: Progress::default(), grab: vec![], file: None, ..opts.clone() };
     let key = film::key(&format!("{text}\n{o:?}"), dir);
-    Parts::open(out, key, call, n).map(Some).map_err(keep_err)
+    // the scene files are in the key, with the `tune` lines their frames are drawn by
+    Parts::open(out, key, call, n, &|_, _| 0).map(Some).map_err(keep_err)
 }
 
 /// Render a doc's sequence to `out` (paths in the doc resolve against `dir`).
@@ -606,7 +610,9 @@ pub fn render_kept(
             audio: wav.clone().filter(|_| keep.is_none()).map(|p| (p, opts.audio)),
         };
         let from = range[0] + keep.as_ref().map_or(0, |k| k.parts.done() as i32);
-        srcs.expect(q, from..=range[1], scenes);
+        // frames to hand back that an earlier render made
+        let back: Vec<i32> = opts.grab.iter().copied().filter(|f| (range[0]..from).contains(f)).collect();
+        srcs.expect(q, range, from, &back, scenes);
         // a film without parts gets its name when it is whole: the program may end in the middle
         let name = out.file_name().unwrap_or_default().to_string_lossy();
         let whole = out.with_file_name(format!(".part.{name}"));
@@ -621,8 +627,7 @@ pub fn render_kept(
         let (mut submit_ms, mut wait_ms) = (0.0, 0.0);
         let n = (range[1] - range[0] + 1) as usize;
         let made = (range[1] - from + 1).max(0) as usize;
-        // frames to hand back that an earlier render made
-        for &f in opts.grab.iter().filter(|f| (range[0]..from).contains(f)) {
+        for &f in &back {
             let layers = timeline::layers(q, f);
             srcs.prepare(&gpu, &layers, scenes)?;
             if let Some(p) = finish.as_mut() {
@@ -666,7 +671,7 @@ pub fn render_kept(
                     let e = enc.take().ok_or_else(ended)?;
                     blocked += e.blocked_ms;
                     e.finish()?;
-                    k.parts.add(part).map_err(keep_err)?;
+                    k.parts.add(part, 0).map_err(keep_err)?;
                     if stop {
                         let m = format!("{} of {n} frames are kept: the same render goes on there", k.parts.done());
                         return Err(Error::new("E_STOPPED", m, ""));
@@ -700,7 +705,7 @@ pub fn render_kept(
             }
         };
         if let Some(mut k) = keep.take() {
-            k.parts.add(part).map_err(keep_err)?;
+            k.parts.add(part, 0).map_err(keep_err)?;
             let args = eo.join_args(wav.as_deref().map(|p| (p, opts.audio)));
             let join = |p: &[_], to: &Path| film::join(&opts.tools.ffmpeg, p, f64::from(fps), &args, to);
             k.parts.finish(out, join).map_err(keep_err)?;

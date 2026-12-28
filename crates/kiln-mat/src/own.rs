@@ -91,8 +91,8 @@ fn tex_uv(o: &mut MatGraph, uv: MatArg, m: &Material) -> MatArg {
     let ([sx, sy], [ox, oy]) = (x.scale, x.offset);
     add(o, "mapping", vec![
         ("p", uv),
-        ("loc", MatArg::V([ox - sy * s, 1.0 - sy * c - oy, 0.0])),
-        ("rot", MatArg::V([0.0, 0.0, -x.rotation.to_degrees()])),
+        ("loc", MatArg::V([ox + sy * s, 1.0 - sy * c - oy, 0.0])),
+        ("rot", MatArg::V([0.0, 0.0, x.rotation.to_degrees()])),
         ("scale", MatArg::V([sx, sy, 1.0])),
     ])
 }

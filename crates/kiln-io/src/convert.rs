@@ -5,6 +5,7 @@
 use crate::glb::{self, Asset};
 use crate::import::{import_gltf, ImportOpts, Imported};
 use crate::Error;
+use gltf::Semantic;
 pub use kiln_files::{self as files, kind, Up};
 use std::path::Path;
 
@@ -107,10 +108,10 @@ pub fn model(a: &Asset) -> kiln_files::Model {
         let mut out = kiln_files::Mesh { name: x.name().unwrap_or("mesh").into(), ..Default::default() };
         for p in x.primitives().filter(|p| p.mode() == gltf::mesh::Mode::Triangles) {
             let r = p.reader(|b| a.buffers.get(b.index()).map(Vec::as_slice));
-            let pos: Vec<_> = r.read_positions().map(Iterator::collect).unwrap_or_default();
+            let pos: Vec<_> = a.numbers(p.get(&Semantic::Positions), |v| v);
             out.prims.push(kiln_files::Prim {
-                nor: r.read_normals().map(Iterator::collect).unwrap_or_default(),
-                uv: r.read_tex_coords(0).map(|t| t.into_f32().collect()).unwrap_or_default(),
+                nor: a.numbers(p.get(&Semantic::Normals), |v| v),
+                uv: a.numbers(p.get(&Semantic::TexCoords(0)), |v| v),
                 col: r.read_colors(0).map(|c| c.into_rgba_f32().collect()).unwrap_or_default(),
                 idx: r.read_indices().map_or_else(|| (0..pos.len() as u32).collect(), |i| i.into_u32().collect()),
                 mat: p.material().index(),

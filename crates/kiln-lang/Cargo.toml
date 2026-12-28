@@ -14,6 +14,8 @@ kiln-mat = { path = "../kiln-mat" }
 kiln-comp = { path = "../kiln-comp", default-features = false }
 # bone / pose / ik / con lines (parser and checks)
 kiln-rig = { path = "../kiln-rig" }
+# the words of `tune` lines
+kiln-tune = { path = "../kiln-tune" }
 serde = "1"
 serde_json = "1"
 

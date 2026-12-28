@@ -23,6 +23,7 @@ const GUESSES: &[(&str, &[&str], &str)] = &[
     ("mesh", &["scale", "rot", "position", "location"], "the place, turn and scale belong to the obj line"),
     ("obj", &["r", "radius", "size", "w", "h", "width", "height"], "the size belongs to its mesh line, or scale= here"),
     ("obj", &["color", "colour", "base", "rough", "metal"], "a material: mat Red base=0.6,0.05,0.03, then mat=Red"),
+    ("render", &["quality", "noise_threshold", "adaptive", "adaptive_sampling", "preset", "auto"], "spp= is the number of samples; a pt film without it finds its own"),
     ("timeline", &["duration", "length", "seconds", "end"], "frames=1..96 at fps=24 is 4 s"),
 ];
 

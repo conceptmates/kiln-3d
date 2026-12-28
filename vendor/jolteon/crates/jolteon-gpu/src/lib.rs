@@ -43,6 +43,9 @@ mod oidn {
     pub(crate) fn is_out_of_memory(_: &str) -> bool {
         false
     }
+    pub(crate) fn auto_scale(_: &[Vec3], _: usize, _: usize) -> f32 {
+        1.0
+    }
 }
 
 /// kiln patch k63: Open Image Denoise status without a GPU context: `Ok("cuda 2.5.1 /path/libOpenImageDenoise...")`
@@ -54,6 +57,12 @@ mod oidn {
 pub fn oidn_probe() -> Result<String, String> {
     let o = oidn::Oidn::probe()?;
     Ok(format!("{} {} {}", o.kind_name(), o.version(), o.lib_path()))
+}
+
+/// kiln patch k190: the brightness scale that the denoiser takes for a whole picture of `w` x `h` (1 without the `oidn` feature).
+#[doc(hidden)]
+pub fn oidn_scale(px: &[jolteon_ir::Vec3], w: usize, h: usize) -> f32 {
+    oidn::auto_scale(px, w, h)
 }
 
 /// kiln patch k183: `, 12 MB of the card free`, for a message about memory that ran out; empty where the driver does not

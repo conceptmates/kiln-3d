@@ -489,7 +489,7 @@ pub fn raise(s: &mut Scene, load: &mut dyn Source, own: &dyn Fn(&Object) -> bool
             let Some(Some((h, _, stay))) = read.get(&pic.src) else { return 0.0 };
             let tall = match &laid {
                 Some((g, _)) if pic.graph => g(p),
-                _ => h(&Point { uv: pic.xf.map_or(p.uv, |x| turned(&x, p.uv)), ..*p }),
+                _ => h(&Point { uv: pic.xf.map_or(p.uv, |x| x.at(p.uv)), ..*p }),
             };
             let q = xform(&j.world, p.pos);
             (tall - stay) * pic.deep * seams.ease(q) + high(q)
@@ -554,13 +554,6 @@ fn stays(h: &Height) -> f32 {
     let mut g: Vec<f32> = (0..4096).map(|i| h(&at(i))).collect();
     g.sort_by(f32::total_cmp);
     g[4096 * 4 / 5]
-}
-
-/// A UV through a texture transform, as glTF has it (v from the top).
-pub fn turned(x: &TexXf, uv: [f32; 2]) -> [f32; 2] {
-    let (s, c) = x.rotation.sin_cos();
-    let (a, b) = (uv[0] * x.scale[0], uv[1] * x.scale[1]);
-    [a * c - b * s + x.offset[0], a * s + b * c + x.offset[1]]
 }
 
 /// The place of a triangle nearest to `p`.

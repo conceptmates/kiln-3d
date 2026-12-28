@@ -1,8 +1,10 @@
 //! A renderer that panics ends its job with an error, and so do the jobs behind it: nobody waits for ever. One that
 //! cannot be put away does not keep the program.
-use kiln_mcp::backend::{BackendError, Between, FrameReq, NativeMode, RenderBackend, StubRender};
+use kiln_mcp::backend::{BackendError, Between, FrameReq, NativeMode, RenderBackend, RenderFactory, StubRender};
 use kiln_mcp::jobs::{render_worker, JobState, Jobs, NativeDone, NativeWork};
+use kiln_mcp::{Config, Server};
 use kiln_oracle::Image;
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
@@ -27,7 +29,7 @@ impl RenderBackend for Breaks {
         &mut self,
         _: &[i32],
         _: f32,
-        _: &FrameReq,
+        _: &dyn Fn(i32) -> FrameReq,
         _: &Path,
         _: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         _: &mut Between,
@@ -55,7 +57,7 @@ fn work(dir: &Path, job: Option<u32>, reply: Option<Sender<Result<NativeDone, Ba
         dir: dir.to_path_buf(),
         frames: vec![7],
         fps: 24.0,
-        req: FrameReq { mode: NativeMode::Pt, w: 8, h: 8, spp: 1, denoise: kiln_ir::Denoise::Off },
+        req: FrameReq::new(NativeMode::Pt, [8, 8], 1, kiln_ir::Denoise::Off),
         out: Some(dir.join("a.png")),
         video: false,
         keep_image: false,
@@ -66,6 +68,7 @@ fn work(dir: &Path, job: Option<u32>, reply: Option<Sender<Result<NativeDone, Ba
         reply,
         review: None,
         probe: None,
+        tune: None,
     }
 }
 
@@ -113,6 +116,24 @@ fn a_renderer_that_did_not_open_is_asked_for_again() {
     let mut w = render_worker(Box::new(|| panic!("no driver")), jobs.clone());
     let third = draw(&mut w);
     assert!(matches!(&third, JobState::Failed(e) if e.code == "E_CRASH" && e.msg.contains("no driver")), "{third:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A film that has failed by the time its call is answered: the answer says so, and `wait` does not say it again.
+#[test]
+fn a_film_that_failed_at_once_is_told_at_once() {
+    let dir = folder("at-once");
+    let render: RenderFactory = Box::new(|| Err(BackendError::new("E_GPU", "out of memory: 16 MB wanted", "")));
+    let mut s = Server::new(Config { render, ..Config::stub(dir.clone(), 0) });
+    assert!(!s.call("scene", &json!({"open": "r.kiln"})).1);
+    assert!(!s.call("edit", &json!({"kiln": "mesh b cube size=0.4\nobj Arm mesh=b pos=0,0,1"})).1);
+    let (t, _) = s.call("render", &json!({"mode": "pt", "frames": "0..23", "res": "64x36"}));
+    assert!(t.starts_with("job 1 failed pt ") && t.contains("E_GPU: out of memory: 16 MB wanted"), "{t}");
+    assert!(!t.contains("wait jobs="), "{t}");
+    s.jobs.add("pt".into(), 1);
+    let (t, _) = s.call("wait", &json!({"timeout": 0}));
+    assert!(t.starts_with("job 2 queued "), "{t}");
+    drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

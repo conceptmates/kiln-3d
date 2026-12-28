@@ -86,6 +86,9 @@ kiln parts add scene.kiln stone size=0.9 sharp=0.8 flat=0.5        # sharp 0 = r
   `detail=auto seen=12`. The scene keeps the word that came out; write `near`, `mid` or `far` to pin it. Moved the camera? Add again.
   The steps look alike where they change: covered sky and light of the crown differ by less than 2 % (pt, mean of six sides).
   A spruce has cards at every step, its needles are too many for shapes.
+- Leaves know how much sky they see. `kiln parts add` works it out when it makes a tree, spruce or bush (branches and leaves in the way,
+  the ground below), and the fast mode takes that much light of the sky off a leaf deep in a crown. Nothing to set; the sun and lamps
+  are not touched, and `pt` measures it itself. A tree added before kiln-parts 7 is bright inside in fast: add it again.
 - On cards `kiln parts add` writes the pictures once per project (`assets/parts/oak_leaf-*.png`) and makes the material `oak_leaf`,
   `birch_leaf` (bushes too) or `fir_needles`. The picture has no hue of its own, the shape gives it, so `autumn=` works with the same one.
   With `mat.leaf=Mine` a plain material gets the picture in a copy (`Mine_oak_leaf`); one that has a picture is used as it is and

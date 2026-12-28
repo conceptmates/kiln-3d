@@ -377,6 +377,39 @@ pub fn level(p: &Photo, l: &Skyline) -> Option<f32> {
     found.map(|f| f.1)
 }
 
+/// A skyline that is one straight line over most of the width is the horizon itself: the sea, a plain, a field. How high it is
+/// in the middle (0 to 1 from the top), how many degrees it falls to the right, and the part of the width that lies on it.
+pub fn horizon(p: &Photo, l: &Skyline) -> Option<[f32; 3]> {
+    let w = l.at.len();
+    let high = p.h as f32 / p.w as f32 * w as f32;
+    // in columns, from the middle
+    let at: Vec<[f32; 2]> = l.at.iter().enumerate().map(|(x, y)| [x as f32 - (w - 1) as f32 / 2.0, y * high]).collect();
+    let on = |a: f32, b: f32, near: f32| at.iter().filter(|p| (p[1] - a - b * p[0]).abs() <= near).collect::<Vec<_>>();
+    let mut best = (0, 0.0, 0.0);
+    for i in (0..w).step_by(6) {
+        for j in (i + w / 3..w).step_by(6) {
+            let b = (at[j][1] - at[i][1]) / (at[j][0] - at[i][0]);
+            let a = at[i][1] - b * at[i][0];
+            let n = on(a, b, 1.5).len();
+            if b.abs() < 0.12 && n > best.0 {
+                best = (n, a, b);
+            }
+        }
+    }
+    let (n, mut a, mut b) = best;
+    if (n as f32) < 0.6 * w as f32 {
+        return None;
+    }
+    for _ in 0..3 {
+        let v = on(a, b, 1.5);
+        let n = v.len().max(1) as f32;
+        let [mx, my] = [0, 1].map(|k| v.iter().map(|p| p[k]).sum::<f32>() / n);
+        b = v.iter().map(|p| (p[0] - mx) * (p[1] - my)).sum::<f32>() / v.iter().map(|p| (p[0] - mx).powi(2)).sum::<f32>().max(1.0);
+        a = my - b * mx;
+    }
+    Some([a / high, b.atan().to_degrees(), n as f32 / w as f32])
+}
+
 /// The picture for the sheet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sheet {
@@ -645,6 +678,19 @@ mod tests {
         let sky = s.sky.unwrap();
         assert!(sky[2] > 1.5 * sky[0] && (0.4..0.9).contains(&sky[2]), "{sky:?}");
         assert_eq!(at(1100), whole.px[700 * p.w + 640].map(|v| v));
+    }
+
+    #[test]
+    fn a_straight_skyline_is_the_horizon() {
+        // the sea, a little tilted, rocks before it on the right
+        let (w, h) = (640, 480);
+        let up = |x: usize| 190.0 + 0.03 * (x as f32 - 320.0) - if x > 470 { 0.5 * (x - 470) as f32 } else { 0.0 };
+        let px = (0..w * h).map(|i| if ((i / w) as f32) < up(i % w) { [170, 190, 220, 255] } else { [40, 60, 70, 255] }).collect();
+        let p = Photo { w, h, px, cut: false, plain: true };
+        let [y, fall, part] = horizon(&p, &skyline(&p).unwrap()).unwrap();
+        assert!((y - 190.0 / 480.0).abs() < 0.006 && (fall - 1.72).abs() < 0.2 && part > 0.65, "{y} {fall} {part}");
+        let p = hill([170, 190, 220].map(|x: u8| f32::from(x) / 255.0), [0.2, 0.25, 0.2]);
+        assert_eq!(horizon(&p, &skyline(&p).unwrap()), None);
     }
 
     #[test]

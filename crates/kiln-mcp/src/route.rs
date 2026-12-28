@@ -61,11 +61,5 @@ pub fn native(s: &Scene, ask: &Ask, [w, h]: [u32; 2]) -> FrameReq {
         NativeMode::Fast if ask.draft => 1,
         NativeMode::Fast => crate::tools::FAST_FINAL_SPP,
     });
-    FrameReq {
-        mode,
-        w,
-        h,
-        spp: spp.max(1),
-        denoise: ask.denoise.unwrap_or(s.render.denoise),
-    }
+    FrameReq::new(mode, [w, h], spp.max(1), ask.denoise.unwrap_or(s.render.denoise))
 }

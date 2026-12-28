@@ -10,12 +10,14 @@
 use crate::bark::Kind;
 use crate::build::{Sway, B};
 use crate::feather::{face, mix, mix3, ss, Corner, Rng, P3};
+use crate::open;
 use crate::params::{choice, int, len, num, ParamSpec, Params};
 use crate::sprig::{self, Card};
 use crate::Slot;
 use sculta_core::math::Vec3;
 use sculta_core::mesh::PolyMesh;
 use std::f64::consts::{PI, TAU};
+use std::sync::LazyLock;
 
 mod fern;
 pub(crate) use fern::{fern, P_FERN, S_FERN};
@@ -163,6 +165,8 @@ pub(crate) struct Plant {
     pub(crate) sway: Vec<Sway>,
     /// What the next vertices belong to.
     on: Piece,
+    /// The faces of each twig or card of leaves, for [`Plant::shade`].
+    crown: Vec<(std::ops::Range<usize>, open::Leaf)>,
 }
 
 /// One branch, twig, leaf or blade.
@@ -177,6 +181,21 @@ pub(crate) struct Piece {
 }
 
 impl Plant {
+    /// Leaves the faces since `from` are; `at` is their middle.
+    fn leafy(&mut self, from: usize, [at, up]: [P3; 2], area: f64, wide: f64) {
+        self.crown
+            .push((from..self.m.faces.len(), open::Leaf { at, up, area, wide }));
+    }
+
+    /// Writes on each leaf how much of the sky the others hide from it.
+    fn shade(&mut self) {
+        let (at, leaves): (Vec<_>, Vec<_>) = std::mem::take(&mut self.crown).into_iter().unzip();
+        for (faces, sky) in at.into_iter().zip(open::sky(&leaves)) {
+            let uvs = self.m.faces[faces].iter_mut().flat_map(|f| &mut f.uvs);
+            uvs.for_each(|uv| uv[0] += open::mark(sky));
+        }
+    }
+
     pub(crate) fn on(&self) -> &Piece {
         &self.on
     }
@@ -840,18 +859,21 @@ impl Crown {
                     let n = off(n, d);
                     let n = add(mul(n, f64::cos(roll)), mul(cross(n, d), f64::sin(roll)));
                     let sort = k + j + i;
+                    let (twig, from) = (&twigs[sort % 4], m.m.faces.len());
                     if lod > 0 {
-                        twigs[sort % 4].put(m, self.leaf, [o, d, n], k2, plain, (few, lod == 2));
-                        continue;
+                        twig.put(m, self.leaf, [o, d, n], k2, plain, (few, lod == 2));
+                    } else {
+                        Card {
+                            kind: self.leaf,
+                            sort,
+                            k: k2,
+                            spans: 3,
+                            fold: true,
+                        }
+                        .put(m, [o, d, n], c, [m.on.give[0], 0.0]);
                     }
-                    Card {
-                        kind: self.leaf,
-                        sort,
-                        k: k2,
-                        spans: 3,
-                        fold: true,
-                    }
-                    .put(m, [o, d, n], c, [m.on.give[0], 0.0]);
+                    let area = twig.area(self.leaf) * k2 * k2;
+                    m.leafy(from, [add(o, mul(d, 0.5 * w)), n], area, w);
                 }
                 o = add(o, add(mul(d, 0.88 * w), [0.0, 0.0, -0.12 * w]));
                 d = unit(add(d, [0.0, 0.0, -1.1]));
@@ -867,6 +889,7 @@ pub(crate) fn tree(p: &Params, b: &mut B) -> Result<(), String> {
     let mut m = Plant::default();
     if p.s("kind") == "fir" {
         fir(&mut m, h, wide, p.f("leaves"), p.f("autumn"), seed, lod);
+        m.shade();
         b.plant(m.m, m.sway);
         return Ok(());
     }
@@ -922,6 +945,7 @@ pub(crate) fn tree(p: &Params, b: &mut B) -> Result<(), String> {
         at = add(at, mul(d, h / 46.0));
     }
     c.build(&mut m, &mut w, seed, lod);
+    m.shade();
     b.plant(m.m, m.sway);
     Ok(())
 }
@@ -958,6 +982,7 @@ pub(crate) fn bush(p: &Params, b: &mut B) -> Result<(), String> {
         dead: None,
     }
     .build(&mut m, &mut wood, seed, detail(p));
+    m.shade();
     b.plant(m.m, m.sway);
     Ok(())
 }
@@ -1118,6 +1143,7 @@ fn fir(m: &mut Plant, h: f64, wide: f64, leaves: f64, autumn: f64, seed: u64, lo
 fn spray(m: &mut Plant, o: P3, d: P3, up: P3, l: f64, h: f64, lod: usize, c: P3, g: &mut Rng) {
     // cards one after the other along the twig, crossed
     let kind = Kind::Fir;
+    static NEEDLES: LazyLock<f64> = LazyLock::new(|| sprig::cover(Kind::Fir));
     let one = 0.93 * sprig::square(kind);
     let own = (h / 5.0).min(1.0).sqrt() * [1.0, 1.25, 2.6][lod];
     let n = (l / (one * own)).round().max(1.0);
@@ -1131,14 +1157,16 @@ fn spray(m: &mut Plant, o: P3, d: P3, up: P3, l: f64, h: f64, lod: usize, c: P3,
         for (j, a) in rolls.into_iter().enumerate() {
             let n = add(mul(up, a.cos()), mul(side, a.sin()));
             let give = [m.on.give[0] + m.on.give[1] * i as f64 * step, m.on.give[1]];
+            let (k, from) = (step / one * [1.0, 0.8][j], m.m.faces.len());
             Card {
                 kind,
                 sort: i + j + (q[2] * 4.0) as usize,
-                k: step / one * [1.0, 0.8][j],
+                k,
                 spans: [2, 2, 1][lod],
                 fold: false,
             }
             .put(m, [o, d, n], c, give);
+            m.leafy(from, [add(o, mul(d, 0.5 * step)), n], *NEEDLES * k * k, step);
         }
     }
 }

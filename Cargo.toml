@@ -23,6 +23,7 @@ parry3d-f64 = { opt-level = 3 }
 glam = { opt-level = 3 }
 # follows thousands of points
 kiln-track = { opt-level = 3 }
+kiln-tune = { opt-level = 3 }
 nalgebra = { opt-level = 3 }
 
 [profile.release]

@@ -21,7 +21,7 @@ pub mod ramp;
 pub mod spec;
 
 pub use cpu::{object_random, At, Look, Voronoi};
-pub use compile::{compile, emits, is_vec, vecs, Image, Program};
+pub use compile::{compile, emits, is_vec, vecs, whole, Image, Program};
 pub use own::{own_slot, with_pictures};
 pub use parse::{graph, squeeze, MatError};
 pub use spec::help;

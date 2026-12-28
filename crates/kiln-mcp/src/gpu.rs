@@ -1,11 +1,15 @@
 //! The `kiln-render` backend (feature `render`): one resident GPU session, scene loaded once,
 //! edits applied as change sets.
 use crate::backend::*;
+use crate::jobs::{Jobs, NativeWork};
+use crate::tune::{Call, Tuned};
 use kiln_ir::Scene;
 use kiln_oracle::Image;
 use kiln_render::{Assets, Mp4Writer, RenderRequest, Session, ShotId, VideoOptions};
+use kiln_tune::{Ask, Got};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Resident `kiln-render` session: one scene, or the scenes of a video edit ([`EditScenes`]).
@@ -32,6 +36,13 @@ pub struct GpuRender {
     /// What the next [`RenderBackend::sync`] is for, and what the last one was for.
     asked: Only,
     only: Only,
+    /// For a tuned film: samples of test pictures, and frames that were drawn before their turn, to test them.
+    sums: Vec<kiln_render::Sum>,
+    early: Vec<(i32, FrameReq, Image)>,
+    /// Frames that the shutter is open for a test picture; `None`: as the scene says.
+    open: Option<f64>,
+    /// Seconds that test pictures waited for the driver, before the first picture in their mode.
+    waited: f64,
 }
 
 /// A resident scene.
@@ -70,6 +81,8 @@ const PARTS: usize = 8;
 /// A scene with rigs: kept before lowering, posed again for every frame it changes on.
 struct RigState {
     pre: Scene,
+    /// `pre` without its meshes, when a bone or a `con` line leads one of its cameras.
+    eye: Option<Scene>,
     anim: kiln_oracle::Anim,
     cache: crate::riglower::RigCache,
     animated: bool,
@@ -80,8 +93,11 @@ fn conv(e: kiln_render::RenderError) -> BackendError {
     let code = e.kind.code();
     let hint = match code {
         "E_NO_GPU" => "no Vulkan ray-query GPU here; use render mode=blender",
-        "E_ENCODE" if cfg!(target_os = "macos") => "check ffmpeg with h264_videotoolbox",
-        "E_ENCODE" => "check ffmpeg with h264_nvenc",
+        "E_ENCODE" => kiln_io::film::card_full(&e.message).unwrap_or(if cfg!(target_os = "macos") {
+            "check ffmpeg with h264_videotoolbox"
+        } else {
+            "check ffmpeg with h264_nvenc"
+        }),
         _ => "",
     };
     BackendError::new(code, e.message, hint)
@@ -121,6 +137,10 @@ impl GpuRender {
             told: Default::default(),
             asked: None,
             only: None,
+            sums: vec![],
+            early: vec![],
+            open: None,
+            waited: 0.0,
         })
     }
 
@@ -147,15 +167,35 @@ impl GpuRender {
         }
     }
 
-    /// The scene at `frame` (between two frames too), the shutter open for `open` frames (`None`: as the scene says).
-    fn picture(&mut self, frame: f64, open: Option<f64>, req: &FrameReq) -> Result<kiln_render::Frame, BackendError> {
+    /// Everything stands as it does at `frame` (between two frames too), the shutter open for `open` frames (`None`: as the scene
+    /// says).
+    fn stand(&mut self, frame: f64, open: Option<f64>) -> Result<(), BackendError> {
         let own = self.on.part.as_ref().map_or(0.0, |p| f64::from(p.scene.render.shutter));
         let more = open.map_or(0.0, |o| (o - own).max(0.0));
         self.need(&[(frame - more).floor() as i32, (frame + more).ceil() as i32])?;
         self.at(frame)?;
         self.s.set_shutter(open);
         let fps = self.s.timeline().map_err(conv)?.fps;
-        self.s.set_time(frame / fps.max(1e-6)).map_err(conv)?;
+        self.s.set_time(frame / fps.max(1e-6)).map(drop).map_err(conv)
+    }
+
+    fn grain(&mut self, frame: f64, req: &FrameReq) -> Result<(), BackendError> {
+        let f = frame.floor() as i32;
+        let goes = req.own_grain && self.led(f - 1) && self.led(f);
+        self.s.set_grain(req.own_grain.then_some(frame), goes).map_err(conv)
+    }
+
+    /// Does a camera that a bone or a `con` line leads go from frame `f` to the next one? The session sees each pose by itself.
+    fn led(&self, f: i32) -> bool {
+        let Some((r, eye)) = self.on.rig.as_ref().and_then(|r| Some((r, r.eye.as_ref()?))) else { return false };
+        let at = |f: i32| crate::riglower::camera(eye, &self.on.dir, &r.anim, f);
+        at(f) != at(f + 1)
+    }
+
+    /// The scene at `frame`, see [`GpuRender::stand`].
+    fn picture(&mut self, frame: f64, open: Option<f64>, req: &FrameReq) -> Result<kiln_render::Frame, BackendError> {
+        self.stand(frame, open)?;
+        self.grain(frame, req)?;
         // the first picture in a mode waits for the driver to compile the renderer: [`crate::first`]
         let before = kiln_render::prepared_secs();
         let t = Instant::now();
@@ -171,12 +211,14 @@ impl GpuRender {
                 t.elapsed().as_secs_f64() * 1e3,
             );
         }
-        if self.drawn.contains(&req.mode) && req.spp > 1 {
+        // a frame of a tuned film has few samples: what else a picture costs would count as theirs
+        if self.drawn.contains(&req.mode) && req.spp > 1 && !req.own_grain {
             crate::first::timed(req.mode, [req.w, req.h], req.spp, t.elapsed().as_secs_f64());
         }
         if !self.drawn.contains(&req.mode) {
             self.drawn.push(req.mode);
-            crate::first::done(req.mode, kiln_render::prepared_secs() - before);
+            let tests = if req.mode == NativeMode::Pt { std::mem::take(&mut self.waited) } else { 0.0 };
+            crate::first::done(req.mode, kiln_render::prepared_secs() - before + tests);
         }
         Ok(f)
     }
@@ -188,9 +230,58 @@ impl GpuRender {
             NativeMode::Fast => RenderRequest::fast(r.w, r.h),
             NativeMode::Pt => RenderRequest {
                 denoise: r.denoise,
+                poses: r.poses,
+                fewer: r.own_grain,
                 ..RenderRequest::pt(r.w, r.h, r.spp)
             },
         }
+    }
+
+    /// See [`RenderBackend::test`].
+    fn tried(&mut self, ask: &Ask, req: &FrameReq) -> Result<Got, BackendError> {
+        let gone = || BackendError::new("E_TUNE", "the samples of a test picture are not there", "");
+        let secs = |t: kiln_render::Secs| kiln_tune::Secs { wall: t.wall, trace: t.trace, denoise: t.denoise };
+        let frame = match ask {
+            Ask::Scout(f) | Ask::Trace { frame: f, .. } | Ask::Finish { frame: f, .. } | Ask::Map { frame: f, .. } | Ask::Film { frame: f, .. } => *f,
+            Ask::Rows => return Err(gone()),
+            Ask::Forget => {
+                self.sums.clear();
+                return Ok(Got::Done);
+            }
+        };
+        self.stand(f64::from(frame), self.open)?;
+        Ok(match ask {
+            Ask::Trace { set, seed, area, .. } => {
+                let area: Vec<_> = area.iter().map(|r| kiln_render::Tile { x: r.x, y: r.y, w: r.side, h: r.side }).collect();
+                let (sum, t) = self.s.trace_raw(&Self::req(&crate::tune::with(req, set)), *seed, &area).map_err(conv)?;
+                self.sums.push(sum);
+                Got::Sum(self.sums.len() - 1, secs(t))
+            }
+            Ask::Finish { ground, add, with_ground, crop, .. } => {
+                let ground = self.sums.get(*ground).ok_or_else(gone)?;
+                let add: Vec<_> = add.iter().map(|i| self.sums.get(*i).ok_or_else(gone)).collect::<Result<_, _>>()?;
+                let (f, t) = self.s.finish_raw(&Self::req(req), ground, &add, *with_ground).map_err(conv)?;
+                Got::Pics(crate::tune::cut(f.width as usize, &f.rgba, crop), secs(t))
+            }
+            Ask::Map { sum, .. } => {
+                let sum = self.sums.get(*sum).ok_or_else(gone)?;
+                let [fine, way] = self.s.map(&Self::req(req), sum, kiln_tune::places::unit([req.w, req.h])).map_err(conv)?;
+                Got::Map { fine, way }
+            }
+            Ask::Film { set, .. } => {
+                let req = crate::tune::with(req, set);
+                self.grain(f64::from(frame), &req)?;
+                let (f, sum, t) = self.s.render_raw(&Self::req(&req)).map_err(conv)?;
+                self.sums.push(sum);
+                // drawn once more it is wanted as it is now; a film with `still=auto` takes none of them
+                self.early.retain(|e| e.0 != frame);
+                if !self.still {
+                    self.early.push((frame, req, Image { w: f.width, h: f.height, rgba: f.rgba }));
+                }
+                Got::Sum(self.sums.len() - 1, secs(t))
+            }
+            _ => Got::Scout(self.s.scout(&Self::req(req)).map_err(conv)?),
+        })
     }
 
     /// Upload `scene`: change sets against the last upload when possible, else a full load.
@@ -442,6 +533,7 @@ impl RenderBackend for GpuRender {
             self.on.dir = dir.to_path_buf();
             self.on.rig = Some(RigState {
                 animated: crate::riglower::animated(&pre),
+                eye: crate::riglower::led_cameras(&pre),
                 pre,
                 anim,
                 cache: self.on.rig.take().map(|r| r.cache).unwrap_or_default(),
@@ -458,6 +550,9 @@ impl RenderBackend for GpuRender {
     }
     fn afresh(&mut self) {
         self.s.reset_history();
+        if self.filming {
+            self.s.set_still(true); // without the clean picture of the frames before
+        }
     }
     fn frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError> {
         // one frame alone is always traced in full
@@ -510,12 +605,13 @@ impl RenderBackend for GpuRender {
         &mut self,
         frames: &[i32],
         fps: f32,
-        req: &FrameReq,
+        req: &dyn Fn(i32) -> FrameReq,
         out: &Path,
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         between: &mut crate::backend::Between,
     ) -> Result<(), BackendError> {
-        let r = self.film_start(frames, req).and_then(|()| self.film(frames, fps, req, out, each, between));
+        let first = req(frames.first().copied().unwrap_or(0));
+        let r = self.film_start(frames, &first).and_then(|()| self.film(frames, fps, req, out, each, between));
         self.film_end(r.is_ok());
         r
     }
@@ -526,6 +622,10 @@ impl RenderBackend for GpuRender {
         self.need(frames)
     }
     fn film_frame(&mut self, frame: i32, req: &FrameReq) -> Result<Image, BackendError> {
+        // a film with `still=auto` needs its frames one after the other
+        if let Some(i) = self.early.iter().position(|e| (e.0, e.1) == (frame, *req)).filter(|_| !self.filming) {
+            return Ok(self.early.swap_remove(i).2);
+        }
         let f = self.picture(f64::from(frame), None, req)?;
         if let Some(s) = self.s.last_still().filter(|_| self.filming) {
             self.sum.borrow_mut().add(s);
@@ -542,6 +642,49 @@ impl RenderBackend for GpuRender {
         if !ok {
             self.sum.take();
         }
+    }
+    fn can_test(&self) -> bool {
+        self.s.oidn().is_ok()
+    }
+    fn rows(&mut self, frames: &[i32], req: &FrameReq) -> Result<Vec<kiln_tune::Row>, BackendError> {
+        let Some(first) = frames.first() else { return Ok(vec![]) };
+        self.need(frames)?;
+        self.stand(f64::from(*first), self.open)?;
+        let all: Vec<i64> = frames.iter().map(|f| i64::from(*f)).collect();
+        let rows = self.s.ahead(&all, &Self::req(req)).map_err(conv)?;
+        // a figure is posed for each frame by itself: the session does not see it move
+        let posed = self.on.rig.as_ref().is_some_and(|r| r.animated);
+        let row = |r: kiln_render::Ahead| kiln_tune::Row {
+            frame: r.frame as i32,
+            way: r.way,
+            open: r.open,
+            poses: r.poses,
+            camera_moves: r.camera_moves || self.led(r.frame as i32),
+            things_move: r.things_move || posed,
+            lamps_change: r.lamps_change,
+            goes: r.goes,
+        };
+        Ok(rows.into_iter().map(row).collect())
+    }
+    fn test(&mut self, ask: &Ask, req: &FrameReq) -> Result<Got, BackendError> {
+        self.s.hold_still(true);
+        let before = kiln_render::prepared_secs();
+        let r = self.tried(ask, req);
+        if !self.drawn.contains(&req.mode) {
+            self.waited += kiln_render::prepared_secs() - before;
+        }
+        self.s.hold_still(!self.filming);
+        r
+    }
+    fn tested(&mut self) {
+        self.sums.clear();
+        self.early.clear();
+    }
+    fn machine(&self) -> [String; 2] {
+        let kind = kiln_render::ENGINE.rsplit('-').next().unwrap_or_default();
+        let build = kiln_io::film::build() & 0xffff;
+        let card = self.s.device_name().split_whitespace().collect::<Vec<_>>().join("-").to_lowercase();
+        [format!("{kind}-{build:04x}"), format!("{card} {kind} build={build:04x}")]
     }
     fn layers(&mut self, ask: Option<&crate::layerfile::Ask>) -> Result<(), BackendError> {
         crate::layerfile::want(&mut self.s, ask)
@@ -568,7 +711,7 @@ impl GpuRender {
         &mut self,
         frames: &[i32],
         fps: f32,
-        req: &FrameReq,
+        req: &dyn Fn(i32) -> FrameReq,
         out: &Path,
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         between: &mut crate::backend::Between,
@@ -577,9 +720,10 @@ impl GpuRender {
             fps: fps as f64,
             ..Default::default()
         };
-        let mut w = Mp4Writer::start(out, req.w, req.h, &opts).map_err(conv)?;
+        let size = req(frames.first().copied().unwrap_or(0));
+        let mut w = Mp4Writer::start(out, size.w, size.h, &opts).map_err(conv)?;
         for f in frames {
-            let img = self.film_frame(*f, req)?;
+            let img = self.film_frame(*f, &req(*f))?;
             each(*f, &img)?;
             w.push(img.rgba).map_err(conv)?;
             match between(self) {
@@ -613,6 +757,10 @@ pub struct EditScenes {
     fast: Option<f64>,
     probed: bool,
     tell: Option<Tell>,
+    /// The job that draws the edit: it says what is tested, and may be told to stop.
+    pub(crate) job: Option<(Arc<Jobs>, u32)>,
+    /// `kiln tune`: tests, no picture; `true`: as if nothing was ever tested.
+    only: Option<bool>,
     /// Print what the scenes say, for example what a liquid took.
     loud: bool,
 }
@@ -635,6 +783,15 @@ pub struct Cost {
 
 struct EditShot {
     req: FrameReq,
+    /// What its frames are drawn with.
+    tune: Tuned,
+    /// The film that is tested before its first picture, once.
+    film: Option<NativeWork>,
+    /// The file of its scene, for people.
+    name: String,
+    /// Frames of the scene that the whole edit shows, and the longest time the shutter is open for one of them.
+    frames: Vec<i32>,
+    open: f64,
     /// Pictures the edit takes of it, and the scene frames they lie between (baked before the first one).
     all: usize,
     span: Option<[i32; 2]>,
@@ -698,6 +855,9 @@ impl EditScenes {
             Some(s) if is_pt(s) => Some(shot),
             _ => self.shots.iter().position(is_pt),
         };
+        if let Some(i) = i {
+            self.tests(i)?;
+        }
         let (Some(i), Some(gpu)) = (i, self.gpu.as_mut()) else {
             return Ok(());
         };
@@ -719,9 +879,102 @@ impl EditScenes {
         // the second one: the first builds pipelines
         self.fast = one(&fast).and_then(|_| one(&fast)).ok();
         if i != shot {
-            s.probe = Some(one(&s.req)?);
+            s.probe = Some(one(&s.tune.req((a + b) / 2, s.req))?);
         }
         Ok(())
+    }
+
+    /// Before the first picture of scene `i`: tests find out what its pictures are drawn with, when Kiln is to choose.
+    fn tests(&mut self, i: usize) -> Result<(), BackendError> {
+        let (Some(s), Some(gpu)) = (self.shots.get_mut(i), self.gpu.as_mut()) else { return Ok(()) };
+        // nobody said which pictures come: they are single ones
+        let Some(mut w) = s.film.take().filter(|_| s.all > 0) else { return Ok(()) };
+        w.frames.clone_from(&s.frames);
+        gpu.switch(i)?;
+        if let Some(span) = s.span {
+            gpu.need(&span)?;
+        }
+        gpu.open = crate::tune::played(&w.scene, s.open);
+        if let Some(c) = w.tune.as_mut() {
+            c.open = gpu.open;
+        }
+        let none = Jobs::default();
+        let jobs = self.job.as_ref().map_or(&none, |j| &*j.0);
+        let mut next = |_: &mut dyn RenderBackend| Ok(false);
+        let found = crate::tune::tuned(gpu, &w, &w.scene, jobs, &mut next).and_then(|mut t| {
+            t.all(gpu, &w, jobs, &mut next)?;
+            Ok(t)
+        });
+        gpu.tested();
+        gpu.open = None;
+        match found {
+            Ok(t) => s.tune = t,
+            // the edit stops after this picture, and keeps what it has
+            Err(e) if e.code == "E_STOPPED" && self.only.is_none() => {}
+            Err(e) => return Err(e),
+        }
+        // without a film the tests are all there is
+        if let Some(e) = s.tune.failed().filter(|_| self.only.is_some()) {
+            return Err(e);
+        }
+        if self.loud {
+            s.tune.said(&s.frames).lines().filter(|l| !l.is_empty()).for_each(|l| eprintln!("{}: {l}", s.name));
+        }
+        Ok(())
+    }
+
+    /// `kiln tune` for an edit: its scenes are tested one after the other, and nothing is drawn. What a reply says then.
+    pub(crate) fn alone(job: (Arc<Jobs>, u32), doc: &kiln_lang::seq::Doc, dir: &Path, opts: &kiln_seq::Options, again: bool) -> Result<String, kiln_seq::Error> {
+        let (_, size, [first, last]) = kiln_seq::settings(doc, opts)?;
+        let mut me = EditScenes { job: Some(job), only: Some(again), ..EditScenes::default() };
+        let mut out = String::new();
+        for s in kiln_seq::sources::shown(&doc.seq, doc.scene.as_ref(), dir, first..=last)? {
+            if s.pictures.is_empty() || crate::route::native(&s.scene, &ask(opts), size).mode != NativeMode::Pt {
+                continue;
+            }
+            let i = kiln_seq::SceneRender::load(&mut me, &s.scene, &s.dir, size, opts)?;
+            kiln_seq::SceneRender::comes_from(&mut me, i, s.file.as_deref().or(opts.file.as_deref()), s.cam.as_deref());
+            kiln_seq::SceneRender::shows(&mut me, i, &s.pictures, false, s.louder.as_deref());
+            kiln_seq::SceneRender::expect(&mut me, i, &s.pictures);
+            me.tests(i).map_err(|mut e| {
+                e.msg = format!("{}: {}", me.shots[i].name, e.msg);
+                seq_err(e)
+            })?;
+            // the next one needs the room
+            me.gpu.as_mut().map_or(Ok(()), GpuRender::free).map_err(seq_err)?;
+            let (e, cam) = (&me.shots[i], s.cam.map(|c| format!(" cam={c}")).unwrap_or_default());
+            e.tune.said(&e.frames).lines().filter(|l| !l.is_empty()).for_each(|l| out += &format!("\n{}{cam}: {l}", e.name));
+            e.tune.lost(&e.name).iter().for_each(|l| out += &format!("\n{l}"));
+        }
+        if out.is_empty() {
+            out += "\nnot tuned: these frames of the edit show no scene that is drawn with pt";
+        }
+        Ok(out)
+    }
+
+    /// What was found out about the scenes, as lines of a reply.
+    pub fn said(&self) -> String {
+        let brief: Vec<_> = self.shots.iter().map(|s| (s, s.tune.brief(&s.frames))).collect();
+        let names = |of: &mut dyn Iterator<Item = &EditShot>| {
+            let mut all: Vec<&str> = vec![];
+            of.for_each(|s| if !all.contains(&s.name.as_str()) { all.push(&s.name) });
+            all.join(" ")
+        };
+        let mut out = String::new();
+        let known: Vec<_> = brief.iter().filter_map(|(s, (secs, _))| Some((*s, (*secs)?))).collect();
+        if !known.is_empty() {
+            let n: f64 = known.iter().map(|(s, _)| s.all as f64).sum();
+            let mean = |k: usize| crate::tune::short(known.iter().map(|(s, secs)| secs[k] * s.all as f64).sum::<f64>() / n.max(1.0));
+            let look = if known.iter().all(|(s, _)| s.tune.closed().is_none()) { "; inspect what=tune" } else { "" };
+            out += &format!("\ntuned: {} s a picture, plain about {}{look}", mean(0), mean(1));
+        }
+        let mut told: Vec<&String> = vec![];
+        brief.iter().flat_map(|b| &b.1 .1).for_each(|l| if !told.contains(&l) { told.push(l) });
+        for l in told.into_iter().take(3) {
+            let files = names(&mut brief.iter().filter(|b| b.1 .1.contains(l)).map(|b| b.0));
+            out += &format!("\n{files}: {l}");
+        }
+        out
     }
 
     fn cost(&self) -> Cost {
@@ -755,6 +1008,11 @@ fn seq_err(e: BackendError) -> kiln_seq::Error {
     kiln_seq::Error::new(e.code, e.msg, e.hint)
 }
 
+/// What the call says about the scenes of an edit.
+fn ask(opts: &kiln_seq::Options) -> crate::route::Ask {
+    crate::route::Ask { mode: opts.mode.and_then(NativeMode::of), spp: opts.spp, denoise: opts.denoise, draft: opts.draft }
+}
+
 impl kiln_seq::SceneRender for EditScenes {
     fn load(
         &mut self,
@@ -763,13 +1021,7 @@ impl kiln_seq::SceneRender for EditScenes {
         size: [u32; 2],
         opts: &kiln_seq::Options,
     ) -> Result<usize, kiln_seq::Error> {
-        let ask = crate::route::Ask {
-            mode: opts.mode.and_then(NativeMode::of),
-            spp: opts.spp,
-            denoise: opts.denoise,
-            draft: opts.draft,
-        };
-        let req = crate::route::native(scene, &ask, size);
+        let req = crate::route::native(scene, &ask(opts), size);
         let gpu = match &mut self.gpu {
             Some(g) => g,
             g => g.insert(GpuRender::new().map_err(seq_err)?),
@@ -781,8 +1033,34 @@ impl kiln_seq::SceneRender for EditScenes {
             gpu.told().lines().filter(|l| !l.is_empty()).for_each(|l| eprintln!("{l}"));
         }
         gpu.s.warm(&GpuRender::req(&req)).map_err(|e| seq_err(conv(e)))?;
+        let (pt, spp) = (req.mode == NativeMode::Pt, opts.spp.is_some());
+        let (only, again) = (self.only.is_some(), self.only == Some(true));
+        let film = |scene: &Scene| NativeWork {
+            scene: Arc::new(scene.clone()),
+            dir: dir.to_path_buf(),
+            frames: vec![],
+            fps: scene.timeline.fps,
+            req,
+            out: None,
+            video: true,
+            keep_image: false,
+            inline: false,
+            stills: vec![],
+            layers: None,
+            job: self.job.as_ref().map(|j| j.1),
+            reply: None,
+            review: None,
+            probe: None,
+            tune: Some(Call { spp, edit: true, only, again, louder: opts.comp.is_some().then(|| "finish= is laid over its pictures".into()), ..Call::default() }),
+        };
         self.shots.push(EditShot {
             req,
+            // a sheet or one picture: `tune` lines are for films
+            tune: if pt && !opts.draft { Tuned::of(scene, spp) } else { Tuned::default() },
+            film: (pt && (only || crate::tune::on(scene))).then(|| film(scene)),
+            name: scene.name.clone(),
+            frames: vec![],
+            open: 0.0,
             all: 0,
             span: None,
             done: 0,
@@ -794,16 +1072,37 @@ impl kiln_seq::SceneRender for EditScenes {
         Ok(shot)
     }
 
-    fn expect(&mut self, shot: usize, pictures: usize, [a, b]: [f64; 2]) {
-        if let Some(s) = self.shots.get_mut(shot) {
-            s.all = s.done + pictures;
-            s.span = Some([a.floor() as i32, b.ceil() as i32]);
+    fn comes_from(&mut self, shot: usize, file: Option<&Path>, cam: Option<&str>) {
+        let (Some(s), Some(file)) = (self.shots.get_mut(shot), file) else { return };
+        s.name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if let Some(c) = s.film.as_mut().and_then(|w| w.tune.as_mut()) {
+            (c.file, c.cam) = (file.to_path_buf(), cam.unwrap_or_default().to_string());
         }
+    }
+
+    fn shows(&mut self, shot: usize, pictures: &[[f64; 2]], begun: bool, louder: Option<&str>) {
+        let Some(s) = self.shots.get_mut(shot) else { return };
+        // the same frames whatever is drawn already: a result is one for all of them
+        (s.frames, s.open) = crate::tune::taken(pictures);
+        if let Some(c) = s.film.as_mut().and_then(|w| w.tune.as_mut()) {
+            c.begun = begun;
+            if let Some(l) = louder {
+                c.louder = Some(l.to_string());
+            }
+        }
+    }
+
+    fn expect(&mut self, shot: usize, pictures: &[[f64; 2]]) {
+        let Some(s) = self.shots.get_mut(shot) else { return };
+        s.all = s.done + pictures.len();
+        let first = pictures.iter().map(|[at, open]| at - open).fold(f64::MAX, f64::min);
+        let last = pictures.iter().map(|[at, open]| at + open).fold(f64::MIN, f64::max);
+        s.span = Some([first.floor() as i32, last.ceil() as i32]);
     }
 
     fn picture(&mut self, shot: usize, frame: f64, open: f64, cut: bool) -> Result<kiln_seq::scenes::Picture, kiln_seq::Error> {
         let none = || kiln_seq::Error::new("E_RENDER", format!("no scene {shot}"), "");
-        self.probe(shot).map_err(seq_err)?;
+        self.tests(shot).and_then(|()| self.probe(shot)).map_err(seq_err)?;
         let gpu = self.gpu.as_mut().ok_or_else(none)?;
         let s = self.shots.get_mut(shot).ok_or_else(none)?;
         gpu.switch(shot).map_err(seq_err)?;
@@ -814,13 +1113,12 @@ impl kiln_seq::SceneRender for EditScenes {
             gpu.s.reset_history();
         }
         let t = crate::jobs::Clock::start();
-        let f = gpu.picture(frame, Some(open), &s.req).map_err(seq_err)?;
+        let f = gpu.picture(frame, Some(open), &s.tune.req(frame.floor() as i32, s.req)).map_err(seq_err)?;
         let secs = t.secs();
         s.done += 1;
         if s.done == 1 {
             s.first = secs;
-            let mode = if s.req.mode == NativeMode::Pt { "pt" } else { "fast" };
-            s.label = format!("{mode} spp={}{}", s.req.spp, gpu.denoised(&s.req));
+            s.label = format!("{} {}{}", s.req.mode.as_str(), s.tune.label(&s.frames, s.req), gpu.denoised(&s.req));
         } else {
             s.rest += secs;
         }
@@ -849,5 +1147,15 @@ impl kiln_seq::SceneRender for EditScenes {
             }
         }
         v.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_encoder_without_memory_is_told_from_a_missing_one() {
+        let hint = |m: &str| super::conv(kiln_render::RenderError::new(kiln_render::ErrorKind::Encode, m)).hint;
+        assert!(hint("ffmpeg exit 1: OpenEncodeSessionEx failed: out of memory (10)").contains("memory is full"));
+        assert!(hint("ffmpeg exit 1: No capable devices found").starts_with("check ffmpeg with "));
     }
 }

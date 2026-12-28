@@ -45,6 +45,13 @@ pub(crate) fn fewer_poses(n: u32, px: f32) -> u32 {
     step.map_or(n, |s| n.min((px / s).ceil().max(8.0) as u32))
 }
 
+/// Moments that share `spp` samples when `n` are wanted. `fewer`: of the two counts that fit the samples the smaller one, when
+/// it is three quarters of the wish and 16 or more. Every moment costs an update of all ray trees.
+pub(crate) fn moments(spp: u32, n: u32, fewer: bool) -> u32 {
+    let all = jolteon_gpu::kiln_motion_split(spp, n).0;
+    if fewer && all != n && 2 * all >= 3 * n && all >= 32 { all / 2 } else { all }
+}
+
 /// Times (seconds) of `n` poses: the middles of `n` equal parts of the shutter interval around `centre`.
 ///
 /// ```
@@ -381,6 +388,16 @@ mod tests {
         let mut m = Mat4::IDENTITY;
         m.cols[3][0] = x;
         FrameDeltas { transforms: vec![(0, m)], ..Default::default() }
+    }
+
+    #[test]
+    fn a_tuned_film_takes_the_smaller_count_of_moments() {
+        let row = |n, fewer| [64, 48, 32, 24, 16, 12, 8].map(|spp| moments(spp, n, fewer));
+        // the second row of each is that of `poses` in kiln-tune
+        assert_eq!([row(64, false), row(64, true)], [[64, 96, 64, 96, 64, 96, 64], [64, 48, 64, 48, 64, 48, 64]]);
+        assert_eq!([row(32, false), row(32, true)], [[32, 32, 32, 48, 32, 48, 32], [32, 32, 32, 24, 32, 24, 32]]);
+        // hardly blurred: nothing to save
+        assert_eq!([row(16, true), row(13, true)], [row(16, false), row(13, false)]);
     }
 
     #[test]

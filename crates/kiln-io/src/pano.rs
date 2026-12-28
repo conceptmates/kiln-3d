@@ -6,6 +6,7 @@
 //! A film (`pano=drive.mp4`, or numbered pictures `drive_####.jpg`) goes on with the scene: dome and ground show its picture of
 //! the frame ([`Reel`]). Its light is the mean of a few of its pictures and stays: light measured anew for each would flicker.
 
+use crate::{deep::Deep, snap::Eye, stand::Stands};
 use crate::{glb::Assets, load, Error};
 use kiln_ir::{AssetRef, Filter, Id, LightKind, Material, Mesh, MeshData, MeshInst, MeshSrc, ObjKind, Object, Pano, PrimData, Prop, Scene, Tex, TexSlot, Timeline, Wrap};
 use rayon::prelude::*;
@@ -29,6 +30,14 @@ const SUN: f32 = 10.0;
 /// The part of the light that usual ground (grass, soil, a road) gives back, and the least it does.
 const GROUND: f64 = 0.12;
 const DARK: f64 = 0.08;
+/// The light on flat ground where a photo was taken, W/m2: cameras choose their exposure so that it comes out about the same. In
+/// photos taken inside eight 360 pictures whose light is known it was 2.9 to 9.2, however dark the ground was.
+const DAY: f64 = 4.4;
+/// The bright parts of a photo (all but 5% are darker) of a dark place, and the part of the light that the whitest ground gives back.
+const DIM: f64 = 0.2;
+const SNOW: f64 = 0.8;
+/// How much of its light is still there when a sun lamp of the scene takes over: that of the sky beside a real sun.
+const SHADE: f64 = 0.35;
 /// The brightest a photo's sky gets as light: under a white sky the ground has a fifth of its brightness, not a hundredth.
 const WHITE: f32 = 6.0;
 /// Half the width of the sun that is put back into a photo, radians.
@@ -54,7 +63,7 @@ pub(crate) fn to_srgb(x: f32) -> f32 {
 }
 
 /// The direction of a place in the picture.
-fn dir(u: f64, v: f64) -> D3 {
+pub(crate) fn dir(u: f64, v: f64) -> D3 {
     let (phi, up) = (PI - u * TAU, (0.5 - v) * PI);
     [up.cos() * phi.cos(), up.cos() * phi.sin(), up.sin()]
 }
@@ -156,10 +165,10 @@ impl Map {
     }
 
     /// The same as a JPEG.
-    fn jpeg(&self, k: f32, from: usize) -> Vec<u8> {
+    fn jpeg(&self, k: f32, from: usize, quality: u8) -> Vec<u8> {
         let b = self.bytes::<3>(k, from);
         let mut out = vec![];
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
         let done = image::ImageEncoder::write_image(enc, &b, self.w as u32, (self.h - from) as u32, image::ExtendedColorType::Rgb8);
         done.map(|()| out).unwrap_or_default()
     }
@@ -314,12 +323,15 @@ pub struct Facts {
     files: [String; 4],
     /// Of a film: how many pictures it has for the scene, and how many stops its light changes.
     pub film: Option<(usize, f32)>,
+    /// Of an ordinary photo: how it was taken.
+    pub photo: Option<Eye>,
 }
 
 fn put(f: &Facts) -> String {
     let sun = f.sun.map(|s| serde_json::json!({"dir": s.dir, "power": s.power, "color": s.color}));
     serde_json::json!({"size": f.size, "hdr": f.hdr, "seam": f.seam, "pole": f.pole, "horizon": f.horizon, "foot": f.foot, "sun": sun, "sunny": f.sunny,
-        "under": f.under, "haze": f.haze, "ground": f.ground, "flat": f.flat, "parts": f.parts, "files": f.files, "film": f.film})
+        "under": f.under, "haze": f.haze, "ground": f.ground, "flat": f.flat, "parts": f.parts, "files": f.files, "film": f.film,
+        "photo": f.photo.map(|e| (e.size, e.mm, e.known, e.horizon, e.edge, e.roll, e.ground))})
     .to_string()
 }
 
@@ -353,6 +365,9 @@ fn got(t: &str) -> Option<Facts> {
         parts: two("parts")?,
         files: files.try_into().ok()?,
         film: all::<2>(&j["film"]).map(|[n, stops]| (n as usize, stops as f32)),
+        photo: serde_json::from_value::<Option<([usize; 2], f32, bool, f32, Option<[f32; 2]>, f32, Option<[f32; 3]>)>>(j["photo"].clone())
+            .ok()?
+            .map(|(size, mm, known, horizon, edge, roll, ground)| Eye { size, mm, known, horizon, edge, roll, ground }),
     })
 }
 
@@ -435,8 +450,29 @@ fn foot(m: &Map) -> Option<[f32; 3]> {
     Some([n / 4, n / 2, 3 * n / 4].map(|i| on[i].0 as f32 * 180.0 / 512.0))
 }
 
-/// The sun in a photo: the middle of a small bright spot in the upper half that burnt out.
-fn burnt(seen: &Map) -> Option<D3> {
+/// Is the burnt-out spot around `mid`, `part` steradians large, a sun with its glare? Then it is bright all round it and darker
+/// everywhere further out. White cloud, sky between leaves, a window and snow are not so (45 photos, one with a sun).
+fn glares(s: &Map, mid: D3, part: f64, most: f32) -> bool {
+    let r = (part / PI).sqrt().to_degrees();
+    let (mut near, mut out) = ([0.0f64; 2], [0.0f64; 2]);
+    for (i, p) in s.px.iter().enumerate() {
+        let c = s.dir(i).iter().zip(mid).map(|(a, b)| a * b).sum::<f64>().clamp(-1.0, 1.0).acos().to_degrees() - r;
+        let (to, lit) = if (0.15 * r..3.0).contains(&c) {
+            (&mut near, lum(*p) > 0.7 * most)
+        } else if (8.0..14.0).contains(&c) {
+            (&mut out, lum(*p) > 0.85 * most)
+        } else {
+            continue;
+        };
+        let k = s.row(i / s.w).1;
+        *to = [to[0] + k, to[1] + if lit { k } else { 0.0 }];
+    }
+    r > 2.0 && mid[2] > 0.05 && near[1] > 0.9 * near[0] && out[1] < 0.05 * out[0]
+}
+
+/// The sun in a photo: the middle of a small bright spot in the upper half that burnt out. `most_sky`: how large it may be,
+/// steradians, and in a photo of one side only one that [`glares`].
+fn burnt(seen: &Map, most_sky: f64) -> Option<D3> {
     let s = seen.sized(1024, 512);
     let least = |p: &P| p[0].min(p[1]).min(p[2]);
     let most = s.px[..s.w * 260].iter().map(least).fold(0.0, f32::max);
@@ -474,9 +510,12 @@ fn burnt(seen: &Map) -> Option<D3> {
                 }
             }
         }
-        // wider than 25 degrees around: a white sky
+        // too wide for a sun with its glare: a white sky
         let len = sum.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if part > 0.6 || len < 1e-9 {
+        if part > most_sky || len < 1e-9 {
+            continue;
+        }
+        if most_sky < WHOLE && !glares(&s, sum.map(|x| x / len), part, most) {
             continue;
         }
         // a glint is smaller than the sun with its glare
@@ -488,11 +527,21 @@ fn burnt(seen: &Map) -> Option<D3> {
     best.map(|b| b.1)
 }
 
+/// The widest burnt-out spot that is a sun, steradians: 25 degrees around in a picture of everything, 9 in a photo.
+const WHOLE: f64 = 0.6;
+const PART: f64 = 0.08;
+
 /// Everything [`Facts`] says, and the pictures: `src` is seen, `mean` gives the light, `top` how bright they get.
 fn work(src: &Map, mean: &Map, top: &Map, hdr: bool, view: &str, dir_of: &Path, key: &str) -> Result<Facts, String> {
+    of_part(src, mean, top, hdr, view, dir_of, key, None)
+}
+
+/// [`work`], or for a photo: the picture dome and ground take their colours from, and which pixels of `src` it shows.
+#[allow(clippy::too_many_arguments)]
+fn of_part(src: &Map, mean: &Map, top: &Map, hdr: bool, view: &str, dir_of: &Path, key: &str, part: Option<(&Map, &[bool])>) -> Result<Facts, String> {
     let undo = Undo::of(view);
     let wide = src.w.min(WIDE);
-    let full = if wide < src.w { src.sized(wide, wide / 2) } else { Map { w: src.w, h: src.h, px: src.px.clone() } };
+    let full = if let Some((p, _)) = part { Map { w: p.w, h: p.h, px: p.px.clone() } } else if wide < src.w { src.sized(wide, wide / 2) } else { Map { w: src.w, h: src.h, px: src.px.clone() } };
     let small = mean.sized(mean.w.min(LIGHT), mean.w.min(LIGHT) / 2);
     let (seen, full, mut light) = if hdr { (None, full, small) } else { (Some(small.each(|p| p)), undo.map(&full), undo.map(&small)) };
     let look = seen.as_ref().unwrap_or(&light);
@@ -506,10 +555,13 @@ fn work(src: &Map, mean: &Map, top: &Map, hdr: bool, view: &str, dir_of: &Path, 
     let top = top.sized(top.w.min(LIGHT), top.w.min(LIGHT) / 2);
     let top = if hdr { top } else { undo.map(&top) };
     let low = top.h / 2;
-    let parts = [top.under(0.998, 0).clamp(1.0, 8.0), top.under(0.9995, low).min((4.0 * top.under(0.995, low)).max(1.0)).clamp(0.02, 8.0)];
+    let glint = if part.is_some() { 16.0 } else { 4.0 }; // a photo's file has finer steps
+    let parts = [top.under(0.998, 0).clamp(1.0, 8.0), top.under(0.9995, low).min((glint * top.under(0.995, low)).max(1.0)).clamp(0.02, 8.0)];
     let keep = |what: &str, ext: &str, f: &mut dyn FnMut() -> Vec<u8>| crate::code::kept(dir_of, &format!("{key}-{what}"), ext, f);
-    let dome = keep("dome", "jpg", &mut || full.jpeg(parts[0], 0))?;
-    let floor = keep("ground", "jpg", &mut || full.jpeg(parts[1], full.h / 2))?;
+    // a photo is all there is to see: its dark parts beside a bright sky are only a few steps, and what a smaller file loses shows
+    let fine = if part.is_some() { 100 } else { 95 };
+    let dome = keep("dome", "jpg", &mut || full.jpeg(parts[0], 0, fine))?;
+    let floor = keep("ground", "jpg", &mut || full.jpeg(parts[1], if part.is_some() { 0 } else { full.h / 2 }, fine))?;
     let cut = |max: f32| {
         move |p: P| {
             let m = p[0].max(p[1]).max(p[2]);
@@ -534,14 +586,37 @@ fn work(src: &Map, mean: &Map, top: &Map, hdr: bool, view: &str, dir_of: &Path, 
         light = light.each(cut(WHITE));
         let sky = light.flat(|p| p);
         let sky = 0.2126 * sky[0] + 0.7152 * sky[1] + 0.0722 * sky[2];
-        let want = PI * f64::from(lum(ground)) / GROUND;
+        // which part of the light is in the photo, and not made up around it
+        let real: Option<Vec<f32>> = part.map(|(_, on)| Map { w: src.w, h: src.h, px: on.iter().map(|on| [f32::from(u8::from(*on)); 3]).collect() }.sized(light.w, light.h).px.iter().map(|p| p[0]).collect());
+        let want = if let Some(real) = &real {
+            let mut l: Vec<f32> = light.px.iter().zip(real).filter(|x| *x.1 > 0.99).map(|x| lum(*x.0)).collect();
+            l.sort_by(f32::total_cmp);
+            let bright = l.get(l.len() * 95 / 100).map_or(DIM, |x| f64::from(*x));
+            (DAY * (bright / DIM).min(1.0)).max(PI * f64::from(lum(ground)) / SNOW)
+        } else {
+            PI * f64::from(lum(ground)) / GROUND
+        };
         let mut all = want;
-        if let Some(d) = seen.as_ref().and_then(burnt).filter(|d| d[2] > 0.0) {
+        // a sun is only where the photo has one, not in what was made up around it
+        let own = part.map(|(_, on)| Map { w: src.w, h: src.h, px: src.px.iter().zip(on).map(|(p, on)| if *on { *p } else { [0.0; 3] }).collect() });
+        let found = own.as_ref().map_or_else(|| seen.as_ref().and_then(|s| burnt(s, WHOLE)), |m| burnt(m, PART));
+        if let Some(d) = found.filter(|d| d[2] > 0.0) {
             let flat = (want - sky).clamp(sky, 8.0 * sky);
             let color = crate::sky::sunlight(&kiln_ir::Sky::default(), d).0;
             let power = (flat / d[2].max(0.15)).min(12.0 * sky) / f64::from(lum(color)).max(0.1);
             sun = Some(SunAt { dir: d, power: power as f32, color });
             all = (sky + flat).min(want * GROUND / DARK) * sky / (sky + flat);
+        } else if let Some(real) = real.filter(|_| want > sky) {
+            // what the photo does not show lights it too: the rest comes from above, from where there is no photo, nearly white
+            all = sky;
+            let has = light.flat(|p| p);
+            let tint = has.map(|c| (c / sky.max(1e-9)).max(1e-3).powf(0.4));
+            let even = 0.2126 * tint[0] + 0.7152 * tint[1] + 0.0722 * tint[2];
+            let up = |i: usize| light.dir(i)[2].max(0.0) * f64::from(1.0 - real[i]);
+            let room: f64 = (0..light.px.len()).map(|i| up(i) * light.dir(i)[2] * light.row(i / light.w).1).sum();
+            let more: P = std::array::from_fn(|k| ((want * tint[k] / even - has[k]).max(0.0) / room.max(1e-3)) as f32);
+            let add: Vec<f32> = (0..light.px.len()).map(|i| up(i) as f32).collect();
+            light.px.iter_mut().zip(add).for_each(|(p, u)| (0..3).for_each(|k| p[k] += more[k] * u));
         }
         // a camera shows the sky darker or brighter against the ground than it is: as much light as the ground says
         let k = (all / sky.max(1e-6)).clamp(0.1, 4.0) as f32;
@@ -568,7 +643,7 @@ fn work(src: &Map, mean: &Map, top: &Map, hdr: bool, view: &str, dir_of: &Path, 
     let direct = sun.map_or(0.0, |s| luma(s.color.map(f64::from)) * f64::from(s.power) * s.dir[2].max(0.0));
     let sunny = (direct / (direct + luma(flat)).max(1e-9)) as f32;
     let size = [src.w as u32, src.h as u32];
-    Ok(Facts { size, hdr, seam, pole, horizon, foot, sun, sunny, under, haze, ground, flat, parts, files: [lights, calm, dome, floor], film: None })
+    Ok(Facts { size, hdr, seam, pole, horizon, foot, sun, sunny, under, haze, ground, flat, parts, files: [lights, calm, dome, floor], film: None, photo: None })
 }
 
 /// Is it a film, and not one picture?
@@ -715,12 +790,56 @@ pub fn facts(s: &Scene, p: &Pano, assets: &Assets) -> Result<Facts, Error> {
     let err = |e: String| Error::Io(format!("world pano={}", p.file), e);
     let stamp = stamp(&path, &p.file).map_err(err)?;
     let plain = matches!(Undo::of(view), Undo::Plain);
+    if let Some(shot) = &p.photo {
+        let film = film_px(s);
+        let mut key = format!("shot-12-{stamp}-{plain}-{:?}-{:?}-{}-{film:?}", shot.lens, shot.horizon, shot.roll);
+        if let Some(d) = &p.depth {
+            let stamp = self::stamp(&assets.path(&d.file), &d.file).map_err(|e| Error::Io(format!("world depth={}", d.file), e))?;
+            key += &format!("-{stamp}-{:?}", d.ends);
+        }
+        return once(&key, &assets.base, || of_photo(&path, shot, deep(p, assets)?.as_ref(), film, view, &assets.base, &key)).map_err(|e| Error::Io(format!("world photo={}", p.file), e));
+    }
     let key = format!("pano-5-{stamp}-{plain}");
     once(&key, &assets.base, || {
         let (map, hdr) = Map::read(&path)?;
         work(&map, &map, &map, hdr, view, &assets.base, &key)
     })
     .map_err(err)
+}
+
+/// The focal length of the film in pixels, for its longest lens, in steps of a fifth; `None` when a camera may zoom further.
+fn film_px(s: &Scene) -> Option<u32> {
+    if s.has_shots() || s.has_moves() {
+        return None;
+    }
+    let zoom = s.clips.iter().flat_map(|c| &c.tracks).filter(|t| t.prop == Prop::Lens).flat_map(|t| &t.values).copied().fold(0.0, f32::max);
+    let cams = s.objects.iter().filter_map(|o| if let ObjKind::Camera(c) = &o.kind { Some(c.lens.max(zoom) / c.sensor) } else { None });
+    let px = cams.fold(0.0, f32::max) * s.render.res[0].max(s.render.res[1]) as f32;
+    (px > 0.0).then(|| 1.2f32.powf(px.ln().div_euclid(1.2f32.ln()) + 1.0).ceil() as u32)
+}
+
+/// How far away what is in the photo of `p` stands, if it has a file for that.
+fn deep(p: &Pano, assets: &Assets) -> Result<Option<Deep>, String> {
+    let read = |d: &kiln_ir::PhotoDepth| Deep::read(&assets.path(&d.file), d.ends, false);
+    // near= and far= are the words of the tool that compares pictures
+    p.depth.as_ref().map(|d| read(d).map_err(|e| e.replace("near= and far=", "depth_ends=0.5,40"))).transpose()
+}
+
+/// What stands in the photo of `p`, which was taken as `eye` says, up to `far` metres away.
+pub fn stands(p: &Pano, eye: &Eye, far: f64, assets: &Assets) -> Result<Option<Stands>, Error> {
+    let d = deep(p, assets).map_err(|e| Error::Io("world depth=".into(), e))?;
+    Ok(d.zip(p.ground).map(|(d, h)| crate::stand::stands(&d, &eye.lens(), h.into(), far)))
+}
+
+fn of_photo(path: &Path, shot: &kiln_ir::Taken, deep: Option<&Deep>, film: Option<u32>, view: &str, dir: &Path, key: &str) -> Result<Facts, String> {
+    let b = std::fs::read(path).map_err(|e| e.to_string())?;
+    // the lens of a photo from the web is written down beside it
+    let beside = std::fs::read_to_string(path.with_file_name("lens.txt")).ok().and_then(|t| t.trim().parse().ok());
+    let (eye, shown, all, own) = crate::snap::place(&b, shot, deep, beside, film, LIGHT)?;
+    let map = |(w, h, px): crate::snap::Seen| Map { w, h, px };
+    let (shown, all) = (map(shown), map(all));
+    let f = of_part(&all, &all, &all, false, view, dir, key, Some((&shown, &own)))?;
+    Ok(Facts { size: eye.size.map(|x| x as u32), foot: None, photo: Some(eye), ..f })
 }
 
 fn facts_of_film(s: &Scene, p: &Pano, assets: &Assets) -> Result<(Facts, Vec<PathBuf>), Error> {
@@ -752,6 +871,29 @@ fn once(key: &str, dir_of: &Path, make: impl FnOnce() -> Result<Facts, String>) 
     let f = make()?;
     crate::code::kept(dir_of, key, "json", || put(&f).into_bytes())?;
     Ok(f)
+}
+
+/// `m`, seen from `eye` metres up, with its colours from a photo instead of a picture of everything.
+fn from_photo(mut m: MeshData, eye: f64, lens: &crate::snap::Lens) -> MeshData {
+    for p in &mut m.prims {
+        let uv: Vec<[f32; 2]> = p.positions.iter().map(|q| lens.uv([q[0].into(), q[1].into(), f64::from(q[2]) - eye]).map(|x| x as f32)).collect();
+        p.uv0 = uv;
+        // behind the camera the picture ends: a triangle over that line must not take what lies between its two sides
+        for t in p.indices.as_chunks_mut::<3>().0 {
+            let q = t.map(|i| p.uv0[i as usize]);
+            let wide = |k: usize| q.iter().map(|q| q[k]).fold(f32::MIN, f32::max) - q.iter().map(|q| q[k]).fold(f32::MAX, f32::min);
+            if wide(0).max(wide(1)) > 0.4 {
+                for i in &mut *t {
+                    let old = *i as usize;
+                    *i = p.positions.len() as u32;
+                    p.positions.push(p.positions[old]);
+                    p.normals.push(p.normals[old]);
+                    p.uv0.push(q[0]);
+                }
+            }
+        }
+    }
+    m
 }
 
 /// Triangles between rings of `n` steps around, each given by its corner (radius, height) and where it is in the picture.
@@ -920,6 +1062,24 @@ pub fn stand(s: &Scene, p: &Pano, assets: &mut Assets) -> D3 {
     eyes(s, &[s.timeline.start], assets)[0].map_or([0.0; 3], |c| c.1)
 }
 
+/// Place, lens (mm) and turn (degrees) of the camera that sees the photo of `s` as it was taken, over the ground at `at`; or so far
+/// before the middle of the scene that what stands there is well in view. `None` without `world photo=`.
+pub fn taken(s: &Scene, at: Option<[f32; 2]>, sensor: f32, assets: &Assets) -> Option<(D3, f64, [f64; 2])> {
+    let p = s.world.pano.as_ref().filter(|p| p.photo.is_some())?;
+    let e = facts(s, p, assets).ok()?.photo?;
+    let [mm, up] = e.lens().camera(s.render.res);
+    let high = f64::from(p.ground.unwrap_or(1.6));
+    let turn = f64::from(s.world.rot[2]);
+    let [w, h] = s.render.res.map(|x| f64::from(x.max(1)));
+    let low = (0.6 * 18.0 / mm * h / w.max(h)).atan() - up.to_radians();
+    let away = (high / low.max(0.03).tan()).max(0.5 * high);
+    // a round number: of metres, or of the height it was held at for a table
+    let step = if away >= 4.0 { 1.0 } else { 0.05 };
+    let away = (away / step).ceil() * step;
+    let [x, y] = p.at.or(at).map_or([-away * turn.sin(), -away * turn.cos()], |a| a.map(f64::from));
+    Some(([x, y, high], mm * f64::from(sensor) / 36.0, [90.0 + up, -turn.to_degrees()]))
+}
+
 /// How the cameras of a film go through the place of its 360 picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Ride {
@@ -979,6 +1139,31 @@ pub fn ride(s: &Scene, assets: &mut Assets) -> Option<Ride> {
     Some(r)
 }
 
+/// In which frame the camera sees most beside the photo of `world photo=`, and the share of the view that is.
+pub fn beside(s: &Scene, lens: &crate::snap::Lens, assets: &mut Assets) -> Option<(i32, f64)> {
+    let m = crate::far::Moves::new(s, assets);
+    let sample = |t: &kiln_ir::Track, f: f32| crate::extras::sample_at(t, f, s.timeline.fps);
+    let hier = kiln_phys::setup::Hier::new(s, &m.tracks, &sample);
+    let (from, to) = (s.timeline.start, s.timeline.end.max(s.timeline.start));
+    let (sin, cos) = f64::from(s.world.rot[2]).sin_cos();
+    let share = |f: i32| -> Option<f64> {
+        let id = s.active_camera(f)?;
+        let ObjKind::Camera(k) = &s.object(id)?.kind else { return None };
+        let v = crate::far::view(s, &m, &hier.world(id, f64::from(f), &|_| None), k, id, f, s.render.res).ok()?;
+        let [lo, _, hi, _] = v.corners;
+        const N: usize = 10;
+        let out = (0..N * N).filter(|i| {
+            let part = |k: usize, i: usize| lo[k] + (hi[k] - lo[k]) * (i as f64 + 0.5) / N as f64;
+            let (x, y) = (part(0, i % N), part(1, i / N));
+            let d: D3 = std::array::from_fn(|k| v.axes[2][k] + x * v.axes[0][k] + y * v.axes[1][k]);
+            !lens.inside([d[0] * cos - d[1] * sin, d[0] * sin + d[1] * cos, d[2]])
+        });
+        Some(out.count() as f64 / (N * N) as f64)
+    };
+    let step = ((to - from) / 100 + 1) as usize;
+    (from..=to).step_by(step).chain([to]).filter_map(|f| Some((f, share(f)?))).max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+}
+
 /// How far the dome of `s` is from [`stand`], metres: `dome=`, else 30 with ground (more from high up), 400 without, and past
 /// everything there is.
 pub fn reach(s: &Scene, p: &Pano, at: D3, assets: &mut Assets) -> f64 {
@@ -1022,17 +1207,44 @@ pub(crate) fn lit<'a>(s: Cow<'a, Scene>, assets: &mut Assets) -> Result<Cow<'a, 
     } else {
         facts(&s, &p, assets)?
     };
+    let mut s = s.into_owned();
+    if !s.objects.iter().any(|o| matches!(o.kind, ObjKind::Camera(_))) {
+        // a file written by hand: it is seen as the photo was taken, as after an edit
+        if let Some((pos, mm, [x, z])) = taken(&s, None, 36.0, assets) {
+            let mut o = Object::new(Id(0), "photo camera");
+            o.kind = ObjKind::Camera(kiln_ir::Camera { lens: mm as f32, ..Default::default() });
+            o.xf.pos = pos.map(|v| v as f32);
+            o.xf.rot = [x, 0.0, z].map(|v| v.to_radians() as f32);
+            s.add_object(o);
+        }
+    }
     let at = stand(&s, &p, assets);
     let far = reach(&s, &p, at, assets);
-    let mut s = s.into_owned();
     let (strength, turn) = (f64::from(s.world.strength), s.world.rot[2]);
     // a scene with a sun of its own: that of the picture goes
     let suns = suns(&s);
     let own = !suns.is_empty();
     s.world.hdri = Some(f.files[usize::from(own)].clone());
+    // a photo has one light for all: beside a sun of the scene that of its sky is the smaller part
+    let luma = |c: D3| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    // `strength` is for the things in a photo: it was taken as bright as it is
+    let strength_seen = if f.photo.is_some() { 1.0 } else { strength };
+    let strength = if f.photo.is_some() && own {
+        let all = strength * luma(f.flat);
+        strength * (1.0 - suns.iter().map(|c| luma(*c)).sum::<f64>() / all.max(1e-9)).max(SHADE)
+    } else {
+        strength
+    };
+    s.world.strength = strength as f32;
     s.world.rot = [0.0, 0.0, turn];
     s.world.pano = None;
-    let ground = p.ground.map(|h| bared(floor(far, f64::from(h)), &s, at, f64::from(turn)));
+    let lens = f.photo.map(|e| e.lens());
+    let as_seen = |m: MeshData, eye: f64| match &lens {
+        // it looks along +y, a picture of everything has its middle at +x
+        Some(l) => from_photo(m, eye, l),
+        None => m,
+    };
+    let ground = p.ground.map(|h| bared(as_seen(floor(far, f64::from(h)), h.into()), &s, at, f64::from(turn)));
     let mut add = |name: &str, data: MeshData, file: &str, tint: D3, seen: bool, z: f64| {
         let (mat, mesh) = (s.alloc_id(), s.alloc_id());
         let mut m = Material::new(mat, name);
@@ -1050,11 +1262,14 @@ pub(crate) fn lit<'a>(s: Cow<'a, Scene>, assets: &mut Assets) -> Result<Cow<'a, 
         s.add_object(o);
     };
     let eye = p.ground.map(f64::from);
-    let k = f64::from(f.parts[0]) * strength;
-    add(SCREENS[0], dome(far, eye), &f.files[2], [k; 3], true, if eye.is_some() { 0.0 } else { at[2] });
+    let k = f64::from(f.parts[0]) * strength_seen;
+    add(SCREENS[0], as_seen(dome(far, eye), eye.unwrap_or(0.0)), &f.files[2], [k; 3], true, if eye.is_some() { 0.0 } else { at[2] });
+    if let Some(t) = f.photo.as_ref().map(|e| stands(&p, e, 0.98 * far, assets)).transpose()?.flatten() {
+        add("photo stands", t.mesh, &f.files[2], [k; 3], true, 0.0);
+    }
     if eye.is_some() {
         // as bright in this light as in the picture
-        let k = f64::from(f.parts[1]) * strength * PI;
+        let k = f64::from(f.parts[1]) * strength_seen * PI;
         let sun = f.sun.filter(|_| !own).map_or([0.0; 3], |s| s.color.map(|c| f64::from(c * s.power) * s.dir[2].max(0.0)));
         let light: D3 = std::array::from_fn(|c| (f.flat[c] + sun[c]) * strength + suns.iter().map(|s| s[c]).sum::<f64>());
         add(SCREENS[1], ground.unwrap_or_default(), &f.files[3], light.map(|e| k / e.max(1e-6)), false, 0.0);
@@ -1136,6 +1351,75 @@ mod tests {
         std::fs::remove_dir_all(dir_of).ok();
     }
 
+    /// How strong the light was cannot be seen in a photo, but it is about the same in all: more over snow, less in a dark place.
+    #[test]
+    fn a_photo_gives_the_light_that_photos_are_taken_in() {
+        let dir_of = std::env::temp_dir().join(format!("kiln-shot-{}", std::process::id()));
+        let of = |n: &str, ground: f32, sky: f32| {
+            let mut m = Map { w: 512, h: 256, px: vec![[0.0; 3]; 512 * 256] };
+            for i in 0..m.px.len() {
+                m.px[i] = if m.dir(i)[2] > 0.0 { [sky * 0.8, sky, sky * 1.2] } else { [ground; 3] };
+            }
+            let on: Vec<bool> = (0..m.px.len()).map(|i| m.dir(i)[0] > 0.8).collect();
+            let seen = photo(&m);
+            let f = of_part(&seen, &seen, &seen, false, "AgX", &dir_of, n, Some((&seen, &on))).unwrap();
+            f64::from(lum(f.flat.map(|x| x as f32)))
+        };
+        for (n, ground) in [("soil", 0.03), ("grass", 0.1), ("road", 0.3)] {
+            let e = of(n, ground, 0.5);
+            assert!((e / DAY - 1.0).abs() < 0.1, "{n}: {e}");
+        }
+        let snow = of("snow", 2.0, 2.0);
+        assert!((snow / (PI * 2.0 / SNOW) - 1.0).abs() < 0.1, "{snow}");
+        assert!(of("night", 0.005, 0.02) < 0.2 * DAY);
+        std::fs::remove_dir_all(dir_of).ok();
+    }
+
+    #[test]
+    fn strength_changes_the_things_and_not_the_photo() {
+        let dir = std::env::temp_dir().join(format!("kiln-shot-strength-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::from_fn(320, 240, |_, y| image::Rgb(if y < 120 { [120, 150, 190] } else { [90, 80, 70] })).save(dir.join("a.png")).unwrap();
+        let mut a = Assets::new(&dir);
+        let mut at = |strength: f32| {
+            let mut s = Scene::new("s");
+            s.world.pano = Some(Pano { file: "a.png".into(), ground: Some(1.6), dome: None, at: None, photo: Some(Default::default()), depth: None });
+            s.world.strength = strength;
+            let t = lit(Cow::Owned(s), &mut a).unwrap().into_owned();
+            let base = |n: &str| t.materials.iter().find(|m| m.name == n).unwrap().base;
+            (t.world.strength, base(SCREENS[0]), base(SCREENS[1]))
+        };
+        let (all, some) = (at(1.0), at(0.25));
+        assert_eq!((all.0, some.0, all.1), (1.0, 0.25, some.1));
+        // the ground takes a quarter of the light and shows the same
+        assert!((0..3).all(|k| (some.2[k] / all.2[k] - 4.0).abs() < 0.01), "{all:?} {some:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A file written by hand has no line for the camera of its photo: it is seen as the photo was taken all the same.
+    #[test]
+    fn a_photo_brings_its_camera_into_a_file_without_one() {
+        let dir = std::env::temp_dir().join(format!("kiln-shot-camera-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::from_fn(320, 240, |_, y| image::Rgb(if y < 96 { [120, 150, 190] } else { [90, 80, 70] })).save(dir.join("a.png")).unwrap();
+        let mut a = Assets::new(&dir);
+        let mut of = |more: &str| {
+            let t = format!("kiln 1\nscene s\nrender res=640x480\nworld photo=\"a.png\" ground=1.5 lens=28 horizon=0.4 rot=0,0,90\n{more}");
+            let t = lit(Cow::Owned(kiln_lang::parse(&t).unwrap()), &mut a).unwrap().into_owned();
+            let cams: Vec<_> = t.objects.iter().filter_map(|o| if let ObjKind::Camera(c) = &o.kind { Some((o.name.clone(), o.xf.pos, o.xf.rot[0].to_degrees(), c.lens)) } else { None }).collect();
+            let ground = t.objects.iter().find(|o| o.name == SCREENS[1]).unwrap().xf.pos;
+            assert_eq!(cams.len(), 1, "{cams:?}");
+            (cams[0].clone(), ground)
+        };
+        let ((name, pos, tilt, lens), ground) = of("");
+        // eye level is over the middle: it looks down, from the west to the middle, as the photo was turned; the ground is laid out from there
+        assert!(name == "photo camera" && pos[0] < -1.0 && pos[1].abs() < 1e-3 && pos[2] == 1.5 && tilt < 89.0, "{pos:?} {tilt}");
+        assert!((lens - 28.0).abs() < 0.5 && ground[0] == pos[0], "{lens} {ground:?}");
+        // a camera of its own stays alone
+        assert_eq!(of("cam Mine pos=1,2,3\n").0 .0, "Mine");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// What the ground shows at a distance is what the picture has at the angle it is seen under.
     #[test]
     fn the_ground_ends_where_the_trees_start() {
@@ -1197,7 +1481,7 @@ mod tests {
             px.save(dir.join(format!("p_{f:04}.png"))).unwrap();
         }
         let mut s = Scene::new("s");
-        s.world.pano = Some(Pano { file: "p_####.png".into(), ground: Some(1.6), dome: None, at: None });
+        s.world.pano = Some(Pano { file: "p_####.png".into(), ground: Some(1.6), dome: None, at: None, photo: None, depth: None });
         (s.timeline.start, s.timeline.end) = (5, 20);
         s.render.view = "Standard".into();
         let mut a = Assets::new(&dir);
@@ -1227,7 +1511,7 @@ mod tests {
             px.save(dir.join(format!("p_{f:04}.png"))).unwrap();
         }
         let mut s = Scene::new("s");
-        s.world.pano = Some(Pano { file: "p_####.png".into(), ground: Some(1.6), dome: None, at: None });
+        s.world.pano = Some(Pano { file: "p_####.png".into(), ground: Some(1.6), dome: None, at: None, photo: None, depth: None });
         (s.timeline.start, s.timeline.end) = (0, 3);
         s.render.view = "AgX".into();
         let mut a = Assets::new(&dir);

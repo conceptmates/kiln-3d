@@ -4,8 +4,10 @@
 //! the brief wanted five-pointed.
 
 use crate::look::hex;
+use kiln_io::glb;
 use kiln_ir::Scene;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 /// What the alpha of an RGBA8 image draws: `(opaque share, shape words, top hex, bottom hex)`.
 ///
@@ -123,12 +125,21 @@ pub fn read(w: u32, h: u32, px: &[u8]) -> Option<(f64, String, String, String)> 
     Some((share, shape, top, bot))
 }
 
-/// Bytes of image `frag` (`img:<name>`) inside glTF `file`.
-fn embedded(dir: &Path, file: &str, frag: &str) -> Result<Vec<u8>, String> {
-    let a = kiln_io::glb::Asset::open(&dir.join(file)).map_err(|e| e.to_string())?;
-    match kiln_io::glb::resolve(&a.doc, frag).map_err(|e| e.to_string())? {
-        kiln_io::glb::Frag::Img(i) => a.image(i).map(|x| x.0).map_err(|e| e.to_string()),
-        _ => Err(format!("{frag} is not an image")),
+/// The glTF files whose pictures are asked for. Each is opened once and only its document is read: a street of 70 MB with 34
+/// materials was read 34 times, 2.4 GB for a word on what its cards show.
+#[derive(Default)]
+struct Files(HashMap<PathBuf, Result<glb::Head, String>>);
+
+impl Files {
+    /// Bytes of image `frag` (`img:<name>`) inside glTF `file`.
+    fn embedded(&mut self, dir: &Path, file: &str, frag: &str) -> Result<Vec<u8>, String> {
+        let p = dir.join(file);
+        let h = self.0.entry(p).or_insert_with_key(|p| glb::Head::open(p).map_err(|e| e.to_string()));
+        let h = h.as_ref().map_err(|e| e.clone())?;
+        match glb::resolve(&h.doc, frag).map_err(|e| e.to_string())? {
+            glb::Frag::Img(i) => h.image(i).map(|x| x.0).map_err(|e| e.to_string()),
+            _ => Err(format!("{frag} is not an image")),
+        }
     }
 }
 
@@ -301,6 +312,7 @@ pub fn info(s: &Scene, dir: &Path, sel: Option<&str>) -> String {
         }
     }
     let mut t = String::new();
+    let mut files = Files::default();
     for m in &s.materials {
         if !want.is_empty() && !want.contains(&m.name.as_str()) && !via.contains(&m.id) {
             continue;
@@ -324,7 +336,7 @@ pub fn info(s: &Scene, dir: &Path, sel: Option<&str>) -> String {
                 std::fs::read(dir.join(f)).map_err(|e| e.to_string())
             } else {
                 t += &format!("#{}", x.src.frag);
-                embedded(dir, f, &x.src.frag)
+                files.embedded(dir, f, &x.src.frag)
             };
             let bytes = match bytes {
                 Ok(b) => b,
@@ -421,6 +433,9 @@ pub fn info(s: &Scene, dir: &Path, sel: Option<&str>) -> String {
 pub fn shape_lines(s: &Scene, dir: &Path) -> String {
     let mut t = String::new();
     let mut n = 0;
+    let mut files = Files::default();
+    // what a picture draws, by file and name in it: many materials take the same one
+    let mut known: HashMap<(&str, &str), Option<String>> = HashMap::new();
     for m in &s.materials {
         let Some(x) = m
             .tex
@@ -429,30 +444,27 @@ pub fn shape_lines(s: &Scene, dir: &Path) -> String {
         else {
             continue;
         };
-        let f = &x.src.file;
-        let bytes = if x.src.frag.is_empty() {
-            let p = dir.join(f);
-            if std::fs::metadata(&p)
-                .map(|md| md.len() > 8 << 20)
-                .unwrap_or(true)
-            {
-                continue;
+        let (f, frag) = (&x.src.file, &x.src.frag);
+        let mut draws = || {
+            let bytes = if frag.is_empty() {
+                let p = dir.join(f);
+                if std::fs::metadata(&p).ok()?.len() > 8 << 20 {
+                    return None;
+                }
+                std::fs::read(p).ok()?
+            } else {
+                files.embedded(dir, f, frag).ok()?
+            };
+            if !header(&bytes).2 {
+                return None;
             }
-            std::fs::read(p).map_err(|e| e.to_string())
-        } else {
-            embedded(dir, f, &x.src.frag)
+            let i = decode(&bytes).ok()?;
+            let (share, shape, _, _) = read(i.w, i.h, &i.rgba)?;
+            (share <= 0.995).then_some(shape)
         };
-        let Ok(bytes) = bytes else { continue };
-        if !header(&bytes).2 {
-            continue;
-        }
-        let Ok(i) = decode(&bytes) else { continue };
-        let Some((share, shape, _, _)) = read(i.w, i.h, &i.rgba) else {
+        let Some(shape) = known.entry((f, frag)).or_insert_with(&mut draws) else {
             continue;
         };
-        if share > 0.995 {
-            continue;
-        }
         let name = Path::new(f)
             .file_name()
             .map(|x| x.to_string_lossy().into_owned())

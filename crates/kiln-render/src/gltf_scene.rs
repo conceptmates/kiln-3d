@@ -17,7 +17,7 @@ use jolteon_cpu::loaders::JVal;
 use jolteon_gpu::DeformMesh;
 use jolteon_ir::{Camera, Mat4, Scene, Vec3};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -90,6 +90,8 @@ pub struct GltfScene {
     yup: Mat4,
     /// Every `(object, node)` pair, the camera node and every light binding, animated or not (for edits).
     object_nodes: Vec<(usize, usize)>,
+    /// Copies that `mat vary=` numbers by their place (`vary.rs`), each with the metres between its groves.
+    copies: Vec<(usize, f32)>,
     skinned: Vec<bool>,
     camera_all: Option<(usize, Camera)>,
     lights_all: Vec<(u32, usize)>,
@@ -624,7 +626,7 @@ impl GltfScene {
             warnings,
         };
         let mask = snap.deform_mask();
-        crate::vary::attach(&mut snap.scene, &mask);
+        let copies = crate::vary::attach(&mut snap.scene, &mask, &[]);
         let node_weights = morphs.iter().map(|m| m.defaults.clone()).collect();
         Ok(Self {
             snap,
@@ -644,6 +646,7 @@ impl GltfScene {
             scratch: buf,
             yup,
             object_nodes,
+            copies,
             skinned,
             camera_all,
             lights_all,
@@ -669,6 +672,36 @@ impl GltfScene {
     /// World matrix of glTF node `ni` at the time last sampled.
     pub(crate) fn node_world(&self, ni: usize) -> Option<Mat4> {
         self.world.get(ni).map(|m| self.yup * *m)
+    }
+
+    /// `mat vary=` again, for a scene that knows what its objects are.
+    pub(crate) fn number(&mut self, things: &[crate::vary::Thing]) {
+        let mask = self.snap.deform_mask();
+        self.copies = crate::vary::attach(&mut self.snap.scene, &mask, things);
+    }
+
+    /// Copies that an edit moved get the number of the place where they stand now, as in a scene loaded with the edit.
+    /// Returns those whose `kiln_vary` is another one now.
+    pub(crate) fn number_moved(&mut self) -> Vec<(usize, u32)> {
+        if self.copies.is_empty() {
+            return vec![];
+        }
+        let mut rest = Vec::new();
+        self.graph.world(&self.rest_local, &mut rest);
+        let node: HashMap<usize, usize> = self.object_nodes.iter().copied().collect();
+        let mut new = vec![];
+        for &(oi, far) in &self.copies {
+            let Some(&ni) = node.get(&oi).filter(|_| !self.skinned[oi]) else {
+                continue;
+            };
+            let o = &mut self.snap.scene.objects[oi];
+            let code = crate::vary::code_at(o, &(self.yup * rest[ni]), far);
+            if code != o.kiln_vary {
+                o.kiln_vary = code;
+                new.push((oi, code));
+            }
+        }
+        new
     }
 
     /// glTF node of the camera that became the render camera.

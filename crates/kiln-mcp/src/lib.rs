@@ -98,6 +98,7 @@ pub mod text;
 pub mod tools;
 pub mod topics;
 pub mod tries;
+pub mod tune;
 pub mod unseen;
 pub mod view;
 pub mod web;

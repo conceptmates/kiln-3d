@@ -650,11 +650,12 @@ pub fn says(m: &Measured) -> String {
 /// ```
 /// use kiln_mcp::web::mine;
 /// assert!(mine("mat Oak tex=https://x.org/oak.jpg") && mine("mat Oak tex=oak.jpg") && mine("world pano=hall.jpg"));
+/// assert!(mine("world photo=beach.jpg") && !mine("world photo=none"));
 /// assert!(!mine("world pano=none") && !mine("world pano=place.exr") && !mine("world pano=drive.mp4"));
 /// assert!(!mine("mat Oak tex=polyhaven:oak") && !mine("mat Oak base_tex=oak.jpg") && !mine("cam C pano=equirect") && !mine("tex T rect"));
 /// ```
 pub fn mine(st: &str) -> bool {
-    if !st.contains("tex=") && !st.contains("texture=") && !st.contains("pano=") && !st.contains("://") {
+    if !st.contains("tex=") && !st.contains("texture=") && !st.contains("pano=") && !st.contains("photo=") && !st.contains("://") {
         return false;
     }
     let t = tokens(st);
@@ -669,6 +670,7 @@ fn takes(kw: &str, k: &str, v: &str) -> bool {
         ("mat", "tex" | "texture") => true,
         // a file that holds light is used where it lies
         ("world", "pano") => !kiln_io::pano::film(v) && (link || !(v == "none" || v.ends_with(".exr") || v.ends_with(".hdr"))),
+        ("world", "photo") => !matches!(v, "none" | "off" | "false"),
         ("mat", "base_tex") | ("world", "hdri" | "env" | "hdr") => link,
         _ => false,
     }
@@ -691,7 +693,7 @@ pub fn rewrite(st: &str, net: &Net, dir: &Path) -> Result<(Rewritten, Option<Nea
     let (mut out, mut from, mut size, mut repeat, mut credit) = (vec![], None, None, None, Credit::default());
     // `base_tex=` takes a link as it is
     let (mut plain, mut most, mut bright, mut even) = (false, USUAL, None, None);
-    let mut round = false;
+    let (mut round, mut one) = (false, false);
     for t in &toks {
         let Some((k, v)) = kv(&t.text) else {
             out.push(t.text.clone());
@@ -700,7 +702,7 @@ pub fn rewrite(st: &str, net: &Net, dir: &Path) -> Result<(Rewritten, Option<Nea
         let v = unquote(v);
         let metres = |v: &str| v.parse::<f32>().ok().filter(|x| *x > 0.0 && x.is_finite()).ok_or_else(|| err(format!("bad {k}={v}"), "size=1.5 (metres across), or tex_repeat=2"));
         match k {
-            _ if takes(&kw, k, &v) => (from, plain, round) = (Some(v), k == "base_tex", k == "pano"),
+            _ if takes(&kw, k, &v) => (from, plain, round, one) = (Some(v), k == "base_tex", k == "pano", kw == "world" && k == "photo"),
             "px" if kw == "mat" => {
                 most = v.parse().ok().filter(|n| (64..=4096).contains(n)).ok_or_else(|| err(format!("bad px={v}"), "px=4096 for the one thing near the camera, 2048 is usual"))?;
             }
@@ -730,6 +732,16 @@ pub fn rewrite(st: &str, net: &Net, dir: &Path) -> Result<(Rewritten, Option<Nea
         false => String::new(),
     };
     let mut said = String::new();
+    if one {
+        let (file, new, p, own) = whole(&from, &credit, net, dir)?;
+        out.push(format!("photo={}", quote(&file)));
+        let mut said = format!("world: photo {}x{} taken in{}", p.w, p.h, down(new));
+        if let Some(mm) = own.filter(|_| !has(&["lens"])) {
+            out.push(format!("lens={mm}"));
+            said += &format!(", lens {mm} mm from the file");
+        }
+        return Ok(((out.join(" "), None, said + &credit_note(&credit)), None));
+    }
     if kw == "world" {
         let (file, new, photo, ..) = bring(&from, true, (None, false), &credit, net, dir)?;
         let down = down(new);

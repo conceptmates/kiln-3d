@@ -7,7 +7,7 @@
 - [CREDITS.md](CREDITS.md): code and CC0 pictures we use, with names and links. [CREDITS_MOLE.md](CREDITS_MOLE.md): everything in the mole film.
 - [CONTRIBUTING.md](../CONTRIBUTING.md): build, test, clippy, pull requests, reporting bugs and render differences.
 - [DEV.md](DEV.md): building and testing Kiln, test-only environment variables, GPU suites.
-- [CLI.md](CLI.md): every `kiln` command, the video editor, `kiln doctor`, Blender (optional), environment variables.
+- [CLI.md](CLI.md): every `kiln` command, the video editor, a light file for a game engine, `kiln doctor`, Blender (optional), environment variables.
 - [PARTS.md](PARTS.md): the standard parts catalog (`kiln parts`, MCP `edit add part=`): parameters, slots, conventions.
 - [PLUGINS.md](PLUGINS.md): writing WASM and Python plugins and scripts (`kiln plugin`, MCP `run code=plugin:`).
 - [COMP.md](COMP.md): the native GPU compositor (`comp` lines): nodes, keys, API, Blender parity.

@@ -2,9 +2,11 @@
 use crate::backend::*;
 use crate::expose::Probe;
 use crate::out::ToolError;
+use crate::tune::{self, Tuned};
 use kiln_io::film::{self, Parts};
 use kiln_ir::Scene;
 use kiln_oracle::Image;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +34,7 @@ pub struct Film {
     pub of: (PathBuf, i32, i32),
     /// Seconds per pt frame, and how many frames that is measured on.
     pub frame: Option<(f64, usize)>,
-    /// Seconds of the same frame with `mode=fast`.
+    /// Seconds of the same frame with `mode=fast`, when a video edit has measured it.
     pub fast: Option<f64>,
     /// Another render takes its place: stop at the next frame.
     pub stop: bool,
@@ -40,6 +42,10 @@ pub struct Film {
     pub quick: bool,
     /// Frames an earlier render of it had finished.
     pub kept: usize,
+    /// Seconds that are left, when tests of its settings tell them frame by frame.
+    pub rest: Option<f64>,
+    /// The test before its first frame ([`crate::tune`]): `stretch 2 of 3`.
+    pub tuning: Option<String>,
 }
 
 impl Film {
@@ -58,7 +64,7 @@ impl Film {
     /// assert_eq!(Film::default().line(870), None);
     /// ```
     pub fn line(&self, n: usize) -> Option<String> {
-        let (s, _) = self.frame?;
+        let secs = self.secs(n)?;
         let fast = self
             .fast
             .map(|f| format!("; fast about {}", span(f * n as f64)))
@@ -66,8 +72,13 @@ impl Film {
         Some(format!(
             "{}, {n} frames, about {}{fast}",
             self.mode(),
-            span(s * n as f64)
+            span(secs)
         ))
+    }
+
+    /// Seconds of the `n` frames that are left.
+    pub fn secs(&self, n: usize) -> Option<f64> {
+        self.frame.map(|(s, _)| self.rest.unwrap_or(s * n as f64))
     }
 
     /// `pt`, or `fast` for a [`Film::quick`] one.
@@ -165,7 +176,7 @@ impl Job {
     }
 
     /// `wait`: what the first picture waits for ([`preparing`]).
-    fn line_with(&self, wait: Option<&str>) -> String {
+    pub(crate) fn line_with(&self, wait: Option<&str>) -> String {
         match &self.state {
             JobState::Queued => format!("job {} queued {}", self.id, self.what),
             JobState::Running => {
@@ -176,9 +187,11 @@ impl Job {
                     .map(|l| format!("; left: {l}"))
                     .unwrap_or_default();
                 let kept = self.film.as_ref().map_or(0, |f| f.kept);
-                let left = match wait.filter(|_| self.done <= kept) {
-                    Some(w) => format!("; {w}"),
-                    None => left,
+                let tuning = self.film.as_ref().and_then(|f| f.tuning.as_ref());
+                let left = match (wait.filter(|_| self.done <= kept), tuning) {
+                    (Some(w), _) => format!("; {w}"),
+                    (_, Some(t)) => format!("; tuning: {t}"),
+                    _ => left,
                 };
                 format!(
                     "job {} running {}/{}f {:.1}s {}{left}",
@@ -190,7 +203,8 @@ impl Job {
                 )
             }
             JobState::Done(r) => {
-                format!("job {} done {:.1}s {} {r}", self.id, self.secs, self.what)
+                let gap = if r.starts_with('\n') { "" } else { " " };
+                format!("job {} done {:.1}s {}{gap}{r}", self.id, self.secs, self.what)
             }
             JobState::Failed(e) => format!("job {} failed {}: {e}", self.id, self.what),
         }
@@ -318,6 +332,13 @@ impl Jobs {
         });
     }
 
+    /// Who chose the samples of job `id` is known now: the line of it says so. `kiln`: tuning, not `spp`.
+    pub(crate) fn by_tune(&self, id: u32, kiln: bool, spp: u32) {
+        let (auto, number) = ("spp by tune".to_string(), format!("{spp}spp"));
+        let (from, to) = if kiln { (number, auto) } else { (auto, number) };
+        self.with(id, |j| j.what = j.what.replacen(&from, &to, 1));
+    }
+
     /// Wait (up to `timeout`) until the film `id` has measured itself or is finished.
     ///
     /// ```
@@ -333,7 +354,7 @@ impl Jobs {
         loop {
             let j = v.iter().find(|j| j.id == id)?.clone();
             let now = Instant::now();
-            if j.finished() || now >= end || j.film.as_ref().is_none_or(|f| f.known()) {
+            if j.finished() || now >= end || j.film.as_ref().is_none_or(|f| f.known() || f.tuning.is_some()) {
                 return Some(j);
             }
             // the driver compiles, or a liquid is simulated: that takes minutes, so the reply says it instead of waiting
@@ -570,26 +591,46 @@ pub struct NativeWork {
     pub review: Option<crate::review::Review>,
     /// Measured before the first frame: the exposure of a scene that sets none. Without `frames` it is all there is to do.
     pub probe: Option<Probe>,
+    /// A `render` somebody asked for, no look and no check: its film may be tuned.
+    pub tune: Option<tune::Call>,
 }
 
-/// Measures the exposure of the scene of `w` and puts it in; what to say about it.
+impl NativeWork {
+    /// All frames it draws.
+    pub(crate) fn wanted(&self) -> Vec<i32> {
+        self.frames.iter().copied().chain(self.stills.iter().map(|s| s.0)).collect()
+    }
+
+    /// `kiln tune`: nothing is drawn but tests.
+    fn only_tests(&self) -> bool {
+        self.tune.as_ref().is_some_and(|c| c.only)
+    }
+}
+
+/// Measures the exposure of the scene of `w` and puts it in; what to say about it. A film that Kiln tunes would wait for a full card
+/// and then be drawn in the wrong light: it ends here, as others do at their first frame.
 fn settle(
     b: &mut dyn RenderBackend,
     w: &mut NativeWork,
     jobs: &Jobs,
     between: &mut dyn FnMut(&mut dyn RenderBackend, &NativeWork) -> Result<bool, BackendError>,
-) -> String {
+) -> Result<String, BackendError> {
     let Some(p) = w.probe.take() else {
-        return String::new();
+        return Ok(String::new());
     };
     let _ = b.layers(None);
+    let mut lost = None;
     p.run(&w.scene, &mut |s, f| {
         jobs.stopped(w.job).ok()?;
         between(b, w).ok()?;
-        b.sync(s, &w.dir).ok()?;
-        b.frame(f, &p.req).ok()
+        b.sync(s, &w.dir).and_then(|()| b.frame(f, &p.req)).map_err(|e| lost = Some(e)).ok()
     });
-    p.apply(&mut w.scene)
+    let chosen = |c: &tune::Call| c.only || w.video && tune::chooses(&w.scene, c.spp, &w.frames, &w.req, w.layers.is_some());
+    let tuned = w.tune.as_ref().is_some_and(chosen);
+    match lost.filter(|e: &BackendError| tuned && e.code == "E_GPU" && p.known().is_none()) {
+        Some(e) => Err(e),
+        None => Ok(p.apply(&mut w.scene)),
+    }
 }
 
 /// `render far=`: puts the picture of the far world into the scene of `w`; what to say about it.
@@ -984,14 +1025,52 @@ pub fn render_worker(mut factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<Native
                                 let mut next = |b: &mut dyn RenderBackend, w: &NativeWork| {
                                     checks(b, w, &rx, &mut later, &jobs)
                                 };
-                                let mut said = settle(b.as_mut(), &mut w, &jobs, &mut next);
+                                // what tuning finds belongs to the scene as it was written
+                                let own = w.scene.clone();
+                                let mut said = settle(b.as_mut(), &mut w, &jobs, &mut next)?;
                                 let whole = w.scene.clone();
                                 let far = distant(b.as_mut(), &mut w, &jobs);
                                 let r = far.and_then(|t| {
                                     said += &t;
+                                    // the tests take minutes: what is kept is said before them
+                                    let (there, plain) = began(&w, &own);
+                                    if let Some(c) = &mut w.tune {
+                                        c.begun = plain;
+                                    }
+                                    if let Some(j) = w.job.filter(|_| there > 0) {
+                                        jobs.with_film(j, |x| x.kept = there);
+                                        jobs.progress(j, there);
+                                    }
                                     let mut between = |b: &mut dyn RenderBackend| next(b, &w);
-                                    run_native(b.as_mut(), &w, &jobs, t0, &mut between)
+                                    if w.only_tests() {
+                                        let said = tune::alone(b.as_mut(), &w, &own, &jobs, &mut between)?;
+                                        return Ok(NativeDone {
+                                            backend: b.backend(),
+                                            engine: b.engine(w.req.mode),
+                                            denoised: String::new(),
+                                            files: vec![],
+                                            layers: vec![],
+                                            ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                            image: None,
+                                            jpeg: None,
+                                            said: b.told() + &said,
+                                        });
+                                    }
+                                    let held = hold(&w, &own)?;
+                                    let tune = tune::tuned(b.as_mut(), &w, &own, &jobs, &mut between);
+                                    drop(held);
+                                    // the stop may have come with the last test
+                                    let tune = tune.and_then(|t| jobs.stopped(w.job).map(|()| t));
+                                    let tune = tune.map_err(|e| with_kept(e, there, w.frames.len()))?;
+                                    if let Some(j) = w.job.filter(|_| w.tune.is_some()) {
+                                        jobs.by_tune(j, !tune.plain(), w.req.spp);
+                                    }
+                                    let tune = RefCell::new(tune);
+                                    let r = run_native(b.as_mut(), &w, &tune, &jobs, t0, &mut between);
+                                    said += &tune.borrow().said(&w.frames);
+                                    r
                                 });
+                                b.tested();
                                 // what is said about the scene is about all of it
                                 w.scene = whole;
                                 r.map(|d| NativeDone { said: said + &d.said, ..d })
@@ -1010,6 +1089,9 @@ pub fn render_worker(mut factory: RenderFactory, jobs: Arc<Jobs>) -> Lazy<Native
                         let said = caught(|| {
                             r.as_ref()
                                 .map(|d| {
+                                    if w.only_tests() {
+                                        return format!("\n{}", d.said.trim_start());
+                                    }
                                     let faster = crate::far::hint(&w.scene, &w.dir, &w.frames, &w.req, w.layers.is_some());
                                     let tail = w.review.as_ref().map(|rv| {
                                         review_tail(
@@ -1111,8 +1193,8 @@ fn checks(
             continue;
         }
         let t0 = Instant::now();
-        let said = settle(b, &mut x, jobs, &mut |_, _| Ok(false));
-        let r = run_native(b, &x, jobs, t0, &mut |_| Ok(false));
+        let said = settle(b, &mut x, jobs, &mut |_, _| Ok(false)).unwrap_or_default();
+        let r = run_native(b, &x, &RefCell::default(), jobs, t0, &mut |_| Ok(false));
         if let Some(tx) = &x.reply {
             let _ = tx.send(r.map(|d| NativeDone { said: said + &d.said, ..d }));
         }
@@ -1125,11 +1207,13 @@ fn checks(
     Ok(any)
 }
 
-/// What the pictures of the film `w` depend on, and the call that asks for it again.
-fn film_parts(w: &NativeWork, out: &std::path::Path) -> Result<Parts, BackendError> {
-    // samples and size count as this render takes them, not as the scene or the call says them
+/// What the pictures of the film `w` depend on.
+fn film_key(w: &NativeWork) -> u64 {
+    // samples and size count as this render takes them, not as the scene or the call says them; a part that is drawn with
+    // others says so in its mark
     let mut s = (*w.scene).clone();
-    (s.render.spp, s.render.spp_set, s.rev) = (0, false, 0);
+    (s.render.spp, s.render.spp_set, s.render.tune, s.rev) = (0, false, None, 0);
+    s.tune.clear();
     let text = format!(
         "{}\n{:?} {} {:?}",
         kiln_lang::print(&s),
@@ -1137,17 +1221,76 @@ fn film_parts(w: &NativeWork, out: &std::path::Path) -> Result<Parts, BackendErr
         w.fps,
         (w.frames.first(), w.frames.last())
     );
+    film::key(&text, &w.dir)
+}
+
+/// The file and the call of the film `w`, when it keeps its parts and Kiln tunes it. `own`: its scene as it was written.
+fn tested<'a>(w: &'a NativeWork, own: &Scene) -> Option<(&'a PathBuf, &'a tune::Call)> {
+    let film = w.job.is_some() && w.video && w.req.mode == NativeMode::Pt && w.frames.len() >= FILM_MIN && tune::on(own);
+    w.out.as_ref().zip(w.tune.as_ref()).filter(|_| film)
+}
+
+/// Another program that renders the film `w`, or a folder that cannot be made, ends it before its tests: they take minutes.
+fn hold(w: &NativeWork, own: &Scene) -> Result<Option<film::Hold>, BackendError> {
+    tested(w, own).map(|(out, _)| film::Hold::new(out).map_err(|e| parts_err(out, e))).transpose()
+}
+
+/// Frames that an earlier render of the film `w` left, when Kiln tunes it. `true`: the first of them are plain. `own`: its scene as
+/// it was written.
+fn began(w: &NativeWork, own: &Scene) -> (usize, bool) {
+    let Some((out, call)) = tested(w, own) else {
+        return (0, false);
+    };
+    let (key, total) = (film_key(w), w.frames.len());
+    let plain = |(n, mark): (usize, u32)| Tuned::of(own, call.spp).mark(&w.frames[..n], w.req) == mark;
+    (Parts::there(out, key, total), Parts::first(out, key, total).is_some_and(plain))
+}
+
+/// The parts of the film `w`, with the call that asks for it again, and how many frames were there. `first` is told that number
+/// before `mark` decides which of them are kept.
+fn film_parts(
+    w: &NativeWork,
+    out: &std::path::Path,
+    mark: &dyn Fn(usize, usize) -> u32,
+    first: impl FnOnce(usize) -> Result<(), BackendError>,
+) -> Result<(Parts, usize), BackendError> {
     let (a, b) = (
         w.frames.first().unwrap_or(&0),
         w.frames.last().unwrap_or(&0),
     );
     let to = out.strip_prefix(&w.dir).unwrap_or(out).display();
     let r = &w.req;
-    let call = format!(
-        "render mode=pt frames={a}..{b} res={}x{} spp={} out={to}",
-        r.w, r.h, r.spp
-    );
-    Parts::open(out, film::key(&text, &w.dir), &call, w.frames.len()).map_err(|e| parts_err(out, e))
+    // named here they would keep Kiln from choosing them
+    let kiln = w.tune.as_ref().is_some_and(|t| tune::chooses(&w.scene, t.spp, &w.frames, r, w.layers.is_some()));
+    let spp = if kiln { String::new() } else { format!(" spp={}", r.spp) };
+    let call = format!("render mode=pt frames={a}..{b} res={}x{}{spp} out={to}", r.w, r.h);
+    let (key, total) = (film_key(w), w.frames.len());
+    let there = Parts::there(out, key, total);
+    first(there).map_err(|e| with_kept(e, there, total))?;
+    let parts = Parts::open(out, key, &call, total, mark).map_err(|e| parts_err(out, e))?;
+    Ok((parts, there))
+}
+
+/// The last ten real frames of a tuned film and their seconds, to compare with what its tests think now: a check changes that.
+#[derive(Default)]
+struct Pace(VecDeque<(i32, f64)>);
+
+impl Pace {
+    /// Seconds for the frames that are `left`, now that `frame` is there and took so many; `None` when no test has told any.
+    fn rest(&mut self, t: &Tuned, frame: i32, left: &[i32], took: f64) -> Option<f64> {
+        let thought = t.takes(&[frame]);
+        if thought <= 0.0 {
+            return None;
+        }
+        // one that was drawn before its turn, to check it, takes no time
+        if took > 0.2 * thought {
+            self.0.push_back((frame, took));
+            self.0.drain(..self.0.len().saturating_sub(10));
+        }
+        let real: f64 = self.0.iter().map(|p| p.1).sum();
+        let thought = t.takes(&self.0.iter().map(|p| p.0).collect::<Vec<_>>());
+        Some(t.takes(left) * if thought > 0.0 { real / thought } else { 1.0 })
+    }
 }
 
 /// An error of the folder that keeps the parts of `out`.
@@ -1163,21 +1306,18 @@ pub(crate) fn parts_err(out: &std::path::Path, e: std::io::Error) -> BackendErro
 }
 
 /// `e` ended a film: say what is kept.
-fn with_kept(mut e: BackendError, parts: &Parts) -> BackendError {
-    if parts.done() > 0 {
-        let more = format!(
-            "{} of {} frames are kept: the same render goes on there",
-            parts.done(),
-            parts.total()
-        );
-        e.msg = format!("{}; {more}", e.msg);
+fn with_kept(mut e: BackendError, done: usize, total: usize) -> BackendError {
+    if done > 0 {
+        e.msg = format!("{}; {done} of {total} frames are kept: the same render goes on there", e.msg);
     }
     e
 }
 
+/// `tune`: what each frame is drawn with.
 fn run_native(
     b: &mut dyn RenderBackend,
     w: &NativeWork,
+    tune: &RefCell<Tuned>,
     jobs: &Jobs,
     t0: Instant,
     between: &mut Between,
@@ -1185,14 +1325,7 @@ fn run_native(
     jobs.stopped(w.job)?;
     let _all = kiln_io::times::step("job");
     if jobs.once.load(std::sync::atomic::Ordering::Relaxed) {
-        b.only(
-            w.frames
-                .iter()
-                .copied()
-                .chain(w.stills.iter().map(|s| s.0))
-                .collect(),
-            &w.req,
-        );
+        b.only(w.wanted(), &w.req);
     }
     b.sync(&w.scene, &w.dir)?;
     // for every job: the one before may have asked for some
@@ -1200,50 +1333,43 @@ fn run_native(
     let (mut files, mut layers) = (vec![], vec![]);
     let mut image = None;
     let mut jpeg = None;
+    let mut again = String::new();
     let job = w.job;
     let prog = |n: usize| {
         if let Some(j) = job {
             jobs.progress(j, n);
         }
     };
+    let req = |f: i32| tune.borrow().req(f, w.req);
     match (&w.out, w.video) {
         (Some(out), true) => {
             if let Some(p) = out.parent() {
                 std::fs::create_dir_all(p).map_err(|e| io_err(p, e))?;
             }
-            let n = std::cell::Cell::new(0);
+            let n = Cell::new(0);
             let mut first = None;
             let mut stills: Vec<Image> = vec![];
             let film = w
                 .job
                 .filter(|_| w.req.mode == NativeMode::Pt && w.frames.len() >= FILM_MIN);
+            let mark = |first: usize, n: usize| tune.borrow().mark(&w.frames[first..first + n], w.req);
             let mut parts = match film {
-                Some(_) => Some(film_parts(w, out)?),
+                Some(_) => Some(film_parts(w, out, &mark, |n| tune.borrow_mut().again(b, w, jobs, &w.frames[..n], between))?),
                 None => None,
             };
-            let kept = parts.as_ref().map_or(0, |p| p.done());
+            let (kept, there) = parts.as_ref().map_or((0, 0), |p| (p.0.done(), p.1));
+            if there > kept {
+                again = format!("\n! {} of {there} kept frames are drawn again: their samples are others now", there - kept);
+            }
             n.set(kept);
             if let Some(j) = film {
                 jobs.with_film(j, |x| x.kept = kept);
                 prog(kept);
             }
-            // what fast would take, on this scene and machine: the second frame (the first one
-            // builds pipelines)
-            if let (Some(j), Some(f)) = (film, w.frames.first()) {
-                let req = FrameReq {
-                    mode: NativeMode::Fast,
-                    spp: crate::tools::FAST_FINAL_SPP,
-                    ..w.req
-                };
-                if b.frame(*f, &req).is_ok() {
-                    let t = Instant::now();
-                    if b.frame(*f, &req).is_ok() {
-                        let s = t.elapsed().as_secs_f64();
-                        jobs.with_film(j, |x| x.fast = Some(s));
-                    }
-                }
-            }
             let mut one = Clock::start();
+            // seconds of checks between the frames, and when the last frame was there
+            let checking = Cell::new(0.0);
+            let (mut last, mut pace) = (0.0, Pace::default());
             let mut each = |f: i32, img: &Image| {
                 // a film keeps this frame: it stops after it
                 if film.is_none() {
@@ -1261,11 +1387,19 @@ fn run_native(
                 n.set(n.get() + 1);
                 let new = n.get() - kept;
                 if let Some(j) = film {
-                    let s = one.secs() / (new.max(2) - 1) as f64;
+                    let now = one.secs() - checking.get();
+                    let s = now / (new.max(2) - 1) as f64;
+                    // the first one starts everything up: its time tells nothing about the others
+                    let took = if new == 1 { 0.0 } else { now - last };
+                    // with `still=auto` most frames take far less than one that was tested
+                    let rest = (!w.scene.render.still).then(|| pace.rest(&tune.borrow(), f, &w.frames[n.get()..], took)).flatten();
+                    last = now;
                     if new == 1 {
                         one = Clock::start();
+                        checking.set(0.0);
+                        last = 0.0;
                     }
-                    jobs.with_film(j, |x| x.frame = Some((s, new)));
+                    jobs.with_film(j, |x| (x.frame, x.rest, x.tuning) = (Some((s, new)), rest, None));
                 }
                 prog(n.get());
                 Ok(())
@@ -1275,7 +1409,7 @@ fn run_native(
                     // its name comes when it is whole: the program ends in the middle when its client is gone
                     let name = out.file_name().unwrap_or_default().to_string_lossy();
                     let part = out.with_file_name(format!(".part.{name}"));
-                    let r = b.video(&w.frames, w.fps, &w.req, &part, &mut each, between);
+                    let r = b.video(&w.frames, w.fps, &req, &part, &mut each, between);
                     if r.is_err() {
                         let _ = std::fs::remove_file(&part);
                     }
@@ -1286,13 +1420,21 @@ fn run_native(
                         e
                     })?;
                 }
-                Some(mut parts) => {
+                Some((mut parts, _)) => {
                     while n.get() < w.frames.len() {
-                        jobs.stopped(film).map_err(|e| with_kept(e, &parts))?;
-                        let (from, t) = (n.get(), Instant::now());
+                        jobs.stopped(film).map_err(|e| with_kept(e, parts.done(), parts.total()))?;
+                        let (from, t) = (n.get(), Clock::start());
+                        let first = w.frames[from];
+                        let checked = tune.borrow_mut().begin(b, w, jobs, first, between);
+                        checked.map_err(|e| with_kept(e, parts.done(), parts.total()))?;
+                        checking.set(checking.get() + t.secs());
+                        // the next frame that waits for a check begins a part
+                        let border = tune.borrow().border(first);
+                        let t = Instant::now();
                         let mut cut = |b: &mut dyn RenderBackend| {
                             let r = between(b)?;
                             if jobs.stopped(film).is_err()
+                                || w.frames.get(n.get()).zip(border).is_some_and(|(f, b)| *f >= b)
                                 || Parts::full(n.get() - from, t.elapsed())
                             {
                                 return Err(BackendError::new(CUT, "", ""));
@@ -1302,13 +1444,14 @@ fn run_native(
                         b.video(
                             &w.frames[from..],
                             w.fps,
-                            &w.req,
+                            &req,
                             &parts.next(),
                             &mut each,
                             &mut cut,
                         )
-                        .map_err(|e| with_kept(e, &parts))?;
-                        parts.add(n.get() - from).map_err(|e| parts_err(out, e))?;
+                        .map_err(|e| with_kept(e, parts.done(), parts.total()))?;
+                        let drawn = n.get() - from;
+                        parts.add(drawn, mark(from, drawn)).map_err(|e| parts_err(out, e))?;
                     }
                     parts
                         .finish(out, |p, to| b.join(p, f64::from(w.fps), to))
@@ -1317,9 +1460,11 @@ fn run_native(
             }
             // pictures the reply shows, from frames an earlier render made
             if kept > 0 && w.inline && w.stills.is_empty() {
-                first = crate::preview::jpeg(&b.frame(w.frames[0], &w.req)?).ok();
+                first = crate::preview::jpeg(&b.frame(w.frames[0], &req(w.frames[0]))?).ok();
             }
-            if kept > 0 && w.req.spp >= STILL_SPP {
+            // the frames of the film are good enough for its stills
+            let fine = w.req.spp >= STILL_SPP && w.stills.iter().all(|s| req(s.0) == w.req);
+            if kept > 0 && fine {
                 let mut early = vec![];
                 for (f, p) in w.stills.iter().filter(|s| w.frames[..kept].contains(&s.0)) {
                     let img = b.frame(*f, &w.req)?;
@@ -1335,13 +1480,13 @@ fn run_native(
             files.push(out.clone());
             // pt stills are hero frames: rendered again at 256+ spp (rm6 spent 6 calls setting
             // samples and re-rendering its hero frame after the video)
-            if w.req.mode == NativeMode::Pt && w.req.spp < STILL_SPP {
+            if w.req.mode == NativeMode::Pt && !fine {
                 let mut imgs = vec![];
                 for (f, p) in &w.stills {
                     let img = b.frame(
                         *f,
                         &FrameReq {
-                            spp: STILL_SPP,
+                            spp: w.req.spp.max(STILL_SPP),
                             ..w.req
                         },
                     )?;
@@ -1370,10 +1515,11 @@ fn run_native(
                         b.only(vec![*f], &w.req);
                         b.sync(&w.scene, &w.dir)?; // the picture before took it along
                     }
+                    let r = req(*f);
                     let img = match (alone, many) {
-                        (true, _) => b.last_frame(*f, &w.req),
-                        (_, true) => b.film_frame(*f, &w.req),
-                        _ => b.frame(*f, &w.req),
+                        (true, _) => b.last_frame(*f, &r),
+                        (_, true) => b.film_frame(*f, &r),
+                        _ => b.frame(*f, &r),
                     }?;
                     if let Some(out) = out {
                         let p = frame_path(out, *f, many);
@@ -1418,7 +1564,7 @@ fn run_native(
         ms: t0.elapsed().as_secs_f64() * 1000.0,
         image,
         jpeg,
-        said: b.told(),
+        said: b.told() + &again,
     })
 }
 

@@ -285,7 +285,7 @@ kernel void kernel_kiln_mat_rays(
         KilnRefract rt = kiln_refract(sp, wo, kiln_hit_thickness(instances[prim.inst_id], prim.prim_id, m.specular_color.w, tri_mats, instances), t0);
         o = rt.o;
         d = kiln_refract_ray(rt, gid, float(fp.flags_seed.w & 31u));
-        for (uint layer = 0u; layer < 4u; ++layer) {
+        for (uint layer = 0u; layer < 5u; ++layer) { // k212, as in kernel_realtime
             HitInfo th;
             if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o, d, t0, fp.cam_fwd_far.w, th, false, MASK_ALL_VISIBLE, prim_bxi, 0.0f)) break;
             // kiln patch k188: glass by a graph has no transmission among its constants. Is it glass all over (LOBE_ALL_GLASS = 1 << 22), the ray

@@ -1284,7 +1284,7 @@ fn a_pt_film_tells_its_time_first() {
     let (t, e) = s.call("render", json!({"frames": "1..12", "res": "64x36"}));
     assert!(!e && t.starts_with("job 1 pt stub"), "{t}");
     assert!(
-        t.contains("\npt, 12 frames, about 1 s; fast about 1 s."),
+        t.contains("\npt, 12 frames, about 1 s."),
         "{t}"
     );
     let (t, _) = s.call("wait", json!({}));
@@ -1319,7 +1319,7 @@ fn a_pt_film_tells_its_time_first() {
     assert!(t.starts_with("job 4 running "), "{t}");
     // how much more on a busy machine nobody knows
     assert!(
-        t.contains("\npt, 12000 frames, about ") && t.contains(" min; fast about "),
+        t.contains("\npt, 12000 frames, about ") && t.contains(" min") && !t.contains("fast about"),
         "{t}"
     );
     let (t, _) = s.call("wait", json!({"jobs": "4", "timeout": 0}));

@@ -48,9 +48,13 @@ impl Server {
         &mut self,
         m: &Map<String, Value>,
         ask: Ask,
+        tests: Option<bool>,
         inline: bool,
         block: bool,
     ) -> R {
+        if m.contains_key("cam") {
+            return Err(e1("E_ARG", "cam= is for a scene, not for a video edit", "its strips name their cameras: strip s1 scene=main cam=Close"));
+        }
         let fast = ask.mode == Some(NativeMode::Fast);
         let pr = self.proj.as_mut().ok_or_else(no_project)?;
         let items = pr.seq_items(true);
@@ -112,6 +116,10 @@ impl Server {
             scene: Some(pr.scene.clone()),
             seq: pr.seq.clone(),
         };
+        if let Some(again) = tests {
+            let span = fr.first().zip(fr.last()).map_or(range, |(a, z)| [*a, *z]);
+            return self.seq_tests(doc, dir, path, span, res.unwrap_or([w, h]), ask, again, block);
+        }
         let items: Vec<Item> = items.into_iter().filter(|i| !i.hard).collect();
         let what_frames = if sheet {
             let f = if fr.is_empty() {
@@ -225,6 +233,17 @@ impl Server {
     ) -> R {
         Err(no_seq())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seq_tests(&mut self, _: kiln_lang::seq::Doc, _: PathBuf, _: PathBuf, _: [i32; 2], _: [u32; 2], _: Ask, _: bool, _: bool) -> R {
+        Err(no_seq())
+    }
+}
+
+/// `inspect what=tune` of a video edit, see the other one: without a renderer nobody reads its strips.
+#[cfg(not(feature = "render"))]
+pub(super) fn seq_told(pr: &Project) -> R {
+    Ok(crate::tune::told(&pr.scene, &pr.dir, &pr.path, None))
 }
 
 #[cfg(not(feature = "render"))]
@@ -368,6 +387,7 @@ impl Server {
         let what = format!("edit kiln-seq {} ({codec}+aac) {n}f {w}x{h}", mode.as_str());
         let id = self.jobs.add(what.clone(), n);
         let timed = scenes.is_some() && n >= crate::jobs::FILM_MIN;
+        let path = film.0.clone();
         if timed {
             self.jobs.film(id, film);
             self.jobs.with_film(id, |f| f.quick = mode == NativeMode::Fast);
@@ -377,6 +397,7 @@ impl Server {
         let opts = kiln_seq::Options {
             frames: Some(span),
             res,
+            file: Some(path),
             ..options(ask)
         };
         let mut call = format!("render mode={} frames={}..{} res={w}x{h}", mode.as_str(), span[0], span[1]);
@@ -440,6 +461,65 @@ impl Server {
             rel(dir, &out)
         ))
     }
+
+    /// `kiln tune` for an edit, as a job: its scenes are tested, and nothing is drawn.
+    #[allow(clippy::too_many_arguments)]
+    fn seq_tests(&mut self, doc: kiln_lang::seq::Doc, dir: PathBuf, path: PathBuf, span: [i32; 2], [w, h]: [u32; 2], ask: Ask, again: bool, block: bool) -> R {
+        let n = (span[1] - span[0] + 1).max(0) as usize;
+        let what = format!("tests of edit {n}f {w}x{h}");
+        let id = self.jobs.add(what.clone(), n);
+        self.jobs.film(id, (path.clone(), span[0], span[1]));
+        let opts = kiln_seq::Options { frames: Some(span), res: Some([w, h]), file: Some(path), ..options(ask) };
+        let jobs = self.jobs.clone();
+        let work = move || {
+            let locks = GpuLocks::from_env();
+            let _held = locks.acquire(None);
+            if jobs.stopped(Some(id)).is_err() {
+                return;
+            }
+            jobs.start(id);
+            let r = crate::jobs::caught(|| {
+                Ok(crate::gpu::EditScenes::alone((jobs.clone(), id), &doc, &dir, &opts, again).map_err(seq_err))
+            });
+            jobs.finish(id, r.unwrap_or_else(|e| Err(e.into())));
+        };
+        std::thread::Builder::new().name("kiln-seq".into()).spawn(work).map_err(|e| e1("E_RENDER", format!("spawn: {e}"), ""))?;
+        if block {
+            return Ok(self.block_on(id, ""));
+        }
+        Ok(format!("job {id} {what}; wait jobs={id}"))
+    }
+}
+
+/// `inspect what=tune` of a video edit: what is known of every scene that its strips show, each as they play it.
+#[cfg(feature = "render")]
+pub(super) fn seq_told(pr: &Project) -> R {
+    use crate::tune;
+    let doc = kiln_lang::seq::Doc { scene: Some(pr.scene.clone()), seq: pr.seq.clone() };
+    let err = |e| vec![seq_err(e)];
+    let (_, size, [first, last]) = kiln_seq::settings(&doc, &Default::default()).map_err(err)?;
+    let shown = kiln_seq::sources::shown(&doc.seq, doc.scene.as_ref(), &pr.dir, first..=last).map_err(err)?;
+    let mut all: Vec<(&Path, String)> = vec![];
+    for s in shown.iter().filter(|s| !s.pictures.is_empty()) {
+        let file = s.file.as_deref().unwrap_or(&pr.path);
+        // through a second camera it is the same notebook, which names all it has
+        if all.iter().any(|a| a.0 == file) {
+            continue;
+        }
+        let (frames, open) = tune::taken(&s.pictures);
+        let way = tune::way(&s.scene, s.scene.render.exposure, tune::played(&s.scene, open));
+        let of = (size, s.cam.as_deref().unwrap_or_default(), way, &frames[..]);
+        let text = match &s.louder {
+            Some(l) => tune::louder(l, s.scene.render.spp),
+            None => tune::told(&s.scene, &s.dir, file, Some(of)),
+        };
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        all.push((file, if text.starts_with(&format!("tune {name} ")) { text } else { format!("{name}: {text}") }));
+    }
+    if all.is_empty() {
+        return Ok("nothing to tune: this edit shows no scene".into());
+    }
+    Ok(all.into_iter().map(|a| a.1).collect::<Vec<_>>().join("\n"))
 }
 
 /// Samples of a fast film, or of a small fast still, that are fine for a look.
@@ -492,16 +572,19 @@ fn edit_scenes(jobs: &Arc<crate::jobs::Jobs>, film: Option<(u32, usize)>) -> cra
     let Some((id, n)) = film else {
         return Default::default();
     };
-    let jobs = jobs.clone();
-    crate::gpu::EditScenes::telling(Box::new(move |c| {
-        jobs.with_film(id, |f| {
+    let all = jobs.clone();
+    let mut scenes = crate::gpu::EditScenes::telling(Box::new(move |c| {
+        all.with_film(id, |f| {
             // the pictures counted are those of the frames that are left
             let n = (n - f.kept.min(n)).max(1) as f64;
             f.frame = Some((c.secs / n, c.done));
             f.fast = c.fast.map(|s| s / n);
+            f.tuning = None;
         });
         Ok(())
-    }))
+    }));
+    scenes.job = Some((jobs.clone(), id));
+    scenes
 }
 
 /// The parts of the film `out`. The render that this one replaces may still be at its last frame.
@@ -630,7 +713,7 @@ fn final_job(
         } else {
             format!("; scene strips {}", rep.scenes)
         },
-        items_text(&items, true)
+        scenes.said() + &items_text(&items, true)
     );
     Ok((t, jpeg))
 }

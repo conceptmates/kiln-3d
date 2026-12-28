@@ -64,6 +64,9 @@ const STOP_S: i64 = 60;
 /// Seconds `render wait=true` blocks.
 const BLOCK_S: u64 = 600;
 
+/// Pictures of jobs in one reply: the newest; the others are named and wait for their turn.
+const PICTURES: usize = 3;
+
 /// `inspect what=help`: a short index plus the keys of the common statements (P2 room rm6
 /// read 9.7 KB of help at call 1, carried every turn after, and still probed `X foo=1` three
 /// times for key lists); `sel=<topic>[,..]` gives the full text of those topics.
@@ -241,7 +244,7 @@ parts: the parts catalog for edit `add part=`; sel=<part> gives its slots and pa
 render: engine, resolution, samples per engine (cycles uses 128 while samples is unset), view/look, bloom, world.
 toon: `mat X toon=3` (2..8 bands) makes ramp toon3 with band edges fitted to the scene's lights; rim=0.3 adds a lit silhouette band. Edits report each toon ramp's band coverage. Light temp=3200 (kelvin) tints its colour.
 dof: cam X focus=<object> fstop=2.8 focuses on the object (distance set from the view; focus=<metres> goes back to a distance).
-try (edit): versions side by side, the scene stays: `try night: world color=0.01,0.02,0.05; light Sun strength=0.2` `try noon: light Sun strength=6` (each `try` starts a version; its lines follow) gives one numbered sheet; `use 2` takes one, `use 1` afterwards takes the other instead and keeps the edits you made since. `try cams of=Rabbit` (cam= n=1..9): the usual shots of a thing.
+try (edit): versions side by side, the scene stays: `try night: world color=0.01,0.02,0.05; light Sun strength=0.2` `try noon: light Sun strength=6` (each `try` starts a version; its lines follow) gives one numbered sheet; `use 2` takes one, `use 1` afterwards takes the other instead and keeps the edits you made since. `try cams of=Rabbit` (cam= n=1..9): the usual shots of a thing. Up to 24 in one edit; last line `use all out=box_*.glb game` (or `use 1,4..6 out=..`): each one as a file for a game (without `game` a plain .glb; .png: a picture), * = its name. `use scene out=box.glb game`: the scene itself (sel=game).
 edit keys: an unknown key's error lists every valid key. obj shadow=off (casts no shadow), camera=off (unseen by the camera, still lights and shadows); outline ink never shadows its object.
 x= passthrough on any line: x={json} keeps data; on obj also sets matching Blender object props (x={\"hide_select\":true}); x={\"bpy\":{\"<path>\":{\"attr\":v}}} sets Blender attributes (path \"\" = the object, or the scene on render/world lines), e.g. render x={\"bpy\":{\"eevee\":{\"use_shadows\":false}}}.
 sel: names, globs, type=/tag=/mat=, `children of X`. frame: timeline frame. image=true: fast-render PNG path + small JPEG.";
@@ -402,6 +405,8 @@ impl Config {
 pub struct Server {
     pub proj: Option<Project>,
     pub jobs: Arc<Jobs>,
+    /// Jobs whose end a reply has told: `wait` without a number tells of the others.
+    told: std::collections::BTreeSet<u32>,
     render: Lazy<NativeWork>,
     bridge: Lazy<BridgeWork>,
     render_name: String,
@@ -453,6 +458,37 @@ pub(crate) struct Pending {
 }
 
 type R = Result<String, Vec<ToolError>>;
+
+/// How versions are made.
+const NO_TRIES: &str = "try night: world color=0.01,0.02,0.05; try day: light Sun strength=5";
+
+/// What versions become as files.
+enum Goal {
+    /// `.glb` for a game engine.
+    Game(Box<kiln_io::game::How>),
+    /// `.glb`
+    Model,
+    /// `.png`
+    Picture,
+}
+
+/// `use .. out=..`: number and file of each version.
+struct Goals {
+    goal: Goal,
+    /// As it was asked for, with `*`.
+    out: String,
+    files: Vec<(usize, PathBuf)>,
+}
+
+/// A revision of its own for a version, so that the renderer keeps what it has of the others.
+fn version_rev(base: u64, n: usize) -> u64 {
+    (1 << 40) + base * 32 + n as u64
+}
+
+/// The files of its `tex` lines, before anything reads them: versions draw theirs under the same names.
+fn drawn(s: &Scene, dir: &Path) {
+    let _ = kiln_io::tex2d::write_all(s, dir);
+}
 
 /// What changed since the last picture, for the next call from a shell.
 pub(crate) fn unseen_file(scene: &Path) -> Option<PathBuf> {
@@ -652,6 +688,7 @@ impl Server {
             render,
             bridge: bridge_worker(c.bridge, jobs.clone()),
             jobs,
+            told: Default::default(),
             render_name: c.render_name,
             first: None,
             render_engine: c.render_engine,
@@ -1041,7 +1078,21 @@ impl Server {
         };
         let (src, taken) = match ask {
             None => (src, None),
-            Some(crate::tries::Ask::Show(v)) => return self.show_versions(v, look_frames.as_deref()),
+            Some(crate::tries::Ask::Show(v, None)) => return self.show_versions(v, look_frames.as_deref()),
+            Some(crate::tries::Ask::Show(v, Some(f))) => {
+                // what is wrong with the last line is said before anything is drawn
+                let goals = self.goals(&f, &v)?;
+                let sheet = self.show_versions(v, look_frames.as_deref())?;
+                let files = self.write_versions(goals).unwrap_or_else(|e| out::errors(&e));
+                return Ok(format!("{sheet}\n{files}"));
+            }
+            Some(crate::tries::Ask::Write(f)) => {
+                if self.tries.all.is_empty() && f.which != [0] {
+                    return Err(e1("E_TRY", "there are no versions to write yet; `use scene out=a.glb game` writes the scene itself", NO_TRIES));
+                }
+                let goals = self.goals(&f, &self.tries.all)?;
+                return self.write_versions(goals);
+            }
             Some(crate::tries::Ask::Take(n, rest)) => {
                 let rev = self.proj.as_ref().ok_or_else(no_project)?.scene.rev;
                 let t = self.take_version(n, rest)?;
@@ -1325,6 +1376,7 @@ left out, send again what is still wanted:";
                     let st: Vec<kiln_geo::Stat> =
                         st.into_iter().filter(|x| hosts.contains(&x.obj)).collect();
                     t += &crate::geolower::untimed(&crate::geolower::stat_lines(&st));
+                    t += &crate::geolower::grove_lines(&pr.scene, &hosts);
                 }
                 for n in &c.notes {
                     t += "\n";
@@ -1466,8 +1518,14 @@ left out, send again what is still wanted:";
     fn show_versions(&mut self, mut all: Vec<crate::tries::Version>, fr: Option<&str>) -> R {
         /// Lines a version may take in the reply.
         const LINES: usize = 3;
+        let many = all.len() >= crate::tries::MANY;
         // the sheet is 960 wide
-        let (cols, tile) = if matches!(all.len(), 1 | 2 | 4) { (2, 478) } else { (3, 318) };
+        let (cols, tile) = match all.len() {
+            1 | 2 | 4 => (2, 478),
+            _ if !many => (3, 318),
+            n if n <= 16 => (4, 237),
+            _ => (5, 188),
+        };
         let f0 = self.check_frame(fr);
         let pr = self.proj.as_mut().ok_or_else(no_project)?;
         let (dir, base, text0) = (pr.dir.clone(), pr.scene.rev, pr.text().into());
@@ -1486,7 +1544,7 @@ left out, send again what is still wanted:";
         if let Some(i) = made.iter().position(|r| r.is_err()).filter(|_| made.iter().all(|r| r.is_err())) {
             return made.swap_remove(i).map(|_| String::new());
         }
-        let (mut tiles, mut text, mut shown) = (vec![], String::new(), false);
+        let (mut tiles, mut text, mut shown, mut rows) = (vec![], String::new(), false, vec![]);
         for (i, (v, r)) in all.iter().zip(made).enumerate() {
             let n = i + 1;
             let name = if v.name.is_empty() { String::new() } else { format!(" {}", v.name) };
@@ -1495,16 +1553,19 @@ left out, send again what is still wanted:";
                 Ok((mut s, c)) => {
                     // the scene as it is, to compare with
                     let c = c.unwrap_or_else(|| crate::project::Committed { summary: "as it is now".into(), ..Default::default() });
-                    let views = crate::views::lines(&s, &dir, &c.changed);
-                    let said = views.lines().filter(|l| !l.is_empty()).chain(c.findings.iter().chain(&c.notes).map(String::as_str));
+                    // of many only what is wrong
+                    let views = if many { String::new() } else { crate::views::lines(&s, &dir, &c.changed) };
+                    let notes = c.notes.iter().filter(|_| !many);
+                    let said = views.lines().filter(|l| !l.is_empty()).chain(c.findings.iter().chain(notes).map(String::as_str));
                     let mut line = [c.summary.as_str()].into_iter().chain(said.take(LINES)).collect::<Vec<_>>().join("\n   ");
                     if let Some(c) = crate::tries::through(&s, &c.changed, f0) {
                         s.look_through(&c);
                     }
+                    drawn(&s, &dir);
                     // a revision of its own: the renderer keeps what it has of the others
-                    s.rev = (1 << 40) + base * 16 + n as u64;
+                    s.rev = version_rev(base, n);
                     let h = (u64::from(tile) * u64::from(s.render.res[1]) / u64::from(s.render.res[0].max(1))).clamp(16, 1024) as u32;
-                    let req = FrameReq { mode: NativeMode::Fast, w: tile, h: h + h % 2, spp: 24, denoise: Default::default() };
+                    let req = FrameReq::new(NativeMode::Fast, [tile, h + h % 2], 24, Default::default());
                     match native_inline(&mut self.render, &Arc::new(s), &dir, vec![f0], req, None) {
                         Ok(d) => (d.image, line),
                         Err(e) => {
@@ -1518,7 +1579,17 @@ left out, send again what is still wanted:";
             let mut t = img.take().unwrap_or_else(|| oracle::Image { w: tile, h: 180, rgba: [24, 24, 24, 255].repeat(tile as usize * 180) });
             crate::preview::number(&mut t, n);
             tiles.push(t);
-            text += &format!("\n{n}{name}: {line}");
+            if many {
+                rows.push((n, line));
+            } else {
+                text += &format!("\n{n}{name}: {line}");
+            }
+        }
+        self.proj.iter().for_each(|p| drawn(&p.scene, &dir));
+        if many {
+            let names = all.iter().enumerate().filter(|v| !v.1.name.is_empty()).map(|(i, v)| format!("{} {}", i + 1, v.name));
+            let names = names.collect::<Vec<_>>().join(", ");
+            text = Some(names).filter(|n| !n.is_empty()).map_or(String::new(), |n| format!("\n{n}")) + &crate::tries::once(&rows);
         }
         let mut at = String::new();
         if shown {
@@ -1534,15 +1605,160 @@ left out, send again what is still wanted:";
         Ok(format!("{n} version{s}, fast previews of f{f0}; the scene is unchanged @rev {base}. `use N` takes one.{at}{text}"))
     }
 
+    /// What `use .. out=..` asks for: every file, and what it shall be. Nothing is written yet.
+    fn goals(&self, f: &crate::tries::Files, all: &[crate::tries::Version]) -> Result<Goals, Vec<ToolError>> {
+        let pr = self.proj.as_ref().ok_or_else(no_project)?;
+        let bad = |m: String| e1("E_TRY", m, "use all out=crate_*.glb game base tris=500");
+        let end = Path::new(&f.out).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let goal = match (end.as_str(), &f.words[..]) {
+            ("glb", []) => Goal::Model,
+            ("glb", words) => {
+                let words: Vec<&String> = words.iter().filter(|w| *w != "game").collect();
+                Goal::Game(Box::new(kiln_io::game::How::parse(&words).map_err(bad)?))
+            }
+            ("png", []) => Goal::Picture,
+            ("png", words) => return Err(bad(format!("no word '{}' for a picture of a version", words[0]))),
+            _ => return Err(bad(format!("out={}: a version is written as .glb or .png", f.out))),
+        };
+        let files: Vec<(usize, PathBuf)> = f.paths(all).map_err(bad)?.into_iter().map(|(n, p)| (n, pr.dir.join(p))).collect();
+        // never over a file that the scene or one of the versions is made of
+        let text = all.iter().fold(pr.text(), |t, v| t + "\n" + &v.lines);
+        let words = text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '=' | ',')).chain(text.split('"'));
+        let names = words.filter_map(|w| w.split('#').next()).filter(|w| w.contains('.') && !w.contains('\n'));
+        let own: std::collections::HashSet<PathBuf> = names.filter_map(|w| pr.dir.join(w).canonicalize().ok()).collect();
+        for (_, p) in &files {
+            if p.canonicalize().is_ok_and(|p| own.contains(&p)) {
+                return Err(e1("E_KEEP", format!("the scene is made of {}: nothing written", rel(&pr.dir, p)), "out= with another name"));
+            }
+            if matches!(goal, Goal::Picture) {
+                crate::backend::may_write(p, false).map_err(|e| vec![e.into()])?;
+            }
+        }
+        Ok(Goals { goal, out: f.out.clone(), files })
+    }
+
+    /// `use .. out=..`: versions as files, each as `use N` would make it. The scene stays as it is.
+    fn write_versions(&mut self, g: Goals) -> R {
+        let all = self.tries.all.clone();
+        let f0 = self.check_frame(None);
+        let pr = self.proj.as_mut().ok_or_else(no_project)?;
+        let (dir, rev, keep) = (pr.dir.clone(), pr.scene.rev, pr.state());
+        let used = self.tries.at(rev).cloned().flatten();
+        // the scene itself, as it stands now
+        let (own, versions): (Vec<_>, Vec<_>) = g.files.iter().partition(|f| f.0 == 0);
+        let mut made: Vec<_> = own.iter().map(|f| (0, &f.1, Ok((pr.scene.clone(), None)))).collect();
+        let on = match (self.tries.at(rev), self.tries.last()) {
+            _ if versions.is_empty() => String::new(),
+            (Some(Some(_)), _) => String::new(),
+            (Some(None), _) if self.tries.is_base(&pr.text()) => String::new(),
+            (None, Some(u)) => format!(", on top of version {} (something else than an edit changed the scene since)", u.n),
+            _ => ", with what changed in the scene since the sheet".into(),
+        };
+        // each starts from the scene before the first `use`
+        let back = used.as_ref().filter(|u| !versions.is_empty() && !crate::tries::same(&u.before, &pr.text()));
+        let back = back.map_or(Ok(None), |u| pr.back_to(&u.before, String::new()));
+        for (n, to) in versions.iter().filter(|_| back.is_ok()) {
+            let v = &all[*n - 1].lines;
+            let own = match &used {
+                Some(u) if u.n != *n && !u.own.is_empty() => crate::tries::fitting(pr, &all[u.n - 1].lines, v, u.own.clone()).0,
+                Some(u) => u.own.clone(),
+                None => vec![],
+            };
+            made.push((*n, to, pr.trial(&crate::tries::joined(v, &own))));
+        }
+        pr.restore(keep);
+        back?;
+        let (mut assets, mut rows, mut kb, mut wrong) = (kiln_io::glb::Assets::new(&dir), vec![], vec![], vec![]);
+        for (n, to, r) in made {
+            let r = r.and_then(|(mut s, c)| {
+                s.rev = version_rev(rev, n);
+                drawn(&s, &dir);
+                // a picture looks where the sheet looked
+                let at = f0.unwrap_or(s.timeline.start);
+                let c = c.filter(|_| matches!(g.goal, Goal::Picture));
+                if let Some(cam) = c.and_then(|c| crate::tries::through(&s, &c.changed, at)) {
+                    s.look_through(&cam);
+                }
+                self.write_version(&g.goal, s, &dir, to, f0, &mut assets).map_err(|e| vec![e])
+            });
+            match r {
+                Ok((size, said)) => {
+                    kb.push(size.div_ceil(1024));
+                    rows.push((n, said));
+                }
+                Err(e) => {
+                    rows.push((n, e.iter().take(3).map(|e| format!("{} {}", e.code, e.msg)).collect::<Vec<_>>().join("; ")));
+                    wrong.push(e);
+                }
+            }
+        }
+        self.proj.iter().for_each(|p| drawn(&p.scene, &dir));
+        if kb.is_empty() {
+            return Err(wrong.swap_remove(0));
+        }
+        let size = match (kb.iter().min(), kb.iter().max()) {
+            (Some(a), Some(b)) if a < b => format!("{a} to {b}"),
+            (a, _) => a.copied().unwrap_or(0).to_string(),
+        };
+        // a file that does not bear the name of its version is named
+        let named = |n: usize| g.out.replace('*', &crate::tries::called(&all, n));
+        let others = g.files.iter().filter(|(n, p)| dir.join(named(*n)) != *p).map(|(n, p)| format!("; {n} is {}", rel(&dir, p)));
+        let s = if kb.len() == 1 { "" } else { "s" };
+        let head = format!("{} file{s} {}, {size} KB{}", kb.len(), g.out, others.collect::<String>());
+        Ok(format!("{head}{on}; the scene is unchanged @rev {rev}{}", crate::tries::once(&rows)))
+    }
+
+    /// One version as a file: its bytes, and what is to be said about it.
+    fn write_version(
+        &mut self,
+        goal: &Goal,
+        s: Scene,
+        dir: &Path,
+        to: &Path,
+        f0: Option<i32>,
+        assets: &mut kiln_io::glb::Assets,
+    ) -> Result<(usize, String), ToolError> {
+        let bad = |e: kiln_io::Error| ToolError::new("E_EXPORT", e.to_string(), "");
+        if let Some(d) = to.parent() {
+            std::fs::create_dir_all(d).map_err(|e| ToolError::new("E_IO", format!("{}: {e}", d.display()), ""))?;
+        }
+        match goal {
+            Goal::Game(how) => {
+                let name = to.file_stem().map_or("scene".into(), |n| n.to_string_lossy());
+                let g = kiln_io::game::export(&s, &name, how, assets).map_err(bad)?;
+                crate::backend::write_file(to, &g.glb)?;
+                // size and time stand in front of its first line; the list of its meshes and pictures is for a file alone
+                let first = g.says[0].split_once(": ").map_or(&*g.says[0], |x| x.1);
+                let more = g.says[1..].iter().filter(|l| !l.starts_with(' ') && !l.starts_with("pictures: ")).map(|l| format!("\n   {l}"));
+                Ok((g.glb.len(), more.fold(first.to_string(), |t, l| t + &l)))
+            }
+            Goal::Model => {
+                let r = kiln_io::export::export_glb(&s, assets, to).map_err(bad)?;
+                let left = r.dropped.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                let more = r.dropped.len().saturating_sub(3);
+                let left = if more > 0 { format!("{left} +{more} more") } else { left };
+                Ok((r.glb.len(), if left.is_empty() { left } else { format!("dropped: {left}") }))
+            }
+            Goal::Picture => {
+                let res = resolution(&s, None)?;
+                let ask = crate::route::Ask { mode: Some(NativeMode::Fast), spp: None, denoise: None, draft: false };
+                let (req, f) = (crate::route::native(&s, &ask, res), f0.unwrap_or(s.timeline.start));
+                let (s, to_) = (Arc::new(s), to.to_path_buf());
+                native_job_or_inline(&mut self.render, &s, dir, vec![f], req, to_, false, None, false, vec![], None, None, None, None)?;
+                let size = std::fs::metadata(to).map_or(0, |m| m.len() as usize);
+                Ok((size, format!("fast, {}x{}", res[0], res[1])))
+            }
+        }
+    }
+
     /// `use N`: the edit that makes the version, from the scene before the first `use`, with the edits made since then after it;
     /// a word on what happens; and what the edit leaves in use.
     fn take_version(&mut self, n: usize, rest: String) -> Result<(String, String, crate::tries::Used), Vec<ToolError>> {
-        let hint = "try night: world color=0.01,0.02,0.05; try day: light Sun strength=5";
         if self.tries.all.is_empty() {
-            return Err(e1("E_TRY", "there are no versions to use yet", hint));
+            return Err(e1("E_TRY", "there are no versions to use yet", NO_TRIES));
         }
         let Some(v) = n.checked_sub(1).and_then(|i| self.tries.all.get(i)).cloned() else {
-            return Err(e1("E_TRY", format!("no version {n}; the last sheet has 1 to {}", self.tries.all.len()), hint));
+            return Err(e1("E_TRY", format!("no version {n}; the last sheet has 1 to {}", self.tries.all.len()), NO_TRIES));
         };
         let pr = self.proj.as_mut().ok_or_else(no_project)?;
         let name = if v.name.is_empty() { String::new() } else { format!(" ({})", v.name) };
@@ -1657,13 +1873,7 @@ left out, send again what is still wanted:";
             let (w, h) = thumb(&scene);
             let f0 = scene.timeline.start;
             let mut shot = |s: Scene| {
-                let req = FrameReq {
-                    mode: NativeMode::Fast,
-                    w,
-                    h,
-                    spp: 1,
-                    denoise: Default::default(),
-                };
+                let req = FrameReq::new(NativeMode::Fast, [w, h], 1, Default::default());
                 native_inline(&mut self.render, &Arc::new(s), &dir, vec![f0], req, None)
                     .ok()
                     .and_then(|d| d.image)
@@ -1712,13 +1922,7 @@ left out, send again what is still wanted:";
             &scene,
             &dir,
             vec![f0],
-            FrameReq {
-                mode: NativeMode::Fast,
-                w,
-                h,
-                spp: 1,
-                denoise: Default::default(),
-            },
+            FrameReq::new(NativeMode::Fast, [w, h], 1, Default::default()),
             Some(png),
         ) {
             Ok(d) => {
@@ -1970,12 +2174,17 @@ left out, send again what is still wanted:";
                 "comp" | "compositor" | "glare" | "bloom" | "post" => early.push(self.comp_check()?),
                 "lineart" | "line_art" | "lines" | "outline" | "outlines" | "ink" | "modifiers"
                 | "modifier" | "mods" => early.push(self.read("lineart", m, None)?),
+                "tune" | "tuning" => {
+                    let pr = self.proj.as_ref().ok_or_else(no_project)?;
+                    let edit = !pr.seq.strips.is_empty() || !pr.seq.sounds.is_empty();
+                    early.push(if edit { seqrender::seq_told(pr)? } else { crate::tune::told(&pr.scene, &pr.dir, &pr.path, None) });
+                }
                 // a word the help lists: what it says
                 x if !help(Some(x)).starts_with("no help topic") => early.push(help(Some(x))),
                 x => return Err(e1(
                     "E_ARG",
                     format!("unknown check '{x}'"),
-                    "what: bbox, contacts, frame, exposure, anim, color, light, mat, tex, render, keys, rot, joints, mesh, planes, lineart, seq (the video edit), comp, realism, looks, all, parts, help",
+                    "what: bbox, contacts, frame, exposure, anim, color, light, mat, tex, render, keys, rot, joints, mesh, planes, lineart, seq (the video edit), comp, realism, looks, tune (of a film), all, parts, help",
                 )),
             }
         }
@@ -2210,13 +2419,7 @@ left out, send again what is still wanted:";
                 &scene,
                 &dir,
                 vec![frame],
-                FrameReq {
-                    mode: NativeMode::Fast,
-                    w,
-                    h,
-                    spp: 1,
-                    denoise: Default::default(),
-                },
+                FrameReq::new(NativeMode::Fast, [w, h], 1, Default::default()),
                 png,
             ) {
                 Ok(d) => {
@@ -2520,21 +2723,33 @@ left out, send again what is still wanted:";
     }
 
     /// The line that says how long a film of `n` frames takes, before the time is spent (measured on its first frames;
-    /// `again` = how to get it fast), and the job's line when `wait=true` would wait too long for it.
+    /// `again` = how to get it fast), and the job's line instead of the usual answer: `wait=true` would wait too long for
+    /// it, or it has failed already.
     fn film_time(
-        &self,
+        &mut self,
         id: u32,
         n: usize,
         timed: bool,
         block: bool,
         again: &str,
     ) -> (String, Option<String>) {
-        let first = timed
-            .then(|| self.jobs.first_frames(id, FIRST_FRAMES))
-            .flatten();
-        let Some(j) = first.filter(|j| !j.finished()) else {
+        let first = if timed {
+            self.jobs.first_frames(id, FIRST_FRAMES)
+        } else {
+            // a short one is not waited for, but it may have failed already
+            self.jobs.get(&[id]).pop().filter(|j| j.finished())
+        };
+        let Some(j) = first else {
             return Default::default();
         };
+        if j.finished() {
+            // `wait=true` tells it anyway
+            let failed = !block && matches!(j.state, JobState::Failed(_));
+            if failed {
+                self.told.insert(id);
+            }
+            return (String::new(), failed.then(|| j.line()));
+        }
         let again = match again {
             "" => String::new(),
             a => format!(". Too long for the user? {a}"),
@@ -2546,18 +2761,16 @@ left out, send again what is still wanted:";
             k => format!("\ngoes on after {k} of {n} frames, kept from an earlier render"),
         };
         let n = n - kept.min(n);
+        let tuning = j.film.as_ref().is_some_and(|f| f.frame.is_none() && f.tuning.is_some());
         let est = match j.film.as_ref().and_then(|f| f.line(n)) {
             Some(l) => format!("{on}\n{l}{again}"),
+            None if tuning => format!("{on}\ntuning first: `wait jobs={id} timeout=60` tells how far the tests are, and the time once frames are drawn{again}"),
             None => format!("\n{mode}, {n} frames, {}{again}: `wait jobs={id} timeout=60` tells how long",
                 crate::jobs::preparing().map_or("not started yet".into(), |p| p.1)),
         };
-        // a film longer than `wait=true` waits: say so now instead of in 10 minutes
-        let secs = j
-            .film
-            .as_ref()
-            .and_then(|f| f.frame)
-            .map_or(0.0, |f| f.0 * n as f64);
-        let long = block && secs > BLOCK_S as f64;
+        // a film longer than `wait=true` waits, or one whose tests come first: say so now instead of in 10 minutes
+        let secs = j.film.as_ref().and_then(|f| f.secs(n)).unwrap_or(0.0);
+        let long = block && (tuning || secs > BLOCK_S as f64);
         let line = long.then(|| {
             self.jobs
                 .get(&[id])
@@ -2630,13 +2843,17 @@ left out, send again what is still wanted:";
     }
 
     /// The exposure the camera measures for the open scene, for a film that other machines render
-    /// (`kiln render --hosts`): the value, if any, and the reply line about it.
-    pub fn film_exposure(&mut self) -> (Option<f32>, String) {
+    /// (`kiln render --hosts`): the value, if any, and the reply line about it. `cam`: the film is seen through this camera.
+    pub fn film_exposure(&mut self, cam: Option<&str>) -> (Option<f32>, String) {
         let Some(pr) = self.proj.as_mut().filter(|_| self.render_name != "none") else {
             return (None, String::new());
         };
-        let mut scene = Arc::new(pr.scene.clone());
-        let Some(p) = self.real.probe(pr, &scene, None) else {
+        let mut scene = pr.scene.clone();
+        if let Some(c) = cam {
+            scene.look_through(c);
+        }
+        let mut scene = Arc::new(scene);
+        let Some(p) = self.real.probe(pr, &scene, cam) else {
             return (None, String::new());
         };
         let (tx, rx) = channel();
@@ -2660,7 +2877,7 @@ left out, send again what is still wanted:";
             a,
             &[
                 "mode", "engine", "frames", "res", "out", "inline", "stills", "wait", "spp",
-                "denoise", "finish", "cam", "layers", "layers_as",
+                "denoise", "finish", "cam", "layers", "layers_as", "tune",
             ],
         )?;
         let layers = crate::layerfile::Ask::parse(s(m, "layers")?.as_deref(), s(m, "layers_as")?.as_deref(), s(m, "out")?.as_deref())
@@ -2703,6 +2920,20 @@ left out, send again what is still wanted:";
                 )
             })?),
         };
+        // tests alone, for `kiln tune`; as kiln-cycles not in the schema
+        let tests = match s(m, "tune")?.as_deref() {
+            None => None,
+            Some(x @ ("only" | "again")) => Some(x == "again"),
+            Some(x) => return Err(e1("E_ARG", format!("tune={x}"), "tune: only (tests, no film) or again; films are tuned without it, but not with `render tune=off` in the scene")),
+        };
+        if tests.is_some() {
+            if let Some(k) = ["out", "stills", "layers", "finish"].iter().find(|k| m.contains_key(**k)) {
+                return Err(e1("E_ARG", format!("tests draw nothing: no {k}="), ""));
+            }
+            if s(m, "mode")?.is_some_and(|x| x != "pt") {
+                return Err(e1("E_ARG", "only films with mode=pt are tested", ""));
+            }
+        }
         let mut route = String::new();
         let small = self.small_still(m)?;
         // no mode = a final on the route auto_mode picks: it carries the review either way
@@ -2716,6 +2947,7 @@ left out, send again what is still wanted:";
                 ))
             }
             None if standalone => ("blender".to_string(), engine),
+            None if tests.is_some() => ("pt".to_string(), engine),
             Some(x) => (x, engine),
             None => self.auto_mode(engine, small, &mut route),
         };
@@ -2756,7 +2988,7 @@ left out, send again what is still wanted:";
                 denoise,
                 draft: false,
             };
-            return self.render_seq(m, ask, inline, block);
+            return self.render_seq(m, ask, tests, inline, block);
         }
         let cam = s(m, "cam")?;
         if m.contains_key("finish") {
@@ -2790,6 +3022,14 @@ left out, send again what is still wanted:";
             None => vec![scene.timeline.start],
         };
         let res = resolution(&scene, s(m, "res")?.as_deref()).map_err(|e| vec![e])?;
+        if let Some(again) = tests {
+            let t = &scene.timeline;
+            let all = if m.contains_key("frames") { fr } else { (t.start..=t.end).collect() };
+            let call = crate::tune::Call { file: pr.path.clone(), spp: spp.is_some(), cam: cam.unwrap_or_default(), only: true, again, ..Default::default() };
+            let ask = crate::route::Ask { mode: Some(NativeMode::Pt), spp, denoise, draft: false };
+            let req = crate::route::native(&scene, &ask, res);
+            return self.tests(scene, all, req, call, block);
+        }
         let out_arg = s(m, "out")?;
         // frames that are not one contiguous run (0,30,59) are looks, not a clip: PNGs
         let gappy = fr.windows(2).any(|w| w[1] != w[0] + 1);
@@ -2805,6 +3045,11 @@ left out, send again what is still wanted:";
                 "an MP4 needs one contiguous frame range",
                 "frames=0..59 for the video, or out=<name>.png for separate frames",
             ));
+        }
+        if fr.len() == 1 && want_mp4 {
+            let t = &scene.timeline;
+            let all = if t.end > t.start { format!("frames={}..{} for all of the scene", t.start, t.end) } else { "frames=0..59 for a clip".into() };
+            return Err(e1("E_ARG", "an MP4 needs more than one frame", format!("{all}, or out=<name>.png for one picture")));
         }
         let still = fr.len() == 1
             || gappy
@@ -2968,6 +3213,7 @@ left out, send again what is still wanted:";
                     None,
                     probe,
                     layers.clone(),
+                    None,
                 )
                 .map_err(|e| vec![ToolError::from(e)])?
                 .expect("inline");
@@ -3011,17 +3257,17 @@ left out, send again what is still wanted:";
                         "use mode=blender",
                     ));
                 }
-                let what = format!(
-                    "pt {} ({}) {n}f {size} {}spp",
-                    self.render_engine, self.render_name, native(NativeMode::Pt).spp
-                );
+                let req = native(NativeMode::Pt);
+                let by = crate::tune::samples(&scene, spp.is_some(), &fr, &req, !still, layers.is_some());
+                let what = format!("pt {} ({}) {n}f {size} {by}", self.render_engine, self.render_name);
                 let id = self.jobs.add(what.clone(), n);
+                let call = crate::tune::Call { file: film.0.clone(), spp: spp.is_some(), cam: cam.unwrap_or_default(), ..Default::default() };
                 let timed = !still && n >= crate::jobs::FILM_MIN;
                 if timed {
                     self.jobs.film(id, film);
                 }
-                let req = native(NativeMode::Pt);
-                let spp = req.spp;
+                let one = format!("{}spp", req.spp);
+                let spp = if by == one { format!(" spp={}", req.spp) } else { String::new() };
                 native_job_or_inline(
                     &mut self.render,
                     &scene,
@@ -3036,6 +3282,7 @@ left out, send again what is still wanted:";
                     review,
                     probe,
                     layers,
+                    Some(call),
                 )
                 .map_err(|e| vec![ToolError::from(e)])?;
                 let again = "the same frames with mode=fast stop this film";
@@ -3048,7 +3295,7 @@ left out, send again what is still wanted:";
                 }
                 let dl = est + &dl;
                 Ok(format!(
-                    "job {id} {what} spp={spp} -> {}; wait jobs={id}{dl}",
+                    "job {id} {what}{spp} -> {}; wait jobs={id}{dl}",
                     rel(&dir, &out)
                 ))
             }
@@ -3110,6 +3357,43 @@ left out, send again what is still wanted:";
         }
     }
 
+    /// `kiln tune`: a job that finds out what a pt film of these frames can be drawn with, and draws none.
+    fn tests(&mut self, scene: Arc<Scene>, mut frames: Vec<i32>, req: FrameReq, call: crate::tune::Call, block: bool) -> R {
+        if self.render_name == "none" {
+            return Err(e1("E_NO_RENDER", "native renderer not built into this kiln-mcp", "rebuild with --features render"));
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        let pr = self.proj.as_mut().ok_or_else(no_project)?;
+        let probe = self.real.probe(pr, &scene, Some(call.cam.as_str()).filter(|c| !c.is_empty()));
+        let what = format!("tests of pt {}f {}x{}", frames.len(), req.w, req.h);
+        let id = self.jobs.add(what.clone(), frames.len());
+        let end = |f: Option<&i32>| f.copied().unwrap_or(0);
+        self.jobs.film(id, (pr.path.clone(), end(frames.first()), end(frames.last())));
+        self.render.send(NativeWork {
+            dir: pr.dir.clone(),
+            frames,
+            fps: scene.timeline.fps,
+            scene,
+            req,
+            out: None,
+            video: true,
+            keep_image: false,
+            inline: false,
+            stills: vec![],
+            layers: None,
+            job: Some(id),
+            reply: None,
+            review: None,
+            probe,
+            tune: Some(call),
+        });
+        if block {
+            return Ok(self.block_on(id, ""));
+        }
+        Ok(format!("job {id} {what}; wait jobs={id}"))
+    }
+
     /// `render wait=true`: wait (up to 600 s) for job `id`, then answer like `wait jobs=id`, with `tail` after it.
     fn block_on(&mut self, id: u32, tail: &str) -> String {
         self.wait_on(vec![id], Duration::from_secs(BLOCK_S), tail, false)
@@ -3136,11 +3420,24 @@ left out, send again what is still wanted:";
         self.job_reply(&ids, timeout, stop) + tail
     }
 
-    /// One line per job, after waiting for them; the pictures of the finished ones go into the reply.
+    /// One line per job, after waiting for them; the pictures of the finished ones go into the reply ([`PICTURES`]).
     fn job_reply(&mut self, ids: &[u32], timeout: Duration, stop: bool) -> String {
         let js = self.jobs.wait(ids, timeout);
-        let done: Vec<u32> = js.iter().filter(|j| j.finished()).map(|j| j.id).collect();
-        self.images = self.jobs.take_images(&done);
+        let (mut images, mut more) = (vec![], vec![]);
+        for j in js.iter().rev().filter(|j| j.finished()) {
+            self.told.insert(j.id);
+            for p in self.jobs.take_images(&[j.id]) {
+                if images.len() < PICTURES {
+                    images.push(p);
+                } else {
+                    self.jobs.set_image(j.id, p);
+                    more.push(j.id.to_string());
+                }
+            }
+        }
+        images.reverse();
+        more.reverse();
+        self.images = images;
         if let Some(pr) = &self.proj {
             let _ = pr.touch_state(&self.job_lines());
         }
@@ -3151,8 +3448,28 @@ left out, send again what is still wanted:";
             }
             _ => "; stops after this frame",
         };
-        let lines: Vec<String> = js.iter().map(|j| j.line() + late(j)).collect();
-        out::clip(&lines.join("\n"), CAP)
+        let mut lines: Vec<String> = js.iter().map(|j| j.line() + late(j)).collect();
+        // a cut in the middle would lose whole jobs: the older ones keep their first line, the newest one what there is room for
+        let long = |lines: &[String]| lines.iter().map(|l| l.len() + 1).sum::<usize>();
+        for k in 0..lines.len().saturating_sub(1) {
+            if long(&lines) <= CAP {
+                break;
+            }
+            if let Some(end) = lines[k].find('\n') {
+                lines[k].truncate(end);
+                lines[k] += &format!("; more: wait jobs={}", js[k].id);
+            }
+        }
+        if let Some(newest) = lines.pop() {
+            let room = CAP.saturating_sub(long(&lines)).max(CAP / 2);
+            lines.push(out::clip(&newest, room));
+        }
+        let mut t = lines.join("\n");
+        if !more.is_empty() {
+            let ids = more.join(",");
+            t += &format!("\npictures not shown: jobs {ids}; open their files, or wait jobs={ids}");
+        }
+        t
     }
 
     fn t_wait(&mut self, a: &Value) -> R {
@@ -3161,8 +3478,11 @@ left out, send again what is still wanted:";
         let timeout = int(m, "timeout")?
             .unwrap_or(if stop { STOP_S } else { 600 })
             .clamp(0, 3600) as u64;
-        let ids: Vec<u32> = match s(m, "jobs")? {
-            Some(j) if !j.trim().is_empty() => j
+        let all = self.jobs.get(&[]);
+        let asked = s(m, "jobs")?.filter(|j| j.contains(|c: char| c != ',' && c != ' '));
+        let any = asked.is_none();
+        let mut ids: Vec<u32> = match asked {
+            Some(j) => j
                 .split([',', ' '])
                 .filter(|x| !x.trim().is_empty())
                 .map(|x| {
@@ -3173,21 +3493,22 @@ left out, send again what is still wanted:";
                         .map_err(|_| e1("E_ARG", format!("bad job id '{x}'"), "jobs=2,3"))
                 })
                 .collect::<Result<_, _>>()?,
-            _ => self.jobs.open(),
+            // and those that ended before anybody waited
+            None => all.iter().filter(|j| !(j.finished() && self.told.contains(&j.id))).map(|j| j.id).collect(),
         };
-        if ids.is_empty() {
-            let all = self.jobs.get(&[]);
+        if any && all.iter().all(|j| j.finished()) {
             let mut t = "no unfinished jobs".to_string();
-            let last = &all[all.len().saturating_sub(3)..];
-            for j in last {
-                t += "\n";
-                t += &j.line();
+            if ids.is_empty() {
+                // nothing new: the last ones again
+                ids = all.iter().rev().take(3).map(|j| j.id).collect();
             }
-            // done before anybody waited: their pictures were not handed out yet
-            self.images = self.jobs.take_images(&last.iter().map(|j| j.id).collect::<Vec<_>>());
+            if !ids.is_empty() {
+                t += "\n";
+                t += &self.job_reply(&ids, Duration::ZERO, false);
+            }
             return Ok(t);
         }
-        let known: Vec<u32> = self.jobs.get(&[]).iter().map(|j| j.id).collect();
+        let known: Vec<u32> = all.iter().map(|j| j.id).collect();
         if let Some(bad) = ids.iter().find(|i| !known.contains(i)) {
             return Err(e1(
                 "E_ARG",
@@ -3366,6 +3687,7 @@ fn native_job_or_inline(
     review: Option<crate::review::Review>,
     probe: Option<crate::expose::Probe>,
     layers: Option<crate::layerfile::Ask>,
+    tune: Option<crate::tune::Call>,
 ) -> Result<Option<NativeDone>, BackendError> {
     let (tx, rx) = channel();
     let inline = job.is_none();
@@ -3385,6 +3707,7 @@ fn native_job_or_inline(
         reply: inline.then_some(tx),
         review,
         probe,
+        tune,
     });
     if !inline {
         return Ok(None);
@@ -3450,13 +3773,7 @@ fn color_image(
         scene,
         dir,
         vec![frame],
-        FrameReq {
-            mode,
-            w,
-            h,
-            spp,
-            denoise: scene.render.denoise,
-        },
+        FrameReq::new(mode, [w, h], spp, scene.render.denoise),
         None,
     )?;
     let img = d
@@ -3572,7 +3889,7 @@ fn grade_like(
     let (mode, spp) = if s.render.mode == kiln_ir::Mode::Fast { (NativeMode::Fast, 24) } else { (NativeMode::Pt, 48) };
     let mut mine = vec![];
     for f in at {
-        let req = FrameReq { mode, w: small(w), h: small(h), spp, denoise: s.render.denoise };
+        let req = FrameReq::new(mode, [small(w), small(h)], spp, s.render.denoise);
         let d = native_inline(render, &s, &dir, vec![f], req, None).map_err(|e| bad(format!("no picture of the scene to measure: {}", e.msg)))?;
         if let Some(i) = d.image {
             let px = i.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
@@ -3612,6 +3929,7 @@ fn native_inline(
         reply: Some(tx),
         review: None,
         probe: None,
+        tune: None,
     });
     inline_reply(&rx)
 }
@@ -3639,6 +3957,7 @@ fn measure(
         reply: Some(reply),
         review: None,
         probe: Some(probe),
+        tune: None,
     }
 }
 
@@ -3799,6 +4118,39 @@ mod tests {
             assert!(!e && t.starts_with("no unfinished jobs\njob 1 done"), "{t}");
             assert_eq!(s.take_images(), left);
         }
+    }
+
+    /// Every job that ended since the last answer is told once, also while another one still runs, with three pictures at most.
+    #[test]
+    fn wait_tells_of_every_job_that_ended_once() {
+        let mut s = crate::Server::new(crate::Config::stub(".".into(), 0));
+        let now = serde_json::json!({"timeout": 0});
+        for n in 1..=5u8 {
+            let id = s.jobs.add("pt".into(), 1);
+            s.jobs.set_image(id, vec![n]);
+            s.jobs.finish(id, Ok(format!("-> {n}.png")));
+        }
+        let runs = s.jobs.add("pt".into(), 1);
+        s.jobs.start(runs);
+        let (t, e) = s.call("wait", &now);
+        assert!(!e && (1..=5).all(|n| t.contains(&format!("-> {n}.png"))) && t.contains("\njob 6 running "), "{t}");
+        assert!(t.ends_with("\npictures not shown: jobs 1,2; open their files, or wait jobs=1,2"), "{t}");
+        assert_eq!(s.take_images(), [[3u8], [4], [5]]);
+        let (t, _) = s.call("wait", &now);
+        assert!(t.starts_with("job 6 running ") && !t.contains(" done ") && s.take_images().is_empty(), "{t}");
+        s.call("wait", &serde_json::json!({"jobs": "1,2"}));
+        assert_eq!(s.take_images(), [[1u8], [2]]);
+
+        // long answers: no job is lost, and the newest one keeps what it says
+        s.jobs.finish(runs, Ok(format!("-> 6.png\n{}", "older ".repeat(100))));
+        let long = s.jobs.add("blender".into(), 1);
+        s.jobs.finish(long, Ok(format!("-> 7.png\n{}", "newer ".repeat(400))));
+        let (t, _) = s.call("wait", &now);
+        assert!(t.starts_with("no unfinished jobs\njob 6 done ") && t.contains("-> 6.png; more: wait jobs=6\njob 7 done "), "{t}");
+        assert!(t.contains("-> 7.png\nnewer newer") && t.contains(" bytes cut]") && !t.contains("older"), "{t}");
+        assert!(s.call("wait", &serde_json::json!({"jobs": "6"})).0.contains("older older"));
+        // no number at all is the same as none named
+        assert!(s.call("wait", &serde_json::json!({"jobs": ","})).0.starts_with("no unfinished jobs\njob "));
     }
 
     /// A server does not wait for a long simulation, a terminal does.

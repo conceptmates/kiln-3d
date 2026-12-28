@@ -54,6 +54,10 @@ obj Hat mesh=hat parent=Rig bone=<bone> pos=...          # bone parenting, relat
   key; constant before the first and after the last).
 - Defaults follow Blender: quaternion pose channels, IK chain 0 (to the root), use_tail on, 500
   iterations, Track To `track=y up=z`, Damped Track `track=y`.
+- A `skin` line without a file (`skin Sk root=Rig joints=a,b`) takes its joints as their lines
+  place them, without keys, for the rest pose. So the mesh stands where its own file puts it: the
+  `pos=` of its object does nothing, and that of the root says where in the mesh the joints turn.
+  Keys move the figure, by as much as they take the root from its `pos=`.
 - Errors: `E_RIG_PARSE`, `E_RIG_REF` (unknown bone / target), `E_RIG_BONE` (zero length,
   duplicate), `E_RIG_IK` (shared chains), `E_RIG_CYCLE` (a constraint targets its own subtree).
 

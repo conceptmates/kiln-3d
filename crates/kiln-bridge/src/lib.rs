@@ -512,7 +512,7 @@ pub fn encode_mp4(out: &Path, frames: &[i32], fps: f32) -> Result<PathBuf, Bridg
         });
     }
     let mp4 = out.join("out.mp4");
-    let st = std::process::Command::new("ffmpeg")
+    let o = std::process::Command::new("ffmpeg")
         .args(["-y", "-v", "error", "-framerate"])
         .arg(format!("{fps}"))
         .args(["-start_number"])
@@ -522,13 +522,14 @@ pub fn encode_mp4(out: &Path, frames: &[i32], fps: f32) -> Result<PathBuf, Bridg
         .args(["-vf", kiln_io::film::TO_VIDEO, "-c:v", h264_encoder(), "-b:v", "16M"])
         .arg(&mp4)
         .stdin(std::process::Stdio::null())
-        .status()
+        .output()
         .map_err(|e| BridgeError::Io {
             msg: format!("ffmpeg: {e}"),
         })?;
-    if !st.success() {
+    if !o.status.success() {
+        let said = String::from_utf8_lossy(&o.stderr);
         return Err(BridgeError::Io {
-            msg: format!("ffmpeg failed ({st})"),
+            msg: format!("ffmpeg failed ({}): {}", o.status, kiln_io::film::ffmpeg_said(&said)),
         });
     }
     Ok(mp4)

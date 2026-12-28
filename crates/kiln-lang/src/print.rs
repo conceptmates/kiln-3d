@@ -1,6 +1,6 @@
 //! Canonical printer: fixed statement and key order, defaults omitted, shortest exact numbers.
 use crate::num::{fmt_deg, fmt_f32, fmt_sun};
-use crate::schema::{schema, PRIM_KEYS};
+use crate::schema::{schema, FAR_FOG, PRIM_KEYS};
 use kiln_ir::*;
 use std::collections::HashMap;
 
@@ -210,6 +210,9 @@ fn written(s: &Scene) -> String {
     if r.spp != d.spp || r.spp_set {
         kv.push(("spp".into(), r.spp.to_string()));
     }
+    if let Some(on) = r.tune {
+        kv.push(("tune".into(), if on { "auto" } else { "off" }.into()));
+    }
     if r.denoise != d.denoise {
         kv.push(("denoise".into(), r.denoise.as_str().into()));
     }
@@ -240,6 +243,9 @@ fn written(s: &Scene) -> String {
     );
     if let Some(m) = r.far {
         kv.push(("far".into(), if m > 0.0 { f(&m) } else { "auto".into() }));
+    }
+    if let Some(still) = r.far_fog {
+        kv.push(("far_fog".into(), FAR_FOG[1 + usize::from(still)].into()));
     }
     if let Some(m) = r.round {
         kv.push(("round".into(), if m > 0.0 { f(&m) } else { "auto".into() }));
@@ -286,7 +292,15 @@ fn written(s: &Scene) -> String {
         kv.push(("hdri".into(), quote(h)));
     }
     if let Some(a) = &w.pano {
-        kv.push(("pano".into(), quote(&a.file)));
+        kv.push((if a.photo.is_some() { "photo" } else { "pano" }.into(), quote(&a.file)));
+        if let Some(p) = &a.photo {
+            kv.extend([("lens", p.lens), ("horizon", p.horizon)].into_iter().filter_map(|(k, v)| Some((k.into(), f(&v?)))));
+            nd!(kv, "roll", p.roll, 0.0, f);
+        }
+        if let Some(d) = &a.depth {
+            kv.push(("depth".into(), quote(&d.file)));
+            kv.extend(d.ends.map(|e| ("depth_ends".into(), nums(&e))));
+        }
         kv.extend([("ground", a.ground), ("dome", a.dome)].into_iter().filter_map(|(k, v)| Some((k.into(), f(&v?)))));
         kv.extend(a.at.map(|p| ("pano_at".into(), nums(&p))));
     }
@@ -672,6 +686,12 @@ fn written(s: &Scene) -> String {
             kv.push(("x".into(), json(&sh.extras)));
         }
         p.emit("shot", format!("shot {}", name(&sh.name)), kv);
+    }
+
+    for t in &s.tune {
+        let mut kv: Kv = vec![("frames".into(), format!("{}..{}", t.frames[0], t.frames[1]))];
+        kv.extend(kiln_tune::KNOBS.iter().filter_map(|k| Some((k.word.to_string(), f(t.set.get(k.word)?)))));
+        p.emit("tune", format!("tune {}", name(&t.name)), kv);
     }
 
     for la in &s.lineart {

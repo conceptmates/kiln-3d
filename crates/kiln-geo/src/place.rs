@@ -47,6 +47,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "NEAR,FAR metres from the camera: fewer but larger beyond NEAR",
     ),
     ("tint", "colour variation per copy, 0 to 1"),
+    (
+        "tint_by",
+        "chance (default) or place[,METRES]: groves of METRES (40); for trees, bushes, grass",
+    ),
     ("seed", "another draw"),
 ];
 
@@ -267,6 +271,8 @@ pub struct Setup {
     patch: Option<Vec<f32>>,
     fade: Option<Vec<f32>>,
     tint: f32,
+    /// Width of the groves of `tint_by=place`, metres.
+    groves: Option<f32>,
     seed: u32,
 }
 
@@ -299,6 +305,16 @@ impl Setup {
         if size.iter().any(|s| *s <= 0.0) {
             return Err("size: above 0".into());
         }
+        let bad = || format!("tint_by: {}", help("tint_by"));
+        let groves = match n.arg("tint_by") {
+            None => None,
+            Some(kiln_ir::GeoArg::Text(t)) => match t.split_once(',').unwrap_or((t, "40")) {
+                ("chance", "40") => None,
+                ("place", w) => Some(w.trim().parse().ok().filter(|w: &f32| *w > 0.0).ok_or_else(bad)?),
+                _ => return Err(bad()),
+            },
+            _ => return Err(bad()),
+        };
         Ok(Setup {
             kinds,
             avoid: a.list("avoid", 0.5)?,
@@ -315,7 +331,8 @@ impl Setup {
             mask: a.text("mask").map(String::from),
             patch: a.nums("patch", 1..=2)?,
             fade: a.nums("fade", 2..=2)?,
-            tint: a.one("tint", 0.0)?.clamp(0.0, 1.0),
+            tint: a.one("tint", if groves.is_some() { 0.4 } else { 0.0 })?.clamp(0.0, 1.0),
+            groves,
             seed: a.one("seed", 0.0)? as i32 as u32,
         })
     }
@@ -323,6 +340,28 @@ impl Setup {
 
 /// Colour steps of `tint=`: each is one more copy of the material.
 pub const TINTS: usize = 6;
+/// How much lighter and warmer than the material each step is.
+pub(crate) const TONES: [[f32; 2]; TINTS] = [
+    [-0.55, -0.3],
+    [-0.3, 0.6],
+    [-0.1, -0.7],
+    [0.1, 0.35],
+    [0.35, -0.15],
+    [0.6, 0.8],
+];
+
+/// The step of a copy at `q` in groves `wide` metres across: two slow noises say how light and how warm it is here, `own`
+/// (0 to 1) adds the copy's small part. Another `place` line has the same groves: oaks and birches turn together.
+fn grove(q: V3, wide: f32, own: [f32; 2]) -> usize {
+    let at = |k: usize| {
+        let (x, y, s) = (q[0] / wide, q[1] / wide, [0x6c1f, 0x31d7][k]);
+        let n = noise(x, y, s) * 0.75 + noise(x * 2.3, y * 2.3, s ^ 5) * 0.25;
+        (n - 0.5) * 2.0 + (own[k] - 0.5) * 0.4
+    };
+    let want = [at(0), at(1)];
+    let far = |t: &[f32; 2]| (t[0] - want[0]).powi(2) + (t[1] - want[1]).powi(2);
+    (0..TINTS).min_by(|a, b| far(&TONES[*a]).total_cmp(&far(&TONES[*b]))).unwrap_or(0)
+}
 
 /// The copies: instances of objects in the host's space. With `tint`, the attribute `tint` holds
 /// (step, amount) per copy.
@@ -517,7 +556,11 @@ pub fn place(n: &GeoNode, g: &Ground) -> Result<Instances, String> {
         ];
         o.xf.push(mmul(&back, &world));
         o.refi.push(kind.unwrap_or(kinds.len() - 1) as u32);
-        tints.push([(r(12) * TINTS as f32).floor(), set.tint, 0.0]);
+        let step = match set.groves {
+            Some(w) => grove(q, w, [r(13), r(14)]) as f32,
+            None => (r(12) * TINTS as f32).floor(),
+        };
+        tints.push([step, set.tint, 0.0]);
         if o.xf.len() > MAX {
             return Err(format!("over {MAX} copies: lower density= or set fade="));
         }

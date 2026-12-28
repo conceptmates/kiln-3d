@@ -40,7 +40,7 @@ impl RenderBackend for NoOidn {
         &mut self,
         _: &[i32],
         _: f32,
-        _: &FrameReq,
+        _: &dyn Fn(i32) -> FrameReq,
         _: &Path,
         _: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         _: &mut kiln_mcp::backend::Between,
@@ -66,13 +66,7 @@ fn a_pt_reply_names_the_denoiser_and_a_missing_oidn() {
             dir: dir.clone(),
             frames: vec![0],
             fps: 24.0,
-            req: FrameReq {
-                mode: NativeMode::Pt,
-                w: 8,
-                h: 8,
-                spp: 1,
-                denoise,
-            },
+            req: FrameReq::new(NativeMode::Pt, [8, 8], 1, denoise),
             out: Some(dir.join(name)),
             video: false,
             keep_image: false,
@@ -83,6 +77,7 @@ fn a_pt_reply_names_the_denoiser_and_a_missing_oidn() {
             reply: None,
             review: None,
             probe: None,
+            tune: None,
         });
         match &jobs.wait(&[id], Duration::from_secs(60))[0].state {
             JobState::Done(t) => t.clone(),

@@ -229,3 +229,20 @@ fn the_same_edit_gives_the_same_reply() {
     assert!(cold.0.contains("code Fly: ") && cold.0.contains(" frames") && !cold.0.contains(" ms"), "{}", cold.0);
     assert_eq!(cold, warm);
 }
+
+/// Trees that get their colours by chance: the answer names `tint_by=place`, once, and only for plants.
+#[test]
+fn tinted_plants_hear_about_groves() {
+    let say = |part: &str, more: &str| {
+        let s = kiln_lang::parse(&format!(
+            "mesh g plane size=20\nmesh t cube size=1 x={{\"part\":\"{part}\"}}\nmat Leaf base=0.1,0.4,0.1\nobj Ground mesh=g\nobj Oak mesh=t mat=Leaf hide=true\ngeo Wood place on=Ground inst=Oak count=9 {more}\n"
+        ))
+        .unwrap();
+        kiln_mcp::geolower::grove_lines(&s, &["Wood".to_string()])
+    };
+    let t = say("tree?kind=oak&seed=3", "tint=0.4");
+    assert!(t.lines().filter(|l| l.contains("tint_by=place")).count() == 1, "{t}");
+    for (part, more) in [("tree?kind=oak", "tint=0.4 tint_by=place"), ("tree?kind=oak", "tint_by=place"), ("tree?kind=oak", ""), ("stone?size=1", "tint=0.4")] {
+        assert_eq!(say(part, more), "", "{part} {more}");
+    }
+}

@@ -1460,6 +1460,7 @@ dependencies = [
  "kiln-seq",
  "kiln-skip",
  "kiln-track",
+ "kiln-tune",
  "kiln-viewer",
  "rustix 1.1.6",
  "serde_json",
@@ -1561,6 +1562,7 @@ dependencies = [
  "image-webp",
  "jolteon-cpu",
  "jolteon-ir",
+ "jpeg-encoder",
  "kiln-code",
  "kiln-files",
  "kiln-fluid",
@@ -1594,6 +1596,7 @@ dependencies = [
  "kiln-ir",
  "kiln-mat",
  "kiln-rig",
+ "kiln-tune",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -1630,6 +1633,7 @@ dependencies = [
  "kiln-rig",
  "kiln-seq",
  "kiln-skip",
+ "kiln-tune",
  "png 0.18.1",
  "rustix 1.1.6",
  "serde_json",
@@ -1754,6 +1758,13 @@ dependencies = [
  "kiln-lang",
  "nalgebra 0.35.0",
  "serde_json",
+]
+
+[[package]]
+name = "kiln-tune"
+version = "0.0.1"
+dependencies = [
+ "png 0.18.1",
 ]
 
 [[package]]

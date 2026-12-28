@@ -909,6 +909,10 @@ impl Project {
         let puts = std::mem::take(&mut self.puts);
         let made = std::mem::replace(&mut self.scene, Scene::new(""));
         self.restore(keep);
+        // only the files of its `tex` lines, and those are the scene's again
+        if made.textures != self.scene.textures {
+            let _ = kiln_io::tex2d::write_all(&self.scene, &self.dir);
+        }
         r.map(|c| {
             let said = brought.lines().filter(|l| !l.is_empty()).map(str::to_string);
             let c = c.map(|mut c| {
@@ -1306,6 +1310,15 @@ impl Project {
                         if let Some(&i) = text::key(&text::tokens(&s2)).filter(|_| s2.contains("base_tex=")).and_then(|k| index.get(&k)) {
                             lines[i].0 = crate::web::bare(&lines[i].0);
                         }
+                        // another photo was taken with another lens, held in another way
+                        if let Some(&i) = text::key(&text::tokens(&s2)).filter(|_| s2.contains(" photo=")).and_then(|k| index.get(&k)) {
+                            let file = |t: &str| text::tokens(t).iter().find_map(|t| t.text.strip_prefix("photo=").map(text::unquote));
+                            if file(&lines[i].0) != file(&s2) {
+                                for k in ["lens", "horizon", "roll", "depth", "depth_ends"] {
+                                    lines[i].0 = text::drop_key(&lines[i].0, k, 1);
+                                }
+                            }
+                        }
                         lib_st = s2;
                         &lib_st
                     }
@@ -1583,6 +1596,15 @@ impl Project {
                                         continue;
                                     }
                                 }
+                                if let (Key::Ent("tune", n), None) = (&k, of("frames").or(of("range"))) {
+                                    match crate::tune::whole(&st, n, &self.scene, &self.path) {
+                                        Ok(l) => st = l,
+                                        Err(e) => {
+                                            errs.push(e.at(*no, 1));
+                                            continue;
+                                        }
+                                    }
+                                }
                                 lines.push((st, Some(*no)));
                                 index.insert(k, lines.len() - 1);
                             }
@@ -1848,6 +1870,7 @@ impl Project {
                     // keys this edit added that change nothing
                     let was = kiln_ir::keys::idle(&self.scene);
                     notes.extend(kiln_ir::keys::idle(&s).into_iter().filter(|n| !was.contains(n)));
+                    notes.extend(crate::place::camera(&self.scene, &mut s, &self.dir));
                     if s.world.pano != self.scene.world.pano {
                         notes.extend(crate::place::told(&s, &self.dir));
                     }
@@ -2897,13 +2920,20 @@ impl Project {
             if let (Some(ca), Some(cb)) = (&ca, &cb) {
                 let mut cut = vec![];
                 for (ia, inst) in ga.insts.iter().enumerate() {
-                    if touched.contains(&inst.id) {
+                    // most things are wholly in the picture, and their box says so without all their points and rays
+                    if touched.contains(&inst.id) || in_picture(ca, &inst.bb) == Some(true) {
                         continue;
                     }
                     let Some(ib) = gb.inst(inst.id) else { continue };
-                    let fa = oracle::framing(&ga, ca, ia);
+                    if in_picture(cb, &gb.insts[ib].bb) == Some(false) {
+                        continue;
+                    }
                     let fb = oracle::framing(&gb, cb, ib);
-                    if newly_cut(&fa, Some(&fb)) && fb.frame_pct >= 0.1 {
+                    if fb.frame_pct < 0.1 {
+                        continue;
+                    }
+                    let fa = oracle::framing(&ga, ca, ia);
+                    if newly_cut(&fa, Some(&fb)) {
                         cut.push(format!("! {} {}", inst.name, report::framing(&ga, &fa)));
                     }
                 }
@@ -3664,6 +3694,25 @@ fn made_by_blocks(s: &Scene, ga: &Geo, gb: &Geo) -> Vec<(usize, Option<usize>)> 
         .collect()
 }
 
+/// Whether all of a box is in the picture (true) or nothing of it (false); `None`: only [`oracle::framing`] can tell.
+fn in_picture(cam: &CamView, b: &oracle::Aabb) -> Option<bool> {
+    // in a panorama the points between the corners may be anywhere
+    if cam.pano.is_some() {
+        return None;
+    }
+    let corner = |k: usize| cam.project([0usize, 1, 2].map(|i| if (k >> i) & 1 == 0 { b.min[i] } else { b.max[i] }));
+    let p: Vec<_> = (0..8).filter_map(corner).collect();
+    let all = |f: &dyn Fn(f64, f64) -> bool| p.iter().all(|q| f(q.0, q.1));
+    // rounding moves a point by far less than this
+    let (lo, hi) = (1e-3, 1.0 - 1e-3);
+    match p.len() {
+        0 => Some(false),
+        8 if all(&|u, v| u > lo && u < hi && v > lo && v < hi) => Some(true),
+        8 if all(&|u, _| u < -lo) || all(&|u, _| u > 1.0 + lo) || all(&|_, v| v < -lo) || all(&|_, v| v > 1.0 + lo) => Some(false),
+        _ => None,
+    }
+}
+
 fn newly_cut(a: &oracle::Framing, b: Option<&oracle::Framing>) -> bool {
     // a floor or wall that the camera stands on or in is not cut, it fills the picture
     let set = |f: &oracle::Framing| f.behind && f.frame_pct >= 20.0;
@@ -4406,4 +4455,37 @@ pub fn dropped_note(d: &[kiln_io::import::Dropped]) -> String {
         s += ", ...";
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A camera that moves looks closely at few of many things, and leaves out none that it cut.
+    #[test]
+    fn a_moved_camera_looks_closely_at_few_things() {
+        let mut t = String::from("kiln 1\nscene s\nrender res=640x360\nmesh box cube size=0.4\n");
+        for i in 0..600 {
+            t += &format!("obj T{i} mesh=box pos={},{},0.2\n", (i % 30) as f32 * 0.5 - 7.25, (i / 30) as f32 * 0.5);
+        }
+        let (anim, mut cache) = (Anim::default(), MeshCache::new("."));
+        let mut at = |cam: &str| {
+            let s = kiln_lang::parse(&format!("{t}cam Main lens=35 {cam}\n")).unwrap();
+            let g = Geo::build(&s, &anim, &mut cache, 0);
+            let c = CamView::active(&s, &anim, &g.world, 0).unwrap();
+            (g, c)
+        };
+        let (gb, cb) = at("pos=0,-14,8 rot=65,0,0");
+        let (ga, ca) = at("pos=2,-14,8 rot=65,0,0");
+        let (mut close, mut named) = (0, 0);
+        for (i, inst) in ga.insts.iter().enumerate() {
+            let skip = in_picture(&ca, &inst.bb) == Some(true) || in_picture(&cb, &gb.insts[i].bb) == Some(false);
+            let (fa, fb) = (oracle::framing(&ga, &ca, i), oracle::framing(&gb, &cb, i));
+            let cut = newly_cut(&fa, Some(&fb)) && fb.frame_pct >= 0.1;
+            assert!(!(skip && cut), "{}", inst.name);
+            close += usize::from(!skip);
+            named += usize::from(cut);
+        }
+        assert!(named > 0 && close * 4 < ga.insts.len(), "{named} cut, {close} looked at");
+    }
 }

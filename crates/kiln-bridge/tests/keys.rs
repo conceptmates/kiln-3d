@@ -22,7 +22,16 @@ fn every_key_changes_the_picture_or_is_reported() {
             wrong.push(format!("{}: {:?}", c.name, l.warn));
         }
         for engine in ["eevee", "cycles"] {
-            let r = match ss.render(&[0, 10], engine, 16, &work.join("out")) {
+            // another program may fill the card for a moment: Blender finds room again when that is over
+            let mut r = ss.render(&[0, 10], engine, 16, &work.join("out"));
+            for _ in 0..12 {
+                if !r.as_ref().is_err_and(|e| e.to_string().contains("memory")) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                r = ss.render(&[0, 10], engine, 16, &work.join("out"));
+            }
+            let r = match r {
                 Ok(r) => r,
                 Err(e) => {
                     wrong.push(format!("{engine}: {}: {e}", c.name));

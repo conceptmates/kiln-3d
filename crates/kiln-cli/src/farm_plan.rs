@@ -6,11 +6,6 @@ use kiln_ir::Scene;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
-/// The first frames of the shots: where `scene` changes its camera.
-pub fn scene_cuts(s: &Scene, all: &[i32]) -> Vec<i32> {
-    all.iter().copied().skip(1).filter(|f| s.active_camera(f - 1) != s.active_camera(*f)).collect()
-}
-
 /// The frames of an edit where no scene strip goes on with the shot it was in.
 pub fn edit_cuts(q: &kiln_ir::seq::Sequence, own: Option<&Scene>, dir: &Path, all: &[i32]) -> Vec<i32> {
     let mut scenes: HashMap<usize, Option<Scene>> = HashMap::new();
@@ -289,7 +284,7 @@ mod tests {
     fn cuts_of_scenes_and_edits() {
         let t = "kiln 1\nscene s\ntimeline fps=24 frames=1..20\ncam A pos=0,-5,1\ncam B pos=1,-5,1\nshot a frames=1..8 cam=A\nshot b frames=9..14 cam=B\nshot c frames=15..20 cam=B\nstrip one scene=s frames=1..12 ch=1\nstrip name color=1,0,0 frames=5..7 ch=2\nstrip two scene=s cam=A frames=11..30 ch=2\n";
         let d = kiln_lang::seq::parse_doc(t).unwrap();
-        assert_eq!(scene_cuts(d.scene.as_ref().unwrap(), &frames(20)), [9]);
+        assert_eq!(d.scene.as_ref().unwrap().cuts(&frames(20)), [9]);
         // strip `two` lies over `one` for two frames: the shot of `one` goes on until 12
         assert_eq!(edit_cuts(&d.seq, d.scene.as_ref(), Path::new("."), &frames(30)), [9]);
         let d = kiln_lang::seq::parse_doc(&t.replace("frames=11..30", "frames=13..30")).unwrap();

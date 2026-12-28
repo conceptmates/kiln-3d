@@ -55,18 +55,39 @@ pub fn still(low: &mut Scene, pre: &Scene, anim: &Anim, frame: f32) {
     }
 }
 
+/// A bone or a constraint leads `o`, or something that it hangs on.
+fn led(s: &Scene, o: &kiln_ir::Object) -> bool {
+    let by = |o: &kiln_ir::Object| o.parent_bone.is_some() || !o.cons.is_empty();
+    std::iter::successors(Some(o), |o| o.parent.and_then(|p| s.object(p))).take(64).any(by)
+}
+
+/// Bones and places only: no skin is bent for this, and no mesh copied for every frame.
+fn bare(s: &Scene) -> Scene {
+    let mut bare = Scene { timeline: s.timeline.clone(), objects: s.objects.clone(), ..Scene::new(&s.name) };
+    bare.objects.iter_mut().for_each(|o| o.armature = None);
+    bare
+}
+
+/// What [`camera`] needs of `s`, when a bone or a constraint leads one of its cameras.
+pub fn led_cameras(s: &Scene) -> Option<Scene> {
+    s.objects.iter().any(|o| matches!(o.kind, kiln_ir::ObjKind::Camera(_)) && led(s, o)).then(|| bare(s))
+}
+
+/// The camera that is on at `frame`, and where it stands. `bare` is what [`led_cameras`] gave.
+pub fn camera(bare: &Scene, dir: &Path, anim: &Anim, frame: i32) -> Option<(kiln_ir::Id, kiln_ir::math::Mat4)> {
+    let cam = bare.active_camera(frame)?;
+    let low = lowered(bare, dir, anim, frame as f32, &mut RigCache::default()).0;
+    let at = anim.pose(&low, frame as f32);
+    at.get(&cam).map(|m| (cam, *m))
+}
+
 /// Where everything that hangs on a bone or a constraint is on each frame of the timeline.
 fn places(s: &Scene, anim: &Anim, dir: &Path) -> std::collections::HashMap<kiln_ir::Id, Vec<kiln_ir::math::Mat4>> {
-    let led = |o: &kiln_ir::Object| o.parent_bone.is_some() || !o.cons.is_empty();
-    let hangs = |o: &kiln_ir::Object| std::iter::successors(Some(o), |o| o.parent.and_then(|p| s.object(p))).take(64).any(led);
-    let mut all: std::collections::HashMap<_, _> = s.objects.iter().filter(|o| hangs(o)).map(|o| (o.id, vec![])).collect();
+    let mut all: std::collections::HashMap<_, _> = s.objects.iter().filter(|o| led(s, o)).map(|o| (o.id, vec![])).collect();
     if all.is_empty() {
         return all;
     }
-    // bones and places only: no skin is bent for this
-    let mut bare = s.clone();
-    bare.meshes.clear();
-    bare.objects.iter_mut().for_each(|o| o.armature = None);
+    let bare = bare(s);
     let mut cache = RigCache::default();
     for f in s.timeline.start..=s.timeline.end.max(s.timeline.start) {
         let low = lowered(&bare, dir, anim, f as f32, &mut cache).0;
@@ -118,6 +139,28 @@ mod tests {
         let least = |f: usize| all[0].frames[f].pos.iter().map(|p| p[2]).fold(f32::MAX, f32::min);
         assert!(least(0) > 0.99 && least(20) < 0.9, "{} {}", least(0), least(20));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A camera that a constraint or a bone leads goes as long as that does.
+    #[test]
+    fn a_led_camera_goes_with_what_leads_it() {
+        let goes = |cam: &str| -> Option<Vec<i32>> {
+            let s = kiln_lang::parse(&format!(
+                "kiln 1\nscene s\ntimeline fps=10 frames=0..10\nmesh m cube size=1\nobj Ball mesh=m pos=0,0,1\nobj Rig pos=0,0,1\n\
+                 bone Rig.head head=0,0,0 tail=0,0,1\npose Rig.head frame=0 rot=0,0,0\npose Rig.head frame=5 rot=0,0,90\n\
+                 obj Hat parent=Rig bone=head\n{cam}\nclip c\ntrack c Ball.pos linear 0:0,0,1 5:3,0,1\n"
+            ))
+            .unwrap();
+            let anim = Anim::load(&s, &mut kiln_io::glb::Assets::new("."));
+            let bare = led_cameras(&s)?;
+            let at = |f| camera(&bare, Path::new("."), &anim, f).unwrap();
+            Some((0..10).filter(|f| at(*f) != at(f + 1)).collect())
+        };
+        let moves = Some(vec![0, 1, 2, 3, 4]);
+        assert_eq!(goes("cam C pos=0,-5,1 rot=90,0,0\ncon C track_to target=Ball track=-z up=y"), moves);
+        assert_eq!(goes("cam C parent=Hat pos=0,-5,0 rot=90,0,0"), moves);
+        // the bone holds something else
+        assert_eq!(goes("cam C pos=0,-5,1 rot=90,0,0"), None);
     }
 
     /// Keys of a target turn what follows it.

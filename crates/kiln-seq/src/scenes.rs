@@ -19,8 +19,18 @@ pub trait SceneRender {
     /// says about the scenes: [`Options::mode`], [`Options::spp`], [`Options::denoise`], [`Options::draft`].
     fn load(&mut self, scene: &Scene, dir: &Path, size: [u32; 2], opts: &Options) -> Result<usize>;
 
-    /// The edit is about to ask for this many pictures of `shot`, all between these scene frames.
-    fn expect(&mut self, _shot: usize, _pictures: usize, _span: [f64; 2]) {}
+    /// The scene of `shot` comes from this file (`None`: nobody said which) and is seen through this camera (`None`: as its own
+    /// lines say). Called right after [`SceneRender::load`].
+    fn comes_from(&mut self, _shot: usize, _file: Option<&Path>, _cam: Option<&str>) {}
+
+    /// All pictures of `shot` that the edit shows, told as in [`SceneRender::expect`], also those an earlier render made
+    /// (`begun`: there is more than one). `louder`: what the edit does to them that brings their noise out, as a sentence begins.
+    /// Called right before [`SceneRender::expect`].
+    fn shows(&mut self, _shot: usize, _pictures: &[[f64; 2]], _begun: bool, _louder: Option<&str>) {}
+
+    /// The edit is about to ask for these pictures of `shot`, one after the other: the scene frame of each, and for how many
+    /// scene frames its shutter is open.
+    fn expect(&mut self, _shot: usize, _pictures: &[[f64; 2]]) {}
 
     /// The scene at `frame` (between two frames too), the shutter open for `open` scene frames. `cut`: the last picture
     /// asked for is not the one before this one.

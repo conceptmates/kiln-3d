@@ -732,15 +732,35 @@ fn assemble(c: &mut C, outs: &[Out], scale: &[(u8, f32)], words: &mut Vec<u32>, 
 /// m.emit_strength = 2.0;
 /// ```
 pub fn compile(g: &MatGraph, m: &Material) -> Result<Program, MatError> {
+    roomy(g, m, false)
+}
+
+/// [`compile`] for whoever asks about a surface point by point: opacity and bump are outputs of the one program too, so the noise they
+/// share with the colours is worked out once. [`Program::surface`] gives the bump as number 4. What does not fit into one program
+/// comes as `compile` has it, with [`Program::bump`].
+///
+/// ```
+/// let m = kiln_ir::Material::new(kiln_ir::Id(0), "");
+/// let g = kiln_mat::graph("n = obj.x*2; rough = n; bump = n*0.01", &[]).unwrap();
+/// let at = kiln_mat::At { obj: [0.25, 0.0, 0.0], ..Default::default() };
+/// let p = kiln_mat::whole(&g, &m).unwrap();
+/// let o = p.surface(&at, &|_, _, _| [1.0; 4]);
+/// assert_eq!((o[2].map(|v| v[0]), o[4].map(|v| v[0]), p.has_bump()), (Some(0.5), Some(0.005), false));
+/// ```
+pub fn whole(g: &MatGraph, m: &Material) -> Result<Program, MatError> {
+    roomy(g, m, true).or_else(|_| compile(g, m))
+}
+
+fn roomy(g: &MatGraph, m: &Material, one: bool) -> Result<Program, MatError> {
     // `lower` recurses once per chained node, so MAX_NODES bounds the depth: give a long chain a stack that holds it.
     if g.nodes.len() > 200 {
         let big = std::thread::Builder::new().stack_size(256 << 20);
-        let r = std::thread::scope(|s| big.spawn_scoped(s, || build(g, m)).ok().map(|h| h.join()));
+        let r = std::thread::scope(|s| big.spawn_scoped(s, || build(g, m, one)).ok().map(|h| h.join()));
         if let Some(r) = r {
             return r.unwrap_or_else(|e| std::panic::resume_unwind(e));
         }
     }
-    build(g, m)
+    build(g, m, one)
 }
 
 /// Whether the graph sets the emission of `m` or its strength, or reads the emission. Unlit and toon materials have none of
@@ -752,7 +772,8 @@ pub fn emits(g: &MatGraph, m: &Material) -> bool {
     g.out("emit").is_some() || g.out("emit_strength").is_some() || g.nodes.iter().any(|n| n.kind == "mat_emit")
 }
 
-fn build(g: &MatGraph, m: &Material) -> Result<Program, MatError> {
+/// `one`: no programs of their own for opacity and bump.
+fn build(g: &MatGraph, m: &Material, one: bool) -> Result<Program, MatError> {
     let g = &*crate::with_pictures(g, m);
     let g2;
     let mut c = C { g, follows: follows(g), uses: uses(g), vecs: vecs(g), bools: bools(g), code: vec![], done: vec![], tables: vec![], images: vec![], cost: 0, own: 0, toon: m.toon.is_some(), worst: (0, String::new()), uses_gen: false };
@@ -764,8 +785,8 @@ fn build(g: &MatGraph, m: &Material) -> Result<Program, MatError> {
         match k.as_str() {
             // the ramp of a toon material shades the emission
             "base" if m.toon.is_some() => main.push((num("emit"), a.clone())),
-            "alpha" => alpha.push((num(k), a.clone())),
-            "bump" => bump.push((num(k), a.clone())),
+            "alpha" if !one => alpha.push((num(k), a.clone())),
+            "bump" if !one => bump.push((num(k), a.clone())),
             "emit" | "emit_strength" => {}
             "relief" => p.channels &= !(1 << num(k)), // the mesh has it
             _ => main.push((num(k), a.clone())),

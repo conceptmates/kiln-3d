@@ -20,6 +20,7 @@ pub mod bake;
 pub mod cache;
 pub mod cloth;
 pub mod cloud;
+pub mod hull;
 pub mod lamps;
 pub mod mesh;
 pub mod particles;

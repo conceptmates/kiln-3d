@@ -104,13 +104,19 @@ pub fn grid(frames: &[Image], tile: u32, cols: usize) -> Image {
     Image { w, h, rgba }
 }
 
-/// The picture with a number from 1 to 9 on a dark square in its upper left corner.
+/// The picture with a number from 1 to 99 on a dark square in its upper left corner.
 ///
 /// ```
 /// let mut f = kiln_mcp::backend::ramp(320, 180);
 /// kiln_mcp::preview::number(&mut f, 3);
 /// let at = |x: usize, y: usize| f.rgba[(y * 320 + x) * 4];
 /// assert!(at(1, 1) == 16 && (0..32).any(|x| at(x, 16) == 255));
+/// // two digits are as wide as two
+/// let [mut one, mut two] = [kiln_mcp::backend::ramp(188, 106), kiln_mcp::backend::ramp(188, 106)];
+/// kiln_mcp::preview::number(&mut one, 2);
+/// kiln_mcp::preview::number(&mut two, 12);
+/// let dark = |f: &kiln_oracle::Image| (0..188).filter(|x| f.rgba[(3 * 188 + x) * 4..][..3] == [16; 3]).count();
+/// assert_eq!([dark(&one), dark(&two)], [18, 30]);
 /// ```
 pub fn number(img: &mut Image, n: usize) {
     // 5 x 7 dots, a row a byte
@@ -127,10 +133,12 @@ pub fn number(img: &mut Image, n: usize) {
         [14, 17, 17, 15, 1, 2, 12],
     ];
     let k = (img.w.min(img.h) / 60).max(2);
+    let all: Vec<usize> = if n > 9 { vec![n / 10 % 10, n % 10] } else { vec![n] };
     for y in 0..(11 * k).min(img.h) {
-        for x in 0..(9 * k).min(img.w) {
+        for x in 0..((3 + 6 * all.len() as u32) * k).min(img.w) {
             let (c, r) = ((x / k).wrapping_sub(2), (y / k).wrapping_sub(2));
-            let on = c < 5 && r < 7 && DIGITS[n % 10][r as usize] >> (4 - c) & 1 == 1;
+            let digit = all.get(c as usize / 6).filter(|_| c % 6 < 5 && r < 7);
+            let on = digit.is_some_and(|d| DIGITS[*d][r as usize] >> (4 - c % 6) & 1 == 1);
             let i = ((y * img.w + x) * 4) as usize;
             img.rgba[i..i + 4].copy_from_slice(&if on { [255; 4] } else { [16, 16, 16, 255] });
         }

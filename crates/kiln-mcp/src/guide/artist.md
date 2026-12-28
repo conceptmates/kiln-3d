@@ -36,7 +36,7 @@ is one of its own. Text before the first `##` is not shown. `tests/guide.rs` run
 ## render
 - shutter 0.5 film (automatic), 0.25 crisp, 0 stutters.
 - lamps first, then exposure ±0.7; films look=contrast.
-- spp: pt 64 film, 256 still; fast 32, no bounces: weak fill.
+- spp: leave out; hero still 256; fast 32, no bounces: weak fill.
 - White dots (pt): x={"cycles":{"sample_clamp_indirect":3}}
 - Slow? Coarser meshes, not cut ones.
 
@@ -196,7 +196,7 @@ is one of its own. Text before the first `##` is not shown. `tests/guide.rs` run
 ## noise
 - Uneven gloss and colour: mat Oak vary=1 | relief: a normal map
 - Grain on the picture: comp Film grain amount=0.1
-- White dots in pt: more spp. Sound: sel=sound.
+- White dots in pt: more spp; in a film where they are: `tune` that stretch. Sound: sel=sound.
 
 ## rim
 - light Rim area size=0.4 | behind the subject, opposite Key, as strong as Key; 2 x for black things.

@@ -1146,6 +1146,23 @@ pub struct TexXf {
     pub scale: [f32; 2],
 }
 
+impl TexXf {
+    /// Where a UV of the mesh reads the picture. As in glTF, v goes down the picture, and the turn is counter-clockwise as the
+    /// picture lies: right becomes up.
+    ///
+    /// ```
+    /// // the tick of Khronos' TextureTransformMultiTest lies in the top right corner of its picture
+    /// let x = kiln_ir::TexXf { offset: [0.705, 0.285], rotation: std::f32::consts::FRAC_PI_2, scale: [0.35; 2] };
+    /// let ([a, b], [c, d]) = (x.at([0.188, 0.188]), x.at([0.812, 0.812]));
+    /// assert!((a - 0.771).abs() < 1e-3 && (b - 0.219).abs() < 1e-3 && (c - 0.989).abs() < 1e-3 && (d - 0.001).abs() < 1e-3);
+    /// ```
+    pub fn at(&self, uv: [f32; 2]) -> [f32; 2] {
+        let (s, c) = self.rotation.sin_cos();
+        let (a, b) = (uv[0] * self.scale[0], uv[1] * self.scale[1]);
+        [a * c + b * s + self.offset[0], b * c - a * s + self.offset[1]]
+    }
+}
+
 /// Principled-style PBR material with an NPR extension (toon ramp). Defaults follow Blender.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
@@ -1689,6 +1706,17 @@ pub enum Engine {
     Workbench,
 }
 
+/// A stretch of a film with settings of its own (`tune` lines). Where two of them overlap, the later one wins, key by key.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stretch {
+    pub name: String,
+    /// First and last frame.
+    pub frames: [i32; 2],
+    /// Word of kiln-tune's table -> value. What is not named here stays Kiln's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, f32>,
+}
+
 /// Render settings and colour management.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Render {
@@ -1701,6 +1729,9 @@ pub struct Render {
     /// own default such as Cycles 128). The parser sets it only when `spp` equals the default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spp_set: bool,
+    /// Look for the cheapest settings of a `pt` film first (`render tune=auto|off`); `None` = auto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tune: Option<bool>,
     /// Path-tracer denoiser (`mode=pt`; default OIDN when available).
     #[serde(default, skip_serializing_if = "is_default_denoise")]
     pub denoise: Denoise,
@@ -1723,6 +1754,10 @@ pub struct Render {
     /// `None` = everything is drawn in every frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub far: Option<f32>,
+    /// The fog before that picture: `Some(true)` = in the picture, it stands still and costs nothing; `Some(false)` = drawn
+    /// in every frame; `None` = in the picture when nobody sees a difference along the way of the camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far_fog: Option<bool>,
     /// Sharp outer edges look rounded by this radius (m), as real things are, in Kiln's own modes; 0 = by the size of each
     /// object, `None` = as sharp as the mesh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1774,12 +1809,14 @@ impl Default for Render {
             pct: 100,
             spp: 64,
             spp_set: false,
+            tune: None,
             denoise: Denoise::Oidn,
             shutter: 0.0,
             shutter_set: false,
             still: false,
             lod: None,
             far: None,
+            far_fog: None,
             transparent: false,
             round: None,
             view: "AgX".into(),
@@ -1965,6 +2002,36 @@ pub struct Pano {
     /// Where on the ground it was taken (`None` = below the film's first camera).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<[f32; 2]>,
+    /// It is an ordinary photo that shows one side of the place, and this is how it was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo: Option<Taken>,
+    /// How far away what is in the photo stands: things can go behind it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<PhotoDepth>,
+}
+
+/// A depth picture another program made of a photo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhotoDepth {
+    /// `.npz`, `.npy`, `.exr` or a grey `.png` of 16 bits.
+    pub file: String,
+    /// Of a `.png`: the metres that black and white stand for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends: Option<[f32; 2]>,
+}
+
+/// How an ordinary photo of a place was taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Taken {
+    /// Millimetres, as on a 35 mm camera (`None` = what the file says, else a guess).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens: Option<f32>,
+    /// Where eye level is in it: 0 its upper edge, 1 its lower edge (`None` = looked for, else the middle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<f32>,
+    /// How far its horizon falls to the right, degrees.
+    #[serde(default)]
+    pub roll: f32,
 }
 
 impl World {
@@ -2198,6 +2265,9 @@ pub struct Scene {
     /// `code` lines, run by kiln-code. What they make is not listed here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub code: Vec<crate::code::Code>,
+    /// `tune` lines, in their order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tune: Vec<Stretch>,
     pub extras: Extras,
 }
 
@@ -2379,6 +2449,7 @@ impl Scene {
             mat_defs: vec![],
             physics: None,
             code: vec![],
+            tune: vec![],
             extras: Extras::new(),
         }
     }
@@ -2564,6 +2635,16 @@ impl Scene {
                 .find(|o| matches!(o.kind, ObjKind::Camera(_)))
                 .map(|o| o.id)
         })
+    }
+
+    /// The first frames of the shots among `frames`: where the camera changes.
+    ///
+    /// ```
+    /// let s = kiln_ir::Scene::new("s");
+    /// assert!(s.cuts(&[0, 1, 2]).is_empty());
+    /// ```
+    pub fn cuts(&self, frames: &[i32]) -> Vec<i32> {
+        frames.iter().copied().skip(1).filter(|f| self.active_camera(f - 1) != self.active_camera(*f)).collect()
     }
 
     /// Look through the camera `name` in every frame, whatever the shots say. False when there is none of that name.

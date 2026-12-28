@@ -35,10 +35,12 @@ const USAGE: &str = "usage:
   kiln edit <scene.kiln> '<lines>'      change it as the MCP tool `edit` does: add, import, key, aim=, undo; replies the same
   kiln inspect <scene.kiln> what=..     measure it as the MCP tool `inspect` does (what=help lists what)
   kiln export <scene.kiln> -o <out.glb|obj|stl|ply|sequence.json>   (+ extras.json next to the glb)
+  kiln export <scene.kiln> -o <out.glb> --game [tris=N lod=N solid=box|hull base ..]   one light file for a game engine
   kiln sel <scene.kiln> <selector>
   kiln render <scene.kiln> [--mode fast|pt|blender] [--frames 0..59] [-o out.png|out.mp4] ...
   kiln render <film.kiln> --hosts local,mini [-o out.mp4]   one film on several machines (ssh + rsync)
   kiln render <scene.kiln> --keep ...    keep the scene loaded for the next render; kiln keep [stop]: what is held
+  kiln tune <scene.kiln> [--frames a..b]   how few samples a pt film of it needs before people see it; draws no film
   kiln sim <scene.kiln> [--json]        bake rigid bodies and cloth, report contacts, rest and overlap
   kiln cam <scene.kiln> [Cam] [check|places|sheet|use N]   what a camera shows, what goes wrong, better places
   kiln look <real.jpg|mp4> [at=s] [vs=mine.png] [depth=f]   what a real picture shows, what yours does otherwise (kiln look --help)
@@ -73,6 +75,7 @@ fn delegate(cmd: &str, rest: &[String]) -> Option<ExitCode> {
         #[cfg(all(feature = "render", feature = "seq"))]
         "farm-part" => farm::run_part(&rest),
         "render" => render::run(&rest),
+        "tune" => render::tune(&rest),
         #[cfg(unix)]
         "keep" => keep::run(&rest),
         "doctor" => doctor::run(&rest),
@@ -243,10 +246,15 @@ fn load(path: &str) -> Result<Scene, ExitCode> {
         }
         ExitCode::from(1)
     })?;
-    for n in kiln_ir::keys::idle(&s).iter().chain(&kiln_ir::matgraph::idle_channels(&s)) {
+    warn(&s);
+    Ok(s)
+}
+
+/// What is written in the scene and does nothing.
+fn warn(s: &Scene) {
+    for n in kiln_ir::keys::idle(s).iter().chain(&kiln_ir::matgraph::idle_channels(s)) {
         eprintln!("warning: {n}");
     }
-    Ok(s)
 }
 
 fn counts(s: &Scene) -> String {
@@ -583,6 +591,17 @@ fn cmd_export(a: &Args) -> Result<ExitCode, String> {
         if !wet.is_empty() {
             eprintln!("dropped: liquid and smoke ({}): only fast and pt draw them", capped(&wet, 12));
         }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if a.flags.iter().any(|f| f == "--game") {
+        if !out.to_lowercase().ends_with(".glb") {
+            return Err("export --game writes a .glb".into());
+        }
+        let how = kiln_io::game::How::parse(&a.pos[1..]).map_err(|e| format!("export --game: {e}"))?;
+        let name = Path::new(out).file_stem().map_or("scene".into(), |n| n.to_string_lossy().into_owned());
+        let g = kiln_io::game::export(&s, &name, &how, &mut assets).map_err(|e| format!("{path}: {e}"))?;
+        write(out, &g.glb)?;
+        println!("{out}: {}", g.says.join("\n"));
         return Ok(ExitCode::SUCCESS);
     }
     let r = kiln_io::export::export_glb(&s, &mut assets, Path::new(out))

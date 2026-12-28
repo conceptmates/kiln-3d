@@ -173,11 +173,42 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 
 | three.js | Kiln | status |
 |---|---|---|
-| GLTFLoader, Draco, Meshopt | `kiln import scene.glb` | native, no row test |
-| GLTFExporter | `kiln export` | native, no row test |
+| GLTFLoader | `kiln import scene.glb` | native, no row test |
+| Draco, Meshopt, KTX2 inside a glTF | none: unpack the file with another tool first | missing |
+| GLTFExporter | `kiln export`; [for a page](#a-game-file-in-a-page) `kiln export --game for=three` | native, no row test |
 | FBX, OBJ, PLY, STL, USDZ, Collada, 3MF loaders | through Blender: `kiln blender import` | native, no row test |
 | SVGLoader | none | missing |
 | Gaussian splats, point clouds, VDB, MaterialX | none | missing |
+
+## A game file in a page
+
+`kiln export city.kiln -o city.glb --game for=three cell=32 one` makes a model that is light to load and to draw
+([all words](CLI.md#a-file-for-a-game-engine)). `GLTFLoader` reads it as it is.
+
+`lod=3` adds lighter meshes for what is far away. three.js does not look for them in a file, so a page hands them to it. Call
+this once after loading:
+
+```js
+import * as THREE from 'three'
+
+export async function far(gltf) {
+  gltf.scene.updateMatrixWorld(true)
+  const all = []
+  gltf.scene.traverse(o => { if (o.userData.gltfExtensions?.MSFT_lod) all.push(o) })
+  for (const o of all) {
+    const box = new THREE.Box3().setFromObject(o), lod = new THREE.LOD(), up = o.parent
+    const mid = up.worldToLocal(box.getCenter(new THREE.Vector3())), r = box.getSize(new THREE.Vector3()).length() / 2
+    const ids = o.userData.gltfExtensions.MSFT_lod.ids
+    const levels = [o, ...await Promise.all(ids.map(i => gltf.parser.getDependency('node', i)))]
+    up.add(lod)
+    lod.position.copy(mid)
+    levels.forEach((m, i) => {
+      m.position.sub(mid)
+      lod.addLevel(m, i ? o.userData.lod_metres[i - 1] + r : 0)
+    })
+  }
+}
+```
 
 ## Which side is ahead
 

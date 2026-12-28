@@ -81,6 +81,28 @@ fn a_glass_on_a_table_shows_the_table() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// `fast` looks through a glass and three sheets of glass behind it to the floor, not to the white world: the far side of the glass
+/// itself, which the ray meets first, does not count (k212).
+#[test]
+fn three_sheets_behind_a_glass_do_not_hide_the_floor() {
+    let Some(mut s) = session() else { return };
+    let mut bad = vec![];
+    for (graph, keys) in [("", "transmission=1"), ("{ transmission = obj.x > -9 }", "")] {
+        let scene = |sheets: i32| {
+            let more: String = (1..=sheets).map(|i| format!("obj Sheet{i} mesh=f mat=sheet pos=0,0,{}\n", -0.2 * i as f32)).collect();
+            format!(
+                "world color=1,1,1\nmat floor base=0.05,0.05,0.05 rough=1 specular=0\nmat glass {graph} base=1,1,1 rough=0 ior=1.5 {keys}\n\
+                 mat sheet base=1,1,1 rough=0 ior=1.5 transmission=1\nmesh f plane size=6\nmesh b cube size=1\nobj Floor mesh=f mat=floor pos=0,0,-1\n{more}\
+                 obj Slab mesh=b mat=glass pos=0,0,0.25 scale=1,1,0.5\ncam C pos=0,0,3 rot=0,0,0 lens=60\n"
+            )
+        };
+        let (with, none) = (look(&mut s, &scene(3), &fast()), look(&mut s, &scene(0), &fast()));
+        assert!((30.0..120.0).contains(&none.0[0]), "the floor is not seen: {none:?}");
+        same(&mut bad, format!("three sheets, {graph}{keys}"), with, none, 5.0);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 /// What a graph paints solid on a glass shows through its glass part, here the red bottom of a block that is seen from above.
 #[test]
 fn what_a_graph_paints_on_a_glass_shows_through_it() {

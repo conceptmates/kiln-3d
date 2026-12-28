@@ -7,12 +7,15 @@
 //! - Each finished frame is a PNG in `<out>.frames-<key>/`. The key is the scene, its files, the settings and the
 //!   renderer. The same command again renders the frames that are not there yet.
 //! - A host that fails twice in a row gives its frames back to the others.
+//! - How few samples a pt film needs is found out once, before its first frame, on the fastest host. It stands as `tune` lines in
+//!   the copy.
 //!
 //! A host is `local` (this machine), a name from `$KILN_HOME/hosts`, or anything `ssh` understands. See [`hosts_file`].
 //! The other side of the wire is `kiln farm-part`, which renders a list of frames and ends when its stdin closes.
 use kiln_mcp::carry as files;
-use crate::farm_plan::{edit_cuts, scene_cuts, Plan};
+use crate::farm_plan::{edit_cuts, Plan};
 use kiln_mcp::tools::{frames, resolution, seq_res, FAST_FINAL_SPP};
+use kiln_mcp::tune::{self, Call, Shared};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -20,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// First word of the answer to `farm-part --probe`; the number changes with the protocol.
-const HELLO: &str = "kiln-farm-1";
+const HELLO: &str = "kiln-farm-2";
 /// Without a new frame for so long a host counts as hung.
 const STALL: Duration = Duration::from_secs(45 * 60);
 /// How often frames are fetched from a host while it renders.
@@ -180,6 +183,20 @@ struct Look {
     denoise: String,
     /// Some picture goes through Open Image Denoise.
     oidn: bool,
+    /// The call names the samples: those of `tune` lines do not count.
+    named: bool,
+    /// The camera the call names.
+    cam: Option<String>,
+}
+
+/// A copy of the scene and its files.
+struct Sent {
+    /// Its folder here, and the scene in it.
+    dir: PathBuf,
+    scene: String,
+    /// Folders on the hosts: of all films of this scene, and in it of this copy.
+    project: String,
+    folder: String,
 }
 
 /// Everything the host threads share.
@@ -187,11 +204,8 @@ struct Job {
     look: Look,
     /// `f_000012.png` files.
     frames: PathBuf,
-    /// The copy of the scene and its files, and the scene in it.
-    copy: PathBuf,
-    scene: String,
-    /// Folder names on the hosts.
-    project: String,
+    copy: Sent,
+    /// Names the folder of the frames on the hosts.
     key: String,
     plan: Mutex<Plan>,
     said: Mutex<Vec<String>>,
@@ -289,16 +303,35 @@ impl Host {
         Ok(())
     }
 
+    /// The scene of a copy, as a program on this host finds it.
+    fn at(&self, c: &Sent) -> String {
+        match self.ssh {
+            None => c.dir.join(&c.scene).to_string_lossy().into_owned(),
+            Some(_) => format!("{}/{}", c.folder, c.scene),
+        }
+    }
+
     /// Copy the scene there.
-    fn send(&self, job: &Job) -> Result<(), String> {
+    fn send(&self, c: &Sent) -> Result<(), String> {
         let Some(t) = &self.ssh else { return Ok(()) };
-        let base = format!("{}/{}", self.dir, job.project);
-        run(self.ssh_line(t, &format!("mkdir -p {}", q(&format!("{base}/out-{}", job.key)))))?;
-        let mut c = self.rsync();
-        c.arg("--delete")
-            .arg(format!("{}/", job.copy.display()))
-            .arg(format!("{t}:{base}/scene-{}/", job.key));
-        run(c).map(|_| ())
+        let to = format!("{}/{}/{}", self.dir, c.project, c.folder);
+        run(self.ssh_line(t, &format!("mkdir -p {}", q(&to))))?;
+        let mut r = self.rsync();
+        r.arg("--delete").arg(format!("{}/", c.dir.display())).arg(format!("{t}:{to}/"));
+        run(r).map(|_| ())
+    }
+
+    /// `kiln tune` there: what it says. What it found stands beside the scenes of the copy here then.
+    fn tune(&self, c: &Sent, args: &[String]) -> Result<String, String> {
+        let a: Vec<String> = ["farm-part".into(), "--tune".into(), self.at(c)].into_iter().chain(args.iter().cloned()).collect();
+        let said = held(self.command(&c.project, &a))?;
+        if let Some(t) = &self.ssh {
+            let mut r = self.rsync();
+            r.args(["--include=*/", "--include=*.tune", "--exclude=*"]);
+            r.arg(format!("{t}:{}/{}/{}/", self.dir, c.project, c.folder)).arg(format!("{}/", c.dir.display()));
+            run(r)?;
+        }
+        Ok(said)
     }
 
     /// Fetch the frames that are ready.
@@ -306,7 +339,7 @@ impl Host {
         let Some(t) = &self.ssh else { return Ok(()) };
         let mut c = self.rsync();
         c.arg("--exclude=*.part")
-            .arg(format!("{t}:{}/{}/out-{}/", self.dir, job.project, job.key))
+            .arg(format!("{t}:{}/{}/out-{}/", self.dir, job.copy.project, job.key))
             .arg(format!("{}/", job.frames.display()));
         run(c).map(|_| ())
     }
@@ -314,11 +347,11 @@ impl Host {
     /// Remove this film's two folders there.
     fn tidy(&self, job: &Job) {
         if let Some(t) = &self.ssh {
-            let b = format!("{}/{}", self.dir, job.project);
+            let b = format!("{}/{}", self.dir, job.copy.project);
             let l = format!(
                 "rm -rf {} {}; rmdir {} 2>/dev/null; true",
                 q(&format!("{b}/out-{}", job.key)),
-                q(&format!("{b}/scene-{}", job.key)),
+                q(&format!("{b}/{}", job.copy.folder)),
                 q(&b)
             );
             let _ = run(self.ssh_line(t, &l));
@@ -327,24 +360,20 @@ impl Host {
 
     /// Render `fr`; frames arrive while it works.
     fn chunk(&self, job: &Job, fr: &[i32]) -> Result<(), String> {
-        let (scene, out) = match self.ssh {
-            None => (
-                job.copy.join(&job.scene).to_string_lossy().into_owned(),
-                job.frames.to_string_lossy().into_owned(),
-            ),
-            Some(_) => (
-                format!("scene-{}/{}", job.key, job.scene),
-                format!("out-{}", job.key),
-            ),
+        let out = match self.ssh {
+            None => job.frames.to_string_lossy().into_owned(),
+            Some(_) => format!("out-{}", job.key),
         };
         let l = &job.look;
-        let a: Vec<String> = [
-            "farm-part", &scene, &out, &list(fr), &l.mode, &l.res[0].to_string(), &l.res[1].to_string(),
+        let mut a: Vec<String> = [
+            "farm-part", &self.at(&job.copy), &out, &list(fr), &l.mode, &l.res[0].to_string(), &l.res[1].to_string(),
             &l.spp.to_string(), &l.denoise,
         ]
         .map(String::from)
         .to_vec();
-        let mut c = self.command(&job.project, &a);
+        a.extend(l.named.then(|| "named".into()));
+        a.extend(l.cam.as_ref().map(|c| format!("cam={c}")));
+        let mut c = self.command(&job.copy.project, &a);
         let mut child = c
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -423,6 +452,68 @@ fn run(mut c: Command) -> Result<String, String> {
     })
 }
 
+/// Run as long as this program does (its stdin stays open), at most [`STALL`]; stdout, or why it failed.
+fn held(mut c: Command) -> Result<String, String> {
+    let p = c.get_program().to_string_lossy().into_owned();
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{p}: {e}"))?;
+    let (err, out) = (tail_of(&mut child), child.stdout.take());
+    let out = std::thread::spawn(move || {
+        let mut b = vec![];
+        if let Some(mut o) = out {
+            let _ = o.read_to_end(&mut b);
+        }
+        String::from_utf8_lossy(&b).into_owned()
+    });
+    let t = Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(s) => break s,
+            None if t.elapsed() > STALL => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("no end after {} min", STALL.as_secs() / 60));
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    if status.success() {
+        return Ok(out);
+    }
+    // a job that failed says why in the reply, stderr has only how far it was
+    let said = last_line(out.as_bytes());
+    let why = said.find("E_").map_or(err, |i| said[i..].replacen("not tuned: ", "", 1));
+    Err(if why.is_empty() { format!("ended with {status}") } else { why })
+}
+
+/// Tests find out what the frames are drawn with, on the first host that can make them: two hosts would find two answers. What the
+/// reply says of it.
+fn tests(films: &mut [(PathBuf, Shared)], hosts: &[Host], look: &Look, set: &files::Set, copy: &Sent, args: &[String]) -> Vec<String> {
+    let mut order: Vec<&Host> = hosts.iter().collect();
+    order.sort_by(|a, b| b.speed.total_cmp(&a.speed));
+    let mut why = String::new();
+    for h in order {
+        eprintln!("host {}: tests find out what the film needs", h.name);
+        let said = match h.probe(look).and_then(|()| h.send(copy)).and_then(|()| h.tune(copy, args)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("host {}: {e}", h.name);
+                why = format!("{}: {e}", h.name);
+                continue;
+            }
+        };
+        for (file, t) in films.iter_mut() {
+            if let Some(p) = set.place(file) {
+                t.take(&copy.dir.join(p).with_extension("tune"));
+            }
+        }
+        let l = said.lines().skip_while(|l| !l.starts_with("job ")).skip(1).take_while(|l| !l.starts_with("tune "));
+        let on = |l: &str| if l.contains("not tuned") { l.into() } else { l.replace("tuned:", &format!("tuned on {}:", h.name)) };
+        return l.filter(|l| l.contains("tuned:") || l.contains("! ")).map(on).collect();
+    }
+    vec![format!("! not tuned: {why}; the film is drawn plain")]
+}
+
 /// One host until nothing is left, or it fails twice in a row.
 fn work(h: usize, host: &Host, job: &Job) -> Result<usize, String> {
     let gone = |e: String| {
@@ -431,7 +522,7 @@ fn work(h: usize, host: &Host, job: &Job) -> Result<usize, String> {
         job.said.lock().unwrap().push(format!("{}: {e}", host.name));
         Err(e)
     };
-    if let Err(e) = host.probe(&job.look).and_then(|()| host.send(job)) {
+    if let Err(e) = host.probe(&job.look).and_then(|()| host.send(&job.copy)) {
         return gone(e);
     }
     let (mut total, mut fails) = (0, 0);
@@ -543,11 +634,11 @@ fn film(raw: &[String]) -> Res<String> {
     let cwd = std::env::current_dir().map_err(bad)?;
     let a = crate::render::parse(&rest, &cwd).map_err(bad)?;
     let arg = |k: &str| a.tool.get(k).and_then(|v| v.as_str());
-    if let Some(k) = ["engine", "stills"].iter().find(|k| a.tool.contains_key(**k)) {
-        return Err(bad(format!("--{k} does not go with --hosts (every frame is kept as a PNG)")));
+    if let Some(k) = ["engine", "stills", "layers", "layers_as"].iter().find(|k| a.tool.contains_key(**k)) {
+        return Err(bad(format!("--{} does not go with --hosts (every frame is kept as a PNG)", k.replace('_', "-"))));
     }
     let path = std::path::absolute(&a.scene).map_err(bad)?;
-    let mut text = std::fs::read_to_string(&path).map_err(|e| bad(format!("{}: {e}", a.scene)))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| bad(format!("{}: {e}", a.scene)))?;
     let doc = kiln_lang::seq::parse_doc(&text).map_err(|es| {
         let l: Vec<String> = es.iter().take(20).map(|e| format!("{}:{e}", a.scene)).collect();
         bad(l.join("\n"))
@@ -555,7 +646,18 @@ fn film(raw: &[String]) -> Res<String> {
     let edit = !doc.seq.strips.is_empty();
     let spp = a.tool.get("spp").and_then(|v| v.as_u64()).map(|n| n as u32);
     let te = |e: kiln_mcp::out::ToolError| bad(kiln_mcp::out::errors(&[e]));
+    let asked = arg("frames").map(frames).transpose().map_err(te)?;
+    if asked.as_ref().is_some_and(|all| all.windows(2).any(|w| w[1] != w[0] + 1)) {
+        return Err(bad("--hosts renders one range of frames: --frames 1..240"));
+    }
+    let cam = arg("cam").map(String::from);
+    // what a pt film of each scene is drawn with, and one exposure for all hosts: they do not measure
+    let mut films: Vec<(PathBuf, Shared)> = vec![];
+    let mut exposure = None;
     let (look, all, fps, cuts) = if edit {
+        if cam.is_some() {
+            return Err(bad("--cam is for a scene; the strips of a video edit name their cameras: strip s1 scene=main cam=Close"));
+        }
         let mode = match arg("mode") {
             None => None,
             Some("fast") => Some(kiln_ir::Mode::Fast),
@@ -575,14 +677,20 @@ fn film(raw: &[String]) -> Res<String> {
             draft: false,
         };
         let base = path.parent().unwrap_or(Path::new("/"));
-        let shows = |st: &kiln_ir::seq::Strip| {
-            matches!(st.kind, kiln_ir::seq::StripKind::Scene { .. })
-                .then(|| kiln_seq::sources::strip_scene(st, doc.scene.as_ref(), base))
-        };
+        let all: Vec<i32> = asked.unwrap_or_else(|| (full.2[0]..=full.2[1]).collect());
         let mut oidn = false;
-        for s in doc.seq.strips.iter().filter_map(shows) {
-            let r = kiln_mcp::route::native(&s.map_err(bad)?.0, &ask, res);
-            oidn |= r.mode == kiln_mcp::backend::NativeMode::Pt && r.denoise == kiln_ir::Denoise::Oidn;
+        for s in kiln_seq::sources::shown(&doc.seq, doc.scene.as_ref(), base, all.iter().copied()).map_err(bad)? {
+            let r = kiln_mcp::route::native(&s.scene, &ask, res);
+            let pt = r.mode == kiln_mcp::backend::NativeMode::Pt;
+            oidn |= pt && r.denoise == kiln_ir::Denoise::Oidn;
+            if pt && !s.pictures.is_empty() {
+                let (frames, open) = tune::taken(&s.pictures);
+                let open = tune::played(&s.scene, open);
+                let file = s.file.unwrap_or_else(|| path.clone());
+                let cam = s.cam.unwrap_or_default();
+                let call = Call { file: file.clone(), spp: spp.is_some(), cam, edit: true, open, louder: s.louder, ..Call::default() };
+                films.push((file, Shared::new(&s.scene, &s.dir, &call, &frames, r)));
+            }
         }
         let look = Look {
             mode: arg("mode").map_or("edit".into(), |m| format!("edit-{m}")),
@@ -590,8 +698,9 @@ fn film(raw: &[String]) -> Res<String> {
             spp: spp.unwrap_or(0),
             denoise: denoise.map_or("-", |d| d.as_str()).into(),
             oidn,
+            named: spp.is_some(),
+            cam: None,
         };
-        let all: Vec<i32> = (full.2[0]..=full.2[1]).collect();
         let cuts = edit_cuts(&doc.seq, doc.scene.as_ref(), base, &all);
         (look, all, full.0, cuts)
     } else {
@@ -613,26 +722,27 @@ fn film(raw: &[String]) -> Res<String> {
             spp: spp.unwrap_or(if pt { s.render.spp.max(1) } else { FAST_FINAL_SPP }),
             denoise: denoise.as_str().into(),
             oidn: pt && denoise == kiln_ir::Denoise::Oidn,
+            named: spp.is_some(),
+            cam: cam.clone(),
         };
-        // one exposure for all hosts, in the copy they render: they do not measure
-        let (ev, said) = srv.film_exposure();
-        if let Some(ev) = ev {
-            text += &format!("\nrender exposure={ev}\n");
+        let mut own = s.clone();
+        if cam.as_ref().is_some_and(|c| !own.look_through(c)) {
+            return Err(bad(format!("--cam {}: no such camera", cam.unwrap_or_default())));
         }
+        let (ev, said) = srv.film_exposure(cam.as_deref());
+        exposure = ev;
         if !said.is_empty() {
             eprintln!("{}", said.trim());
         }
-        let all: Vec<i32> = (s.timeline.start..=s.timeline.end).collect();
-        let cuts = scene_cuts(s, &all);
+        let all: Vec<i32> = asked.unwrap_or_else(|| (s.timeline.start..=s.timeline.end).collect());
+        if pt {
+            let req = kiln_mcp::backend::FrameReq::new(kiln_mcp::backend::NativeMode::Pt, look.res, look.spp, denoise);
+            let call = Call { file: path.clone(), spp: spp.is_some(), cam: cam.unwrap_or_default(), exposure, ..Call::default() };
+            films.push((path.clone(), Shared::new(&own, path.parent().unwrap_or(Path::new("/")), &call, &all, req)));
+        }
+        let cuts = own.cuts(&all);
         (look, all, s.timeline.fps, cuts)
     };
-    let all: Vec<i32> = match arg("frames") {
-        Some(f) => frames(f).map_err(te)?,
-        None => all,
-    };
-    if all.windows(2).any(|w| w[1] != w[0] + 1) {
-        return Err(bad("--hosts renders one range of frames: --frames 1..240"));
-    }
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
     let out = match arg("out") {
@@ -644,18 +754,58 @@ fn film(raw: &[String]) -> Res<String> {
     kiln_mcp::backend::may_write(&out, true).map_err(|e| bad(kiln_mcp::out::errors(&[e.into()])))?;
 
     // the copy every host renders, and the folder of this film
-    let set = files::collect(&path, &text).map_err(bad)?;
+    let mut set = files::collect(&path, &text).map_err(bad)?;
     let look_txt = format!("{look:?} {}", env!("KILN_SOURCE"));
-    let key = format!("{:08x}", set.hash(&look_txt) as u32);
-    let mut name = out.file_stem().unwrap_or_default().to_os_string();
-    name.push(format!(".frames-{key}"));
-    let fdir = out.with_file_name(name);
-    let copy = fdir.join("scene");
-    std::fs::create_dir_all(&fdir).map_err(|e| failed(format!("{}: {e}", fdir.display())))?;
-    let lock = std::fs::File::create(fdir.join(".lock")).map_err(failed)?;
-    if lock.try_lock().is_err() {
-        return Err(failed(format!("{} is being rendered by another kiln", out.display())));
+    let key = |set: &files::Set, look: &str| format!("{:08x}", set.hash(look) as u32);
+    // a folder beside the film in which nobody else works
+    let folder = |end: String| -> Res<(PathBuf, std::fs::File)> {
+        let mut name = out.file_stem().unwrap_or_default().to_os_string();
+        name.push(end);
+        let dir = out.with_file_name(name);
+        std::fs::create_dir_all(&dir).map_err(|e| failed(format!("{}: {e}", dir.display())))?;
+        let lock = std::fs::File::create(dir.join(".lock")).map_err(failed)?;
+        match lock.try_lock() {
+            Ok(()) => Ok((dir, lock)),
+            Err(_) => Err(failed(format!("{} is being rendered by another kiln", out.display()))),
+        }
+    };
+    let me = Command::new("hostname").output().map(|o| o.stdout).unwrap_or_default();
+    let safe: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let project = format!("{safe}-{:08x}", hash(&[&me, path.as_os_str().as_encoded_bytes()]) as u32);
+    // the tests and the film share a folder there: big files go over once. The lines in it are of these frames alone
+    let mine = key(&set, &format!("{look_txt} {}", list(&all)));
+    let there = format!("scene-{mine}");
+    let mut told: Vec<String> = vec![];
+    if films.iter().any(|f| f.1.open().is_some()) {
+        let (dir, _lock) = folder(format!(".tune-{mine}"))?;
+        let copy = dir.join("scene");
+        let scene = set.write(&copy).map_err(failed)?;
+        let sent = Sent { dir: copy, scene, project: project.clone(), folder: there.clone() };
+        let mut args = vec!["--frames".into(), list(&all), "--res".into(), format!("{}x{}", look.res[0], look.res[1])];
+        let more = [("--mode", arg("mode")), ("--denoise", Some(look.denoise.as_str()).filter(|d| *d != "-")), ("--cam", look.cam.as_deref())];
+        more.into_iter().filter_map(|(k, v)| Some([k.to_string(), v?.to_string()])).for_each(|kv| args.extend(kv));
+        told = tests(&mut films, &hosts, &look, &set, &sent, &args);
+        let _ = std::fs::remove_dir_all(&dir);
     }
+    let mut by: std::collections::BTreeMap<Option<PathBuf>, (&PathBuf, Vec<&Shared>)> = Default::default();
+    for (file, t) in &films {
+        let name = if edit { format!("{}: ", file.file_name().unwrap_or_default().to_string_lossy()) } else { String::new() };
+        for l in t.said().iter().map(|l| format!("{name}{l}")) {
+            if !told.contains(&l) {
+                told.push(l);
+            }
+        }
+        by.entry(set.place(file)).or_insert((file, vec![])).1.push(t);
+    }
+    for (file, all) in by.values() {
+        set.append(file, &Shared::lines(all));
+    }
+    if let Some(ev) = exposure {
+        set.append(&path, &format!("render exposure={ev}"));
+    }
+    let key = key(&set, &look_txt);
+    let (fdir, _lock) = folder(format!(".frames-{key}"))?;
+    let copy = fdir.join("scene");
     let scene = set.write(&copy).map_err(failed)?;
     let missing: Vec<i32> =
         all.iter().copied().filter(|f| !fdir.join(name_of(*f)).exists()).collect();
@@ -667,21 +817,20 @@ fn film(raw: &[String]) -> Res<String> {
         look.mode,
         look.res[0],
         look.res[1],
-        if look.spp > 0 { format!(" {}spp", look.spp) } else { String::new() },
+        match films.first().filter(|_| !edit) {
+            Some((_, t)) => format!(" {}", t.label()),
+            None if look.spp > 0 => format!(" {}spp", look.spp),
+            None => String::new(),
+        },
         set.count(),
         if had > 0 { format!("{had} are there already; ") } else { String::new() },
         hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ")
     );
     let speeds: Vec<f64> = hosts.iter().map(|h| h.speed).collect();
-    let me = Command::new("hostname").output().map(|o| o.stdout).unwrap_or_default();
-    let safe: String =
-        stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     let job = Arc::new(Job {
-        project: format!("{safe}-{:08x}", hash(&[&me, path.as_os_str().as_encoded_bytes()]) as u32),
         look: look.clone(),
         frames: fdir.clone(),
-        copy,
-        scene,
+        copy: Sent { dir: copy, scene, project, folder: there },
         key,
         plan: Mutex::new(Plan::new(&missing, &speeds, &cuts)),
         said: Mutex::default(),
@@ -724,8 +873,10 @@ fn film(raw: &[String]) -> Res<String> {
     if !seams.is_empty() {
         eprintln!("another machine goes on inside a shot at frame {}: look there for a jump in colour", seams.join(", "));
     }
+    // the picture of the far world is planned for a whole shot, a host knows only its own frames
+    let far = !edit && doc.scene.as_ref().is_some_and(|s| s.render.far.is_some());
     Ok(format!(
-        "done {} {} frames @{fps}fps {}x{} in {:.0} s{} -> {}\nframes kept in {}",
+        "done {} {} frames @{fps}fps {}x{} in {:.0} s{} -> {}\nframes kept in {}{}{}",
         look.mode,
         all.len(),
         look.res[0],
@@ -733,7 +884,9 @@ fn film(raw: &[String]) -> Res<String> {
         t0.elapsed().as_secs_f64(),
         if did.is_empty() { String::new() } else { format!(" ({})", did.join(", ")) },
         out.display(),
-        fdir.display()
+        fdir.display(),
+        if far { "\n! far= is off with --hosts: its picture needs the whole shot, a machine gets only a part; every frame is drawn whole" } else { "" },
+        told.iter().map(|l| format!("\n{l}")).collect::<String>()
     ))
 }
 
@@ -806,8 +959,8 @@ fn encode(
     std::fs::rename(&part, out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
-/// `kiln farm-part --probe`, or
-/// `kiln farm-part <scene> <out dir> <frames> <fast|pt|edit[-fast|-pt]> <w> <h> <spp> <denoise>`: the side of a host.
+/// `kiln farm-part --probe`, `kiln farm-part --tune <arguments of kiln tune>`, or
+/// `kiln farm-part <scene> <out dir> <frames> <fast|pt|edit[-fast|-pt]> <w> <h> <spp> <denoise> [named] [cam=Name]`: the side of a host.
 pub fn run_part(a: &[String]) -> ExitCode {
     if a.first().is_some_and(|x| x == "--probe") {
         #[cfg(feature = "oidn")]
@@ -823,6 +976,9 @@ pub fn run_part(a: &[String]) -> ExitCode {
         while matches!(std::io::stdin().read(&mut b), Ok(n) if n > 0) {}
         std::process::exit(3);
     });
+    if a.first().is_some_and(|x| x == "--tune") {
+        return crate::render::tune(&a[1..]);
+    }
     match part(a) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -840,7 +996,7 @@ fn save(out: &Path, f: i32, png: &[u8]) -> Result<(), String> {
 }
 
 fn part(a: &[String]) -> Result<(), String> {
-    let [scene, out, fr, mode, w, h, spp, denoise] = a else {
+    let [scene, out, fr, mode, w, h, spp, denoise, more @ ..] = a else {
         return Err("kiln farm-part is the far side of kiln render --hosts".into());
     };
     let num = |s: &String| s.parse::<u32>().map_err(|_| format!("bad number {s}"));
@@ -882,26 +1038,28 @@ fn part(a: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let s = doc.scene.ok_or("no scene")?;
-    let req = kiln_mcp::backend::FrameReq {
-        mode: if mode == "pt" {
-            kiln_mcp::backend::NativeMode::Pt
-        } else {
-            kiln_mcp::backend::NativeMode::Fast
-        },
-        w,
-        h,
-        spp,
-        denoise: kiln_ir::Denoise::parse(denoise).ok_or("bad denoise")?,
+    let mut s = doc.scene.ok_or("no scene")?;
+    let cam = more.iter().find_map(|x| x.strip_prefix("cam="));
+    if cam.is_some_and(|c| !s.look_through(c)) {
+        return Err(format!("no camera {}", cam.unwrap_or_default()));
+    }
+    let own = tune::lines(&s, more.iter().any(|x| x == "named"));
+    let mode = if mode == "pt" {
+        kiln_mcp::backend::NativeMode::Pt
+    } else {
+        kiln_mcp::backend::NativeMode::Fast
     };
+    let req = kiln_mcp::backend::FrameReq::new(mode, [w, h], spp, kiln_ir::Denoise::parse(denoise).ok_or("bad denoise")?);
     let be = |e: kiln_mcp::backend::BackendError| format!("{}: {} ({})", e.code, e.msg, e.hint);
     while turn.done < fr.len() {
         let rest = &fr[turn.done..];
         turn.wait();
         let mut b = (kiln_mcp::Config::from_env().render)().map_err(be)?;
         b.sync(&s, dir).map_err(be)?;
+        // these frames are a film of their own: `render still=auto` holds within them
+        b.film_start(rest, &req).map_err(be)?;
         for &f in rest {
-            let img = b.frame(f, &req).map_err(be)?;
+            let img = b.film_frame(f, &tune::req(&own, f, req)).map_err(be)?;
             save(out, f, &b.png(&img))?;
             match turn.next() {
                 kiln_seq::Next::On => {}
@@ -909,6 +1067,7 @@ fn part(a: &[String]) -> Result<(), String> {
                 kiln_seq::Next::Stop => break,
             }
         }
+        b.film_end(true);
         if turn.done >= fr.len() {
             kiln_mcp::jobs::end(b, 0);
         }

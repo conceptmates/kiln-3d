@@ -1021,15 +1021,7 @@ fn stand<'a>(flat: &[(M4, Target)], w: &M4, mesh: &dyn Fn(&str) -> Option<&'a Ar
 
 /// A base colour in one of the steps of `place tint=`: lighter or darker, warmer or cooler.
 fn tint(base: &mut [f32; 4], step: usize, amount: f32) {
-    const T: [[f32; 2]; crate::place::TINTS] = [
-        [-0.55, -0.3],
-        [-0.3, 0.6],
-        [-0.1, -0.7],
-        [0.1, 0.35],
-        [0.35, -0.15],
-        [0.6, 0.8],
-    ];
-    let [light, warm] = T[step % T.len()].map(|x| x * amount);
+    let [light, warm] = crate::place::TONES[step % crate::place::TINTS].map(|x| x * amount);
     let k = [1.0 + 0.45 * warm, 1.0 + 0.12 * warm, 1.0 - 0.55 * warm];
     for (b, k) in base.iter_mut().zip(k) {
         *b = (*b * k * (1.0 + 0.8 * light)).clamp(0.0, 1.0);

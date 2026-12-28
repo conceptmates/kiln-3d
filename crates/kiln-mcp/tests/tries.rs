@@ -141,6 +141,122 @@ fn using_another_version_keeps_the_work_before_and_after_it() {
     assert!(t.starts_with("version 2 (b) instead of 1, your later edits kept (obj Tree mesh=m pos=9,9,1): ok ") && !d.text().contains("Pin2"), "{t}");
 }
 
+/// Many versions in one call: one sheet, few words, and all of them as files.
+#[test]
+fn many_versions_become_files_in_one_call() {
+    let mut d = Desk::new("files");
+    let paint = |k: usize| format!("try c{k}: mat Paint base=0.{k:02},0.2,0.1; obj Man mat=Paint");
+    let all: Vec<String> = (1..=20).map(paint).collect();
+    let r = d.0.call("edit", &json!({"kiln": all.join("\n") + "\nuse all out=men/man_*.glb game base"}));
+    let (t, pictures) = (r.0, d.0.take_images().len());
+    eprintln!("{t}\n{} characters", t.len());
+    assert!(!r.1 && pictures == 1 && t.starts_with("20 versions"), "{t}");
+    for w in ["\n1 c1, 2 c2, ", "\n1..20: ", "\n20 files men/man_*.glb, ", "; the scene is unchanged @rev 0"] {
+        assert!(t.contains(w), "{w}: {t}");
+    }
+    // what a version costs: under 15 tokens
+    assert!(t.len() < 20 * 60, "{t}");
+    assert_eq!(d.text(), YARD);
+    // each has its own colour
+    let reds = |f: &str| -> Vec<f64> {
+        let b = std::fs::read(d.1.join("men").join(f)).unwrap();
+        let n = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
+        let v: serde_json::Value = serde_json::from_slice(&b[20..20 + n]).unwrap();
+        v["materials"].as_array().unwrap().iter().filter_map(|m| m["pbrMetallicRoughness"]["baseColorFactor"][0].as_f64()).collect()
+    };
+    for (f, red) in [("man_c9.glb", 0.09), ("man_c19.glb", 0.19)] {
+        assert!(reds(f).iter().any(|r| (r - red).abs() < 1e-3), "{f}: {:?}", reds(f));
+    }
+    assert!(d.edit(&(1..=25).map(paint).collect::<Vec<_>>().join("\n")).contains("one sheet has room for 24"));
+
+    // some of them later, though the scene holds another one and an edit of its own by now
+    d.edit("use 3; obj Hat mesh=m pos=0,0,3");
+    let was = d.text();
+    let t = d.edit("use 5,7 out=hat.glb game");
+    assert!(t.starts_with("2 files hat_*.glb, ") && t.contains("\n5 7: "), "{t}");
+    assert_eq!(d.text(), was);
+    let two = std::fs::read(d.1.join("hat_c5.glb")).unwrap();
+    assert!(two.windows(3).any(|w| w == b"Hat") || two.len() > std::fs::read(d.1.join("men/man_c5.glb")).unwrap().len());
+    // pictures, and one alone without a star
+    let t = d.edit("use 2 out=two.png");
+    assert!(t.starts_with("1 file two.png, ") && d.1.join("two.png").is_file(), "{t}");
+
+    // what cannot be is said before anything is written
+    for (k, w) in [
+        ("use 1 out=a.fbx", "written as .glb or .png"),
+        ("use 1 out=a.glb game tris=many", "tris= takes a number"),
+        ("use 77 out=a.glb", "no version 77; the last sheet has 1 to 20"),
+        ("use all out=a.glb; obj Man pos=0,0,1", "last line"),
+        ("use all", "use all out="),
+        ("use 3; use all out=a_*.glb", "in an edit of its own"),
+        ("use 3 out=", "written as .glb or .png"),
+    ] {
+        let t = d.edit(k);
+        assert!(t.contains(w), "{k}: {t}");
+    }
+    assert!(!d.1.join("a.glb").exists() && d.text() == was);
+}
+
+/// The scene itself becomes a file, without versions and beside them.
+#[test]
+fn the_scene_itself_becomes_a_file() {
+    let mut d = Desk::new("itself");
+    let t = d.edit("use scene out=yard.glb game base");
+    assert!(t.starts_with("1 file yard.glb, ") && t.contains("; the scene is unchanged @rev 0\n1 node, "), "{t}");
+    assert!(d.1.join("yard.glb").is_file() && d.text() == YARD);
+    assert!(d.edit("use all out=a_*.glb game").contains("`use scene out=a.glb game`"));
+    assert!(d.edit("use scene").contains("use takes the number"));
+    // beside a version, with what was taken of another one
+    d.edit("try a: light Day strength=9; obj Man pos=9,9,9\ntry b: light Day strength=1");
+    d.edit("use 2; obj Hat mesh=m pos=0,0,3");
+    let was = d.text();
+    let t = d.edit("use scene 1 out=x_*.glb");
+    assert!(t.starts_with("2 files x_*.glb, ") && d.text() == was, "{t}");
+    let holds = |n: &str, what: &str| std::fs::read(d.1.join(n)).unwrap().windows(what.len()).any(|w| w == what.as_bytes());
+    assert!(holds("x_scene.glb", "\"Hat\"") && holds("x_a.glb", "\"Hat\""), "{t}");
+    let sun = |n: &str| holds(n, "\"translation\":[9.0,9.0,-9.0]") || holds(n, "\"translation\":[9,9,-9]");
+    assert!(sun("x_a.glb") && !sun("x_scene.glb"), "{t}");
+}
+
+/// A file that the scene is made of stays as it is.
+#[test]
+fn a_version_is_never_written_over_a_file_of_the_scene() {
+    let mut d = Desk::new("own");
+    d.edit("try a: light Day strength=9");
+    // for a game all of it is one mesh, which a scene reads from the file; cubes it would write as `mesh .. cube`
+    assert!(d.edit("use 1 out=\"my box.glb\" game").starts_with("1 file my box.glb, "));
+    let was = std::fs::read(d.1.join("my box.glb")).unwrap();
+    d.edit("import \"my box.glb\"");
+    assert!(d.text().contains("my box.glb"), "{}", d.text());
+    d.edit("try a: light Day strength=2\ntry b: light Day strength=1");
+    let t = d.edit("use 1 out=\"my box.glb\" game");
+    assert!(t.contains("the scene is made of my box.glb: nothing written"), "{t}");
+    assert_eq!(std::fs::read(d.1.join("my box.glb")).unwrap(), was);
+}
+
+/// What only a version is made of stays, too, and each has the picture its own `tex` line draws.
+#[test]
+fn versions_keep_the_files_they_are_made_of() {
+    let mut d = Desk::new("made_of");
+    let dir = d.1.clone();
+    let file = |n: &str| std::fs::read(dir.join(n)).unwrap();
+    d.edit("try a: light Day strength=9");
+    d.edit("use 1 out=oak.glb");
+    let was = file("oak.glb");
+    let t = d.edit("try oak: import \"oak.glb\"\nuse all out=*.glb game");
+    assert!(t.contains("the scene is made of oak.glb: nothing written") && file("oak.glb") == was, "{t}");
+
+    d.edit("tex dot disc size=16 fill=#00ff00; mat Dot base_tex=dot; obj Man mat=Dot");
+    let own = file("tex/dot.png");
+    let t = d.edit("try red: tex dot disc size=16 fill=#ff0000\ntry blue: tex dot disc size=16 fill=#0000ff\nuse all out=*.glb");
+    assert!(t.contains("2 files *.glb, "), "{t}");
+    let holds = |n: &str, what: &[u8]| file(n).windows(what.len()).any(|w| w == what);
+    assert!(!holds("red.glb", &own) && !holds("blue.glb", &own) && file("tex/dot.png") == own, "{t}");
+    d.edit("tex dot disc size=16 fill=#ff0000");
+    let red = file("tex/dot.png");
+    assert!(holds("red.glb", &red) && !holds("blue.glb", &red));
+}
+
 #[test]
 fn versions_belong_to_the_open_scene() {
     let mut d = Desk::new("open");

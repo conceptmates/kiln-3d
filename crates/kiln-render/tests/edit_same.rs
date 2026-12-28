@@ -115,8 +115,8 @@ fn a_kept_sky_is_the_right_one() {
     assert!(same(&blue, &draw(&mut s, SCENE), req.mode), "back to the first");
 }
 
-/// Cameras placed by a shot or a move and the sky of a sun: they follow the edit, and what does not touch them stays
-/// on the card.
+/// Cameras placed by a shot or a move, the sky of a sun and the shade of a copy (`vary=`): they follow the edit, and what does
+/// not touch them stays on the card.
 #[test]
 fn what_is_worked_out_follows_the_edit() {
     let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -128,6 +128,9 @@ fn what_is_worked_out_follows_the_edit() {
     let sky = SCENE.replace("color=0.42,0.55,0.8 strength=0.35", "strength=1 sky=true").replace("rot=50,0,-60", "rot=50,0,-60 sky=true");
     let shot = SCENE.replace("cam C pos=0,-5,1.8 rot=76,0,0 lens=35", "cam C shot=medium of=Ball");
     let orbit = format!("{SCENE}move C orbit of=Ball by=60 frames=1..5\n");
+    let copies = SCENE
+        .replace("rough=0.4\n", "rough=0.4 vary=1\n")
+        .replace("obj Box2 mesh=box", "obj Box3 mesh=box mat=Red pos=0.4,1.2,0.4\nobj Box2 mesh=box mat=Red");
     let req = RenderRequest::pt(96, 64, 4);
     let dir = std::env::temp_dir().join(format!("kiln-worked-out-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -137,6 +140,7 @@ fn what_is_worked_out_follows_the_edit() {
         (&sky, "move Hub", false),
         (&shot, "move Ball", false),
         (&shot, "move Lamp", false),
+        (&copies, "move Box2", false),
         (&orbit, "move Ball", true),
         (&orbit, "move Lamp", false),
         (&orbit, "paint Red", false),

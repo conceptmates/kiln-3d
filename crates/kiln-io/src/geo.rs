@@ -182,7 +182,7 @@ impl Src<'_> {
             let line = kiln_mat::At::of(m);
             if p.words[7] != 0 {
                 // it reads numbers of the line
-                let own = [line.metal, line.rough, line.alpha].into_iter().chain(line.base).chain(line.emit);
+                let own = [line.metal, line.rough].into_iter().chain(line.base).chain(line.emit);
                 own.for_each(|x| mix(u64::from(x.to_bits())));
             }
             slots.push(Some((p, pics, line)));

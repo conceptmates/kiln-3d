@@ -119,6 +119,59 @@ fn each_copy_can_have_its_own_colour() {
     );
 }
 
+/// The colour step of each copy, and where they stand to the millimetre.
+fn colours(line: &str) -> (String, u64, Vec<Copy>) {
+    let (s, c) = run("plane size=300", line);
+    let copies = s.objects.iter().filter(|o| o.tags.iter().any(|t| t == "geo") && matches!(o.kind, ObjKind::Mesh(_)));
+    let name = |o: &kiln_ir::Object| s.materials.iter().find(|m| m.id == o.mats[0]).map(|m| m.name.clone()).unwrap_or_default();
+    let steps = copies.map(|o| name(o).chars().last().unwrap_or('-')).collect();
+    let mm = c.iter().flat_map(|c| c.0.iter().chain(&c.1).chain([&c.2])).map(|x| (x * 1000.0).round() as i64 as u64);
+    (steps, mm.fold(0xcbf2_9ce4_8422_2325, |h, x| (h ^ x).wrapping_mul(0x0100_0000_01b3)), c)
+}
+
+/// Without `tint_by=` a scene comes out as it did before the word was there.
+#[test]
+fn colours_by_chance_stay_as_they_were() {
+    let line = "geo F place on=Ground inst=Tree count=60 min=2 tint=0.5 seed=4";
+    let (steps, mm, _) = colours(line);
+    assert_eq!((steps.as_str(), mm), ("331032250434531430110030504555442303221535221544343411540030", 16862014633967837211));
+    let said = colours(&format!("{line} tint_by=chance"));
+    assert_eq!((said.0, said.1), (steps, mm), "chance is the default");
+}
+
+/// `tint_by=place`: the same copies in groves. Neighbours are mostly alike, far ones are not.
+#[test]
+fn colours_by_place_make_groves() {
+    let line = "geo F place on=Ground inst=Tree count=900 min=2 seed=4 tint=0.5";
+    let (chance, mm, _) = colours(line);
+    let (place, same, at) = colours(&format!("{line} tint_by=place"));
+    assert_eq!(mm, same, "nothing moves");
+    let alike = |c: &str, lo: f32, hi: f32| {
+        let c = c.as_bytes();
+        let (mut n, mut eq) = (0, 0);
+        for i in 0..at.len() {
+            for j in 0..i {
+                if (lo..hi).contains(&plan(at[i].0, at[j].0)) {
+                    n += 1;
+                    eq += usize::from(c[i] == c[j]);
+                }
+            }
+        }
+        eq as f32 / n as f32
+    };
+    let (near, far, mixed) = (alike(&place, 0.0, 8.0), alike(&place, 100.0, 140.0), alike(&chance, 0.0, 8.0));
+    let mut used: Vec<_> = place.chars().collect();
+    used.sort();
+    used.dedup();
+    eprintln!("alike: neighbours {near:.2}, far {far:.2}, by chance {mixed:.2}, {} colours", used.len());
+    assert!(near > 0.45 && near > 1.6 * far && mixed < 0.25, "{near} {far} {mixed}");
+    // a small part stays chance, and no colour is lost
+    assert!(near < 0.95 && used.len() >= 5, "{near} {used:?}");
+    // smaller groves for grass; the word alone brings a colour
+    assert_ne!(place, colours(&format!("{line} tint_by=place,8")).0);
+    assert!(colours("geo F place on=Ground inst=Tree count=90 tint_by=place").0.contains(|c: char| c.is_ascii_digit()));
+}
+
 #[test]
 fn mistakes_say_what_fits() {
     for (line, say) in [
@@ -126,6 +179,8 @@ fn mistakes_say_what_fits() {
         ("geo F place on=Ground inst=Tree slope=steep", "degrees"),
         ("geo F place on=Ground inst=Tree spacing=2", "min"),
         ("geo F place on=Ground inst=Palm", "Palm"),
+        ("geo F place on=Ground inst=Tree tint=0.3 tint_by=wind", "chance"),
+        ("geo F place on=Ground inst=Tree tint=0.3 tint_by=40", "chance"),
     ] {
         let src = format!("mesh g plane\nobj Ground mesh=g\nobj Tree mesh=g\n{line}\n");
         let e = kiln_lang::parse(&src).expect_err(line);
