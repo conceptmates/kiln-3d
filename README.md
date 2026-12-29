@@ -15,9 +15,9 @@
   <a href="docs/INDEX.md">Docs</a>
 </p>
 
-<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/tokyo.mp4"><img src="docs/img/tokyo_loop.webp" alt="Tokyo: a stairway of red gates, Shibuya crossing from above, stone figures with knitted caps, Skytree, a pagoda at dusk, red lanterns and a lit facade, all rendered by Kiln" width="100%"></a>
+<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/tokyo.mp4"><img src="docs/img/tokyo_loop.webp" alt="Tokyo: pink and white cherry blossoms, a stairway of red gates, Shibuya crossing from above, stone figures with knitted caps, Skytree, a pagoda at dusk and red lanterns, all rendered by Kiln" width="100%"></a>
 
-*Nothing here was filmed. Agents wrote scripts that build the models, Kiln path traced every picture: 1920x1012, 24 samples, 1 to 10 s a picture on a Mac mini (M6).*
+*Nothing here was filmed. Agents wrote scripts that build the models, Kiln path traced every picture: 1920x1012, 24 to 48 samples, 2 to 18 s a picture on a Mac mini (M6).*
 
 **Real video | Kiln**
 
