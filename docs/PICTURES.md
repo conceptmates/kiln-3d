@@ -50,7 +50,7 @@ What lies beside it is made of its soft colours, good for light and mirrors, not
 cameras choose their exposure so that it comes out about the same: in photos taken inside eight 360° pictures whose light is known
 it was 4.4 W/m² on flat ground, from 2.9 to 9.2, however dark the ground was. That much Kiln gives, more over snow, less where
 nothing in the photo is bright; what the photo does not show comes from above. `world strength=` changes it for the things; the
-photo stays as bright as it is. Things throw a soft shadow in it, in `fast` too (chrome in `fast` shows the shadow lamp; use `pt`). Whether there was a sun has to be seen: look at the shadows in the photo. The reply has the turn of a
+photo stays as bright as it is. Things throw a soft shadow in it, in `fast` too. Whether there was a sun has to be seen: look at the shadows in the photo. The reply has the turn of a
 `light Sun sun` for each way they can fall, and the soft light steps back for it, to a third at least.
 
 **At night** the light comes from lamps, and Kiln takes only a part of their colour. Turn the soft light down and add the main lamp

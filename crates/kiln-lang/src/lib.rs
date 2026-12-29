@@ -29,6 +29,7 @@ mod matgraph;
 mod lex;
 pub mod looks;
 pub mod num;
+mod openpbr;
 mod parse;
 mod many;
 mod print;

@@ -1,5 +1,8 @@
-//! The sun in an HDRI: where the brightest spot is and how much light it brings.
+//! The light of a world that is more than one colour: the sun in an HDRI (where the brightest spot is and how much light
+//! it brings), the picture a scene stands in, a real sky.
 use crate::view::{lum, unit, Sky};
+use kiln_io::glb::Assets;
+use kiln_ir::Scene;
 use std::f32::consts::{PI, TAU};
 use std::path::Path;
 
@@ -40,6 +43,22 @@ fn of(w: usize, h: usize, px: &[f32]) -> Sky {
         mean: (mean / (4.0 * PI as f64)) as f32,
         sun,
     }
+}
+
+/// The light of the photo or 360 picture that `s` stands in, or of its real sky (`sky=true`), turned as it lies in the
+/// scene; `None` without one, or when the picture cannot be read.
+pub fn around(s: &Scene, assets: &Assets) -> Option<Sky> {
+    let w = &s.world;
+    let level = |light: f64| light as f32 / PI;
+    if w.pano.is_some() {
+        let g = kiln_io::pano::gives(s, assets)?;
+        let sun = g.sun.map(|(d, e)| (unit(d.map(|x| x as f32)), level(e)));
+        let mean = level(g.soft) / w.strength.max(1e-6);
+        return Some(turned(Sky { mean, sun }, w.rot[2]));
+    }
+    // its sun is a lamp of the scene
+    let mean = level(kiln_io::daylight::ground(s)?);
+    Some(Sky { mean, sun: None })
 }
 
 /// `k` with the world turned by `rot` radians about z (the renderers look up at azimuth + rot).

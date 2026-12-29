@@ -21,9 +21,11 @@
 - [PARTICLES.md](PARTICLES.md): particle systems (`particles`, `force`, `rule` lines), what they can look like, presets, and particles driven by your own code.
 - [SMOKE.md](SMOKE.md): smoke and fire (`smoke` lines), the camp fire, `.vdb` files.
 - [LIQUID.md](LIQUID.md): water, milk, oil or honey that pours and fills a glass (`liquid` lines).
+- [WATER.md](WATER.md): the open sea, big breaking waves and what floats on them (`water`, `wave`, `float` lines): keys, two scenes, how it works, what is missing.
 - [RIG.md](RIG.md): rigging (`bone`, `pose`, `ik`, `con` lines): armatures, constraints, IK, shape keys, skinning, automatic weights, glTF skins to bones, metarigs, Blender parity.
 - [MATERIALS.md](MATERIALS.md): write a surface look as text (`mat X { ... }`, `shader`): inputs, functions, loops, the starter library, limits.
 - [PAINT.md](PAINT.md): strokes, splats and dirt on a mesh, placed by points on the object (`paint` lines).
+- [PICTURES.md](PICTURES.md): pictures from a link or a file: surfaces, 360° places, one ordinary photo as a place (`world photo=`), far land.
 - [THREEJS.md](THREEJS.md): what three.js offers and the Kiln text that does the same; [THREEJS_EXAMPLES.md](THREEJS_EXAMPLES.md): 12 official examples written again.
 - [LOOKS.md](LOOKS.md): realistic and toon terms (AO, DOF, toon ramp, outline, ...): job, where in a scene, the `.kiln` line, status; the MCP look presets (`render look=realistic|cinematic|toon|none`).
 - [CHECK.md](CHECK.md): what looks fake in a scene and the line that fixes it (`kiln-check`, MCP `inspect what=realism`), and the look library (`looks/`).

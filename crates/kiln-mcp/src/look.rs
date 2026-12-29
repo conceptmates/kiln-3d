@@ -142,15 +142,15 @@ pub fn drops(s: &Scene, dir: &Path, mode: &str) -> Vec<String> {
         d.push(format!("lut={l} (fast and pt use it)"));
     }
     if matches!(mode, "cycles" | "eevee") {
-        let gas = s.objects.iter().filter(|o| o.phys.as_ref().is_some_and(|p| p.smoke.is_some()));
-        let gas: Vec<&str> = gas.map(|o| o.name.as_str()).collect();
-        if !gas.is_empty() {
-            d.push(format!("smoke of {} (fast and pt draw it)", gas.join(", ")));
-        }
-        let wet = s.objects.iter().filter(|o| o.phys.as_ref().is_some_and(|p| p.liquid.is_some()));
-        let wet: Vec<&str> = wet.map(|o| o.name.as_str()).collect();
-        if !wet.is_empty() {
-            d.push(format!("liquid of {} (fast and pt draw it)", wet.join(", ")));
+        type Has = fn(&kiln_ir::phys::Phys) -> bool;
+        let all: [(&str, Has); 3] =
+            [("smoke", |p| p.smoke.is_some()), ("liquid", |p| p.liquid.is_some()), ("water", |p| p.water.is_some())];
+        for (what, has) in all {
+            let of = s.objects.iter().filter(|o| o.phys.as_ref().is_some_and(|p| has(p)));
+            let of: Vec<&str> = of.map(|o| o.name.as_str()).collect();
+            if !of.is_empty() {
+                d.push(format!("{what} of {} (fast and pt draw it)", of.join(", ")));
+            }
         }
     }
     match mode {
@@ -1930,7 +1930,8 @@ fn augment(
     match (look, kw.as_str()) {
         ("realistic", "light") if new_obj => {
             let kind = toks.get(2).map(|t| t.text.to_ascii_lowercase());
-            if kind.as_deref() == Some("sun") {
+            // (`sky=true`: a sun of the real sky has the colour and size of its hour)
+            if kind.as_deref() == Some("sun") && !has(&["sky"]) {
                 if !has(&["color", "colour", "temp"]) {
                     add.push(format!("temp={SUN_K}"));
                 }
@@ -2015,7 +2016,8 @@ pub fn apply_all(s: &Scene, look: &str, planes: &[String], dir: &std::path::Path
             }
             for o in &s.objects {
                 let ObjKind::Light(l) = &o.kind else { continue };
-                if l.kind != LightKind::Sun {
+                // (a sun of the real sky has the colour and size of its hour)
+                if l.kind != LightKind::Sun || l.sky {
                     continue;
                 }
                 let mut kv = vec![];
@@ -2030,8 +2032,7 @@ pub fn apply_all(s: &Scene, look: &str, planes: &[String], dir: &std::path::Path
                 }
             }
             let w = &s.world;
-            if w.hdri.is_none()
-                && w.pano.is_none()
+            if !w.pictured()
                 && w.color[0] == w.color[1]
                 && w.color[1] == w.color[2]
                 && w.color[0] > 0.0

@@ -50,6 +50,9 @@ fn why(s: &Scene, o: &Object, t: &Track, held: &dyn Fn(Id) -> [bool; 2]) -> Opti
     if (turn || t.prop == Prop::Pos) && start.is_some_and(|a| t.times.first().is_some_and(|f| *f >= a as f32)) {
         return Some("its `move` line sets place and turn; keep one of them");
     }
+    if t.prop != Prop::Vis && o.phys.as_ref().is_some_and(|p| p.water.is_some()) && !held(o.id)[0] {
+        return Some("a sea lies everywhere; its height is level=");
+    }
     match &o.kind {
         ObjKind::Empty if !carries() => {
             Some(if held(o.id)[1] { "what follows it looks at its place only; key its pos" } else { "nothing hangs on it" })
@@ -86,7 +89,7 @@ fn why(s: &Scene, o: &Object, t: &Track, held: &dyn Fn(Id) -> [bool; 2]) -> Opti
         ObjKind::Mesh(m) if t.prop == Prop::Morph => (m.morph.is_empty() && s.mesh(m.mesh).is_none_or(|m| m.targets.is_empty()))
             .then_some("its mesh has no shapes (targets=)"),
         _ if t.prop == Prop::Morph => Some("it has no shapes"),
-        ObjKind::Empty if t.prop == Prop::Vis && o.phys.as_ref().is_none_or(|p| p.liquid.is_none()) => Some("an empty is never seen; hiding it does not hide what hangs on it"),
+        ObjKind::Empty if t.prop == Prop::Vis && o.phys.as_ref().is_none_or(|p| p.liquid.is_none() && p.water.is_none()) => Some("an empty is never seen; hiding it does not hide what hangs on it"),
         _ => None,
     }
 }

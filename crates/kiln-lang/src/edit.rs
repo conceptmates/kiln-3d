@@ -83,7 +83,7 @@ pub fn keyword(w: &str) -> Option<&'static str> {
 pub struct KeySchema {
     pub kw: &'static str,
     /// `(key, type)`; types: `num int bool vec2 vec3 col angle angle3 name names text str
-    /// enum(a|b) irange nrange res json nums pairs vec5`.
+    /// enum(a|b) irange nrange res json nums pairs vec5 keyed`.
     pub keys: Vec<(String, String)>,
     /// `(alias, canonical key)`.
     pub aliases: Vec<(&'static str, &'static str)>,
@@ -121,6 +121,7 @@ fn ty_name(t: T) -> String {
         T::Nums => "nums".into(),
         T::Pairs => "pairs".into(),
         T::Xf5 => "vec5".into(),
+        T::Keyed => "keyed".into(),
     }
 }
 
@@ -185,6 +186,18 @@ pub fn is_word(kw: &str, key: &str) -> bool {
 /// ```
 pub fn name(s: &str) -> String {
     crate::print::name(s)
+}
+
+/// A `mat X openpbr ...` line in Kiln's own keys, for what reads and changes lines word by word.
+///
+/// ```
+/// use kiln_lang::edit::openpbr;
+/// let l = openpbr("mat Red openpbr base_color=0.8,0.1,0.1 specular_roughness=0.5 bevel=0.01").unwrap();
+/// assert_eq!(l, "mat Red bevel=0.01 metal=0 rough=0.5 ior=1.5 specular=1 base=0.8,0.1,0.1");
+/// assert_eq!(openpbr("mat Red base=0.8,0.1,0.1"), None);
+/// ```
+pub fn openpbr(line: &str) -> Option<String> {
+    crate::openpbr::line(line)
 }
 
 /// Shortest decimal for an edited number (6 places max, no `-0`).

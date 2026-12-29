@@ -236,7 +236,7 @@ pub fn help() -> String {
      inputs (in= b= fac= bg= fg= mask= value=): render, an earlier node, a picture layer (depth, normal, color, glow, sky, shadow, mask:OBJECT, mat:MATERIAL; help topic layers), a number or r,g,b[,a]; in= defaults to the previous node; \
      the bloom line is node `bloom` (Glare Bloom High) ahead of them; rm comp <name>
   glare type=bloom|streaks|ghosts|simple_star quality=high|medium|low threshold=1 smooth=0.1 strength=1 size=0.5 sat=1 tint=1,1,1 clamp=false max=10 (streaks=4 angle=0 iterations=3 fade=0.9 colmod=0.25 diagonal=true); fog_glow: not yet (use bloom)
-  blur size=x[,y] px type=gauss|box|tent|quad|cubic|catrom|mitch extend=false
+  blur size=x[,y] px type=gauss|fast|box|tent|quad|cubic|catrom|mitch extend=false
   filter type=soften|sharpen|sharpen_diamond|laplace|sobel|prewitt|kirsch|shadow fac=1
   mix b= fac=0.5 blend=mix|add|multiply|screen|overlay|subtract|divide|difference|exclusion|darken|lighten|dodge|burn|hue|saturation|value|color|soft_light|linear_light clamp=false
   exposure ev=0 | bright_contrast bright=0 contrast=0 | hsv hue=0.5 sat=1 val=1 fac=1

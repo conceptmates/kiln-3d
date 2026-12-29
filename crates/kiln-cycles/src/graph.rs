@@ -61,6 +61,14 @@ pub mod sk {
     pub const SSS_RADIUS: Sock = s("Subsurface Radius", "subsurface_radius");
     pub const SSS_SCALE: Sock = s("Subsurface Scale", "subsurface_scale");
     pub const SSS_G: Sock = s("Subsurface Anisotropy", "subsurface_anisotropy");
+    pub const COAT_IOR: Sock = s("Coat IOR", "coat_ior");
+    pub const COAT_TINT: Sock = s("Coat Tint", "coat_tint");
+    pub const SHEEN: Sock = s("Sheen Weight", "sheen_weight");
+    pub const SHEEN_ROUGH: Sock = s("Sheen Roughness", "sheen_roughness");
+    pub const SHEEN_TINT: Sock = s("Sheen Tint", "sheen_tint");
+    pub const FILM: Sock = s("Thin Film Thickness", "thin_film_thickness");
+    pub const FILM_IOR: Sock = s("Thin Film IOR", "thin_film_ior");
+    pub const MATTE_ROUGH: Sock = s("Diffuse Roughness", "diffuse_roughness");
     pub const BSDF: Sock = s("BSDF", "BSDF");
     pub const VECTOR: Sock = s("Vector", "vector");
     pub const COLOR: Sock = s("Color", "color");
@@ -744,6 +752,29 @@ fn plain(s: &Scene, m: &Material) -> (Graph, Hooks) {
         b.set(&pin(sk::SSS_RADIUS), Val::V3(m.subsurface_radius));
         b.set(&pin(sk::SSS_SCALE), Val::F(1.0));
         b.set(&pin(sk::SSS_G), Val::F(m.subsurface_anisotropy));
+    }
+    if let Some(l) = &m.layers {
+        // only what is set: older Blenders do not have all of these sockets
+        let d = kiln_ir::Layers::default();
+        let rgb = |c: [f32; 3]| Val::Rgba([c[0], c[1], c[2], 1.0]);
+        if l.sheen > 0.0 {
+            b.set(&pin(sk::SHEEN), Val::F(l.sheen));
+            b.set(&pin(sk::SHEEN_ROUGH), Val::F(l.sheen_rough));
+            b.set(&pin(sk::SHEEN_TINT), rgb(l.sheen_color));
+        }
+        if l.coat_color != d.coat_color {
+            b.set(&pin(sk::COAT_TINT), rgb(l.coat_color));
+        }
+        if l.coat_ior != d.coat_ior {
+            b.set(&pin(sk::COAT_IOR), Val::F(l.coat_ior));
+        }
+        if l.film > 0.0 {
+            b.set(&pin(sk::FILM), Val::F(l.film));
+            b.set(&pin(sk::FILM_IOR), Val::F(l.film_ior));
+        }
+        if l.diffuse_rough > 0.0 {
+            b.set(&pin(sk::MATTE_ROUGH), Val::F(l.diffuse_rough));
+        }
     }
     b.h.bsdf = Some(p.clone());
     b.h.base.insert(0, pin(sk::BASE));

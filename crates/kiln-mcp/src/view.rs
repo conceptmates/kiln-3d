@@ -317,6 +317,25 @@ pub(crate) fn rigid(o: &Object) -> bool {
     !soft && !skin && o.armature.is_none() && o.cons.is_empty() && o.parent_bone.is_none()
 }
 
+/// The sea that instance `k` lies on, unless the thing below it, `on`, is carried too: water is no mesh, so `on` cannot say it.
+pub(crate) fn sea_below<'a>(s: &'a Scene, geo: &Geo, k: usize, on: &oracle::Support) -> Option<&'a str> {
+    let under = match on {
+        oracle::Support::Nothing => None,
+        oracle::Support::Floats(j, _) => Some(geo.insts[*j].id),
+        _ => return None,
+    };
+    let (sea, _) = s.floats_on(geo.insts[k].id)?;
+    under.is_none_or(|j| s.floats_on(j).is_none()).then_some(sea.name.as_str())
+}
+
+/// [`report::support`], where what lies on a sea stands on that.
+pub(crate) fn stands(s: &Scene, geo: &Geo, k: usize, on: oracle::Support) -> String {
+    match sea_below(s, geo, k, &on) {
+        Some(sea) => format!("on {sea}"),
+        None => report::support(geo, on),
+    }
+}
+
 /// There for others to stand on: solid and at rest, or the widest thing of the scene and flat.
 pub(crate) fn ground(o: &Object, geo: &Geo, k: usize) -> bool {
     let b = o.phys.as_ref().and_then(|p| p.body.as_ref());

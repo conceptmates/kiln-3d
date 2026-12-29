@@ -30,6 +30,8 @@ pub(crate) enum T {
     Pairs,
     /// UV transform: offset x, offset y, rotation (deg), scale x, scale y.
     Xf5,
+    /// One number, or frame:value pairs (`0:0.3,40:0.7`).
+    Keyed,
 }
 
 pub(crate) struct Schema {
@@ -199,6 +201,18 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
         ("subsurface", T::Num),
         ("subsurface_radius", T::V3),
         ("subsurface_anisotropy", T::Num),
+        ("clearcoat_color", T::V3),
+        ("clearcoat_ior", T::Num),
+        ("clearcoat_dark", T::Num),
+        ("sheen", T::Num),
+        ("sheen_rough", T::Num),
+        ("sheen_color", T::V3),
+        ("film", T::Num),
+        ("film_ior", T::Num),
+        ("film_weight", T::Num),
+        ("dispersion", T::Num),
+        ("diffuse_rough", T::Num),
+        ("glass_depth", T::Num),
         ("volume", T::Num),
         ("volume_color", T::V3),
         ("volume_aniso", T::Num),
@@ -420,6 +434,16 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("backface_culling", "cull"),
                 ("vertex_color", "vcol"),
                 ("vertex_colors", "vcol"),
+                ("coat_color", "clearcoat_color"),
+                ("coat_tint", "clearcoat_color"),
+                ("coat_ior", "clearcoat_ior"),
+                ("sheen_roughness", "sheen_rough"),
+                ("sheen_tint", "sheen_color"),
+                ("iridescence", "film"),
+                ("thin_film", "film"),
+                ("thin_film_thickness", "film"),
+                ("thin_film_ior", "film_ior"),
+                ("diffuse_roughness", "diffuse_rough"),
             ],
         },
         Schema {
@@ -727,6 +751,56 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
             aliases: &[],
         },
         Schema {
+            kw: "water",
+            keys: ks(&[
+                ("wind", T::Num),
+                ("dir", T::Ang),
+                ("fetch", T::Num),
+                ("depth", T::Num),
+                ("chop", T::Num),
+                ("level", T::Num),
+                ("color", T::Enum(&kiln_ir::water::Clear::NAMES)),
+                ("absorb", T::V3),
+                ("scatter", T::V3),
+                ("detail", T::Num),
+                ("seed", T::Int),
+            ]),
+            aliases: &[("colour", "color")],
+        },
+        Schema {
+            kw: "wave",
+            keys: ks(&[
+                ("height", T::Num),
+                ("speed", T::Num),
+                ("dir", T::Ang),
+                ("peel", T::Num),
+                ("tube", T::Num),
+                ("at", T::V2),
+                ("time", T::Num),
+                ("width", T::Num),
+                ("foam", T::Num),
+                ("spray", T::Num),
+                ("seed", T::Int),
+            ]),
+            aliases: &[],
+        },
+        Schema {
+            kw: "float",
+            keys: ks(&[
+                ("on", T::Name),
+                ("wave", T::Int),
+                ("ahead", T::Keyed),
+                ("up", T::Keyed),
+                ("lift", T::Num),
+                ("tilt", T::Num),
+                ("turn", T::Ang),
+                ("size", T::Num),
+                ("wide", T::Num),
+                ("wake", T::Num),
+            ]),
+            aliases: &[("sea", "on"), ("water", "on"), ("width", "wide")],
+        },
+        Schema {
             kw: "particles",
             keys: ks(&[
                 ("from", T::Text),
@@ -1027,6 +1101,7 @@ fn rule(t: T) -> String {
         T::Nums => "nums".into(),
         T::Pairs => "pairs".into(),
         T::Xf5 => "vec5".into(),
+        T::Keyed => "cval".into(),
     }
 }
 

@@ -442,6 +442,10 @@ fn many_keyed_objects_are_checked_quickly() {
         check(&s, ".");
         at.elapsed().as_secs_f32()
     };
-    let (few, many) = (film(2000), film(14_000));
-    assert!(many < 14.0 * few, "{few} s for 2000, {many} s for 14,000");
+    // The best of three, on films that take a tenth of a second and more: 2000 objects take 7 ms,
+    // and on a busy machine one hiccup made that look like the square. Four times as many objects
+    // take 4 times as long, or 16 times when it grows with the square.
+    let best = |n: usize| (0..3).map(|_| film(n)).fold(f32::MAX, f32::min);
+    let (few, many) = (best(7000), best(28_000));
+    assert!(many < 8.0 * few, "{few} s for 7000, {many} s for 28,000");
 }

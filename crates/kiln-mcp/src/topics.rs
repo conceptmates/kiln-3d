@@ -34,7 +34,7 @@ pub const INDEX: &[(&str, &str)] = &[
     ("motion", "clip track key skin bone pose ik con"),
     (
         "simulated",
-        "physics body cloth joint wind particles force rule smoke liquid",
+        "physics body cloth joint wind particles force rule smoke liquid water wave float",
     ),
     ("film", "timeline seq strip sound time tune"),
     ("a real film or photo to follow", "ref"),
@@ -80,7 +80,7 @@ pub const TOPICS: &[Topic] = &[
         &["game", "export", "engine", "unreal", "unity", "godot", "threejs", "lod", "draw_calls", "lag", "small_file"],
         "the scene as one light .glb for an engine: `use scene out=car.glb game base`. Then, as the reply says: many draw \
          calls: one. Wide place: cell=32 lod=3. Too many triangles: tris=5000. Too many MB: tex=1024 small. Web page \
-         (three.js): for=three. To bump into: solid=box. A door that opens: keep=door:Door*.",
+         (three.js): for=three. To bump into: solid=box. Dark corners: bake=shade, all light: bake=light. A door that opens: keep=door:Door*.",
         "",
     ),
     t(
@@ -164,6 +164,13 @@ pub const TOPICS: &[Topic] = &[
         "a surface. rough 0 mirror..1 chalk, metal=1, transmission=1 glass, emit= glows, subsurface= skin or wax, bevel= \
          rounds edges in pt. Patterns: sel=shader. Photos: tex=polyhaven:<id> or tex=<link or file>, more: sel=scan.",
         "mat Gold base=1,0.77,0.34 metal=1 rough=0.25 bevel=0.004\nmesh box cube size=0.4\nobj Box mesh=box mat=Gold",
+    ),
+    t(
+        &["openpbr", "sheen", "film", "velvet", "iridescence", "layers"],
+        "layers on a mat: sheen=1 velvet; film=400 soap, oil (nanometres); clearcoat_color= coloured lacquer; clearcoat_dark=1 \
+         wet; diffuse_rough=1 clay; dispersion=0.4 and glass_depth=0.05 for glass. In OpenPBR's names: `mat X openpbr \
+         coat_weight=1`.",
+        "mat Velvet base=0.2,0,0 rough=1 sheen=1 sheen_rough=0.3\nmesh ball sphere r=0.4\nobj Ball mesh=ball mat=Velvet",
     ),
     t(
         &["scan", "scans", "loose", "laid", "relief"],
@@ -259,6 +266,18 @@ pub const TOPICS: &[Topic] = &[
         "in a code block, on a shape it made: bevel(A, 0.03, seg=3) rounds edges, shell(A, 0.01, open=true) makes it \
          hollow, inset(A, 0.08, depth=-0.04, side=top) a border on a face, remesh(A, 0.02) even faces.",
         "code Tray { a = box(size=[0.4, 0.3, 0.05]); shell(a, 0.01, open=true); bevel(a, 0.002) }",
+    ),
+    t(
+        &["wrap", "hull", "label", "engrave"],
+        "in a code block: wrap(Label, Jar, 0.002) lays Label on Jar, 2 mm off, around=z without stretching. Engraved: -0.002, \
+         then cut(Jar, Label). hull(A, B) is one skin around both.",
+        "code Jar { v = cylinder(Jar, r=1, h=3); l = box(Label, size=[1, 0.1, 1], pos=[0, -2, 0]); wrap(l, v, around=z) }",
+    ),
+    t(
+        &["gear", "cog"],
+        "mesh=gear(teeth, r=, h=, hole=) in a code block, r= to the middle of the teeth. Two fit when r / teeth is the same, \
+         an even one turned by 180 / teeth. helix=20 leans them, cone=45 bevel gear, ring=0.05 teeth inside.",
+        "code Two { obj(A, mesh=gear(20, r=2, h=1)); obj(B, mesh=gear(9, r=0.9, h=1), pos=[2.9, 0, 0]) }",
     ),
     t(
         &["clip", "animation"],
@@ -365,10 +384,31 @@ pub const TOPICS: &[Topic] = &[
         "smoke Fire pos=0,0,0 radius=0.2 fire=1 soot=0.3 size=1.2,1.2,2",
     ),
     t(
-        &["liquid", "fluid", "pour", "pouring", "water", "milk", "honey", "oil", "drink"],
+        &["liquid", "fluid", "pour", "pouring", "milk", "honey", "oil", "drink"],
         "water, milk, oil or honey that pours, fills a glass or bowl and comes to rest, simulated: a `liquid` line (sel=liquid: \
-         every key). `pour=` litres come out at pos=, or `in=Jug` starts in a vessel that a track tilts. A cup or a bath, not a sea.",
+         every key). `pour=` litres come out at pos=, or `in=Jug` starts in a vessel that a track tilts. A cup or a bath; \
+         the sea: `water`.",
         "liquid Water pos=0,0,0.22 pour=0.25 time=0,2",
+    ),
+    t(
+        &["water", "sea", "ocean", "surf", "swell"],
+        "a sea to the horizon that moves: wind= m/s makes its waves, dir= is where it blows to, color= tropical|ocean|green|muddy. \
+         A big breaking wave: `wave`; what lies on it: `float`. The camera may go under. Water in a glass or that pours: `liquid`; \
+         still: sel=lake.",
+        "water Sea wind=8 dir=90 color=ocean\ncam Cam pos=0,0,3 rot=85,0,0 clip=0.05..60000",
+    ),
+    t(
+        &["wave", "waves", "breaker", "barrel"],
+        "a big breaking wave on a sea: height= m, peel= how fast the break runs along it (m/s, minus: the other way), tube= 0..1, \
+         at=x,y where it breaks at time= s, foam= spray= 0..3. Several lines are several waves, by their order: `rm wave Sea 2`.",
+        "water Sea wind=9\nwave Sea height=5 peel=-6 at=0,0",
+    ),
+    t(
+        &["float", "boat", "ship", "buoy", "raft"],
+        "lays an obj on a sea: it bobs, leans, goes by its own keys and leaves a wake. size= its length, m; lift= tilt= turn=. \
+         On a big wave: ahead= metres before the break, up= 0..1 on its face; numbers or frame:value pairs (up=0:0.3,40:0.7). \
+         Riders: parent= on it.",
+        "mesh hull cube size=1\nobj Boat mesh=hull scale=1,3,0.5\nwater Sea wind=6\nfloat Boat on=Sea size=3",
     ),
     t(
         &["strands", "fur", "hair", "grass", "whiskers"],
@@ -378,9 +418,9 @@ pub const TOPICS: &[Topic] = &[
          strands Pet count=20000 length=0.05 width=0.0004 mat=Fur clump=0.5",
     ),
     t(
-        &["lake", "sea", "pool", "pond", "wet"],
-        "still water: the material below on a plane. Water that pours or lies in a cup: a `liquid` line (sel=liquid). \
-         Rain: `add preset=rain`, sel=particles.",
+        &["lake", "pool", "pond", "wet"],
+        "still water: the material below on a plane. A sea with waves: `water`. Water that pours or lies in a cup: a `liquid` \
+         line (sel=liquid). Rain: `add preset=rain`, sel=particles.",
         "mat Water base=0.8,0.9,0.95 rough=0.05 ior=1.333 transmission=0.98",
     ),
     t(
@@ -407,7 +447,7 @@ pub const TOPICS: &[Topic] = &[
 /// ```
 /// assert_eq!(kiln_mcp::topics::find("Flame").unwrap().names[0], "fire");
 /// assert!(kiln_mcp::topics::find("blob").is_none());
-/// assert_eq!(kiln_mcp::topics::find("water").unwrap().names[0], "liquid");
+/// assert_eq!(kiln_mcp::topics::find("sea").unwrap().names[0], "water");
 /// ```
 pub fn find(word: &str) -> Option<&'static Topic> {
     let w = word.trim().to_lowercase().replace([' ', '-'], "_");

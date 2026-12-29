@@ -925,6 +925,17 @@ fn examples_in_the_docs_run() {
     );
 }
 
+/// `water`, `wave` and `float` became statements late: a block may still have functions of these names.
+#[test]
+fn a_block_keeps_its_own_wave() {
+    let (s, _) = low("code A { fn wave(u, v) { return [u, v, 0] }\nfn float(x) { return x*2 }\nobj(Sheet, mesh=surface(wave, 4, 4), pos=[float(1), 0, 0]) }").unwrap();
+    assert_eq!(s.objects[0].xf.pos, [2.0, 0.0, 0.0]);
+    // without them they make a sea
+    let (s, _) = low("code A { water(Sea, wind=6); wave(Sea, height=4); box(Buoy); float(Buoy, on=Sea) }").unwrap();
+    let sea = s.objects.iter().find_map(|o| o.phys.as_ref()?.water.as_ref()).unwrap();
+    assert_eq!((sea.wind, sea.waves.len(), sea.floats.len()), (6.0, 1, 1));
+}
+
 #[test]
 fn functions_that_are_named_exist() {
     for w in BUILTINS

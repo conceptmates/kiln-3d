@@ -568,6 +568,9 @@ impl Scene {
                     r.extend(x.of().map(|t| (o.id, t, "liquid in")));
                     r.extend(x.mat.map(|t| (o.id, t, "liquid mat")));
                 }
+                if let Some(x) = &p.water {
+                    r.extend(x.floats.iter().map(|f| (o.id, f.obj, "float")));
+                }
                 if let Some(p) = &p.particles {
                     r.extend(p.from.of().map(|t| (o.id, t, "particles from")));
                     r.extend(p.inst.iter().map(|t| (o.id, *t, "particles inst")));

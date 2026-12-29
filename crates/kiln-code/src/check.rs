@@ -1401,7 +1401,8 @@ impl<'a> Ck<'a> {
                 None => self.def(n).is_none(),
             },
             Some(E::Str(..)) => true,
-            Some(E::Call(f, ..)) => self.env.statement(f),
+            // a block's own function goes before the call of that name
+            Some(E::Call(f, ..)) => self.def(f).is_none() && self.env.statement(f),
             _ => false,
         }
     }
@@ -2151,7 +2152,7 @@ fn typed(
                 if !is_lib && c.defs.iter().any(|d| d.name == *n && !d.lib) {
                     return err(s.at, format!("second function '{n}'"), "names differ");
                 }
-                if !is_lib && env.statement(n) && !crate::make::is_shaping(n) {
+                if !is_lib && env.statement(n) && !crate::make::may_be_own(n) {
                     return err(
                         s.at,
                         format!("'{n}' is already a Kiln function"),

@@ -58,9 +58,10 @@ On a save it:
 3. diffs the result against the loaded IR with `kiln_ir::diff`;
 4. sends the ChangeSet to `Session::apply`, the incremental path kiln-mcp uses.
 
-Moves, visibility, base colour / metal / rough / glow, and what a light or a camera is set to update in
-place. Anything else re-uploads that shot (also a light or a glow that goes on or off, another kind of light,
-and with `disp=` relief the camera's place and lens), and the HUD gives the reason. Example HUD line:
+Moves, visibility, base colour / metal / rough / glow, what a light or a camera is set to, and the colour or
+picture of the world, its strength and its turn update in place. Anything else re-uploads that shot (also a
+light or a glow that goes on or off, another kind of light, a world picture of another size, and with `disp=`
+relief the camera's place and lens), and the HUD gives the reason. Example HUD line:
 `rev 3: mat red_plastic | in place 0.04 ms | save->pixels 41 ms`. Rev is the file's `rev=` or the last rev
 plus one. A save that does not parse leaves the last good rev on screen, and the HUD shows the error.
 

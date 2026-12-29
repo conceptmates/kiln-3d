@@ -516,6 +516,47 @@ pub(crate) fn cover(u: &[[f32; 2]; 3], n: usize, mut f: impl FnMut(usize, usize)
     }
 }
 
+/// Weights of the place of a triangle that is nearest to `at`.
+pub(crate) fn nearest(u: &[[f32; 2]; 3], at: [f32; 2]) -> [f32; 3] {
+    let w = weights(u, at);
+    if w.iter().all(|w| *w >= 0.0) {
+        return w;
+    }
+    let on = |k: usize| {
+        let (a, b) = (u[k], u[(k + 1) % 3]);
+        let (d, q) = ([b[0] - a[0], b[1] - a[1]], [at[0] - a[0], at[1] - a[1]]);
+        let s = ((d[0] * q[0] + d[1] * q[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-30)).clamp(0.0, 1.0);
+        let mut w = [0.0; 3];
+        (w[k], w[(k + 1) % 3]) = (1.0 - s, s);
+        ((q[0] - d[0] * s).powi(2) + (q[1] - d[1] * s).powi(2), w)
+    };
+    [on(0), on(1), on(2)].into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map_or(w, |x| x.1)
+}
+
+/// Every pixel of an `n` wide picture that the triangle touches: what is thinner than a pixel has some too.
+pub(crate) fn touch(u: &[[f32; 2]; 3], n: usize, mut f: impl FnMut(usize, usize)) {
+    let p = u.map(|c| c.map(|x| x * n as f32));
+    let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+    if area == 0.0 || !area.is_finite() {
+        return;
+    }
+    let to = |x: f32| x.clamp(0.0, n as f32 - 1.0) as usize;
+    let lo = |k: usize| to(p.iter().map(|c| c[k]).fold(f32::MAX, f32::min));
+    let hi = |k: usize| to(p.iter().map(|c| c[k]).fold(f32::MIN, f32::max));
+    for (y, x) in (lo(1)..=hi(1)).flat_map(|y| (lo(0)..=hi(0)).map(move |x| (y, x))) {
+        let on = (0..3).all(|k| {
+            let (a, b) = (p[k], p[(k + 1) % 3]);
+            let d = [b[0] - a[0], b[1] - a[1]];
+            // of its middle, and how much nearer the nearest corner is
+            let mid = d[0] * (y as f32 + 0.5 - a[1]) - d[1] * (x as f32 + 0.5 - a[0]);
+            mid * area.signum() + 0.5 * (d[0].abs() + d[1].abs()) >= 0.0
+        });
+        if on {
+            f(x, y);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- pictures
 
 /// An RGBA picture, first row on top.

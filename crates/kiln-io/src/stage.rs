@@ -18,14 +18,15 @@ pub struct Stage {
 impl Stage {
     pub fn new(s: &Scene, assets: &mut Assets) -> Result<Stage, Error> {
         let (s, _) = crate::code::lowered(s, assets).map_err(|e| Error::Code(e[0].to_string()))?;
-        let mut s = graphs(s, assets);
+        // things are where they float
+        let mut s = crate::water::aboard(graphs(s, assets));
         let mut waits = false;
         if s.has_phys() {
-            // no camera waits for particles
+            // no camera waits for particles, and none looks at a sea
             let mut own = s.into_owned();
             for o in &mut own.objects {
                 let only = o.phys.as_mut().is_some_and(|p| {
-                    (p.particles, p.smoke, p.liquid) = (None, None, None);
+                    (p.particles, p.smoke, p.liquid, p.water) = (None, None, None, None);
                     *p == Default::default()
                 });
                 if only {

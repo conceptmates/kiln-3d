@@ -43,7 +43,7 @@ average and a float as is. A vector input reads x, y, z (a colour's r, g, b).
 | op | keys (defaults) |
 |---|---|
 | `glare` | `type=bloom\|streaks\|ghosts\|simple_star` (streaks), `quality=high\|medium\|low` (medium), `threshold` (1), `smooth` (0.1), `clamp` (false), `max` (10), `strength` (1), `sat` (1), `tint` (1,1,1), `size` (0.5), `streaks` (4), `angle` (0), `iterations` (3), `fade` (0.9), `colmod` (0.25), `diagonal` (true) |
-| `blur` | `size=x[,y]` px (0), `type=gauss\|box\|tent\|quad\|cubic\|catrom\|mitch` (gauss), `extend` (false) |
+| `blur` | `size=x[,y]` px (0), `type=gauss\|fast\|box\|tent\|quad\|cubic\|catrom\|mitch` (gauss), `extend` (false) |
 | `filter` | `type=soften\|sharpen\|sharpen_diamond\|laplace\|sobel\|prewitt\|kirsch\|shadow` (soften), `fac` (1) |
 | `mix` | `b` (0), `fac` (1), `blend=mix\|add\|multiply\|screen\|overlay\|subtract\|divide\|difference\|exclusion\|darken\|lighten\|dodge\|burn\|hue\|saturation\|value\|color\|soft_light\|linear_light` (mix), `clamp_fac` (true), `clamp` (false) |
 | `exposure` | `ev` (0) |
@@ -251,7 +251,6 @@ For comparison:
 - Glare Fog Glow, Sun Beams and Kernel are not implemented. Fog Glow needs a GPU FFT convolution, and a `comp`
   line using it fails with `E_COMP_UNSUPPORTED`.
 - Blur gaps:
-  - Fast Gaussian;
   - non-separable blur (`Separable` off for the non-Gaussian kernels);
   - variable-size blur.
 

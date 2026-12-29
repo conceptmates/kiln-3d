@@ -158,3 +158,44 @@ fn they_can_be_removed() {
     assert_eq!(lines(&dir, "obj Ball.001").len(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A sea, its waves and what floats on it change line by line; the sea takes the others with it.
+#[test]
+fn a_sea_is_edited_too() {
+    let (mut s, dir) = start("sea");
+    edit(&mut s, "water Sea wind=6; wave Sea height=4; float Ball on=Sea size=0.4");
+    edit(&mut s, "water Sea color=ocean; wave Sea peel=-6; float Ball lift=0.1");
+    for (w, want) in [("water", "wind=6 color=ocean"), ("wave", "height=4 peel=-6"), ("float", "on=Sea size=0.4 lift=0.1")] {
+        let l = lines(&dir, w);
+        assert!(l.len() == 1 && want.split(' ').all(|k| l[0].split(' ').any(|x| x == k)), "{l:?}");
+    }
+    // the first line of an edit is the first wave, the next one another
+    edit(&mut s, "wave Sea height=3; wave Sea height=2 at=0,-60");
+    assert_eq!(lines(&dir, "wave").len(), 2);
+    edit(&mut s, "rm wave Sea 2");
+    let l = lines(&dir, "wave");
+    assert!(l.len() == 1 && l[0].contains("height=3"), "{l:?}");
+    let none = |of: &[&str]| of.iter().for_each(|w| assert!(lines(&dir, w).is_empty(), "{w}: {:?}", lines(&dir, w)));
+    edit(&mut s, "rm water Sea");
+    none(&["water", "wave", "float"]);
+    // a line about what the same edit adds waits for it
+    edit(&mut s, "water Sea; wave Sea; float Cup on=Sea size=0.4; add part=mug name=Cup at=0,-20,0");
+    assert_eq!(lines(&dir, "float Cup").len(), 1);
+    edit(&mut s, "rm Sea");
+    none(&["water", "wave", "float", "obj Sea"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Water is no mesh, so a boat has nothing below; it is said to be on the sea.
+#[test]
+fn what_a_sea_carries_does_not_hang_in_the_air() {
+    let (mut s, dir) = start("afloat");
+    let boat = "mesh hull cube size=1; obj Boat mesh=hull pos=0,-30,0; obj Mast mesh=hull scale=0.1,0.1,2 pos=0,0,1 parent=Boat";
+    let (t, err) = s.call("edit", &json!({"kiln": format!("{boat}; water Sea wind=4; float Boat on=Sea size=1")}));
+    assert!(!err && !t.contains("nothing below"), "{t}");
+    let mut on = |sel: &str| s.call("inspect", &json!({"what": "contacts", "sel": sel})).0;
+    let (boat, sea) = (on("Boat"), on("Sea"));
+    assert!(boat.contains("Boat on Sea"), "{boat}");
+    assert!(sea.contains("Sea a sea to the horizon, level=0, carries Boat"), "{sea}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

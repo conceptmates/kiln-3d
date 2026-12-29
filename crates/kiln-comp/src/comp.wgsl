@@ -505,6 +505,55 @@ fn blur_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     st_o(vec2<i32>(t.y, t.x), acc);
 }
 
+// Half the size, each pixel from 4 x 4 with weights 1 3 3 1 (flag & 8: zero border). The result begins n pixels of a before it.
+@compute @workgroup_size(16, 16)
+fn blur_half(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid2(gid);
+    if (!inside(t, p.so)) {
+        return;
+    }
+    let zero = (p.flag & 8) != 0;
+    let w = vec4<f32>(0.125, 0.375, 0.375, 0.125);
+    var acc = vec4<f32>(0.0);
+    for (var j = 0; j < 4; j++) {
+        for (var i = 0; i < 4; i++) {
+            let q = 2 * t + vec2<i32>(i, j) - 1 - p.n;
+            if (zero) {
+                acc += ldz_a(q) * (w[i] * w[j]);
+            } else {
+                acc += ld_a(q) * (w[i] * w[j]);
+            }
+        }
+    }
+    st_o(t, acc);
+}
+
+// Back to full size, n times as large, by a cubic B-spline. The picture begins k pixels inside a.
+@compute @workgroup_size(16, 16)
+fn blur_full(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid2(gid);
+    if (!inside(t, p.so)) {
+        return;
+    }
+    let at = (vec2<f32>(t) + 0.5) / f32(p.n) - 0.5 + f32(p.k);
+    let base = floor(at);
+    let f = at - base;
+    let g = 1.0 - f;
+    let w = array<vec2<f32>, 4>(
+        g * g * g / 6.0,
+        (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0,
+        (4.0 - 6.0 * g * g + 3.0 * g * g * g) / 6.0,
+        f * f * f / 6.0,
+    );
+    var acc = vec4<f32>(0.0);
+    for (var j = 0; j < 4; j++) {
+        for (var i = 0; i < 4; i++) {
+            acc += ld_a(vec2<i32>(base) + vec2<i32>(i, j) - 1) * (w[i].x * w[j].y);
+        }
+    }
+    st_o(t, acc);
+}
+
 // ---------------------------------------------------------------- filter (node_composite_filter.cc)
 
 // f0..f2 = kernel rows (kernel[j][i], j = y offset + 1); mode 1 = edge (X and transposed Y magnitude).

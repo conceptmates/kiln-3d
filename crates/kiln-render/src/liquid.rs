@@ -1,7 +1,8 @@
 //! Liquid (`liquid` lines): the surface of the current frame, written into a mesh with room for the largest one.
+use crate::motion::{Around, Thing};
 use crate::source::SceneSnapshot;
 use jolteon_gpu::upload::{kiln_oct_encode, GpuVertex, KILN_WHITE};
-use jolteon_gpu::ResidentScene;
+use jolteon_gpu::{GpuContext, ResidentScene};
 use jolteon_ir::{Mesh, Vec2, Vec3, LOBE_CLEAR_SHADOW};
 use kiln_io::liquid::Flow;
 use std::sync::Arc;
@@ -62,7 +63,7 @@ pub(crate) fn bind(snap: &mut SceneSnapshot, all: Vec<Flow>, objects_of: impl Fn
         }
         let mid = (bounds.min.x + bounds.max.x) * 0.5;
         (bounds.min.x, bounds.max.x) = (mid - 0.5 * THIN, mid + 0.5 * THIN);
-        let n = flow.frames.iter().map(|f| f.quads.len()).max().unwrap_or(0).max(1);
+        let n = flow.frames.most().max(1);
         let m = Mesh {
             name: old.name.clone(),
             positions: vec![Vec3::ZERO; 4 * n],
@@ -105,12 +106,75 @@ pub(crate) fn light(all: &[Bound], scene: &mut jolteon_ir::Scene, fast: bool) {
     }
 }
 
+/// Moves smaller than this within a shutter are none, m: still water trembles a little.
+const STILL: f32 = 0.0002;
+
+fn v3(v: &[f32; 3]) -> Vec3 {
+    Vec3::new(v[0], v[1], v[2])
+}
+
+/// Places (opening, middle, closing) of at most `max` points of each surface in a shutter of `len` seconds, where one moves.
+pub(crate) fn paths(all: &[Bound], frame: f64, len: f64, max: usize) -> Result<Vec<[Vec3; 3]>, String> {
+    let mut out = vec![];
+    for b in all {
+        let f = b.flow.at(frame).map_err(|e| e.to_string())?;
+        let every = f.pos.len().div_ceil(max).max(1);
+        out.extend(f.pos.iter().zip(&f.vel).step_by(every).filter_map(|(p, v)| {
+            let (p, d) = (v3(p), v3(v) * (0.5 * len as f32));
+            (2.0 * d.len() > STILL).then(|| [p - d, p, p + d])
+        }));
+    }
+    Ok(out)
+}
+
+/// Let every point of the surfaces of `frame`, just written, move on its way while the shutter is open for `len` seconds.
+pub(crate) fn blur(ctx: &GpuContext, all: &[Bound], r: &mut ResidentScene, scene: &jolteon_ir::Scene, frame: f64, len: f64) -> Result<(), String> {
+    for b in all {
+        let f = b.flow.at(frame).map_err(|e| e.to_string())?;
+        if !f.vel.iter().any(|v| v3(v).len() * len as f32 > STILL) {
+            continue; // at rest: its tree stays as it is
+        }
+        let inv = scene.objects[b.object].transform.inverse();
+        let step = |i: &u32| {
+            let d = f.vel.get(*i as usize).map_or(Vec3::ZERO, |v| inv.transform_vector(v3(v) * (0.5 * len as f32)));
+            [[d.x, d.y, d.z, 0.0]; 2]
+        };
+        let steps: Vec<_> = f.quads.iter().flatten().map(step).collect();
+        r.set_quad_steps(ctx, b.object, 1, &steps)?;
+    }
+    Ok(())
+}
+
+/// The surfaces of `frame` as things that change (`render still=auto`), behind `things`, those of the renderer's objects: a
+/// liquid stays where it is and only its mesh is another one. The glass it touches shows it bent, so all of that changes too.
+/// While the shutter is `open` (seconds) its points move on ([`blur`]).
+pub(crate) fn changes(all: &[Bound], things: &mut Vec<Thing>, around: &Around<'_>, frame: f64, open: f64) -> Result<(), String> {
+    use std::hash::{Hash, Hasher};
+    for b in all {
+        let f = b.flow.at(frame).map_err(|e| e.to_string())?;
+        let mut key = std::hash::DefaultHasher::new();
+        // hidden by its keys it has no box, and does not change
+        let n = if things.get(b.object).is_some_and(|t| t.rect.is_some()) { f.pos.len() } else { 0 };
+        let ends = f.pos[..n].iter().enumerate().flat_map(|(i, p)| {
+            let d = f.vel.get(i).map_or(Vec3::ZERO, v3) * (0.5 * open as f32);
+            [v3(p) - d, v3(p) + d]
+        });
+        ends.clone().flat_map(|p| p.to_array()).for_each(|v| v.to_bits().hash(&mut key));
+        let state = key.finish();
+        let rect = ends.fold(None, |r, p| Some(around.with(r, p)));
+        let glass: Vec<Thing> = b.films.iter().filter_map(|(g, _)| Some(Thing { state, rect: things.get(*g)?.rect })).collect();
+        things.push(Thing { state, rect });
+        things.extend(glass);
+    }
+    Ok(())
+}
+
 /// Write the surfaces of `frame`.
 pub(crate) fn write(all: &[Bound], r: &mut ResidentScene, scene: &jolteon_ir::Scene, frame: f64) -> Result<(), String> {
     for b in all {
         // the object's own space (glTF's axes)
         let inv = scene.objects[b.object].transform.inverse();
-        let f = b.flow.at(frame);
+        let f = b.flow.at(frame).map_err(|e| e.to_string())?;
         let corner = |i: u32| {
             let (p, n) = (f.pos[i as usize], f.normal[i as usize]);
             let p = inv.transform_point(Vec3::new(p[0], p[1], p[2]));
@@ -124,4 +188,36 @@ pub(crate) fn write(all: &[Bound], r: &mut ResidentScene, scene: &jolteon_ir::Sc
         .map_err(|e| format!("liquid '{}': {e}", b.flow.name))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `render still=auto`: another surface is another state, of the liquid and of the glass around it; hidden it has none.
+    #[test]
+    fn a_surface_that_changes_is_another_state() {
+        let dir = std::env::temp_dir().join(format!("kiln-liquid-changes-{}", std::process::id()));
+        let s = kiln_lang::parse("kiln 1\nscene s\ntimeline fps=24 frames=0..3\nliquid W pos=0,0,0.2 pour=0.01 time=0,0.1 drops=1000\n").unwrap();
+        let mut a = kiln_io::glb::Assets::new(&dir);
+        kiln_io::phys::lowered_all(&s, &mut a).unwrap();
+        let all = [Bound { flow: a.liquid.remove(0), object: 0, films: vec![(1, 2)], clear: None }];
+        let cam = jolteon_ir::Camera::default();
+        let glass = Some([1.0, 2.0, 3.0, 4.0]);
+        let open = |frame: f64, seen: bool, open: f64| {
+            let mut t = vec![Thing { state: 0, rect: seen.then_some([0.0; 4]) }, Thing { state: 0, rect: glass }];
+            changes(&all, &mut t, &Around::new(&cam, 100, 100), frame, open).unwrap();
+            t.split_off(2)
+        };
+        let at = |frame, seen| open(frame, seen, 0.0);
+        let (one, two) = (at(1.0, true), at(2.0, true));
+        assert!(one.len() == 2 && one[0].rect.is_some() && one[1].rect == glass);
+        assert!(one[0].state != two[0].state && one[1].state != two[1].state);
+        assert_eq!(one, at(1.0, true));
+        assert_eq!(at(1.0, false), at(2.0, false));
+        assert!(at(1.0, false)[0].rect.is_none());
+        // it falls while the shutter is open
+        assert!(open(3.0, true, 0.02)[0].state != at(3.0, true)[0].state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -114,6 +114,7 @@ fn report(s: &Scene, dir: &Path) -> Result<Report> {
             "",
         )
     })?;
+    let low = kiln_io::water::without(&low);
     kiln_io::phys::bake(&low, &mut assets, kiln_io::phys::Cache::Use)
         .map(|b| b.report)
         .map_err(|e| Error::new("E_PHYS", e.to_string(), "kiln check <scene> says more"))

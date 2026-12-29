@@ -52,6 +52,9 @@ pub struct Phys {
     /// Liquid that starts here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liquid: Option<Box<crate::liquid::Liquid>>,
+    /// Sea this object stands for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water: Option<Box<crate::water::Water>>,
 }
 
 impl Phys {
@@ -81,6 +84,7 @@ impl Phys {
         if let Some(x) = &mut self.liquid {
             v.extend(x.of_mut());
         }
+        v.extend(self.water.iter_mut().flat_map(|w| w.floats.iter_mut().map(|f| &mut f.obj)));
         v
     }
 }

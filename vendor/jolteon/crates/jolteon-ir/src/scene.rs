@@ -857,6 +857,9 @@ pub struct Light {
     pub shadow_group: bool,
     /// kiln patch k100: the light passes through everything (Blender's `use_shadow` off).
     pub no_shadow: bool,
+    /// kiln patch k215: what a surface mirrors of the world, sharp or soft, holds this light too. So in `fast` it lights only what is
+    /// matt, and hair: it has no shine of its own and glass does not show it.
+    pub in_sky: bool,
     /// kiln patch k104: 0 = shines on everything, n = only on objects with bit n - 1 of `light_sets`.
     pub only: u32,
     /// Studio softbox UV edge feathering (`0.0` = sharp uniform edge, `0.0..=0.98` = flux-conserving smoothstep baffle roll-off).
@@ -877,6 +880,7 @@ impl Light {
             falloff_smooth: 0.0,
             shadow_group: false,
             no_shadow: false,
+            in_sky: false,
             only: 0,
             feather: 0.0,
             visible_camera: false,
@@ -899,6 +903,7 @@ impl Light {
             falloff_smooth: 0.0,
             shadow_group: false,
             no_shadow: false,
+            in_sky: false,
             only: 0,
             feather: 0.0,
             visible_camera: false,
@@ -919,6 +924,7 @@ impl Light {
             falloff_smooth: 0.0,
             shadow_group: false,
             no_shadow: false,
+            in_sky: false,
             only: 0,
             feather: 0.0,
             visible_camera: false,
@@ -939,6 +945,7 @@ impl Light {
             falloff_smooth: 0.0,
             shadow_group: false,
             no_shadow: false,
+            in_sky: false,
             only: 0,
             feather: 0.0,
             visible_camera: false,
@@ -970,6 +977,7 @@ impl Light {
             falloff_smooth: 0.0,
             shadow_group: false,
             no_shadow: false,
+            in_sky: false,
             only: 0,
             feather: 0.0,
             visible_camera: false,

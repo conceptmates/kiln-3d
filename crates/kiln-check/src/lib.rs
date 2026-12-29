@@ -287,14 +287,17 @@ impl Checker {
         } else {
             (t.start + t.end) / 2
         });
-        let sky = s.world.hdri.as_ref().and_then(|h| {
-            let path = cache.assets.path(h);
-            let raw = self
-                .skies
-                .entry(h.clone())
-                .or_insert_with(|| sky::read(&path));
-            raw.map(|k| sky::turned(k, s.world.rot[2]))
-        });
+        let sky = match &s.world.hdri {
+            Some(h) => {
+                let path = cache.assets.path(h);
+                let raw = self
+                    .skies
+                    .entry(h.clone())
+                    .or_insert_with(|| sky::read(&path));
+                raw.map(|k| sky::turned(k, s.world.rot[2]))
+            }
+            None => sky::around(s, &cache.assets),
+        };
         (
             View::build(s, anim, cache, &mut self.boxes, sky, frame),
             frame,

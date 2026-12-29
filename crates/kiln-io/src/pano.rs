@@ -54,6 +54,10 @@ fn lum(p: P) -> f32 {
     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
 }
 
+fn luma(c: D3) -> f64 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
 pub(crate) fn srgb_to(x: f32) -> f32 {
     if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
 }
@@ -639,7 +643,6 @@ fn of_part(src: &Map, mean: &Map, top: &Map, hdr: bool, view: &str, dir_of: &Pat
     }
     let lights = keep("light", "hdr", &mut || crate::code::hdr(size.0, size.1, &light.px))?;
     let calm = keep("calm", "hdr", &mut || crate::code::hdr(size.0, size.1, &calm.px))?;
-    let luma = |c: D3| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     let direct = sun.map_or(0.0, |s| luma(s.color.map(f64::from)) * f64::from(s.power) * s.dir[2].max(0.0));
     let sunny = (direct / (direct + luma(flat)).max(1e-9)) as f32;
     let size = [src.w as u32, src.h as u32];
@@ -1193,6 +1196,33 @@ fn suns(s: &Scene) -> Vec<D3> {
     s.objects.iter().filter_map(one).collect()
 }
 
+impl Facts {
+    /// What `suns` of a scene leave of `strength`. A photo has one light for all: beside a sun that of its sky is the smaller part.
+    fn left(&self, strength: f64, suns: &[D3]) -> f64 {
+        if self.photo.is_none() || suns.is_empty() {
+            return strength;
+        }
+        let all = strength * luma(self.flat);
+        strength * (1.0 - suns.iter().map(|c| luma(*c)).sum::<f64>() / all.max(1e-9)).max(SHADE)
+    }
+}
+
+/// The light of the picture a scene stands in (`world photo=` or `pano=`), for whoever judges the lamps beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gives {
+    /// On flat ground without the sun in it, W/m2 (luminance), as `world strength=` and the suns of the scene leave it.
+    pub soft: f64,
+    /// Towards the sun in it, as it lies with `rot=0`, and the light of that at `strength=1` on a face turned to it.
+    pub sun: Option<(D3, f64)>,
+}
+
+/// [`Gives`]; `None` for a scene that stands in no picture, or in one that cannot be read.
+pub fn gives(s: &Scene, assets: &Assets) -> Option<Gives> {
+    let f = facts(s, s.world.pano.as_ref()?, assets).ok()?;
+    let soft = luma(f.flat) * f.left(s.world.strength.into(), &suns(s));
+    Some(Gives { soft, sun: f.sun.map(|x| (x.dir, luma(x.color.map(f64::from)) * f64::from(x.power))) })
+}
+
 /// `s` with its 360 picture as a dome, ground and light; as it is without one.
 pub(crate) fn lit<'a>(s: Cow<'a, Scene>, assets: &mut Assets) -> Result<Cow<'a, Scene>, Error> {
     let Some(p) = s.world.pano.clone() else { return Ok(s) };
@@ -1225,17 +1255,9 @@ pub(crate) fn lit<'a>(s: Cow<'a, Scene>, assets: &mut Assets) -> Result<Cow<'a, 
     let suns = suns(&s);
     let own = !suns.is_empty();
     s.world.hdri = Some(f.files[usize::from(own)].clone());
-    // a photo has one light for all: beside a sun of the scene that of its sky is the smaller part
-    let luma = |c: D3| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     // `strength` is for the things in a photo: it was taken as bright as it is
     let strength_seen = if f.photo.is_some() { 1.0 } else { strength };
-    let strength = if f.photo.is_some() && own {
-        let all = strength * luma(f.flat);
-        strength * (1.0 - suns.iter().map(|c| luma(*c)).sum::<f64>() / all.max(1e-9)).max(SHADE)
-    } else {
-        strength
-    };
-    s.world.strength = strength as f32;
+    s.world.strength = f.left(strength, &suns) as f32;
     s.world.rot = [0.0, 0.0, turn];
     s.world.pano = None;
     let lens = f.photo.map(|e| e.lens());
@@ -1393,6 +1415,28 @@ mod tests {
         assert_eq!((all.0, some.0, all.1), (1.0, 0.25, some.1));
         // the ground takes a quarter of the light and shows the same
         assert!((0..3).all(|k| (some.2[k] / all.2[k] - 4.0).abs() < 0.01), "{all:?} {some:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Who judges the lamps beside a photo hears of the light it is drawn with.
+    #[test]
+    fn the_light_of_a_photo_is_told_as_it_is_drawn() {
+        let dir = std::env::temp_dir().join(format!("kiln-shot-gives-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::from_fn(320, 240, |_, y| image::Rgb(if y < 120 { [120, 150, 190] } else { [90, 80, 70] })).save(dir.join("a.png")).unwrap();
+        let mut a = Assets::new(&dir);
+        assert_eq!(gives(&Scene::new("s"), &a), None);
+        let mut of = |more: &str| {
+            let s = kiln_lang::parse(&format!("kiln 1\nscene s\nworld photo=\"a.png\"{more}\n")).unwrap();
+            let soft = gives(&s, &a).unwrap().soft;
+            (soft, f64::from(lit(Cow::Owned(s), &mut a).unwrap().world.strength))
+        };
+        let (day, all) = of("");
+        assert!((0.5 * DAY..2.0 * DAY).contains(&day) && all == 1.0, "{day} {all}");
+        for more in [" strength=0.5", "\nlight Sun sun strength=2 rot=40,0,0", "\nlight Sun sun strength=50 rot=40,0,0"] {
+            let (soft, left) = of(more);
+            assert!(left < 0.9 && (soft / day - left).abs() < 1e-3, "{more}: {soft} of {day}, drawn with {left}");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -13,6 +13,9 @@ pub struct BakedEnv {
     pub pixels: Vec<Vec3>,
     /// L2 Spherical Harmonics (9 RGB coefficients) for diffuse irradiance (`~1% error`).
     pub sh_l2: [Vec3; 9],
+    /// Kiln patch k216: the soft light of the whole sky, for what shines softly. `sh_l2` lacks the part that is a wide lamp
+    /// ([`BakedEnv::build_kiln_lamp`]); without such a lamp the two are equal.
+    pub sh_shine: [Vec3; 9],
     /// 5-mip prefiltered specular equirectangular pyramid (`roughness` levels 0.0..1.0).
     pub spec_mips: Vec<(usize, usize, Vec<Vec3>)>,
     /// Kiln patch m08: `pixels` hold a sun that the world lighting does not see: clamp them to this value for a mirror
@@ -137,7 +140,7 @@ pub fn kiln_extract_sky_lamp(pix: &mut [Vec3], w: usize, h: usize, rot_rad: f32)
     (e.x.max(e.y).max(e.z) > 1e-4).then_some(KilnWorldSun { dir_to_sun: axis, irradiance: e })
 }
 
-/// Kiln patch k210: `sh` (its first two bands, as `fast` uses them) gives flat ground the light that `pix` really has for it.
+/// Kiln patches k210, k216: `sh` gives flat ground the light that `pix` really has for it; the little it lacks comes from above.
 fn kiln_level_sh(sh: &mut [Vec3; 9], pix: &[Vec3], w: usize, h: usize) {
     let mut real = Vec3::ZERO;
     for y in 0..h / 2 {
@@ -145,12 +148,14 @@ fn kiln_level_sh(sh: &mut [Vec3; 9], pix: &[Vec3], w: usize, h: usize) {
         let row = pix[y * w..(y + 1) * w].iter().fold(Vec3::ZERO, |a, p| a + *p);
         real += row * (theta.sin() * theta.cos() * (TAU / w as f32) * (PI / h as f32));
     }
-    let has = sh[0] * (0.25 / 0.282095) + sh[2] * (0.5 / 0.488603);
-    let k = |real: f32, has: f32| if has > 1e-6 { (real / has).clamp(0.5, 2.0) } else { 1.0 };
-    let k = Vec3::new(k(real.x, has.x), k(real.y, has.y), k(real.z, has.z));
-    for v in sh {
-        *v = Vec3::new(v.x * k.x, v.y * k.y, v.z * k.z);
-    }
+    let half = (real - flat_light(sh)) * 0.5;
+    sh[0] += half * (0.282095 / 0.25);
+    sh[2] += half * (0.488603 / 0.5);
+}
+
+/// What flat ground gets from the three bands of `sh`.
+fn flat_light(sh: &[Vec3; 9]) -> Vec3 {
+    sh[0] * (0.25 / 0.282095) + sh[2] * (0.5 / 0.488603) + sh[6] * (0.315392 * PI / 2.0)
 }
 
 impl BakedEnv {
@@ -174,6 +179,18 @@ impl BakedEnv {
     }
 
     /// Kiln patch k210: [`BakedEnv::build_kiln`] with a part of the sky as a wide lamp ([`kiln_extract_sky_lamp`]), the third.
+    /// Only `sh_l2` loses that light. What things mirror, sharp (`spec_mips`) or soft (`sh_shine`), keeps it, so the lamp is to light only
+    /// what is matt (k215).
+    ///
+    /// ```
+    /// use jolteon_cpu::env::BakedEnv;
+    /// use jolteon_ir::{EnvConfig, EnvPreset, Vec3};
+    /// let sky = EnvConfig { preset: EnvPreset::Solid(Vec3::splat(1.0)), ..EnvConfig::default() };
+    /// let ((all, _), (rest, _, lamp)) = (BakedEnv::build_kiln(&sky, 10.0), BakedEnv::build_kiln_lamp(&sky, 10.0));
+    /// assert!(lamp.is_some() && rest.sh_l2[0].x < 0.9 * all.sh_l2[0].x);
+    /// assert_eq!(rest.spec_mips, all.spec_mips);
+    /// assert!((rest.sh_shine[0].x / all.sh_l2[0].x - 1.0).abs() < 1e-3);
+    /// ```
     pub fn build_kiln_lamp(cfg: &EnvConfig, sun_threshold: f32) -> (Self, Option<KilnWorldSun>, Option<KilnWorldSun>) {
         Self::build_inner(cfg, Some(sun_threshold), true)
     }
@@ -266,28 +283,32 @@ impl BakedEnv {
 
         // kiln patch k19: world lighting from the HDRI clamped at the sun threshold.
         let (mut sun, mut lamp) = (None, None);
-        let clamped = sun_threshold.map(|t| {
+        let mut clamped = sun_threshold.map(|t| {
             let mut c = pixels.clone();
             sun = kiln_extract_world_sun(&mut c, width, height, rotation_rad, t);
-            if sky_lamp {
-                lamp = kiln_extract_sky_lamp(&mut c, width, height, rotation_rad);
-            }
             c
         });
-        let light_pix: &[Vec3] = clamped.as_deref().unwrap_or(&pixels);
 
-        // 1. Build the 5-mip prefiltered specular pyramid
-        let spec_mips = bake_specular_mips(width, height, light_pix);
+        // 1. Build the 5-mip prefiltered specular pyramid. kiln patch k215: with the light of the wide lamp, which lights only what is matt
+        let spec_mips = bake_specular_mips(width, height, clamped.as_deref().unwrap_or(&pixels));
 
         // 2. Project onto L2 Spherical Harmonics using specular base (<=256x128, <0.15 ms)
         let (sh_w, sh_h) = (width.min(256), height.min(128));
-        let small = ((sh_w, sh_h) != (width, height)).then(|| downsample_box(width, height, light_pix, sh_w, sh_h));
-        let mut sh_l2 = bake_sh_l2(sh_w, sh_h, small.as_deref().unwrap_or(light_pix), rotation_rad);
-        if sun_threshold.is_some() {
-            kiln_limit_sh_l1(&mut sh_l2);
+        let project = |pix: &[Vec3]| {
+            let small = ((sh_w, sh_h) != (width, height)).then(|| downsample_box(width, height, pix, sh_w, sh_h));
+            bake_sh_l2(sh_w, sh_h, small.as_deref().unwrap_or(pix), rotation_rad)
+        };
+        let whole = sky_lamp.then(|| project(clamped.as_deref().unwrap_or(&pixels))); // kiln patch k216
+        if let (true, Some(c)) = (sky_lamp, &mut clamped) {
+            lamp = kiln_extract_sky_lamp(c, width, height, rotation_rad);
         }
+        let light_pix: &[Vec3] = clamped.as_deref().unwrap_or(&pixels);
+        let mut sh_l2 = project(light_pix);
         if sky_lamp {
+            // kiln patch k216: all three bands are used beside such a lamp, so none is shortened
             kiln_level_sh(&mut sh_l2, light_pix, width, height);
+        } else if sun_threshold.is_some() {
+            kiln_limit_sh_l1(&mut sh_l2);
         }
 
         // 3. Build 2D Piecewise-Constant CDF weighted by L * (mean sin(theta) over the row)
@@ -337,6 +358,7 @@ impl BakedEnv {
                 height,
                 pixels,
                 sh_l2,
+                sh_shine: whole.unwrap_or(sh_l2),
                 spec_mips,
                 sun_clamp: if sun.is_some() { sun_threshold.unwrap_or(0.0) } else { 0.0 },
                 row_cdf,
@@ -1470,7 +1492,10 @@ mod tests {
                         env.pixels[i].y * theta.sin() * theta.cos() * (TAU / w as f32) * (PI / h as f32)
                     })
                     .sum();
-                let rest = 0.25 * env.sh_l2[0].y / 0.282095 + 0.5 * env.sh_l2[2].y / 0.488603;
+                // what shines softly has all of it in a table of its own (k216)
+                let all = flat_light(&env.sh_shine).y;
+                assert!((all / real - 1.0).abs() < 0.05 && whole.sh_shine == whole.sh_l2, "{preset:?}: {all}, not {real}");
+                let rest = flat_light(&env.sh_l2).y;
                 let by_lamp = lamp.irradiance.y * lamp.dir_to_sun.z;
                 assert!(((rest + by_lamp) / real - 1.0).abs() < 0.03, "{preset:?}: {rest} + {by_lamp}, not {real}");
                 // it is the larger part, or things float

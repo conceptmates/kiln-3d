@@ -1,5 +1,5 @@
-//! Clouds with depth (`world sky=true clouds=`, k125). Needs a GPU (skips without one unless `KILN_REQUIRE_GPU=1`); run it
-//! alone on the card.
+//! Clouds with depth (`world sky=true clouds=`, k125), and what shiny things mirror of the sky of a photo (k215). Needs a GPU
+//! (skips without one unless `KILN_REQUIRE_GPU=1`); run it alone on the card.
 
 use kiln_render::{Assets, Denoise, Frame, RenderRequest, Session};
 
@@ -24,11 +24,11 @@ fn modes() -> [(&'static str, RenderRequest); 2] {
 /// Mean linear green of blocks of `n` x `n` pixels, moved by `dx` pixels.
 fn blocks(f: &Frame, n: u32, dx: u32) -> Vec<f64> {
     let one = |x: u32, y: u32| {
-        let v = f64::from(f.rgba[((y * W + x) * 4 + 1) as usize]) / 255.0;
+        let v = f64::from(f.rgba[((y * f.width + x) * 4 + 1) as usize]) / 255.0;
         if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
     };
-    let across = (W - 20) / n;
-    (0..H / n)
+    let across = (f.width - 20) / n;
+    (0..f.height / n)
         .flat_map(|j| (0..across).map(move |i| (i, j)))
         .map(|(i, j)| (0..n * n).map(|k| one(i * n + k % n + dx, j * n + k / n)).sum::<f64>() / f64::from(n * n))
         .collect()
@@ -96,4 +96,60 @@ fn clouds_throw_shadows_on_the_land() {
         shades.push(share);
     }
     assert!(off(&shades[0], &shades[1]) < 0.05, "fast against pt: {}", off(&shades[0], &shades[1]));
+}
+
+/// `world photo=` in `fast`: a part of its sky is a wide lamp, for soft shadows (k210). Metal has that part in the sky it mirrors,
+/// sharp or soft, and glass in what is behind it, and not a second time as the shine of the lamp (k215, k216).
+#[test]
+fn metal_and_glass_show_the_sky_of_a_photo_once() {
+    let Some(mut s) = session() else { return };
+    let dir = std::env::temp_dir().join(format!("kiln-photo-sky-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // an evening sky that glows over the sea, and blue foam
+    let sky = |y: u32| [80 + y * 17 / 12, 100 + y * 3 / 4, 160 - y * 5 / 12, 255].map(|v| v as u8);
+    let px: Vec<u8> = (0..320 * 240).flat_map(|i| if i / 320 < 120 { sky(i / 320) } else { [110, 130, 160, 255] }).collect();
+    std::fs::write(dir.join("a.png"), kiln_render::encode_png(320, 240, &px).unwrap()).unwrap();
+    // balls of 64 pixels in a row, 3 m above the sand; how far each may be from `pt`, and from the same sky without a lamp.
+    // `fast` bends light in glass by a rule of its own, and what is matt gets a part of its light from the lamp
+    const ANY: f64 = f64::MAX;
+    let balls = [
+        ("metal=1 rough=0", 0.03, 0.02),
+        ("metal=1 rough=0.1", 0.03, 0.02),
+        ("metal=1 rough=0.3", 0.03, 0.02),
+        ("metal=1 rough=0.5", 0.04, 0.02),
+        ("metal=1 rough=0.65", 0.03, 0.02),
+        ("metal=1 rough=0.9", 0.04, ANY),
+        ("rough=1 specular=0", 0.04, ANY),
+        ("transmission=1 rough=0", ANY, 0.02),
+    ];
+    let mut t = String::from(
+        "kiln 1\nscene t\nrender res=532x64 view=Standard exposure=-2\nworld photo=\"a.png\" horizon=0.5 lens=28 ground=1.6\n\
+         cam C pos=0,-20,3 rot=90,0,0 ortho=8.3125\n",
+    );
+    for (i, (how, ..)) in balls.iter().enumerate() {
+        t += &format!("mat m{i} base=0.6,0.6,0.6 {how}\nmesh b{i} sphere r=0.5 mat=m{i}\nobj B{i} mesh=b{i} pos={},0,3\n", i as f32 - 3.65625);
+    }
+    let scene = kiln_lang::parse(&t).unwrap();
+    let plain = kiln_io::phys::lowered(&scene, &mut Assets::new(&dir)).unwrap().into_owned();
+    let fast = RenderRequest::fast_final(532, 64, 32);
+    let pt = RenderRequest { denoise: Denoise::Off, ..RenderRequest::pt(532, 64, 256) };
+    let [fast, pt, plain] = [(&scene, &fast), (&scene, &pt), (&plain, &fast)].map(|(scene, req)| {
+        s.load(scene, &mut Assets::new(&dir)).unwrap();
+        blocks(&s.render(req).unwrap(), 8, 0)
+    });
+    std::fs::remove_dir_all(&dir).ok();
+    let mut bad = vec![];
+    for (i, (how, to_pt, to_plain)) in balls.into_iter().enumerate() {
+        // the half that shows nothing but sky: the upper one of a mirror, the lower one of glass, which turns the world upside down.
+        // What is matt has light from all sides
+        let rows = if how.starts_with("trans") { 4..7 } else { 1..if how.starts_with("rough") { 7 } else { 4 } };
+        let of = |all: &[f64]| rows.clone().flat_map(|j| (2..6).map(move |x| j * 64 + i * 8 + x)).map(|k| all[k]).collect::<Vec<_>>();
+        let [a, b, c] = [&fast, &pt, &plain].map(|p| of(p));
+        let (from_pt, from_plain) = (off(&a, &b), off(&a, &c));
+        eprintln!("{how}: {from_pt:.3} off pt, {from_plain:.3} off the sky without a lamp");
+        if from_pt > to_pt || from_plain > to_plain {
+            bad.push(format!("{how}: {from_pt:.3} {from_plain:.3}\n  fast  {a:.3?}\n  pt    {b:.3?}\n  plain {c:.3?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

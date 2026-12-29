@@ -385,7 +385,7 @@ fn every_texture_ends_in_the_kernels_that_render() {
 }
 
 /// Every loop of the textures through every kernel that runs graphs, against a clock, each texture alone and all in one graph.
-/// NVIDIA's compiler (driver 595) made code without an end of these loops four times, each time after a change elsewhere: the card
+/// NVIDIA's compiler (driver 595) made code without an end of these loops five times, each time after a change elsewhere: the card
 /// stops for everybody, and the driver takes the device away after seconds or never.
 #[test]
 fn textures_end_in_every_kernel_in_time() {

@@ -28,6 +28,8 @@ const ENTRIES: &[&str] = &[
     "ghost_acc",
     "simple_star",
     "blur_pass",
+    "blur_half",
+    "blur_full",
     "filter3",
     "color",
     "mix_node",
@@ -1191,6 +1193,9 @@ impl Comp {
         if r == [0.0, 0.0] {
             return self.copy_of(input);
         }
+        if kernel == BlurKernel::Fast && fast_halvings(r) > 0 {
+            return self.fast_blur(input, r, extend);
+        }
         let (w, h) = (input.w as i32, input.h as i32);
         let tmp = self.alloc(h, w);
         let mut p = P::default();
@@ -1207,6 +1212,40 @@ impl Comp {
         p.so = [w, h];
         self.push_blur(p, &tmp, &wy, &out);
         self.release(tmp);
+        out
+    }
+
+    /// A Gaussian of any size for about the same work: the picture is halved until the radius left is 8 to 16 pixels, blurred
+    /// there and brought back. What halving and bringing back blur by themselves is taken off that radius. The small pictures have
+    /// a rim of [`RIM`] pixels, so that the blur meets the same beyond the border as at full size.
+    fn fast_blur(&mut self, input: &Image, r: [f32; 2], extend: bool) -> Image {
+        let times = fast_halvings(r);
+        let mut small = input.clone();
+        for k in 0..times {
+            // at the first halving, for both sides; it halves along with the rest
+            let rim = if k == 0 { RIM << times } else { 0 };
+            let half = self.alloc((small.w as i32 + 1) / 2 + rim, (small.h as i32 + 1) / 2 + rim);
+            let p = P {
+                flag: if extend { FLAG_X } else { 0 },
+                n: rim,
+                ..P::default()
+            };
+            self.push("blur_half", p, Some(&In::Img(small.clone())), None, None, &half);
+            if k > 0 {
+                self.release(small);
+            }
+            small = half;
+        }
+        let done = self.blur(&small, r.map(|r| fast_radius(r, times)), BlurKernel::Gauss, extend);
+        self.release(small);
+        let out = self.alloc(input.w as i32, input.h as i32);
+        let p = P {
+            n: 1 << times,
+            k: RIM,
+            ..P::default()
+        };
+        self.push("blur_full", p, Some(&In::Img(done.clone())), None, None, &out);
+        self.release(done);
         out
     }
 
@@ -1523,6 +1562,23 @@ pub fn blur_weights(kernel: BlurKernel, radius: f32) -> Vec<f32> {
     w
 }
 
+/// Pixels of the smallest picture of [`BlurKernel::Fast`] beyond each border: the outermost are made of nothing but what lies there.
+const RIM: i32 = 2;
+
+/// How often [`BlurKernel::Fast`] halves the picture for these radii.
+fn fast_halvings(r: [f32; 2]) -> u32 {
+    let least = r[0].min(r[1]);
+    (0..8).take_while(|k| least >= 16.0 * (1 << k) as f32).count() as u32
+}
+
+/// The radius left after that many halvings. The deviation of the Gaussian is a third of its radius; one halving adds 3/4 of a
+/// square pixel of its own size, the cubic spline 1/3 of one of the smallest size.
+fn fast_radius(r: f32, times: u32) -> f32 {
+    let scale = (1u32 << times) as f32;
+    let had = 0.25 * (scale * scale - 1.0) + scale * scale / 3.0;
+    3.0 * (r * r / 9.0 - had).max(0.0).sqrt() / scale
+}
+
 /// Blender's `math::filter_kernel_value`.
 pub fn filter_kernel_value(kernel: BlurKernel, x: f32) -> f32 {
     const SCALE: f32 = 1.6;
@@ -1591,7 +1647,7 @@ pub fn filter_kernel_value(kernel: BlurKernel, x: f32) -> f32 {
         BlurKernel::Quad => quad(x * SCALE),
         BlurKernel::Cubic => cubic(x * SCALE),
         BlurKernel::Catrom => catrom(x * SCALE),
-        BlurKernel::Gauss => {
+        BlurKernel::Gauss | BlurKernel::Fast => {
             let two_s2 = 2.0 * SCALE * SCALE;
             let x = x * 3.0 * SCALE;
             1.0 / (std::f32::consts::PI * two_s2).sqrt() * (-x * x / two_s2).exp()

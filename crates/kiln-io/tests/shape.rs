@@ -306,6 +306,183 @@ fn balls_melt_together() {
     low("code C { xs = [1]; push(xs, 2); xs.push(3); box(pos=[xs[2], 0, 0]) }").unwrap();
 }
 
+fn points(s: &Scene, name: &str) -> Vec<[f64; 3]> {
+    let o = s.objects.iter().find(|o| o.name == name).expect("the object");
+    let m = s.world_matrices()[&o.id];
+    let p = prims(s, name).iter().flat_map(|p| &p.positions);
+    p.map(|p| mat4_point(&m, p.map(f64::from))).collect()
+}
+
+#[test]
+fn a_skin_around_shapes_and_points() {
+    let (s, _) = low("mat Red base=1,0,0
+code C {
+  a = box(A, mat=Red); b = box(B, pos=[2, 0, 0])
+  hull(a, b)
+  c = box(C, size=[1, 1, 1], pos=[0, 5, 0]); cut(c, box(size=[0.5, 0.5, 2], pos=[0, 5, 0]))
+  hull(c)
+  obj(D, mesh=hull([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0.1, 0.1, 0.1]]))
+}")
+    .unwrap();
+    for (n, v) in [("A", 3.0), ("C", 1.0), ("D", 1.0 / 6.0)] {
+        let (got, open) = solid(&s, n);
+        near(got, v, 1e-5);
+        assert_eq!(open, 0, "{n}");
+    }
+    assert!(s.objects.iter().all(|o| o.name != "B"));
+    let e = |s: &str| low(&format!("code C {{ {s} }}")).unwrap_err();
+    assert!(e("obj(mesh=hull([[0, 0, 0], [1, 0, 0], [0, 1, 0]]))").contains("4 points"));
+    assert!(e("a = box(A); hull(a, a)").contains("with itself"));
+    // a block with a function of this name keeps it
+    low("code C { fn gear(a) { return a*2 }; fn hull(a) { return a }; fn wrap(a) { return a }; box(pos=[gear(2), hull(1), wrap(1)]) }").unwrap();
+}
+
+#[test]
+fn gears_are_closed_and_fit() {
+    let (s, _) = low("code C {
+  obj(A, mesh=gear(24, r=0.24, h=0.06, hole=0.04))
+  obj(B, mesh=gear(12, r=0.12, h=0.06), pos=[0.36, 0, 0], rot=[0, 0, 15])
+  obj(H, mesh=gear(24, r=0.24, h=0.06, helix=20))
+  obj(K, mesh=gear(24, r=0.24, h=0.06, cone=45))
+  obj(R, mesh=gear(36, r=0.36, h=0.06, ring=0.05))
+  x = obj(X, mesh=gear(24, r=0.24, h=0.06)); y = obj(Y, mesh=gear(12, r=0.12, h=0.06), pos=[0.36, 0, 0], rot=[0, 0, 15])
+  fuse(x, y)
+}")
+    .unwrap();
+    for n in ["A", "B", "H", "K", "R"] {
+        let (v, open) = solid(&s, n);
+        assert_eq!(open, 0, "{n}");
+        assert!(v > 0.0, "{n}: {v}");
+        let ps = points(&s, n);
+        let z = |f: fn(f64, f64) -> f64| ps.iter().map(|p| p[2]).reduce(f).unwrap();
+        near(z(f64::max) - z(f64::min), 0.06, 1e-5);
+    }
+    let disc = std::f64::consts::PI * 0.24 * 0.24 * 0.06;
+    near(solid(&s, "H").0 / disc, 1.0, 0.06);
+    // teeth that touched would have lost what they share
+    let (a, b) = (solid(&s, "H").0, solid(&s, "B").0);
+    near(solid(&s, "X").0 / (a + b), 1.0, 0.004);
+    let far = |n: &str| points(&s, n).iter().map(|p| p[0].hypot(p[1])).fold(0.0, f64::max);
+    // one tooth size (2 r / teeth = 0.02) above the middle of the teeth
+    near(far("A"), 0.26, 1e-3);
+    let e = |s: &str| low(&format!("code C {{ {s} }}")).unwrap_err();
+    assert!(e("obj(mesh=gear(24, r=0.3))").contains("r= and h="));
+    assert!(e("obj(mesh=gear(2, r=0.3, h=0.1))").contains("teeth must be in"));
+    assert!(e("obj(mesh=gear(24, r=0.3, h=0.1, cone=45, helix=3))").contains("one of"));
+    assert!(e("obj(mesh=gear(24, r=0.3, h=0.9, cone=45))").contains("m high"));
+    assert!(e("obj(mesh=gear(24, r=0.3, h=0.1, tooth=3))").contains("keys:"));
+}
+
+#[test]
+fn a_label_lies_on_a_jar() {
+    let (s, _) = low("mat Paper base=1,1,1
+code C {
+  v = cylinder(Jar, r=0.1, h=0.3, verts=256, pos=[1, 1, 0])
+  l = box(Label, size=[0.2, 0.004, 0.1], pos=[1, 0.88, 0.05], mat=Paper)
+  wrap(l, v, 0.001, around=z)
+  b = sphere(Ball, r=0.5, seg=256, rings=128, pos=[5, 0, 0])
+  t = box(Tile, size=[0.2, 0.2, 0.01], pos=[5, 0, 2])
+  wrap(t, b)
+  w = box(Name, size=[0.1, 0.1, 0.01], pos=[5, 0, -2])
+  wrap(w, b, -0.005, dir=[0, 0, -1])
+  cut(b, w)
+}")
+    .unwrap();
+    for n in ["Label", "Tile", "Ball"] {
+        assert_eq!(solid(&s, n).1, 0, "{n}");
+        assert!(solid(&s, n).0 > 0.0, "{n}");
+    }
+    // the jar is not touched: it is the cylinder it was
+    let jar = s.objects.iter().find(|o| o.name == "Jar").expect("the jar");
+    let ObjKind::Mesh(m) = &jar.kind else { panic!("no mesh") };
+    assert!(matches!(s.mesh(m.mesh).expect("its mesh").src, MeshSrc::Prim(_)));
+    // a point lies on the lower or the upper face of what was laid on, `up` over the lower one; on the rim also between them
+    let lies = |up: f64, thick: f64, rim: bool, e: f64| {
+        let d = up.min(thick - up);
+        d > -e && (rim || d < e)
+    };
+    let r = |p: &[f64; 3]| (p[0] - 1.0).hypot(p[1] - 1.0);
+    let ps = points(&s, "Label");
+    for p in &ps {
+        let turn = (p[0] - 1.0).atan2(1.0 - p[1]).abs();
+        let rim = turn > 0.995 || p[2] < 1e-6 || p[2] > 0.1 - 1e-6;
+        assert!(lies(r(p) - 0.101, 0.004, rim, 2e-4), "{p:?} is {} from the axis", r(p));
+        assert!((-1e-6..0.1 + 1e-6).contains(&p[2]), "{p:?}");
+    }
+    // 2 radians of a ring from 0.101 to 0.105 m, 0.1 m high
+    near(solid(&s, "Label").0, 8.24e-5, 1e-6);
+    // 0.2 m of paper reach 2 radians around a jar of 0.1 m, half of them to each side of -y
+    let side = ps.iter().map(|p| (p[0] - 1.0).atan2(1.0 - p[1])).fold(0.0, f64::max);
+    near(side, 1.0, 5e-3);
+    let ball = |p: &[f64; 3]| (p[0] - 5.0).hypot(p[1]).hypot(p[2]);
+    for p in points(&s, "Tile") {
+        let rim = (p[0] - 5.0).abs().max(p[1].abs()) > 0.099;
+        assert!(lies(ball(&p) - 0.5, 0.01, rim, 1e-3), "{p:?}");
+        assert!(p[2] > 0.4 && p[0] < 5.11, "{p:?}");
+    }
+    // the hollow is 5 mm deep on 0.1 x 0.1 m
+    let whole = low("code C { b = sphere(Ball, r=0.5, seg=256, rings=128); common(b, box(size=[2, 2, 2])) }").unwrap().0;
+    near(solid(&whole, "Ball").0 - solid(&s, "Ball").0, 5e-5, 3e-6);
+    // the label keeps its material and its picture is not stretched
+    assert_eq!(s.objects.iter().filter(|o| o.name == "Label").count(), 1);
+    let uv: Vec<[f32; 2]> = prims(&s, "Label").iter().flat_map(|p| p.uv0.clone()).collect();
+    assert!(uv.iter().all(|u| (-1e-4..1.0001).contains(&u[0])) && uv.len() == ps.len());
+    let e = |s: &str| low(&format!("code C {{ {s} }}")).unwrap_err();
+    assert!(e("a = box(A); wrap(a)").contains("needs the shape"));
+    assert!(e("a = box(A, size=9); b = cylinder(B, r=0.1, h=9, pos=[0, 20, 0]); wrap(a, b, around=z)").contains("way around"));
+    assert!(e("a = box(A); b = cylinder(B); wrap(a, b, around=z)").contains("which side"));
+}
+
+/// Flat pieces of 5 cm lie 1 mm and more under the skin of a ball of 1 m: they have to get shorter there.
+#[test]
+fn a_thin_label_does_not_sink_into_a_big_ball() {
+    let (s, _) = low("code C {
+  b = sphere(Ball, r=0.5, seg=256, rings=128)
+  l = box(Label, size=[0.3, 0.2, 0.001], pos=[0, 0, 2])
+  wrap(l, b, 0.001)
+  f = box(Floor, size=[9, 9, 0.1], pos=[0, 0, -3])
+  m = box(Mat, size=[0.3, 0.2, 0.001], pos=[0, 0, -1])
+  wrap(m, f, 0.001)
+}")
+    .unwrap();
+    let many = |n: &str| prims(&s, n).iter().map(|p| p.indices.len() / 3).sum::<usize>();
+    let label = s.objects.iter().find(|o| o.name == "Label").expect("the label");
+    let to = s.world_matrices()[&label.id];
+    for p in prims(&s, "Label") {
+        for t in p.indices.chunks(3) {
+            let v = [0, 1, 2].map(|k| mat4_point(&to, p.positions[t[k] as usize].map(f64::from)));
+            let mid = [0, 1, 2].map(|i| (v[0][i] + v[1][i] + v[2][i]) / 3.0);
+            let r = mid[0].hypot(mid[1]).hypot(mid[2]);
+            assert!((0.5007..0.5022).contains(&r), "{mid:?} is {r} from the middle");
+        }
+    }
+    assert_eq!(solid(&s, "Label").1, 0);
+    // fine only where it is round: on a floor it stays the box it was
+    assert!((500..6000).contains(&many("Label")), "{}", many("Label"));
+    assert_eq!(many("Mat"), 12);
+}
+
+#[test]
+fn round_corners_of_an_outline() {
+    let area = |outline: &str| {
+        let (s, _) = low(&format!("code C {{ obj(A, mesh=extrude({outline}, 1)) }}")).unwrap();
+        let (v, open) = solid(&s, "A");
+        assert_eq!(open, 0, "{outline}");
+        v
+    };
+    let q = 1.0 - std::f64::consts::FRAC_PI_4;
+    let sq = "[[0, 0], [2, 0], [2, 2], [0, 2]]";
+    near(area(&format!("rounded({sq}, 0.5, seg=64)")), 4.0 - 4.0 * 0.25 * q, 1e-3);
+    // turned the other way round, too large a radius, and one corner of its own
+    near(area("rounded([[0, 2], [2, 2], [2, 0], [0, 0]], 0.5, seg=64)"), 4.0 - 4.0 * 0.25 * q, 1e-3);
+    near(area(&format!("rounded({sq}, 9, seg=64)")), std::f64::consts::PI, 1e-3);
+    near(area("rounded([[0, 0], [2, 0], [2, 2, 1], [0, 2]], seg=64)"), 4.0 - q, 1e-3);
+    // a corner that goes inwards gets fuller
+    near(area("rounded([[0, 0], [2, 0], [2, 2], [1, 2], [1, 1, 0.5], [0, 1]], seg=64)"), 3.0 + 0.25 * q, 1e-3);
+    // one step is a chamfer
+    near(area(&format!("rounded({sq}, 0.5, seg=1)")), 3.5, 1e-5);
+}
+
 /// A helper triangle of the post's flat top must not decide how round every edge gets.
 #[test]
 fn a_bevel_after_a_fuse_keeps_its_width() {

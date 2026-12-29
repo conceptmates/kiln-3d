@@ -101,7 +101,7 @@ fn errors_point_at_the_problem() {
     );
     assert_eq!(
         e("objct A"),
-        vec!["1:1: unknown statement 'objct' (did you mean 'obj'? statements: kiln scene timeline render bloom world extra ramp shader mat mesh obj light cam skin clip track shot lineart tune tex geo comp bone pose ik con physics body cloth joint strands smoke liquid paint particles force rule move code)"]
+        vec!["1:1: unknown statement 'objct' (did you mean 'obj'? statements: kiln scene timeline render bloom world extra ramp shader mat mesh obj light cam skin clip track shot lineart tune tex geo comp bone pose ik con physics body cloth joint strands smoke liquid paint particles force rule water wave float move code)"]
     );
     assert_eq!(
         e("light S sun power=3"),
@@ -1141,4 +1141,70 @@ fn stretches_of_a_film() {
     let (a, z) = (kiln_lang::parse(&t).unwrap(), kiln_lang::parse(&t.replace("spp=24", "spp=16")).unwrap());
     assert_eq!(kiln_ir::diff(&a, &z).changes, [kiln_ir::Change::Render]);
     assert_eq!(kiln_lang::edit::patch_line(dive, "tune \"the dive\" poses=1").unwrap().matches("spp=32").count(), 1);
+}
+
+/// Sheen, coat colour, thin film and the rest: read, written, read again; a plain material has none of them.
+#[test]
+fn material_layers_parse_print() {
+    let t = "kiln 1\nscene s\nmat plain rough=0.4\nmat silk sheen=0.7 sheen_rough=0.3 sheen_tint=1,0.8,0.6\n\
+             mat paint clearcoat=1 coat_color=1,0.5,0.2 clearcoat_ior=1.6 clearcoat_dark=0\n\
+             mat soap film=380 film_ior=1.33 film_weight=0.5\nmat prism transmission=1 dispersion=0.4 glass_depth=0.05\nmat clay diffuse_rough=1\n";
+    let s = kiln_lang::parse(t).unwrap();
+    assert!(s.materials[0].layers.is_none());
+    let l = |i: usize| **s.materials[i].layers.as_ref().unwrap();
+    assert_eq!((l(1).sheen, l(1).sheen_rough, l(1).sheen_color), (0.7, 0.3, [1.0, 0.8, 0.6]));
+    assert_eq!((l(2).coat_color, l(2).coat_ior, l(2).coat_dark), ([1.0, 0.5, 0.2], 1.6, Some(0.0)));
+    assert_eq!((l(3).film, l(3).film_ior, l(3).film_weight), (380.0, 1.33, 0.5));
+    assert_eq!((l(4).dispersion, l(4).glass_depth, l(5).diffuse_rough), (0.4, 0.05, 1.0));
+    let printed = kiln_lang::print(&s);
+    assert_eq!(kiln_lang::parse(&printed).unwrap(), s, "{printed}");
+    let e = kiln_lang::parse("kiln 1\nscene s\nmat m film_ior=1.4\n").unwrap_err();
+    assert!(e[0].to_string().contains("needs film="), "{}", e[0]);
+}
+
+/// `mat X openpbr`: the specification's names, defaults and units become Kiln's keys.
+#[test]
+fn an_openpbr_material_becomes_kiln_keys() {
+    let one = |keys: &str| kiln_lang::parse(&format!("kiln 1\nscene s\nmat m {keys}\n")).map(|s| s.materials[0].clone());
+    // the defaults of the specification, not Blender's
+    let m = one("openpbr").unwrap();
+    assert_eq!((m.base, m.rough, m.ior, m.metal, m.specular), ([0.8, 0.8, 0.8, 1.0], 0.3, 1.5, 0.0, 1.0));
+    assert!(m.layers.is_none());
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-4 * b.abs().max(1.0), "{a} is not {b}");
+    // lengths are centimetres, the film micrometres, light nits
+    let m = one("openpbr subsurface_weight=1 subsurface_color=0.9,0.6,0.4 subsurface_radius=2 emission_luminance=1366 emission_color=1,0.5,0").unwrap();
+    assert_eq!((m.subsurface, m.base), (1.0, [0.9, 0.6, 0.4, 1.0]));
+    [0.02, 0.01, 0.005].iter().zip(m.subsurface_radius).for_each(|(w, g)| near(g, *w));
+    near(m.emit_strength, 2.0);
+    assert_eq!(m.emit, [1.0, 0.5, 0.0]);
+    let m = one("openpbr coat_weight=1 coat_color=1,0.5,0.2 fuzz_weight=0.5 thin_film_weight=1 thin_film_thickness=0.4").unwrap();
+    let l = m.layers.unwrap();
+    assert_eq!((m.clearcoat, m.clearcoat_rough, l.coat_ior, l.coat_dark, l.coat_color), (1.0, 0.0, 1.6, Some(1.0), [1.0, 0.5, 0.2]));
+    assert_eq!((l.sheen, l.film_ior), (0.5, 1.4));
+    near(l.film, 400.0);
+    let m = one("openpbr transmission_weight=1 transmission_color=0.5,0.8,0.6 transmission_depth=10 transmission_dispersion_scale=1 transmission_dispersion_abbe_number=40").unwrap();
+    let l = m.layers.unwrap();
+    assert_eq!((m.transmission, m.base), (1.0, [0.5, 0.8, 0.6, 1.0]));
+    near(l.glass_depth, 0.1);
+    near(l.dispersion, 0.5);
+    // twice the mirror light seen straight on: 0.04 becomes 0.08
+    let m = one("openpbr specular_weight=2").unwrap();
+    near(((m.ior - 1.0) / (m.ior + 1.0)).powi(2), 0.08);
+    // half as wide one way: Blender's two widths have the same ratio
+    let m = one("openpbr specular_roughness_anisotropy=0.45").unwrap();
+    near(1.0 - 0.9 * m.aniso, 0.55);
+    // Kiln's own keys and graphs work beside them and go first
+    let m = one("openpbr { rough = noise(obj, 3) } rough=0.7 bevel=0.01 geometry_opacity=0.5").unwrap();
+    assert_eq!((m.rough, m.bevel, m.base[3], m.alpha), (0.7, 0.01, 0.5, kiln_ir::AlphaMode::Blend));
+    assert!(m.graph.is_some());
+    // what Kiln cannot do is said, with the place and what to write instead
+    let e = one("openpbr geometry_thin_walled=true").unwrap_err();
+    assert!(e[0].to_string().contains("Kiln has no geometry_thin_walled"), "{}", e[0]);
+    let e = one("openpbr base_color=0.1,0.2,0.3 base_color=0.1,0.2,0.3 fuzz_weigt=1").unwrap_err();
+    assert_eq!(e.len(), 2, "{e:?}");
+    // written back in Kiln's words
+    let s = kiln_lang::parse("kiln 1\nscene s\nmat m openpbr fuzz_weight=1 coat_weight=0.5 thin_film_weight=0.3\n").unwrap();
+    let t = kiln_lang::print(&s);
+    assert!(!t.contains("openpbr") && t.contains("sheen=1"), "{t}");
+    assert_eq!(kiln_lang::parse(&t).unwrap(), s);
 }

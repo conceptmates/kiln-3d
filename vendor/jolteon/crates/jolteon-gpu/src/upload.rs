@@ -57,16 +57,28 @@ pub struct GpuInstance {
 }
 const _: () = assert!(std::mem::size_of::<GpuInstance>() == 112);
 
-/// kiln patch k84: does the scene need the `kernel_*_rich` variants (subsurface scattering, uneven fog, bodies of fog, strands, Gaussian splats)?
+/// kiln patch k84: does the scene need the `kernel_*_rich` variants (subsurface scattering, water, uneven fog, bodies of fog, strands, Gaussian splats)?
 pub fn kiln_rich(scene: &Scene) -> bool {
     let f = &scene.kiln_fog;
     let world = scene.volume.is_active() && f.noise[0] > 0.0;
-    world || f.land.is_some() || f.clouds.is_some() || scene.kiln_splats || !scene.kiln_strands.is_empty() || !f.bodies.is_empty() || scene.materials.iter().any(|m| m.textures.kiln_sss[3] > 0.0 || m.textures.kiln_coat[2].is_some())
+    // k110: a weight below 0 is water
+    world || f.land.is_some() || f.clouds.is_some() || scene.kiln_splats || !scene.kiln_strands.is_empty() || !f.bodies.is_empty() || scene.materials.iter().any(|m| m.textures.kiln_sss[3] != 0.0 || m.textures.kiln_coat[2].is_some() || kiln_layered(m))
+}
+
+/// kiln patch k223: does the material have fuzz, a thin film, rough matte, or a coat that is not clear lacquer of index 1.5?
+pub fn kiln_layered(m: &jolteon_ir::Material) -> bool {
+    let p = &m.pbr;
+    (p.fuzz_weight > 1e-3 && p.flags & jolteon_ir::LOBE_ASHIKHMIN_VELVET == 0)
+        || p.thin_film_weight > 1e-3
+        || p.base_diffuse_roughness > 1e-5
+        || p.coat_color != [1.0; 3]
+        || p.coat_ior != 1.5
+        || p.flags & jolteon_ir::LOBE_OPEN_COAT != 0
 }
 
 /// kiln patch k155: the parts of the path tracer that a build can lack, in the order of the bits of `KILN_PARTS` (`KILN_PART`,
 /// `KILN_ALSO` and `KILN_SURE` in `shaders.metal`), and whether a scene needs them.
-pub const PARTS: [(&str, fn(&Scene) -> bool); 18] = [
+pub const PARTS: [(&str, fn(&Scene) -> bool); 20] = [
     ("fog", |s| s.volume.is_active() || !s.kiln_fog.bodies.is_empty() || s.kiln_fog.land.is_some()),
     // of the renderer below: relief, wear, dust, scratches, decals
     ("detail", |s| {
@@ -93,6 +105,8 @@ pub const PARTS: [(&str, fn(&Scene) -> bool); 18] = [
     ("bodies", |s| !s.kiln_fog.bodies.is_empty()),
     ("particles", |_| false), // known from what was uploaded: `kiln_parts` too
     ("coat", |s| s.materials.iter().any(|m| m.textures.kiln_coat != [None; 3])),
+    ("water", |s| s.materials.iter().any(|m| m.textures.kiln_sss[3] < 0.0)), // k110
+    ("layers", |s| s.materials.iter().any(kiln_layered)), // k223
 ];
 
 const fn mask(parts: &[usize]) -> u32 {
@@ -106,13 +120,15 @@ const fn mask(parts: &[usize]) -> u32 {
 
 /// kiln patch k160: the path tracers that there are, and the parts they have. A scene takes the first one that has all it needs. Few,
 /// because the graphics card's driver compiles each for up to a minute or two when it is first used.
-pub const BUILDS: [(&str, u32); 6] = [
+pub const BUILDS: [(&str, u32); 7] = [
     ("lean", 0),
     ("fur", mask(&[9, 10, 17])),
     ("film", mask(&[0, 6, 9, 10, 11, 17])),
     ("sparks", mask(&[0, 6, 16])),
     ("plain", mask(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 17])),
-    ("whole", mask(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])),
+    ("whole", mask(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19])),
+    // k110: its own, so the others stay as small and quick as without water
+    ("sea", mask(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])),
 ];
 
 /// Is one of the switches for tried things set, by the names of its variables?
@@ -212,7 +228,7 @@ pub struct InstancedScenePlan {
     pub obj_tlas: Vec<u32>,
 }
 
-/// 384-byte per-material GPU payload (matches `GpuMaterial` in `shaders.metal`).
+/// 416-byte per-material GPU payload (matches `GpuMaterial` in `shaders.metal`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuMaterial {
@@ -240,8 +256,10 @@ pub struct GpuMaterial {
     pub det10: [u32; 4], // kiln k82: translucency weight / colour texture id + 1, colour = base colour (0/1); k83: subsurface anisotropy bits
     pub det11: [f32; 4], // kiln k83: subsurface mean free path.rgb (m), weight
     pub det12: [u32; 4], // kiln k175: clear coat: weight / roughness / normal texture id + 1, normal scale bits
+    pub det13: [f32; 4], // kiln k223: clear coat: colour.rgb, index (0: no layers, `kiln_layered`)
+    pub det14: [f32; 4], // kiln k223: thin film: weight, thickness (nm), index; roughness of the matte part
 }
-const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 384);
+const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 416);
 
 /// 96-byte world-space OBB decal layer payload (matches `GpuDecal` in `shaders.metal`).
 #[repr(C)]
@@ -279,7 +297,7 @@ pub struct GpuLight {
     pub color_sy: [f32; 4],  // rgb = color/rad, w = size_y or outer_angle or area
     pub extra: [f32; 4],     // sun/point/spot: [ang/blend, rad, prob, area]; area: [lu.xyz, prob]
     pub cdf_info: [f32; 4],  // x = pick_prob, y = cumulative_cdf, z = power_weight, w = set of objects it is for, 0 = all (k104)
-    pub shape: [f32; 4],     // x = feather (0..0.98), y = spread_rad, z = 1 casts no shadow (k100), w = 1 shares a shadow ray (k90)
+    pub shape: [f32; 4],     // x = feather (0..0.98), y = spread_rad, z = 1 casts no shadow (k100), w = 1 shares a shadow ray (k90), -1 is in the mirrored sky too (k215)
 }
 const _: () = assert!(std::mem::size_of::<GpuLight>() == 128);
 
@@ -475,7 +493,7 @@ pub fn pack_grids(scene: &Scene) -> Vec<u32> {
     w
 }
 
-const _: () = assert!(std::mem::size_of::<GpuEnvHeader>() == 440 * 4, "`kv_word` in shaders.metal starts behind the header");
+const _: () = assert!(std::mem::size_of::<GpuEnvHeader>() == 476 * 4, "`kv_word` in shaders.metal starts behind the header");
 
 /// kiln patch s03: room for the environment block, and the grids behind it.
 fn env_words(scene: &Scene) -> Vec<u32> {
@@ -485,11 +503,12 @@ fn env_words(scene: &Scene) -> Vec<u32> {
     w
 }
 
-/// 1760-byte GPU environment + world-volume header (L2 SH9 + dimensions + rotation + spec mips + fog + fog box + bodies + glows).
+/// 1904-byte GPU environment + world-volume header (L2 SH9, twice + dimensions + rotation + spec mips + fog + fog box + bodies + glows).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuEnvHeader {
-    pub sh_l2: [[f32; 4]; 9], // 144 B
+    pub sh_l2: [[f32; 4]; 9],    // 144 B
+    pub sh_shine: [[f32; 4]; 9], // kiln patch k216: `BakedEnv::sh_shine`, in shaders.metal the second half of `sh_l2`
     pub dims: [u32; 4],       // width, height, total_weight_bits, rotation_rad_bits
     pub mip_info: [u32; 4],   // mip0_offset, mip0_w, mip0_h, num_mips
     pub _pad: [u32; 4],       // bg_blur_bits, bg_exposure_scale_bits, kiln_world_reflect bits, kiln_graph_parts
@@ -504,7 +523,21 @@ pub struct GpuEnvHeader {
     pub cloud: [[f32; 4]; 6],  // kiln patch k125: see `GpuEnvHeader` in shaders.metal
     pub lit: [f32; 4],         // kiln patch k128: z = 1 + index of the sun whose disc is seen; k132: x = where the room starts in the sky's pixels (bits, 0 = none)
 }
-const _: () = assert!(std::mem::size_of::<GpuEnvHeader>() == 1760);
+const _: () = assert!(std::mem::size_of::<GpuEnvHeader>() == 1904);
+
+/// kiln patch k214: what `GpuEnvHeader` says of the light of a sky: `sh_l2` and `sh_shine`, and the weight in `dims` (0 = no ray is
+/// sent to it).
+pub(crate) fn pack_env(cfg: &jolteon_ir::EnvConfig, env: &BakedEnv) -> ([[[f32; 4]; 9]; 2], f32) {
+    let mut sh = [&env.sh_l2, &env.sh_shine].map(|t| t.map(|c| [c.x, c.y, c.z, 0.0]));
+    sh[0][0][3] = env.sun_clamp; // kiln patch m08
+    let skip_env_nee = matches!(cfg.preset, jolteon_ir::EnvPreset::Solid(_)) || env.pixels.iter().all(|p| p.luminance() <= 1e-5);
+    (sh, if skip_env_nee { 0.0 } else { env.total_weight })
+}
+
+/// kiln patch k214: its pixels, then those of its blurred copies.
+pub(crate) fn env_px(env: &BakedEnv) -> impl Iterator<Item = [f32; 4]> + '_ {
+    env.pixels.iter().chain(env.spec_mips.iter().skip(1).flat_map(|m| &m.2)).map(|c| [c.x, c.y, c.z, 0.0])
+}
 
 /// 256-byte per-frame uniform block (matches `GpuFrameParams` in `shaders.metal`).
 #[repr(C)]
@@ -697,8 +730,8 @@ pub fn plan_instanced_scene_dyn(
     // kiln patch k82: closed shapes with a translucent material (an ear, a balloon): the fast step lets light in through
     // their far wall. They keep an instance of their own, so a shadow ray can tell that wall from other objects.
     let transl = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_some_and(|m| m.pbr.diffuse_transmission_weight > 0.0);
-    // kiln patch k83: a subsurface walk stays inside its own instance, so those objects keep one too.
-    let sss = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_some_and(|m| m.textures.kiln_sss[3] > 0.0);
+    // kiln patch k83: a subsurface walk stays inside its own instance, so those objects keep one too. k110: and water.
+    let sss = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_some_and(|m| m.textures.kiln_sss[3] != 0.0);
     // kiln patch k188: glass by a graph is solid to shadow rays, but a ray that meets it asks what else lies in that place.
     let by_graph = |m: u32| scene.materials.get(m.min(mat_cap) as usize).is_some_and(|m| m.pbr.flags & LOBE_GRAPH_GLASS != 0);
     // kiln patch k150: light rays pass through unlit surfaces (k42), so an object with nothing else stays out of their search.
@@ -1606,6 +1639,8 @@ pub fn pack_materials(scene: &Scene) -> (Vec<GpuMaterial>, Vec<jolteon_ir::SvmOp
                 let [w, r, n] = mt.kiln_coat.map(|t| (tid(t) + 1) as u32);
                 [w, r, n, mt.kiln_coat_scale.to_bits()]
             },
+            det13: [p.coat_color[0], p.coat_color[1], p.coat_color[2], if kiln_layered(mat) { p.coat_ior.clamp(1.01, 3.0) } else { 0.0 }],
+            det14: [p.thin_film_weight.clamp(0.0, 1.0), p.thin_film_thickness_nm.max(0.0), p.thin_film_ior.max(1.0), p.base_diffuse_roughness.clamp(0.0, 1.0)],
         });
     }
     if shader_ops.is_empty() {
@@ -1663,6 +1698,7 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
         let (id, scale) = l.angular_profile.map_or((-1.0, 0.0), |(id, scale)| (id as f32, scale));
         let profile = [id, scale, u8::from(l.visible_camera) as f32, l.falloff_smooth];
         let feather = l.feather.clamp(0.0, 0.98);
+        let last = if l.in_sky { -1.0 } else { (l.shadow_group && !l.no_shadow) as u8 as f32 };
         match l.kind {
             LightKind::Sun { angular_diameter_rad } => lights.push(GpuLight {
                 profile,
@@ -1672,7 +1708,7 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
                 color_sy: [l.color.x * l.power, l.color.y * l.power, l.color.z * l.power, 0.0],
                 extra: [angular_diameter_rad, 0.0, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, l.no_shadow as u8 as f32, (l.shadow_group && !l.no_shadow) as u8 as f32],
+                shape: [0.0, PI, l.no_shadow as u8 as f32, last],
             }),
             LightKind::Point { radius } => lights.push(GpuLight {
                 profile,
@@ -1682,7 +1718,7 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
                 color_sy: [rad.x, rad.y, rad.z, 0.0],
                 extra: [0.0, radius, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, l.no_shadow as u8 as f32, (l.shadow_group && !l.no_shadow) as u8 as f32],
+                shape: [0.0, PI, l.no_shadow as u8 as f32, last],
             }),
             LightKind::Spot { radius, outer_angle_rad, blend } => lights.push(GpuLight {
                 profile,
@@ -1692,7 +1728,7 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
                 color_sy: [rad.x, rad.y, rad.z, outer_angle_rad],
                 extra: [blend, radius, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, l.no_shadow as u8 as f32, (l.shadow_group && !l.no_shadow) as u8 as f32],
+                shape: [0.0, PI, l.no_shadow as u8 as f32, last],
             }),
             LightKind::AreaRect { size_x, size_y, spread_rad } => {
                 has_area_lights = true;
@@ -1705,7 +1741,7 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
                     color_sy: [rad.x, rad.y, rad.z, size_y],
                     extra: [lu.x, lu.y, lu.z, prob],
                     cdf_info,
-                    shape: [feather, spread_rad, l.no_shadow as u8 as f32, (l.shadow_group && !l.no_shadow) as u8 as f32],
+                    shape: [feather, spread_rad, l.no_shadow as u8 as f32, last],
                 });
             }
             LightKind::AreaDisk { radius, spread_rad } => {
@@ -1719,7 +1755,7 @@ pub fn pack_lights(scene: &Scene) -> (Vec<GpuLight>, bool) {
                     color_sy: [rad.x, rad.y, rad.z, PI * radius * radius],
                     extra: [lu.x, lu.y, lu.z, prob],
                     cdf_info,
-                    shape: [feather, spread_rad, l.no_shadow as u8 as f32, (l.shadow_group && !l.no_shadow) as u8 as f32],
+                    shape: [feather, spread_rad, l.no_shadow as u8 as f32, last],
                 });
             }
         }
@@ -1747,28 +1783,14 @@ pub fn pack_scene_metadata_only(
     let (lights, has_area_lights) = pack_lights(scene);
 
     // 4. Environment (base HDR + contiguous 5-mip prefiltered specular pyramid; disable redundant 2D CDF NEE for constant/black skies)
-    let mut sh_l2 = [[0.0f32; 4]; 9];
-    for i in 0..9 {
-        sh_l2[i] = [env.sh_l2[i].x, env.sh_l2[i].y, env.sh_l2[i].z, 0.0];
-    }
-    sh_l2[0][3] = env.sun_clamp; // kiln patch m08
-    let skip_env_nee = matches!(scene.env.preset, jolteon_ir::EnvPreset::Solid(_))
-        || env.pixels.iter().all(|p| p.luminance() <= 1e-5);
-    let env_tw = if skip_env_nee { 0.0f32 } else { env.total_weight };
+    let ([sh_l2, sh_shine], env_tw) = pack_env(&scene.env, env);
     let (mip0_w, mip0_h) = env.spec_mips.first().map_or((0, 0), |m| (m.0 as u32, m.1 as u32));
     // kiln patch m08: mip 0 is the map itself and is not stored twice; its offset is where it would start.
     let mip0_offset = (env.pixels.len() as u32).wrapping_sub(mip0_w * mip0_h);
     let num_mips = env.spec_mips.len() as u32;
     let total_mip_px: usize = env.spec_mips.iter().skip(1).map(|m| m.2.len()).sum();
     let mut env_pixels: Vec<[f32; 4]> = Vec::with_capacity(env.pixels.len() + total_mip_px);
-    for c in &env.pixels {
-        env_pixels.push([c.x, c.y, c.z, 0.0]);
-    }
-    for (_, _, mip_pix) in env.spec_mips.iter().skip(1) {
-        for c in mip_pix {
-            env_pixels.push([c.x, c.y, c.z, 0.0]);
-        }
-    }
+    env_pixels.extend(env_px(env));
     // kiln patch k123: the map of the ground, for haze by height above it
     let (mut land, mut land_map) = ([0.0; 4], [0.0; 4]);
     if let Some(l) = scene.kiln_fog.land.as_ref().filter(|_| scene.volume.height_falloff > 0.0) {
@@ -1806,6 +1828,7 @@ pub fn pack_scene_metadata_only(
     let vol_col = vol.clamped_color();
     let env_header = GpuEnvHeader {
         sh_l2,
+        sh_shine,
         dims: [
             env.width as u32,
             env.height as u32,
@@ -2364,7 +2387,7 @@ mod kiln_pick_tests {
     fn a_scene_gets_a_path_tracer_with_all_it_needs() {
         use super::{kiln_build, kiln_parts, BUILDS, PARTS};
         type Edit = fn(&mut Scene);
-        let need: [(&str, &str, Edit); 23] = [
+        let need: [(&str, &str, Edit); 28] = [
             ("fog", "fog", |s| s.volume.density = 0.1),
             ("detail", "relief", |s| s.materials[0].detail.bump_amplitude = 1e-5),
             ("detail", "wear", |s| s.materials[0].detail.edge_wear = 0.5),
@@ -2382,10 +2405,15 @@ mod kiln_pick_tests {
             ("tinted_shadow", "the renderer's own shadows of glass", |s| s.cycles_sampling = None),
             ("hair", "hair", |s| s.kiln_strands.push(Default::default())),
             ("skin", "skin", |s| s.materials[0].textures.kiln_sss[3] = 0.5),
+            ("water", "water", |s| s.materials[0].textures.kiln_sss[3] = -1.0),
             ("uneven", "uneven fog", |s| (s.volume.density, s.kiln_fog.noise[0]) = (0.1, 1.0)),
             ("clouds", "clouds", |s| s.kiln_fog.clouds = Some(Default::default())),
             ("land", "fog that lies on the land", |s| s.kiln_fog.land = Some(Default::default())),
             ("splats", "splats", |s| s.kiln_splats = true),
+            ("layers", "fuzz", |s| s.materials[0].pbr.fuzz_weight = 0.5),
+            ("layers", "a thin film", |s| s.materials[0].pbr.thin_film_weight = 0.5),
+            ("layers", "rough matte", |s| s.materials[0].pbr.base_diffuse_roughness = 0.5),
+            ("layers", "a coloured coat", |s| s.materials[0].pbr.coat_color = [1.0, 0.5, 0.2]),
             ("coat", "a picture of the clear coat", |s| s.materials[0].textures.kiln_coat[0] = Some(0)),
             ("bodies", "a hidden body of fog", |s| {
                 let volume = Default::default();
@@ -2406,9 +2434,11 @@ mod kiln_pick_tests {
             assert!(parts & bit(part) != 0, "{what}: {parts:b}");
             assert_eq!(parts & !BUILDS[kiln_build(parts)].1, 0, "{what}: {}", BUILDS[kiln_build(parts)].0);
         }
-        // every part has a build, and what films use comes without the rest
-        assert_eq!(BUILDS[5].1, (1 << PARTS.len()) - 1);
-        assert_eq!([bit("hair") | bit("skin"), bit("uneven") | bit("fog") | bit("program") | bit("hair"), bit("particles"), bit("bevel")].map(|m| BUILDS[kiln_build(m)].0), ["fur", "film", "sparks", "plain"]);
+        // every part has a build, water one that nothing else takes, and what films use comes without the rest
+        let all: u32 = (1 << PARTS.len()) - 1;
+        assert_eq!(BUILDS[5..], [("whole", all & !bit("water")), ("sea", all)]);
+        let wants = [bit("hair") | bit("skin"), bit("uneven") | bit("fog") | bit("program") | bit("hair"), bit("particles"), bit("bevel"), all & !bit("water"), bit("water")];
+        assert_eq!(wants.map(|m| BUILDS[kiln_build(m)].0), ["fur", "film", "sparks", "plain", "whole", "sea"]);
         // the shader has the same names in the same order, uses each, and every one is tried here
         let text = include_str!("shaders.metal");
         let line = text.lines().find(|l| l.starts_with("constant uint KP_")).unwrap();

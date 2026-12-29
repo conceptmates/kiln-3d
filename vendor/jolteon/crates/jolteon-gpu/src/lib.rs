@@ -2038,6 +2038,9 @@ mod imp {
             // shadow ray + caustic path) and the glass cast no shadow.
             fp.opts[0] &= !frame::TRANSMISSIVE;
         }
+        if scene.materials.iter().any(|m| m.textures.kiln_sss[3] < 0.0) {
+            fp.opts[0] |= frame::WATER; // kiln patch k110
+        }
         if crate::upload::kiln_clear_glass(scene) {
             fp.opts[0] |= frame::CLEAR_GLASS;
         }
@@ -4031,6 +4034,19 @@ impl Sent {
     }
 }
 
+/// kiln patch k111: hand freed memory back to the system. macOS leaves it with the process until it is asked for; elsewhere
+/// this does nothing.
+pub fn give_back_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: a null zone means all zones and a goal of 0 as much as can be; only free pages are given back
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4137,11 +4153,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<Tri4SoA>(), 160);
         assert_eq!(std::mem::size_of::<upload::GpuVertex>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuInstance>(), 112);
-        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 384);
+        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 416);
         assert_eq!(std::mem::size_of::<upload::GpuDecal>(), 96);
         assert_eq!(std::mem::size_of::<upload::GpuTexDesc>(), 16);
         assert_eq!(std::mem::size_of::<upload::GpuLight>(), 128);
-        assert_eq!(std::mem::size_of::<upload::GpuEnvHeader>(), 1760);
+        assert_eq!(std::mem::size_of::<upload::GpuEnvHeader>(), 1904);
         assert_eq!(std::mem::size_of::<upload::GpuFrameParams>(), 304);
         assert_eq!(std::mem::size_of::<upload::GpuNeuralParams>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuPostParams>(), 32);

@@ -47,6 +47,7 @@ mod open;
 mod particles;
 mod pictures;
 mod room;
+mod water;
 mod session;
 mod share;
 mod splats;

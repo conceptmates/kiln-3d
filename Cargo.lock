@@ -1559,6 +1559,7 @@ dependencies = [
  "kiln-mat",
  "rayon",
  "serde_json",
+ "spade",
 ]
 
 [[package]]
@@ -1582,6 +1583,7 @@ dependencies = [
  "kiln-phys",
  "kiln-rig",
  "kiln-skip",
+ "kiln-water",
  "moxcms",
  "png 0.18.1",
  "rayon",
@@ -1727,6 +1729,7 @@ name = "kiln-render"
 version = "0.0.1"
 dependencies = [
  "gltf",
+ "image",
  "image-webp",
  "jolteon-cpu",
  "jolteon-gpu",
@@ -1738,6 +1741,7 @@ dependencies = [
  "kiln-lang",
  "kiln-mat",
  "kiln-skip",
+ "kiln-water",
  "png 0.17.16",
  "rayon",
  "serde_json",
@@ -1810,6 +1814,13 @@ dependencies = [
  "serde_json",
  "softbuffer",
  "winit",
+]
+
+[[package]]
+name = "kiln-water"
+version = "0.0.1"
+dependencies = [
+ "rayon",
 ]
 
 [[package]]
@@ -3138,7 +3149,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sculta-core"
-version = "0.4.8-dev"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",

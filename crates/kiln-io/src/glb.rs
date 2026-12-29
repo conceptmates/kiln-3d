@@ -746,6 +746,8 @@ pub struct Assets {
     pub gas: Vec<crate::gas::Gas>,
     /// The surfaces of its `liquid` lines, likewise.
     pub liquid: Vec<crate::liquid::Flow>,
+    /// Its seas (`water` lines), likewise: the scene only holds a speck for each.
+    pub seas: Vec<crate::water::SeaHost>,
     /// Liquids that are poured already: a scene posed for one frame at a time gets these and none is simulated.
     pub poured: Vec<crate::liquid::Flow>,
     /// Where the things that bones hold and constraints move are in the world on every frame of the timeline, for the walls of
@@ -816,6 +818,7 @@ impl Assets {
             leveled: None,
             gas: vec![],
             liquid: vec![],
+            seas: vec![],
             poured: vec![],
             places: Default::default(),
             reel: None,

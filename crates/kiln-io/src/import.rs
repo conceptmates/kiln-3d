@@ -197,7 +197,7 @@ const KEPT_ATTR: [&str; 10] = [
     "_SWAY",
 ];
 
-const SUPPORTED_EXT: [&str; 13] = [
+const SUPPORTED_EXT: [&str; 17] = [
     "EXT_texture_webp",
     "KHR_lights_punctual",
     "KHR_materials_emissive_strength",
@@ -209,6 +209,10 @@ const SUPPORTED_EXT: [&str; 13] = [
     "KHR_materials_clearcoat",
     "KHR_materials_anisotropy",
     "KHR_materials_diffuse_transmission",
+    "KHR_materials_sheen",
+    "KHR_materials_iridescence",
+    "KHR_materials_volume",
+    "KHR_materials_dispersion",
     "KHR_mesh_quantization",
     glb::SEEN,
 ];
@@ -843,12 +847,55 @@ pub(crate) fn material(cx: &mut Cx, m: &gltf::Material, id: Id, name: &str) -> M
             &dt["diffuseTransmissionTexture"],
         ));
     }
+    mat.layers = layers(cx, m, &mut mat);
     tex.sort_by_key(|t| t.slot);
     mat.tex = tex;
     if let Some(Value::Object(neg)) = neg {
         non_uv(cx, &mut mat, &neg);
     }
     mat
+}
+
+/// Sheen, thin film, dispersion and the inside of glass. Their pictures have no place in Kiln.
+fn layers(cx: &mut Cx, m: &gltf::Material, mat: &mut Material) -> Option<Box<kiln_ir::Layers>> {
+    let mut l = kiln_ir::Layers::default();
+    let mut pictures = |e: &Value, keys: &[&str]| {
+        for k in keys.iter().filter(|k| e[**k].is_object()) {
+            cx.drop(format!("material.{}.{k}", mat.name));
+        }
+    };
+    if let Some(e) = m.extension_value("KHR_materials_sheen") {
+        let c = [0, 1, 2].map(|i| e["sheenColorFactor"][i].as_f64().unwrap_or(0.0) as f32);
+        let peak = c.iter().fold(0.0f32, |a, b| a.max(*b));
+        if peak > 0.0 {
+            (l.sheen, l.sheen_color, l.sheen_rough) = (peak.min(1.0), c.map(|x| x / peak), f(e, "sheenRoughnessFactor", 0.0));
+        }
+        pictures(e, &["sheenColorTexture", "sheenRoughnessTexture"]);
+    }
+    if let Some(e) = m.extension_value("KHR_materials_iridescence") {
+        let w = f(e, "iridescenceFactor", 0.0);
+        if w > 0.0 {
+            (l.film_weight, l.film, l.film_ior) = (w, f(e, "iridescenceThicknessMaximum", 400.0), f(e, "iridescenceIor", 1.3));
+        }
+        pictures(e, &["iridescenceTexture", "iridescenceThicknessTexture"]);
+    }
+    if let Some(e) = m.extension_value("KHR_materials_dispersion") {
+        l.dispersion = f(e, "dispersion", 0.0).max(0.0);
+    }
+    if let Some(e) = m.extension_value("KHR_materials_volume") {
+        let c = [0, 1, 2].map(|i| e["attenuationColor"][i].as_f64().unwrap_or(1.0) as f32);
+        let far = f(e, "attenuationDistance", 0.0);
+        if far > 0.0 && c != [1.0; 3] && f(e, "thicknessFactor", 0.0) > 0.0 {
+            l.glass_depth = far;
+            // one colour for both: the inside, unless the faces have one of their own
+            if mat.base[..3] == [1.0; 3] {
+                mat.base[..3].copy_from_slice(&c);
+            } else if mat.base[..3] != c {
+                cx.drop(format!("material.{}.attenuationColor (the base colour takes its place)", mat.name));
+            }
+        }
+    }
+    l.kept()
 }
 
 /// glTF texture-info key -> slot.

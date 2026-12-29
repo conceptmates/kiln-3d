@@ -145,6 +145,21 @@ fn every_look_goes_onto_another_scene() {
     }
 }
 
+/// A look brings its own light: neither a real sky nor a sun of the scene shines on a neon night or into a studio.
+#[test]
+fn daylight_makes_way_for_a_look() {
+    let sky = "world sky=true clouds=few color=0.5,0.5,0.5";
+    let s = parse(&THEIRS.replace("world color=0.5,0.5,0.5", sky));
+    assert!(s.world.sky.is_some());
+    for l in LOOKS.iter() {
+        let lines = use_look(l.name, &s, &mut MeshCache::new("."), None).unwrap();
+        let t = apply(&s, &lines).unwrap_or_else(|e| panic!("{}: {e}", l.name));
+        assert!(t.world.sky.is_none(), "{}: {lines:?}", l.name);
+        let old = t.objects.iter().find(|o| o.name == "Old").unwrap();
+        assert!(!old.visible, "{}: {lines:?}", l.name);
+    }
+}
+
 #[test]
 fn a_look_needs_a_camera() {
     let s = parse("kiln 1\nscene s\nmesh b cube\nobj B mesh=b\n");

@@ -286,3 +286,35 @@ fn moves_of_things_that_cannot_be() {
     let n = kiln_ir::keys::idle(&s);
     assert!(n.len() == 1 && n[0].contains("Car: its pos keys do nothing"), "{n:?}");
 }
+
+/// The scene with its water, physics and moves as plain keys, and all tracks of one of its things.
+fn baked(rest: &str) -> Scene {
+    let t = format!("kiln 1\nscene s\ntimeline fps=30 frames=0..60\nmesh cube cube size=1\n{rest}");
+    let s = kiln_lang::parse(&t).unwrap_or_else(|e| panic!("{e:?}"));
+    kiln_io::phys::lowered(&s, &mut Assets::new(".")).unwrap().into_owned()
+}
+fn tracks_of(s: &Scene, name: &str) -> Vec<Track> {
+    let id = s.objects.iter().find(|o| o.name == name).unwrap().id;
+    s.clips.iter().flat_map(|c| &c.tracks).filter(|t| t.target == id).cloned().collect()
+}
+
+#[test]
+fn a_camera_looks_at_what_the_wave_carries() {
+    let s = baked("obj Board mesh=cube\nwater Sea wind=6\nwave Sea height=5 dir=0 peel=-6\nfloat Board on=Sea ahead=9 up=0.4 turn=20\ncam C pos=30,-30,6\nmove C look of=Board\n");
+    let (cam, board) = (tracks_of(&s, "C"), tracks_of(&s, "Board"));
+    assert!(dist(pos(&board, 0.0), pos(&board, 60.0)) > 15.0);
+    for f in [0.0, 20.0, 40.0, 60.0] {
+        near(fwd(&cam, f), aim([30.0, -30.0, 6.0], pos(&board, f)), 0.02);
+    }
+}
+
+#[test]
+fn a_ball_lands_on_a_boat() {
+    let drop = |boat: &str| {
+        let s = baked(&format!("mesh ball ico r=0.2\nobj Boat mesh=cube scale=3,3,0.4\nobj Ball mesh=ball pos=0,0,1.5\nbody Ball active\nwater Sea wind=3\n{boat}cam C pos=30,-30,6\n"));
+        pos(&tracks_of(&s, "Ball"), 60.0)[2]
+    };
+    let (on, off) = (drop("body Boat animated\nfloat Boat on=Sea size=4\n"), drop(""));
+    assert!(on > 0.1 && on < 1.5, "on the boat: {on}");
+    assert!(off < -5.0, "nothing holds it: {off}");
+}

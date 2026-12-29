@@ -168,6 +168,24 @@ const LINES: &[(&str, &str, &str, &str)] = &[
         "rm liquid Milk",
     ),
     (
+        "obj Sea",
+        "water Sea wind=6",
+        "water Sea color=ocean",
+        "rm water Sea",
+    ),
+    (
+        "water Sea wind=6",
+        "wave Sea height=4",
+        "wave Sea peel=-6",
+        "rm wave Sea",
+    ),
+    (
+        "water Sea wind=6",
+        "float Ball on=Sea size=1",
+        "float Ball lift=0.1",
+        "rm float Ball",
+    ),
+    (
         "particles Rain pos=0,0,5 rate=10",
         "force Rain vortex strength=1",
         "force Rain vortex strength=2",

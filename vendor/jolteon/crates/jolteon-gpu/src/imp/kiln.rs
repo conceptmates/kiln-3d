@@ -106,6 +106,9 @@ pub struct ResidentScene {
     obj_blas: Vec<u32>,
     inst_flags: Vec<u32>,
     blas_verts: Vec<(u32, u32)>,
+    /// kiln patch k110: first triangle of each BLAS and how many it has, and what [`ResidentScene::cut_triangles`] took out.
+    blas_tris: Vec<(u32, u32)>,
+    cut: std::collections::HashMap<u32, Vec<(u32, [u32; 3])>>,
     gpu_instance_count: usize,
     deform: Option<DeformBatch>,
     pending_deform: bool,
@@ -147,7 +150,7 @@ pub struct ResidentScene {
     keep_hidden: bool,
     /// kiln patch k132: where the picture of a room lies behind the pixels of the sky, and what the header says without it.
     room_at: Option<usize>,
-    own_sh: Option<[[f32; 4]; 9]>,
+    own_sh: Option<[[[f32; 4]; 9]; 2]>,
 }
 
 /// kiln patch k91: particles that move within the shutter ([`ResidentScene::set_quad_steps`]).
@@ -359,6 +362,8 @@ impl ResidentScene {
             obj_blas,
             inst_flags,
             blas_verts,
+            blas_tris: plan.meshes.iter().map(|m| (m.tri_offset as u32, m.tri_count as u32)).collect(),
+            cut: Default::default(),
             gpu_instance_count: plan.gpu_instances.len(),
             deform: None,
             pending_deform: false,
@@ -650,10 +655,11 @@ impl ResidentScene {
         let h = &mut self.gpu.env_header.as_mut_slice::<GpuEnvHeader>(1)[0];
         match (room, self.room_at) {
             (Some(r), Some(at)) if r.px.len() > KilnRoom::COPIES => {
-                let own = self.own_sh.get_or_insert(h.sh_l2);
-                for ((to, c), o) in h.sh_l2.iter_mut().zip(r.sh).zip(own.iter()) {
+                let own = self.own_sh.get_or_insert([h.sh_l2, h.sh_shine]);
+                for ((to, c), o) in h.sh_l2.iter_mut().zip(r.sh).zip(own[0].iter()) {
                     *to = [c.x, c.y, c.z, o[3]];
                 }
+                h.sh_shine = h.sh_l2;
                 h.lit[0] = f32::from_bits(at as u32);
                 let end = at + 1 + r.px.len();
                 let to = &mut self.gpu.env_pixels.as_mut_slice::<[f32; 4]>(end)[at..end];
@@ -663,12 +669,36 @@ impl ResidentScene {
             }
             _ => match self.own_sh.take() {
                 Some(sh) => {
-                    (h.sh_l2, h.lit[0]) = (sh, 0.0);
+                    ([h.sh_l2, h.sh_shine], h.lit[0]) = (sh, 0.0);
                     true
                 }
                 None => false,
             },
         }
+    }
+
+    /// kiln patch k214: light the scene with another sky (`cfg`, made ready as `env`) in the place of the one it was uploaded
+    /// with. False, and nothing is written, when its picture has another size.
+    pub fn write_env(&mut self, cfg: &jolteon_ir::EnvConfig, env: &BakedEnv) -> bool {
+        let h = &mut self.gpu.env_header.as_mut_slice::<GpuEnvHeader>(1)[0];
+        let (w, high) = env.spec_mips.first().map_or((0, 0), |m| (m.0 as u32, m.1 as u32));
+        if [h.dims[0], h.dims[1]] != [env.width as u32, env.height as u32] || h.mip_info[1..] != [w, high, env.spec_mips.len() as u32] {
+            return false;
+        }
+        let (sh, weight) = crate::upload::pack_env(cfg, env);
+        // while a room lights the scene (k132), its light stays in the header
+        match &mut self.own_sh {
+            Some(own) => (*own, h.sh_l2[0][3]) = (sh, sh[0][0][3]),
+            None => [h.sh_l2, h.sh_shine] = sh,
+        }
+        (h.dims[2], h.dims[3]) = (weight.to_bits(), env.rotation_rad.to_bits());
+        (h._pad[0], h._pad[1]) = (env.bg_blur.to_bits(), env.bg_exposure_scale.to_bits());
+        let n = env.pixels.len() + env.spec_mips.iter().skip(1).map(|m| m.2.len()).sum::<usize>();
+        let to = self.gpu.env_pixels.as_mut_slice::<[f32; 4]>(n);
+        to.iter_mut().zip(crate::upload::env_px(env)).for_each(|(to, p)| *to = p);
+        self.gpu.env_row_cdf.as_mut_slice::<f32>(env.row_cdf.len()).copy_from_slice(&env.row_cdf);
+        self.gpu.env_cond_cdf.as_mut_slice::<f32>(env.cond_cdf.len()).copy_from_slice(&env.cond_cdf);
+        true
     }
 
     /// kiln patch k86: overwrite the fog block (drift of the noise, bodies that move).
@@ -853,6 +883,12 @@ impl ResidentScene {
             // the pool's rows are kept by the kernel that moves it
             let n = if self.movers.is_empty() { n } else { self.pool_base };
             let inst = inst.as_mut_slice::<KilnPrevInstance>(n);
+            // kiln patch k220: quads without steps stand still, and nothing keeps their last places
+            for q in &self.quads {
+                if let Some(r) = inst.get_mut(q[0] as usize) {
+                    r.meta[0] = u32::from(self.movers.iter().any(|m| m.p.n[1] == 0 && m.p.n[2] == q[1]));
+                }
+            }
             for (d, s) in inst.iter_mut().zip(&p.now) {
                 d.rows = *s;
             }
@@ -918,11 +954,35 @@ impl ResidentScene {
             self.quads.push([t as u32, first, count]);
             self.prev = None;
         }
+        // kiln patch k111: normals come with each frame's vertices, the mesh itself may have none
         m[1] = (m[1] & !inst::TANGENTS)
+            | inst::NORMALS
             | inst::QUADS
             | u32::from(round) * inst::ROUND
             | u32::from(soft) * inst::SOFT
             | u32::from(lit) * inst::LIT;
+        Ok(())
+    }
+
+    /// kiln patch k110, k220: the vertices of object `oi`, an ordinary mesh with its own BLAS (marked `deform`), are written like
+    /// particle quads and may move within the shutter ([`ResidentScene::set_quad_steps`] with `each` = 1).
+    pub fn set_moving_mesh(&mut self, oi: usize) -> Result<(), String> {
+        let t = self.tlas_of(oi)? as u32;
+        let (first, count) = *self.blas_verts.get(self.obj_blas[oi] as usize).ok_or("object has no BLAS")?;
+        if !self.quads.iter().any(|q| q[0] == t) {
+            self.quads.push([t, first, count]);
+            self.prev = None;
+        }
+        let n = self.gpu_instance_count;
+        self.gpu.instances.as_mut_slice::<GpuInstance>(n)[t as usize].meta[1] |= inst::NORMALS; // as above
+        Ok(())
+    }
+
+    /// kiln patch k110: the quads of object `oi` are mist: lamp light goes on through them with little loss.
+    pub fn set_mist(&mut self, oi: usize) -> Result<(), String> {
+        let t = self.tlas_of(oi)?;
+        let n = self.gpu_instance_count;
+        self.gpu.instances.as_mut_slice::<GpuInstance>(n)[t].meta[1] |= crate::flags::MIST;
         Ok(())
     }
 
@@ -943,6 +1003,37 @@ impl ResidentScene {
             v[..count.min(4)].fill(GpuVertex::default()); // one quad without size: an empty BLAS is not portable
         }
         self.gpu.accel.set_blas_triangles(blas, 2 * n.max(1) as u32)?;
+        if !self.rebuild.contains(&blas) {
+            self.rebuild.push(blas);
+        }
+        Ok(())
+    }
+
+    /// kiln patch k110: leave these triangles of object `oi` out from the next [`ResidentScene::commit`] that builds it
+    /// anew, and put back those left out before. They shrink to a point.
+    pub fn cut_triangles(&mut self, oi: usize, tris: &[u32]) -> Result<(), String> {
+        self.tlas_of(oi)?;
+        let blas = self.obj_blas[oi];
+        let (first, count) = *self.blas_tris.get(blas as usize).ok_or("object has no BLAS")?;
+        if tris.iter().any(|&t| t >= count) {
+            return Err(format!("the mesh has {count} triangles"));
+        }
+        let was = self.cut.remove(&blas).unwrap_or_default();
+        if was.is_empty() && tris.is_empty() {
+            return Ok(());
+        }
+        let (a, b) = (first as usize * 3, (first + count) as usize * 3);
+        let idx = &mut self.gpu.tri_indices.as_mut_slice::<u32>(b)[a..];
+        let (idx, _) = idx.as_chunks_mut::<3>();
+        for (t, v) in was {
+            idx[t as usize] = v;
+        }
+        let now = tris.iter().map(|&t| {
+            let v = idx[t as usize];
+            idx[t as usize] = [v[0]; 3];
+            (t, v)
+        });
+        self.cut.insert(blas, now.collect());
         if !self.rebuild.contains(&blas) {
             self.rebuild.push(blas);
         }
@@ -1034,7 +1125,9 @@ impl ResidentScene {
     pub fn set_quad_steps(&mut self, ctx: &GpuContext, oi: usize, each: u32, steps: &[[[f32; 4]; 2]]) -> Result<(), String> {
         let t = self.tlas_of(oi)? as u32;
         let blas = self.obj_blas[oi];
-        let mut at = self.deform.iter().flat_map(|d| &d.slots).map(|s| s.vert_count).sum::<u32>();
+        // kiln patch k220: in the order of `remember_pose`: bodies, the fur that bends with them, quads
+        let furs = self.strands.iter().flat_map(|b| &b.slots).filter(|s| s.now.flags[0] & 2 != 0).map(|s| s.vert_count);
+        let mut at = self.deform.iter().flat_map(|d| &d.slots).map(|s| s.vert_count).chain(furs).sum::<u32>();
         let q = self.quads.iter().find(|q| {
             let hit = q[0] == t;
             at += if hit { 0 } else { q[2] };

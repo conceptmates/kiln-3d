@@ -82,7 +82,7 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 |---|---|---|
 | MeshStandardMaterial | `mat Gold base=1,0.76,0.34 metal=1 rough=0.3` | native |
 | MeshPhysicalMaterial: clearcoat, transmission, anisotropy | `mat Glass base=1,1,1 rough=0 transmission=1 ior=1.5`<br>`mat Paint base=0.6,0,0 clearcoat=1`<br>`mat Brushed metal=1 aniso=0.8` | native |
-| MeshPhysicalMaterial: sheen, iridescence, dispersion | none | missing |
+| MeshPhysicalMaterial: sheen, iridescence, dispersion | `mat Velvet base=0.2,0.01,0.03 rough=1 sheen=1`<br>`mat Soap base=1,1,1 rough=0 transmission=1 ior=1.33 film=400`<br>`mat Prism base=1,1,1 rough=0 transmission=1 dispersion=0.4` | native |
 | MeshBasicMaterial | `mat Flat base=1,0,0 unlit=true` | native |
 | MeshToonMaterial | `ramp Two constant 0:0.3,0.3,0.4 0.5:1,1,1`<br>`mat Toon base=1,0.4,0.2 toon=Two` | native |
 | MeshLambertMaterial, MeshPhongMaterial | `mat Dull base=0.5,0.5,0.5 rough=1` | native |
@@ -185,7 +185,15 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 `kiln export city.kiln -o city.glb --game for=three cell=32 one` makes a model that is light to load and to draw
 ([all words](CLI.md#a-file-for-a-game-engine)). `GLTFLoader` reads it as it is.
 
-`lod=3` adds lighter meshes for what is far away. three.js does not look for them in a file, so a page hands them to it. Call
+With `bake=shade` corners and the places where things stand are darker, at no cost while the page draws. `GLTFLoader` makes it the
+`aoMap` by itself; it shows on light from all around (`AmbientLight`, `HemisphereLight`, `scene.environment`), not on that of lamps.
+
+With `bake=light` all light is in the pictures: the page needs no lamp and works out none. Leave `renderer.toneMapping` at
+`THREE.NoToneMapping`, which is where it starts: the pictures have the view of the scene already. Glass and what moves still need a lamp or
+`scene.environment`.
+
+`lod=3` adds lighter meshes for what is far away. With `card` the last one is a few flat pictures of the thing, 8 to 18 triangles.
+three.js does not look for them in a file, so a page hands them to it. Call
 this once after loading:
 
 ```js

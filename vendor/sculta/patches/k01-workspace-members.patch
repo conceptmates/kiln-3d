@@ -1,13 +1,12 @@
-diff --git a/vendor/sculta/Cargo.toml b/vendor/sculta/Cargo.toml
-index 3b0761a..7f225bd 100644
---- a/vendor/sculta/Cargo.toml
-+++ b/vendor/sculta/Cargo.toml
-@@ -1,20 +1,11 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 66abd731..5d762e66 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,23 +1,7 @@
  [workspace]
  resolver = "2"
-+# kiln patch k01: only sculta-core is vendored (see KILN_PATCHES.md); upstream lists 8 members.
- members = [
-     "crates/sculta-core",
+-members = [
+-    "crates/sculta-core",
 -    "crates/sculta-lang",
 -    "crates/sculta-cli",
 -    "crates/sculta-mcp",
@@ -15,12 +14,17 @@ index 3b0761a..7f225bd 100644
 -    "crates/sculta-wasm",
 -    "crates/sculta-print",
 -    "crates/sculta-cad",
- ]
- default-members = [
-     "crates/sculta-core",
+-    "crates/sculta-sheet",
+-    "crates/sculta-fem",
+-]
+-default-members = [
+-    "crates/sculta-core",
 -    "crates/sculta-lang",
 -    "crates/sculta-cli",
 -    "crates/sculta-mcp",
- ]
+-]
++members = ["crates/sculta-core"] # kiln patch k01
++default-members = ["crates/sculta-core"]
  
  [workspace.package]
+ version = "0.6.0"

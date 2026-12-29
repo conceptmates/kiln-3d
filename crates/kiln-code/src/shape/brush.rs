@@ -42,7 +42,7 @@ fn away(p: V3, path: &[V3]) -> (f64, V3) {
 
 impl Body {
     /// Halves edges `want` asks for until it asks for none; triangles stay joined, what corners carry is mixed.
-    fn split(&mut self, want: &dyn Fn(V3, V3) -> bool, most: usize) -> bool {
+    pub(super) fn split(&mut self, want: &dyn Fn(V3, V3) -> bool, most: usize) -> bool {
         for _ in 0..24 {
             let mut mid: HashMap<(u32, u32), u32> = HashMap::new();
             for t in &self.ts {
@@ -162,7 +162,7 @@ impl Body {
     }
 
     /// Triangles that touch a moved vertex get new normals.
-    fn moved_normals(&mut self, moved: &[bool], deg: f64) {
+    pub(super) fn moved_normals(&mut self, moved: &[bool], deg: f64) {
         let which: Vec<u32> = (0..self.ts.len() as u32)
             .filter(|i| self.ts[*i as usize].v.iter().any(|v| moved[*v as usize]))
             .collect();
@@ -175,7 +175,7 @@ impl Body {
 }
 
 /// Most triangles a brush or a bend may refine a shape to.
-const MOST: usize = 2_000_000;
+pub(super) const MOST: usize = 2_000_000;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn brush(

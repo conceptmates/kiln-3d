@@ -21,5 +21,5 @@ The card in front of a lamp (`crates/kiln-parts/src/gobo.rs`, `crates/kiln-mcp/s
 (2026 Hyperbond Studio Pte. Ltd., GPL-2.0-or-later); the changes stand in the files.
 The sides, heights and stops of lamps by role (`crates/kiln-mcp/src/roles.rs`) come from Angelo's `light_spec.py` (the same owner
 and licence).
-`vendor/jolteon` keeps its MIT [LICENSE](../vendor/jolteon/LICENSE), `vendor/sculta` its GPL-3.0
+`vendor/jolteon` keeps its MIT [LICENSE](../vendor/jolteon/LICENSE), `vendor/sculta` its MIT
 [LICENSE](../vendor/sculta/LICENSE).

@@ -1157,6 +1157,9 @@ fn kiln(s: &mut Scene, v: &Value, cx: &mut Cx) -> Result<(), Error> {
             mat.subsurface_anisotropy = x as f32;
         }
         mat.volume = serde_json::from_value(e["volume"].clone()).ok();
+        if let Ok(l) = serde_json::from_value::<kiln_ir::Layers>(e["layers"].clone()) {
+            mat.layers = l.kept();
+        }
     }
     for r in arr(&v["ramps"]) {
         let rid = add_ramp(s, r, "ramp");
@@ -1680,6 +1683,9 @@ pub fn build(s: &Scene, base: &Path) -> Value {
         }
         if let Some(v) = &m.volume {
             e.insert("volume".into(), json!(v));
+        }
+        if let Some(l) = &m.layers {
+            e.insert("layers".into(), json!(l));
         }
         if !e.is_empty() {
             ir_mat.insert(m.name.clone(), Value::Object(e));

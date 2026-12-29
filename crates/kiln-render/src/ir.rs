@@ -84,6 +84,8 @@ pub struct IrSource {
     pub(crate) reel: Option<crate::reel::Bound>,
     /// Objects that stand for Gaussian splats.
     pub(crate) splats: Vec<crate::splats::Bound>,
+    /// Seas.
+    pub(crate) seas: Vec<crate::water::Bound>,
     lens: Lens,
     lamps: Lamps,
 }
@@ -98,6 +100,8 @@ pub(crate) struct IrEdit {
     pub(crate) plain: Option<Scene>,
     /// Its lights and its camera, when the edit touches them.
     pub(crate) look: Option<Look>,
+    /// The light of its world, when that is another one.
+    pub(crate) sky: Option<jolteon_ir::EnvConfig>,
 }
 
 /// Export `scene` and read it. `eye` has the camera as it is written. The pictures are for its material graphs too.
@@ -121,8 +125,11 @@ fn read(scene: &Scene, eye: &Scene, assets: &mut Assets, opts: &IrOptions) -> Re
     // them as node extras (`extras::inject`).
     // A liquid's surface and films are not in the scene as it is written.
     let own = scene.objects.iter().map(|o| (&o.name, [o.shadow, o.camera, o.shadow_catcher, o.holdout]));
+    // nor are the drops of a sea
+    let drops = assets.seas.iter().filter(|w| w.spray.is_some()).filter_map(|w| Some((format!("{}.spray", w.name), scene.object(w.host)?)));
+    let drops: Vec<(String, [bool; 4])> = drops.map(|(n, o)| (n, [o.shadow, o.camera, o.shadow_catcher, o.holdout])).collect();
     let rays: Vec<serde_json::Value> = own
-        .chain(assets.liquid.iter().flat_map(|f| &f.flags).map(|(n, f)| (n, *f)))
+        .chain(assets.liquid.iter().flat_map(|f| &f.flags).chain(&drops).map(|(n, f)| (n, *f)))
         .filter(|(_, f)| *f != [true, true, false, false])
         .map(|(name, [shadow, camera, catcher, holdout])| {
             serde_json::json!({"object": name, "shadow": shadow, "camera": camera, "catcher": catcher, "holdout": holdout})
@@ -144,7 +151,8 @@ fn read(scene: &Scene, eye: &Scene, assets: &mut Assets, opts: &IrOptions) -> Re
     if let Some(h) = ex.extras.get_mut("hidden_in_scene").and_then(|h| h.as_array_mut()) {
         let shown = |id: Id| ex.shown.iter().any(|t| t.target == id);
         let poured = |n: &str| assets.liquid.iter().any(|f| f.flags.first().is_some_and(|x| x.0 == n) && shown(f.object));
-        let keyed = |n: &str| scene.objects.iter().any(|o| o.name == n && shown(o.id)) || poured(n);
+        let sprayed = |n: &str| assets.seas.iter().any(|w| n.strip_suffix(".spray") == Some(&*w.name) && shown(w.host));
+        let keyed = |n: &str| scene.objects.iter().any(|o| o.name == n && shown(o.id)) || poured(n) || sprayed(n);
         h.retain(|n| n.as_str().is_none_or(|n| !keyed(n)));
     }
     let mut g = opts.gltf.clone();
@@ -224,6 +232,11 @@ fn bare(s: &Scene, glow: &[Id]) -> (Scene, Vec<usize>) {
     (b, keep.iter().enumerate().filter_map(|(i, k)| k.then_some(i)).collect())
 }
 
+/// `world photo=`
+fn in_a_photo(s: &Scene) -> bool {
+    s.world.pano.as_ref().is_some_and(|p| p.photo.is_some())
+}
+
 /// The lights and the camera of an edited scene, for [`IrSource::relight`].
 pub(crate) struct Look {
     gltf: GltfScene,
@@ -285,6 +298,11 @@ fn is_cl(o: &kiln_ir::Object) -> bool {
 }
 
 impl IrSource {
+    /// For what the GPU holds and the CPU can let go of.
+    pub(crate) fn snapshot_mut(&mut self) -> &mut crate::source::SceneSnapshot {
+        self.gltf.snapshot_mut()
+    }
+
     /// Export `scene` (meshes resolved through `assets`) and load it.
     pub fn new(scene: &Scene, assets: &mut Assets, opts: &IrOptions) -> Result<Self> {
         let r = &scene.render;
@@ -348,8 +366,9 @@ impl IrSource {
         drop(kept);
         gltf.trace_glass(scene.traces_water());
         // objects that baking the physics adds come after the scene's own
-        let clouds = if clouds.is_empty() {
-            vec![]
+        let seas = std::mem::take(&mut assets.seas);
+        let (clouds, seas) = if clouds.is_empty() && seas.is_empty() {
+            (vec![], vec![])
         } else {
             let mut of: HashMap<Id, Vec<usize>> = HashMap::new();
             for &(oi, ni) in gltf.object_nodes() {
@@ -357,9 +376,8 @@ impl IrSource {
                     of.entry(*id).or_default().push(oi);
                 }
             }
-            crate::particles::bind(gltf.snapshot_mut(), clouds, |id| {
-                of.get(&id).cloned().unwrap_or_default()
-            })
+            let of = |id| of.get(&id).cloned().unwrap_or_default();
+            (crate::particles::bind(gltf.snapshot_mut(), clouds, of), crate::water::bind(gltf.snapshot_mut(), seas, of))
         };
         // kiln-io writes one glTF node per IR object, in `scene.objects` order.
         let mut objects_of: HashMap<Id, Vec<u32>> = HashMap::new();
@@ -430,6 +448,10 @@ impl IrSource {
         for b in &liquid {
             objects_of.entry(b.surface()).or_default().push(b.object as u32);
         }
+        // and those of a sea its drops
+        for (b, (o, _)) in seas.iter().filter_map(|b| Some((b, b.spray?))) {
+            objects_of.entry(b.from.host).or_default().push(o as u32);
+        }
         let of = |id: Id| {
             (scene.object(id).map(|o| o.name.clone()).unwrap_or_default(), objects_of.get(&id).cloned().unwrap_or_default())
         };
@@ -450,6 +472,7 @@ impl IrSource {
             plain: None,
             clouds,
             splats,
+            seas,
             lens: Lens::new(scene, std::mem::take(&mut ex.camera_tracks)),
             lamps,
         };
@@ -539,7 +562,7 @@ impl IrSource {
 
     /// `world photo=`: a part of the sky is a wide lamp for `fast`, so that things throw a soft shadow (k210).
     pub(crate) fn sky_lamp(&self) -> bool {
-        self.prev.world.pano.as_ref().is_some_and(|p| p.photo.is_some())
+        in_a_photo(&self.prev)
     }
 
     /// The stereo pair of the camera at `time`.
@@ -595,7 +618,8 @@ impl IrSource {
                 let all = kiln_io::phys::lowered_all(s, assets).map(|(s, c)| (s.into_owned(), c)).map_err(|e| e.to_string());
                 assets.reel = None; // the film that runs goes on
                 let (gas, liquid) = (std::mem::take(&mut assets.gas), std::mem::take(&mut assets.liquid));
-                all.map(|(s, c)| (s, c, gas, liquid))
+                let seas = std::mem::take(&mut assets.seas);
+                all.map(|(s, c)| (s, c, gas, liquid, seas))
             };
             let was = match &self.plain {
                 Some(s) => s,
@@ -604,7 +628,7 @@ impl IrSource {
                     &first
                 }
             };
-            let (s, clouds, gas, liquid) = plain(scene)?;
+            let (s, clouds, gas, liquid, seas) = plain(scene)?;
             // the bakes that travel beside the scene
             if clouds.len() != self.clouds.len() || !clouds.iter().zip(&self.clouds).all(|(a, b)| a.same(&b.cloud)) {
                 return Err("the particles are others".into());
@@ -614,6 +638,10 @@ impl IrSource {
             }
             if liquid.len() != self.liquid.len() || !liquid.iter().zip(&self.liquid).all(|(a, b)| b.is(a)) {
                 return Err("the liquid is another one".into());
+            }
+            // (one that is hidden all the time is not on the card)
+            if self.seas.iter().any(|b| !seas.contains(&b.from)) {
+                return Err("the sea is another one".into());
             }
             is = s;
             drawn = kiln_ir::diff(was, &is);
@@ -648,7 +676,7 @@ impl IrSource {
         // a lamp has no surface that anything lies on or is cut for
         let moves = camera_moves || carries(&|o| matches!(o.kind, ObjKind::Mesh(_)));
         let mut look = carries(&|o| is_cl(o));
-        let (mut must, mut glow) = (false, vec![]);
+        let (mut must, mut glow, mut sky) = (false, vec![], false);
         // `disp=`: cut as fine as the cameras of the timeline see it
         let relief = scene.objects.iter().any(|o| o.disp.is_some());
         if relief && (camera_moves || carries(&|o| o.disp.is_some())) {
@@ -797,9 +825,26 @@ impl IrSource {
                     }
                     must = true;
                 }
+                Change::World => {
+                    // clouds are things in the air, and the place around a photo has a lamp of its own
+                    let kind = |s: &Scene| (s.world.sky.and_then(|s| s.clouds).is_some(), in_a_photo(s));
+                    let (a, b) = (&prev.world, &scene.world);
+                    let set = kiln_ir::World { color: b.color, strength: b.strength, hdri: b.hdri.clone(), rot: b.rot, ..a.clone() };
+                    if set != *b || kind(&self.prev) != kind(to) || kind(to).0 {
+                        return Err("the world changed beyond its light".into());
+                    }
+                    sky = true;
+                }
                 ref other => return Err(format!("{other:?} needs a re-upload")),
             }
             e.count += 1;
+        }
+        if sky {
+            // read by the same code as the whole scene
+            let mut s = bare(scene, &[]).0;
+            s.world.hdri.clone_from(&scene.world.hdri);
+            let gltf = read(&s, to, assets, &self.opts).map_err(|e| e.message)?.0;
+            e.sky = Some(gltf.snapshot().scene.env.clone());
         }
         look |= must;
         if look || !glow.is_empty() {
@@ -840,16 +885,6 @@ impl IrSource {
                     return Err("the lights or the camera are not what the scene alone says".into());
                 }
             }
-        }
-        // leaves that see less sky have copies of their material (`open.rs`)
-        if !e.deltas.materials.is_empty() {
-            let all = &self.gltf.snapshot().scene;
-            let mut more = vec![];
-            for (c, _) in crate::open::shaded(all) {
-                let of = e.deltas.materials.iter().filter(|d| all.materials[d.0 as usize].name == all.materials[c].name);
-                more.extend(of.map(|d| (c as u32, d.1)));
-            }
-            e.deltas.materials.extend(more);
         }
         e.plain = plain_now.map(|()| scene.clone());
         Ok(e)
@@ -896,6 +931,11 @@ impl IrSource {
         self.gltf.number_moved()
     }
 
+    /// The world lights the scene as the edit has it.
+    pub(crate) fn set_env(&mut self, env: jolteon_ir::EnvConfig) {
+        self.gltf.snapshot_mut().scene.env = env;
+    }
+
     /// The materials glow as the edit has it, for the next edit to start from.
     pub(crate) fn set_glow(&mut self, all: &[(u32, MaterialParams)]) {
         let to = &mut self.gltf.snapshot_mut().scene.materials;
@@ -915,6 +955,11 @@ impl IrSource {
         self.start_look();
         let now = self.gltf.snapshot().scene.lights.iter().cloned();
         was.into_iter().zip(now).enumerate().filter(|(_, (a, b))| format!("{a:?}") != format!("{b:?}")).map(|(k, (a, b))| (k, a, b)).collect()
+    }
+
+    /// Rays for a camera that looks along a table: before the upload, as its size stays.
+    pub(crate) fn look_along(&mut self, rays: Vec<[[f32; 4]; 2]>) {
+        self.gltf.snapshot_mut().scene.kiln_rays = Some(std::sync::Arc::new(jolteon_ir::KilnRays { rays }));
     }
 
     /// What the shot starts with, also the size of a ray table on the GPU.
@@ -1158,9 +1203,9 @@ mod tests {
         assert!(src.number_moved().is_empty());
     }
 
-    /// Leaves that see less sky have copies of their material: an edit in place reaches them too.
+    /// Leaves that see less sky wear the material of the others: an edit in place reaches them.
     #[test]
-    fn an_edit_of_a_leaf_reaches_its_copies() {
+    fn an_edit_of_a_leaf_reaches_the_dark_ones() {
         let mut s = scene();
         let leaf = s.alloc_id();
         s.materials.push(kiln_ir::Material::new(leaf, "leaf"));
@@ -1183,7 +1228,7 @@ mod tests {
         let cs = tx.commit().unwrap();
         let e = src.plan(&to, &cs, &mut Assets::new(".")).unwrap();
         let got: Vec<_> = e.deltas.materials.iter().map(|d| d.1.base_color).collect();
-        assert_eq!((e.count, got), (1, vec![Some([0.1, 0.5, 0.7]); 2]));
+        assert_eq!((e.count, got), (1, vec![Some([0.1, 0.5, 0.7])]));
     }
 
     /// Strand lengths are metres in the scene: a new scale of the body or of what it hangs on needs new strands, a new

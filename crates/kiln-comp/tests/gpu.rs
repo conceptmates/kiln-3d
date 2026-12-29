@@ -52,6 +52,35 @@ fn bloom_spreads_a_hot_pixel_symmetrically() {
     assert!(at(64, 64) > 50.0);
 }
 
+/// `type=fast` is the Gaussian of any size, for the work of a small one.
+#[test]
+fn a_fast_blur_is_the_same_blur() {
+    let Some(mut c) = gpu() else { return };
+    // squares, stripes, one hot pixel; an odd size
+    let (w, h) = (1283, 721);
+    let px = frame(w, h, |x, y| {
+        let a = f32::from(u8::from((x / 90 + y / 70) % 2 == 0));
+        let hot = if (x, y) == (400, 300) { 2000.0 } else { 0.0 };
+        [a + hot, f32::from(u8::from(x % 7 < 2)), y as f32 / h as f32, 1.0]
+    });
+    let mut run = |kind: &str, size: &str, extend: bool| {
+        let g = Graph::parse(&format!("comp b blur size={size} type={kind} extend={extend}")).unwrap();
+        c.run(&g, &px, w, h).unwrap();
+        let t = std::time::Instant::now();
+        let out = c.run(&g, &px, w, h).unwrap();
+        (out, t.elapsed().as_secs_f64() * 1e3)
+    };
+    for size in ["12", "17", "33,21", "70", "250,180"] {
+        for extend in [false, true] {
+            let ((a, slow), (b, fast)) = (run("gauss", size, extend), run("fast", size, extend));
+            let worst = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            let most = a.iter().fold(0.0f32, |m, v| m.max(*v));
+            eprintln!("size {size} extend {extend}: off by {worst:.4} of {most:.2}, {slow:.1} -> {fast:.1} ms with the copies");
+            assert!(worst < 0.012 * most.max(1.0), "size {size} extend {extend}: off by {worst} of {most}");
+        }
+    }
+}
+
 #[test]
 fn every_op_runs_on_odd_sizes() {
     let Some(mut c) = gpu() else { return };

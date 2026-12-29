@@ -119,6 +119,53 @@ fn fill(outline) {
     return out
 }
 
+// how much a round corner takes of the two sides next to it
+fn _cut(outline, i, r, closed) {
+    n = count(outline)
+    p = outline[i]; a = outline[(i + n - 1) % n]; b = outline[(i + 1) % n]
+    own = p.z > 0 ? p.z : r
+    u = [a.x - p.x, a.y - p.y, 0]; v = [b.x - p.x, b.y - p.y, 0]
+    if own <= 0 || length(u) <= 0 || length(v) <= 0 || (!closed && (i == 0 || i == n - 1)) { return 0 }
+    half = acos(clamp(dot(normalize(u), normalize(v)), -1, 1))/2
+    // straight on, or back the way it came: no corner
+    if half > 1.5707 || half < 0.001 { return 0 }
+    return own/tan(half)
+}
+
+// an outline [x, y] with round corners; the third number of a point is its own radius
+fn rounded(outline, r=0, seg=6, closed=true) {
+    out = []; long = 0
+    n = count(outline)
+    for i in 0..n {
+        h = (i + n - 1) % n; j = (i + 1) % n
+        p = outline[i]; a = outline[h]; b = outline[j]
+        q = [p.x, p.y, 0]
+        long = max(long, length([b.x - p.x, b.y - p.y, 0]))
+        t = _cut(outline, i, r, closed)
+        if t <= 0 { out.push(q) }
+        else {
+            u = [a.x - p.x, a.y - p.y, 0]; v = [b.x - p.x, b.y - p.y, 0]
+            // two corners share a side that is too short for both
+            fit = min(1, min(length(u)/(t + _cut(outline, h, r, closed)), length(v)/(t + _cut(outline, j, r, closed))))
+            t = t*fit
+            u = normalize(u); v = normalize(v)
+            half = acos(clamp(dot(u, v), -1, 1))/2
+            mid = q + normalize(u + v)*(t/cos(half))
+            w = pi - 2*half
+            for k in 0..=seg {
+                f = k/seg
+                out.push(mid + ((q + u*t - mid)*sin((1 - f)*w) + (q + v*t - mid)*sin(f*w))/sin(w))
+            }
+        }
+    }
+    // where two arcs meet in the middle of a side, their ends are one point
+    one = []; m = count(out)
+    for i in 0..m {
+        if (!closed && i == m - 1) || length(out[i] - out[(i + 1) % m]) > 0.000000001*long { one.push(out[i]) }
+    }
+    return one
+}
+
 // a flat outline [x, y] made h high
 fn extrude(outline, h=1) {
     verts = []; faces = []; uvs = []

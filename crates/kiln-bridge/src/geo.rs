@@ -213,6 +213,8 @@ const FIXED: &[(&str, &str, &str)] = &[
     ("GeometryNodeTrimCurve", "Selection", "true"),
     ("GeometryNodeProximity", "Group ID", "0"),
     ("GeometryNodeFillCurve", "Group ID", "0"),
+    ("GeometryNodeDelaunayTriangulation", "Group ID", "0"),
+    ("GeometryNodeDelaunayTriangulation", "Type", "Triangles"),
     ("GeometryNodeRaycast", "Interpolation", "Interpolated"),
     ("GeometryNodeSampleNearestSurface", "Group ID", "0"),
     ("GeometryNodeSampleNearestSurface", "Sample Group ID", "0"),

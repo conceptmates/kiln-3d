@@ -38,6 +38,8 @@ pub struct Review {
     pub fin: bool,
     /// Glass in view and the object seen through its middle, by name.
     pub glass: Vec<(String, String)>,
+    /// A photo or a real sky lights the scene: the light's tint is the place's own.
+    pub pictured: bool,
 }
 
 /// Review of `scene` at `frame`, from the project's geometry, camera and animation.
@@ -84,6 +86,7 @@ pub(crate) fn build(
         notes,
         fin,
         glass,
+        pictured: scene.world.pictured(),
     }
 }
 
@@ -93,7 +96,7 @@ pub(crate) fn build(
 /// use kiln_mcp::review::{text, Review};
 /// let i = kiln_mcp::backend::ramp(4, 3);
 /// let r = Review { frame: 30, probes: vec![("Box".into(), None, vec![(0.5, 0.0), (0.5, 0.99)])],
-///     notes: "\n! light K tint shows #aaaaaa".into(), fin: false, glass: vec![] };
+///     notes: "\n! light K tint shows #aaaaaa".into(), ..Default::default() };
 /// let t = text(Some(&i), &r);
 /// assert!(t.starts_with("\nreview f30, as rendered (largest first):\n  Box: "), "{t}");
 /// assert!(t.contains("\nframe luma p5/p50/p95 "), "{t}");
@@ -119,7 +122,7 @@ pub fn text(img: Option<&Image>, r: &Review) -> String {
         t += &format!("\nreview f{}, as rendered (largest first):{rows}", r.frame);
     }
     if let Some(im) = img {
-        t += &frame_tone(im);
+        t += &frame_tone(im, r.pictured);
         t += &glass_lines(im, r);
     }
     for l in r.notes.lines().filter(|l| !l.is_empty()) {
@@ -146,14 +149,16 @@ pub fn text(img: Option<&Image>, r: &Review) -> String {
 /// Luma percentiles and mean saturation of a frame, with `!` lines past the ranges agent tests
 /// measured. Frames judged look >= 8 (v4-v6, all four videos) had mean saturation >= .30. Every
 /// product frame judged look <= 6 had saturation <= .21 and a median luma of .65-.84 (high-key,
-/// "window blown out, flat lighting").
+/// "window blown out, flat lighting"). `pictured`: a photo or a real sky is the light, there is
+/// no lamp to tint.
 ///
 /// ```
 /// let grey = kiln_oracle::Image { w: 2, h: 1, rgba: vec![200, 200, 200, 255, 230, 230, 230, 255] };
-/// let t = kiln_mcp::review::frame_tone(&grey);
+/// let t = kiln_mcp::review::frame_tone(&grey, false);
 /// assert!(t.contains("! frame is nearly grey") && t.contains("! high-key frame"), "{t}");
+/// assert!(!kiln_mcp::review::frame_tone(&grey, true).contains("the key a temp="));
 /// ```
-pub fn frame_tone(im: &Image) -> String {
+pub fn frame_tone(im: &Image, pictured: bool) -> String {
     let n = (im.w * im.h) as usize;
     if im.rgba.len() < n * 4 {
         return String::new();
@@ -186,7 +191,12 @@ pub fn frame_tone(im: &Image) -> String {
         f2(sat)
     );
     if sat < 0.2 {
-        t += &format!("\n! frame is nearly grey (mean sat {}; frames judged look 8+ had .30+): colour comes from the big surfaces and the key light, so give walls, floor or ground a coloured base and the key a temp= tint", f2(sat));
+        let how = if pictured {
+            "the light has the tint of the photo or the sky, so give floor and props a coloured base, or lift the whole picture: comp Lift hsv sat=1.3"
+        } else {
+            "colour comes from the big surfaces and the key light, so give walls, floor or ground a coloured base and the key a temp= tint"
+        };
+        t += &format!("\n! frame is nearly grey (mean sat {}; frames judged look 8+ had .30+): {how}", f2(sat));
     }
     if p50 > 0.75 {
         t += &format!("\n! high-key frame (median luma {}): bright walls and fill flatten it; darken the walls or world, or lower the fill, so one key light or the sun shapes it", f2(p50));
@@ -515,7 +525,8 @@ pub fn motion_lines(s: &Scene, anim: &Anim, geo: Option<&Geo>) -> String {
     t.pop();
     let walker = mv
         .iter()
-        .filter(|m| m.travel >= 0.5)
+        // what a sea carries goes without walking
+        .filter(|m| m.travel >= 0.5 && s.floats_on(m.id).is_none())
         .filter(|m| {
             s.object(m.id)
                 .is_some_and(|o| !matches!(o.kind, ObjKind::Light(_) | ObjKind::Camera(_)))
@@ -815,7 +826,8 @@ pub fn stills_lines(s: &Scene, anim: &Anim, stills: &[i32]) -> String {
     let (mut parked, mut spins) = (vec![], vec![]);
     for id in ids {
         let Some(o) = s.object(id) else { continue };
-        if matches!(o.kind, ObjKind::Camera(_) | ObjKind::Light(_)) {
+        // the way of what lies on a sea is no cycle of keys
+        if matches!(o.kind, ObjKind::Camera(_) | ObjKind::Light(_)) || s.floats_on(id).is_some_and(|f| f.1 == id) {
             continue;
         }
         let rs: Vec<[[f64; 3]; 3]> = poses
@@ -1109,7 +1121,12 @@ fn contact_line(pr: &mut Project, s: &Scene) -> String {
         while f <= b {
             let g = pr.geo(s, f);
             if let Some(k) = g.inst(id) {
-                match kiln_oracle::support(&g, k) {
+                let on = kiln_oracle::support(&g, k);
+                if crate::view::sea_below(s, &g, k, &on).is_some() {
+                    f += step;
+                    continue;
+                }
+                match on {
                     kiln_oracle::Support::On(js) => v.push((
                         f,
                         0.0,

@@ -150,6 +150,8 @@ pub enum BlurKernel {
     Cubic,
     Catrom,
     Gauss,
+    /// Blender's Fast Gaussian: nearly the same picture, and a large size costs no more than a small one.
+    Fast,
     Mitch,
 }
 
@@ -912,6 +914,7 @@ const BLUR_KERNELS: &[(&str, BlurKernel)] = &[
     ("cubic", BlurKernel::Cubic),
     ("catrom", BlurKernel::Catrom),
     ("gauss", BlurKernel::Gauss),
+    ("fast", BlurKernel::Fast),
     ("mitch", BlurKernel::Mitch),
 ];
 const FILTERS: &[(&str, FilterKind)] = &[

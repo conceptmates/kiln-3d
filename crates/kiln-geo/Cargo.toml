@@ -11,6 +11,8 @@ kiln-ir = { path = "../kiln-ir" }
 kiln-curves = { path = "../kiln-curves" }
 kiln-mat = { path = "../kiln-mat" }
 rayon = "1"
+# Delaunay triangulation with edges that must be kept (MIT OR Apache-2.0)
+spade = "2.15"
 
 [dev-dependencies]
 kiln-lang = { path = "../kiln-lang" }

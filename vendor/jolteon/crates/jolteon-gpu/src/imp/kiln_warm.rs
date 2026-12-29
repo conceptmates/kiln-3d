@@ -80,14 +80,15 @@ enum Job {
 }
 
 /// kiln patch k160: first what most scenes need, so a picture that starts meanwhile finds it in the cache; the builds of the path
-/// tracer for the other scenes last, slowest first.
+/// tracer for the other scenes last, slowest first, and the one for water after them: few scenes have any.
 fn jobs(blended: bool) -> Vec<Job> {
     let graphs = |list: &'static [(&'static str, bool)]| list.iter().map(|&(n, alpha)| Job::Kernel(n, Some(alpha)));
     let pair = |b| [Job::Path(b, false), Job::Path(b, true)];
     let kernels = KERNELS.iter().map(|n| Job::Kernel(n, None));
     let rich = cfg!(not(target_os = "macos")).then_some(Job::Kernel("kernel_realtime_rich", None)); // k84
     let small = pair(0).into_iter().chain(kernels).chain(rich).chain(graphs(&GRAPHS));
-    let slow = (1..crate::upload::BUILDS.len()).rev().flat_map(pair);
+    let sea = crate::upload::BUILDS.len() - 1;
+    let slow = (1..sea).rev().chain([sea]).flat_map(pair);
     small.chain(slow).chain(graphs(&BLENDED_GRAPHS).filter(|_| blended)).collect()
 }
 

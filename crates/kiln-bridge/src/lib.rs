@@ -365,6 +365,9 @@ pub(crate) fn baked<'a>(
     if !assets.gas.is_empty() {
         kiln_io::gas::hide(&assets.gas, s.to_mut());
     }
+    if !assets.seas.is_empty() {
+        kiln_io::water::hide(&assets.seas, s.to_mut());
+    }
     Ok((s, clouds))
 }
 

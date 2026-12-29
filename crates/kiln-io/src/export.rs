@@ -715,6 +715,36 @@ fn material_json(
         }
         ext.insert("KHR_materials_diffuse_transmission".into(), e);
     }
+    if let Some(l) = &m.layers {
+        if l.sheen > 0.0 {
+            ext.insert(
+                "KHR_materials_sheen".into(),
+                json!({"sheenColorFactor": l.sheen_color.map(|c| f64::from(c * l.sheen)), "sheenRoughnessFactor": f(l.sheen_rough)}),
+            );
+        }
+        if l.film > 0.0 {
+            ext.insert(
+                "KHR_materials_iridescence".into(),
+                json!({"iridescenceFactor": f(l.film_weight), "iridescenceIor": f(l.film_ior),
+                    "iridescenceThicknessMinimum": f(l.film), "iridescenceThicknessMaximum": f(l.film)}),
+            );
+        }
+        if m.transmission > 0.0 && (l.dispersion > 0.0 || l.glass_depth > 0.0) {
+            let mut v = json!({"thicknessFactor": f(l.glass_depth.max(0.01))}); // 0 would say: a sheet without an inside
+            if l.glass_depth > 0.0 {
+                v["attenuationDistance"] = f(l.glass_depth);
+                v["attenuationColor"] = json!([m.base[0], m.base[1], m.base[2]].map(f64::from));
+                if m.transmission >= 1.0 {
+                    // or the faces would tint the light once more
+                    j["pbrMetallicRoughness"]["baseColorFactor"] = json!([1.0, 1.0, 1.0, f64::from(m.base[3])]);
+                }
+            }
+            ext.insert("KHR_materials_volume".into(), v);
+        }
+        if m.transmission > 0.0 && l.dispersion > 0.0 {
+            ext.insert("KHR_materials_dispersion".into(), json!({"dispersion": f(l.dispersion)}));
+        }
+    }
     if m.unlit {
         ext.insert("KHR_materials_unlit".into(), json!({}));
     }
@@ -727,6 +757,10 @@ fn material_json(
             "KHR_materials_clearcoat" => "KHR_materials_clearcoat",
             "KHR_materials_anisotropy" => "KHR_materials_anisotropy",
             "KHR_materials_diffuse_transmission" => "KHR_materials_diffuse_transmission",
+            "KHR_materials_sheen" => "KHR_materials_sheen",
+            "KHR_materials_iridescence" => "KHR_materials_iridescence",
+            "KHR_materials_volume" => "KHR_materials_volume",
+            "KHR_materials_dispersion" => "KHR_materials_dispersion",
             _ => "KHR_materials_unlit",
         });
     }
@@ -1245,6 +1279,10 @@ pub fn export_glb(s: &Scene, assets: &mut Assets, out: &Path) -> Result<Exported
     if !gas.is_empty() {
         crate::gas::hide(&gas, plain.to_mut());
     }
+    let seas = std::mem::take(&mut assets.seas);
+    if !seas.is_empty() {
+        crate::water::hide(&seas, plain.to_mut());
+    }
     let mut r = export(&plain, assets)?;
     r.dropped.extend(s.objects.iter().filter(|o| o.phys.as_ref().is_some_and(|p| p.liquid.is_some())).map(|o| format!("liquid '{}': glTF has no liquid", o.name)));
     r.dropped.extend(gas.iter().map(|g| format!("smoke '{}': glTF has no smoke", g.name)));
@@ -1263,6 +1301,7 @@ pub fn export_glb(s: &Scene, assets: &mut Assets, out: &Path) -> Result<Exported
             }
         }
     }
+    r.dropped.extend(seas.iter().map(|w| format!("water '{}': glTF has no moving sea", w.name)));
     let io = |p: &Path| {
         let p = p.display().to_string();
         move |e: std::io::Error| Error::Io(p.clone(), e.to_string())

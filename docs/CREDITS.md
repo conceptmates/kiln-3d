@@ -2,9 +2,9 @@
 
 **Code**
 - [Jolteon](https://github.com/wrong-nebula/jolteon) (renderer, MIT) and [Sculta](https://github.com/wrong-nebula/sculta)
-  (modelling, GPL-3.0-or-later) are in `vendor/` with our changes listed in `KILN_PATCHES.md`.
+  (modelling, MIT since 0.6.0) are in `vendor/` with our changes listed in `KILN_PATCHES.md`.
 - Parts of the renderer are ports from Blender (GPL-2.0-or-later), [Cycles](https://www.cycles-renderer.org) (Apache-2.0,
-  BSD-3-Clause: the nodes of material graphs, the bevel node, the subsurface walk, hair),
+  BSD-3-Clause: the nodes of material graphs, the bevel node, the subsurface walk, hair, sheen, thin film and rough matt surfaces),
   [Open Shading Language](https://github.com/AcademySoftwareFoundation/OpenShadingLanguage) (Sony Pictures Imageworks Inc.,
   et al., BSD-3-Clause: Perlin noise and panorama projections, by way of Cycles) and OpenEXR (BSD-3-Clause). Texts and places: [LICENSES](../LICENSES/README.md). Blender is also what we measure against.
 - [Rapier](https://github.com/dimforge/rapier) (Apache-2.0) moves the solid bodies.
@@ -23,6 +23,12 @@
 Seedance 2.5: 52 shots, 114 s at 24 frames a second, around 6.5 s a picture and 5 hours of drawing on two machines together, a Mac mini (M6) and
 a laptop GPU (RTX 3050 Laptop). Most shots were drawn at 3072x1728 and enlarged to 4K. No picture and no sound of the original is in ours. Every
 part, photo and sound in it, with its maker and licence: [credits of the mole film](CREDITS_MOLE.md).
+
+**The Tokyo pictures** follow shots of [*Tokyo, Japan*](https://www.youtube.com/watch?v=AcTym3OESBI) by
+[Around The World 4K](https://www.youtube.com/@aroundtheworld4k), a film by Daniel Turda. The left half of the comparison is that film, short and
+small, only to compare; all rights in it stay with its makers. We measured the video, no picture and no sound of it is in our scenes. Models,
+surfaces, people and cars are made by our own scripts, the names on our signs and lanterns are other ones. The sky behind the Skytree is in the table
+below; the Japanese writing uses free fonts (SIL Open Font License).
 
 **The mole picture** is one frame from the work on the mole film.
 
@@ -58,6 +64,7 @@ Malayi, WordPress Photo Directory, CC0):
 | [Cracked Red Ground](https://polyhaven.com/a/cracked_red_ground), [Excavated Soil Wall](https://polyhaven.com/a/excavated_soil_wall) | Amal Kumar | squirrel |
 | [Shrub Sorrel 01](https://polyhaven.com/a/shrub_sorrel_01) | Rico Cilliers | squirrel |
 | [Leaf Set 030](https://ambientcg.com/a/LeafSet030), [Leaf Set 012](https://ambientcg.com/a/LeafSet012), from [ambientCG](https://docs.ambientcg.com/license/) | ambientCG | squirrel |
+| [Limpopo Golf Course (sky)](https://polyhaven.com/a/limpopo_golf_course) | Dimitrios Savva, Jarod Guest | Tokyo |
 | [Rural Asphalt Road (360 picture)](https://polyhaven.com/a/rural_asphalt_road) | Alexander Scholten | 360 places: table on a road |
 | [Little Common Recreation Ground, Bexhill (360 picture)](https://commons.wikimedia.org/wiki/File:Little_Common_Recreation_Ground,_Bexhill_(360_panorama).jpg), Wikimedia Commons | Alexis Markwick | 360 places: table on a sports field |
 

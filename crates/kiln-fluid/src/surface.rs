@@ -11,6 +11,8 @@ use std::collections::HashMap;
 pub struct Skin {
     pub pos: Vec<V3>,
     pub normal: Vec<V3>,
+    /// How each point moves, m/s ([`speeds`]); empty when nobody asked.
+    pub vel: Vec<V3>,
     pub quads: Vec<[u32; 4]>,
 }
 
@@ -37,6 +39,7 @@ impl Skin {
         let n = self.pos.len() as u32;
         self.pos.extend(b.pos);
         self.normal.extend(b.normal);
+        self.vel.extend(b.vel);
         self.quads.extend(b.quads.iter().map(|q| q.map(|i| i + n)));
     }
 
@@ -251,6 +254,56 @@ pub fn skin(drops: &[V3], gap: f32, walls: &[Wall], poses: &[Pose]) -> Skin {
         }
     }
     s
+}
+
+/// How the points `at` of a skin move: as the drops around them, which move with `vel`.
+///
+/// ```
+/// use kiln_fluid::surface::speeds;
+/// let v = speeds(&[[0.0; 3], [0.5, 0.0, 0.0]], &[[0.005, 0.0, 0.0], [-0.005, 0.0, 0.0]], &[[1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], 0.01);
+/// assert!(v[0] == [0.5, 0.0, -0.5] && v[1] == [0.0; 3]);
+/// ```
+pub fn speeds(at: &[V3], drops: &[V3], vel: &[V3], gap: f32) -> Vec<V3> {
+    let h = REACH * gap;
+    let cells = Cells::new(drops, h);
+    let one = |p: &V3| {
+        let (mut sum, mut all) = ([0.0; 3], 0.0f32);
+        cells.near(*p, |j| {
+            let e = sub(drops[j], *p);
+            let w = (1.0 - dot(e, e) / (h * h)).max(0.0).powi(3);
+            sum = add(sum, scale(vel[j], w));
+            all += w;
+        });
+        scale(sum, 1.0 / all.max(1e-6))
+    };
+    at.iter().map(one).collect()
+}
+
+/// Points of a skin that lie on a wall go where the wall goes, or air would come between them while a shutter is open: the walls
+/// stand at `poses`, and at `from` and `to` that are `secs` apart.
+///
+/// ```
+/// use kiln_fluid::{surface::cling, wall::{Wall, STILL}};
+/// let floor = || Wall::new(vec![[[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]]], 0.02, ([-1.0; 3], [1.0; 3]));
+/// let up = |z: f32| vec![[STILL[0], STILL[1], [0.0, 0.0, 1.0, z]]];
+/// let mut v = vec![[0.5, 0.0, 0.0]; 2];
+/// cling(&[[0.0; 3], [0.0, 0.0, 0.3]], &mut v, 0.01, &[floor()], &up(0.0), [&up(-0.1), &up(0.1)], 0.1);
+/// assert!((v[0][2] - 2.0).abs() < 1e-4 && v[0][0] == 0.0 && v[1] == [0.5, 0.0, 0.0]);
+/// ```
+pub fn cling(at: &[V3], vel: &mut [V3], gap: f32, walls: &[Wall], poses: &[Pose], [from, to]: [&[Pose]; 2], secs: f32) {
+    let back: Vec<Pose> = poses.iter().map(inverse).collect();
+    for (p, v) in at.iter().zip(vel) {
+        for (k, w) in walls.iter().enumerate() {
+            let q = apply(&back[k], *p);
+            if !w.is_near(q) {
+                continue;
+            }
+            let Some(c) = w.closest(q, 0.8 * gap) else { continue };
+            let u = ((0.8 * gap - len(sub(c, q))) / (0.5 * gap)).clamp(0.0, 1.0);
+            let goes = scale(sub(apply(&to[k], q), apply(&from[k], q)), 1.0 / secs);
+            *v = add(*v, scale(sub(goes, *v), u));
+        }
+    }
 }
 
 /// The place at distance `r` from the middle of the drops around it, on the way to `p`: cells alone make a small drop a

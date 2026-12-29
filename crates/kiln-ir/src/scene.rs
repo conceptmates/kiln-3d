@@ -1245,6 +1245,73 @@ pub struct Material {
     /// inside its box, ellipsoid or cylinder counts, the surface is not drawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<Volume>,
+    /// Sheen, coloured coat, thin film and the other layers of OpenPBR; `None` = none of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Box<Layers>>,
+}
+
+/// The layers of a material that few materials have ([`Material::layers`]). Blender's Principled BSDF has the same ones
+/// under the names given here.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layers {
+    /// Sheen Weight: the soft light edge of velvet, felt, dust and peach skin. 0 = off.
+    pub sheen: f32,
+    /// Sheen Roughness.
+    pub sheen_rough: f32,
+    /// Sheen Tint.
+    pub sheen_color: [f32; 3],
+    /// Coat Tint: what light that goes through the clear coat and back keeps.
+    pub coat_color: [f32; 3],
+    /// Coat IOR.
+    pub coat_ior: f32,
+    /// 0..1: the coat darkens and roughens what lies under it as OpenPBR says. `None` = Blender's coat, which does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coat_dark: Option<f32>,
+    /// Thin Film Thickness in nanometres (soap, oil on water, tempered steel, 100..1000). 0 = off.
+    pub film: f32,
+    /// Thin Film IOR.
+    pub film_ior: f32,
+    /// Share of the surface under the film, 0..1 (glTF `iridescenceFactor`; Blender always has all of it).
+    pub film_weight: f32,
+    /// Glass that splits white light into colours: 20 / Abbe number (glTF `dispersion`). 0 = off.
+    pub dispersion: f32,
+    /// Diffuse Roughness: 0 = Lambert, 1 = clay, plaster, moon dust (Oren-Nayar).
+    pub diffuse_rough: f32,
+    /// Metres of glass after which light has the base colour; 0 = every face tints it, however thick the glass is.
+    pub glass_depth: f32,
+}
+
+impl Default for Layers {
+    fn default() -> Self {
+        Layers {
+            sheen: 0.0,
+            sheen_rough: 0.5,
+            sheen_color: [1.0; 3],
+            coat_color: [1.0; 3],
+            coat_ior: 1.5,
+            coat_dark: None,
+            film: 0.0,
+            film_ior: 1.33,
+            film_weight: 1.0,
+            dispersion: 0.0,
+            diffuse_rough: 0.0,
+            glass_depth: 0.0,
+        }
+    }
+}
+
+impl Layers {
+    /// As a material holds it: nothing when every layer is as in a plain one.
+    ///
+    /// ```
+    /// use kiln_ir::Layers;
+    /// assert!(Layers::default().kept().is_none());
+    /// assert!(Layers { film: 400.0, ..Default::default() }.kept().is_some());
+    /// ```
+    pub fn kept(self) -> Option<Box<Layers>> {
+        (self != Layers::default()).then(|| Box::new(self))
+    }
 }
 
 /// A body of fog ([`Material::volume`]), Blender's Principled Volume on a mesh.
@@ -1362,6 +1429,7 @@ impl Material {
             subsurface_radius: SKIN_RADIUS,
             subsurface_anisotropy: 0.0,
             volume: None,
+            layers: None,
         }
     }
 
@@ -2399,7 +2467,8 @@ impl Scene {
         !says && self.has_glass()
     }
 
-    /// [`Scene::traces_glass`] for Kiln's own `fast`, which also draws the liquids (`liquid` lines) with their own clear look.
+    /// [`Scene::traces_glass`] for Kiln's own `fast`, which also draws the liquids (`liquid` lines) and seas with their own clear look.
+    /// A sea needs no longer paths: `bounces_wet` counts the liquids only.
     ///
     /// ```
     /// let mut s = kiln_ir::Scene::new("s");
@@ -2407,10 +2476,29 @@ impl Scene {
     /// o.phys = Some(Box::new(kiln_ir::phys::Phys { liquid: Some(Default::default()), ..Default::default() }));
     /// s.objects.push(o);
     /// assert!(s.traces_water() && !s.traces_glass());
+    /// s.objects[0].phys = Some(Box::new(kiln_ir::phys::Phys { water: Some(Default::default()), ..Default::default() }));
+    /// assert!(s.traces_water() && s.bounces_wet() == s.bounces());
     /// ```
     pub fn traces_water(&self) -> bool {
         let says = self.render.extras.get("eevee").is_some_and(|e| e.get("use_raytracing").is_some());
-        !says && (self.has_glass() || self.has_clear_liquid())
+        !says && (self.has_glass() || self.has_clear_liquid() || self.has_sea())
+    }
+
+    /// Whether there is a sea (a `water` line).
+    pub fn has_sea(&self) -> bool {
+        self.objects.iter().any(|o| o.phys.as_ref().is_some_and(|p| p.water.is_some()))
+    }
+
+    /// The sea that carries `id`, and what lies on it with a `float` line: `id` or something it hangs on.
+    pub fn floats_on(&self, id: Id) -> Option<(&Object, Id)> {
+        if !self.has_sea() {
+            return None;
+        }
+        let up = |i: &Id| self.object(*i).and_then(|o| o.parent);
+        std::iter::successors(Some(id), up).take(self.objects.len()).find_map(|i| {
+            let on = |o: &&Object| o.phys.as_ref().and_then(|p| p.water.as_ref()).is_some_and(|w| w.floats.iter().any(|f| f.obj == i));
+            self.objects.iter().find(on).map(|o| (o, i))
+        })
     }
 
     fn has_clear_liquid(&self) -> bool {

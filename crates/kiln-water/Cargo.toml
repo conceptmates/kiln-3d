@@ -1,0 +1,11 @@
+[package]
+name = "kiln-water"
+description = "Kiln water: a wind sea from its spectrum (three FFT bands) and big waves that curl over and break along their crest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Threads for the bands and the vertices (MIT OR Apache-2.0).
+rayon = "1"

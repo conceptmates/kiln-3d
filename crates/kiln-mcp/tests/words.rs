@@ -223,6 +223,9 @@ const MEANS: &[(&str, &str)] = &[
     ("mat Red index_of_refraction=1.33", "mat Red ior=1.33"),
     ("mat Red transmission_weight=0.8", "mat Red transmission=0.8"),
     ("mat Red coat_weight=0.5", "mat Red clearcoat=0.5"),
+    ("mat Red sheen_weight=0.5", "mat Red sheen=0.5"),
+    // the same word in the units and defaults of OpenPBR
+    ("mat Red openpbr coat_weight=0.5", "mat Red metal=0 rough=0.3 ior=1.5 specular=1 clearcoat=0.5 clearcoat_rough=0 clearcoat_ior=1.6 clearcoat_dark=1 base=0.8,0.8,0.8"),
     ("mat Red clearcoatRoughness=0.1", "mat Red clearcoat_rough=0.1"),
     ("mat Red anisotropy=0.6", "mat Red aniso=0.6"),
     ("mat Red emissive=0.5,0.2,0", "mat Red emit=0.5,0.2,0"),

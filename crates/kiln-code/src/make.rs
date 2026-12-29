@@ -70,7 +70,7 @@ pub(crate) fn shape_of(kw: &str) -> Option<&'static Preset> {
 }
 
 /// Calls that are not `.kiln` statements.
-const OWN: &[&str] = &["copies", "key", "kiln", "image", "blob"];
+const OWN: &[&str] = &["copies", "key", "kiln", "image", "blob", "gear"];
 
 /// Calls that change a shape made before: name, keys (all numbers, but `side`), an example.
 const BRUSH: &[&str] = &["at", "r", "by", "dir"];
@@ -86,6 +86,12 @@ const SHAPING: &[(&str, &[&str], &str)] = &[
         "inset(Box, 0.08, depth=-0.04, side=top)",
     ),
     ("remesh", &["size"], "remesh(Clay, 0.02)"),
+    ("hull", &["keep"], "hull(A, B), or obj(mesh=hull(points))"),
+    (
+        "wrap",
+        &["by", "dir", "around", "keep"],
+        "wrap(Label, Vase, 0.002, around=z)",
+    ),
     ("push", BRUSH, "push(Clay, at=[0, 0, 1], r=0.3, by=0.1)"),
     ("inflate", BRUSH, "inflate(Clay, at=[0, 0, 1], r=0.3, by=0.05)"),
     ("smooth", BRUSH, "smooth(Clay, at=[0, 0, 1], r=0.3)"),
@@ -105,9 +111,16 @@ const SHAPING: &[(&str, &[&str], &str)] = &[
     ),
 ];
 
+const GEAR: &[&str] = &["teeth", "r", "h", "hole", "helix", "cone", "ring"];
+
 /// Names a block may still use for its own functions: files from before these calls keep working.
 pub(crate) fn is_shaping(kw: &str) -> bool {
     SHAPING.iter().any(|s| s.0 == kw)
+}
+
+/// The same for the words of a sea: `fn wave(u, v)` stood in many a block before.
+pub(crate) fn may_be_own(kw: &str) -> bool {
+    is_shaping(kw) || matches!(kw, "water" | "wave" | "float" | "gear")
 }
 
 pub(crate) fn is_statement(kw: &str) -> bool {
@@ -214,7 +227,7 @@ pub(crate) fn key(kw: &str, k: &str) -> Result<(String, Want), (String, String)>
         };
         if keys.contains(&c) {
             let w = match c {
-                "side" | "axis" => Want::Text,
+                "side" | "axis" | "around" => Want::Text,
                 "at" => Want::Any,
                 "dir" | "n" => Want::Vec,
                 "by" if kw == "lattice" => Want::Any,
@@ -226,6 +239,15 @@ pub(crate) fn key(kw: &str, k: &str) -> Result<(String, Want), (String, String)>
             format!("no key '{k}' on {kw}"),
             format!("{how}; keys: {}", keys.join(" ")),
         ));
+    } else if kw == "gear" {
+        let c = if k == "radius" { "r" } else { k };
+        return match GEAR.iter().find(|x| **x == c) {
+            Some(c) => Ok(((*c).into(), Want::Num)),
+            None => Err((
+                format!("no key '{k}' on gear"),
+                format!("obj(mesh=gear(24, r=0.3, h=0.08), pos=.., mat=..); keys: {}", GEAR.join(" ")),
+            )),
+        };
     } else if kw == "blob" {
         return match k {
             "r" | "radius" => Ok(("r".into(), Want::Any)),
@@ -501,6 +523,21 @@ fn unique(set: &mut HashSet<String>, base: String) -> String {
 struct Call<'a> {
     site: &'a Site,
     vals: &'a [Val],
+}
+
+/// The name a call begins with, if it has one, and its other plain values.
+fn named<'a: 'b, 'b>(
+    c: &'b Call<'a>,
+) -> (Option<String>, std::iter::Peekable<impl Iterator<Item = (&'a Val, usize)> + 'b>) {
+    let mut p = c.plain().peekable();
+    let name = match p.peek() {
+        Some((Val::Str(s), _)) => Some(s.clone()),
+        _ => None,
+    };
+    if name.is_some() {
+        p.next();
+    }
+    (name, p)
 }
 
 impl<'a> Call<'a> {
@@ -929,6 +966,9 @@ impl<'a> Maker<'a> {
             }
             "copies" => self.copies(&c, things),
             "blob" => self.blob(&c),
+            "gear" => self.gear(&c),
+            // of points it is a mesh, of shapes a change of the first
+            "hull" if c.plain().any(|(v, _)| matches!(v, Val::Vec(_) | Val::Vecs(_) | Val::Nums(_))) => self.hull(&c),
             _ if is_shaping(kw) => self.reshape(kw, &c, things),
             _ if shape_of(kw).is_some() => self.shape(kw, i, &c, things, first),
             _ => {
@@ -1311,15 +1351,7 @@ impl<'a> Maker<'a> {
     fn blob(&mut self, c: &Call) -> R<Thing> {
         let at = c.site.at;
         let usage = "obj(mesh=blob(points, r=0.3), mat=Red); r= one radius, or a list of them";
-        let mut p = c.plain().peekable();
-        let name = match p.peek() {
-            Some((Val::Str(s), _)) => {
-                let s = s.clone();
-                p.next();
-                Some(s)
-            }
-            _ => None,
-        };
+        let (name, mut p) = named(c);
         let ps: Vec<[f64; 3]> = mesh::points(p.next(), "points")?
             .iter()
             .map(|p| p.map(f64::from))
@@ -1355,25 +1387,80 @@ impl<'a> Maker<'a> {
             );
         }
         let (v, n, t) = shape::blob(&ps, &r, cell).map_err(|(m, h)| CodeError::new(at, m, h))?;
+        let d = MeshData {
+            prims: vec![PrimData {
+                positions: v,
+                normals: n,
+                indices: t,
+                ..PrimData::default()
+            }],
+        };
+        self.made(name, "blob", d, at)
+    }
+
+    /// `obj(mesh=hull(points))`: the tightest skin around them.
+    fn hull(&mut self, c: &Call) -> R<Thing> {
+        let at = c.site.at;
+        let (name, mut p) = named(c);
+        let ps: Vec<[f64; 3]> = mesh::points(p.next(), "points")?
+            .iter()
+            .map(|p| p.map(f64::from))
+            .collect();
+        if ps.len() > 100_000 {
+            return bad(at, "hull takes up to 100000 points", "obj(mesh=hull(points))");
+        }
+        let d = shape::hull(&ps).map_err(|(m, h)| CodeError::new(at, m, h))?;
+        self.made(name, "hull", d, at)
+    }
+
+    /// `obj(mesh=gear(24, r=0.3, h=0.08))`: a gear wheel around z.
+    fn gear(&mut self, c: &Call) -> R<Thing> {
+        let at = c.site.at;
+        let usage = "obj(mesh=gear(24, r=0.3, h=0.08, hole=0.05), mat=Steel)";
+        let (name, mut p) = named(c);
+        let teeth = match p.next() {
+            Some((Val::Num(n), _)) => Some(*n),
+            None => c.num("teeth")?,
+            Some((_, at)) => return bad(at, "gear begins with the number of teeth", usage),
+        };
+        let (Some(teeth), Some(r), Some(h)) = (teeth, c.num("r")?, c.num("h")?) else {
+            return bad(at, "gear needs its number of teeth, r= and h=", usage);
+        };
+        let (cone, ring, helix) = (c.num("cone")?, c.num("ring")?, c.num("helix")?);
+        let hole = c.num("hole")?;
+        if [cone, ring, helix].iter().flatten().count() > 1 || ring.is_some() && hole.is_some() {
+            return bad(at, "gear takes one of helix=, cone= and ring=, and no hole= with ring=", usage);
+        }
+        if r <= 0.0 || !(1.0..=200.0).contains(&teeth) {
+            return bad(at, "gear needs up to 200 teeth and r= above 0", usage);
+        }
+        let g = shape::Gear {
+            teeth: teeth.round() as usize,
+            r,
+            h,
+            hole: hole.unwrap_or(0.0),
+            helix: helix.unwrap_or(0.0),
+            cone,
+            ring,
+        };
+        let d = shape::gear(&g).map_err(|(m, h)| CodeError::new(at, m, h))?;
+        self.made(name, "gear", d, at)
+    }
+
+    /// A mesh a call made, under its own name or `City.gear`.
+    fn made(&mut self, name: Option<String>, kind: &str, d: MeshData, at: usize) -> R<Thing> {
         let name = match name {
             Some(n) if !self.meshes.insert(n.clone()) => {
                 return bad(at, format!("second mesh '{n}'"), "names are unique")
             }
             Some(n) => n,
-            None => unique(&mut self.meshes, format!("{}.blob", self.block)),
+            None => unique(&mut self.meshes, format!("{}.{kind}", self.block)),
         };
         let id = self.out.alloc_id();
         self.out.meshes.push(Mesh {
             id,
             name: name.clone(),
-            src: MeshSrc::Inline(Box::new(MeshData {
-                prims: vec![PrimData {
-                    positions: v,
-                    normals: n,
-                    indices: t,
-                    ..PrimData::default()
-                }],
-            })),
+            src: MeshSrc::Inline(Box::new(d)),
             mats: vec![],
             targets: vec![],
             extras: Extras::new(),
@@ -1420,6 +1507,59 @@ impl<'a> Maker<'a> {
                 op: Op::Solid(s),
                 tools,
                 keep: on("keep", false)?,
+                at,
+            });
+            return Ok(Thing { name: who.clone() });
+        }
+        if kw == "hull" {
+            let mut tools = vec![];
+            for (v, at) in p {
+                tools.extend(self.names_of(v, at, things)?);
+            }
+            if tools.contains(who) {
+                return bad(at, format!("'{who}' with itself"), *usage);
+            }
+            self.fix.push(Fix::Shape {
+                who: who.clone(),
+                op: Op::Hull,
+                tools,
+                keep: on("keep", false)?,
+                at,
+            });
+            return Ok(Thing { name: who.clone() });
+        }
+        if kw == "wrap" {
+            let Some((v, vat)) = p.next() else {
+                return bad(at, "wrap needs the shape it goes on", *usage);
+            };
+            let tools = self.names_of(v, vat, things)?;
+            if tools.len() != 1 || tools[0] == *who {
+                return bad(vat, "wrap goes on one other shape", *usage);
+            }
+            let by = match p.next() {
+                None => c.num("by")?.unwrap_or(0.0),
+                Some((Val::Num(v), _)) => *v,
+                Some((_, at)) => return bad(at, "by= must be a number", *usage),
+            };
+            let around = match c.get("around") {
+                None => None,
+                Some((Val::Str(s), at)) => match s.as_str() {
+                    "x" => Some([1.0, 0.0, 0.0]),
+                    "y" => Some([0.0, 1.0, 0.0]),
+                    "z" => Some([0.0, 0.0, 1.0]),
+                    _ => return bad(at, format!("unknown axis '{s}'"), "valid: x y z"),
+                },
+                Some((_, at)) => return bad(at, "around= is a word", *usage),
+            };
+            let dir = c.vec("dir")?;
+            if dir.is_some() && around.is_some() {
+                return bad(at, "wrap takes dir= or around=", *usage);
+            }
+            self.fix.push(Fix::Shape {
+                who: who.clone(),
+                op: Op::Wrap { by, dir, around },
+                tools,
+                keep: on("keep", true)?,
                 at,
             });
             return Ok(Thing { name: who.clone() });

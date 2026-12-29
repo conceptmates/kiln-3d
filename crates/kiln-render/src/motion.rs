@@ -283,29 +283,47 @@ pub(crate) struct Thing {
     pub rect: Option<[f32; 4]>,
 }
 
+/// Boxes around points as the picture shows them, focus blur counted in.
+pub(crate) struct Around<'a> {
+    cam: &'a Camera,
+    basis: (Vec3, Vec3, Vec3),
+    size: [f32; 2],
+    spread: f32,
+}
+
+impl<'a> Around<'a> {
+    pub fn new(cam: &'a Camera, w: u32, h: u32) -> Around<'a> {
+        let size = [w.max(1) as f32, h.max(1) as f32];
+        let spread = cam.aperture_radius() * size[1] / (cam.fov_y_deg.to_radians() * 0.5).tan().max(1e-3) * 0.5;
+        Around { cam, basis: cam.basis(), size, spread }
+    }
+
+    /// `rect` made large enough for `p`, a place in the world.
+    pub fn with(&self, rect: Option<[f32; 4]>, p: Vec3) -> [f32; 4] {
+        let [w, h] = self.size;
+        // what lies in part behind the camera can be anywhere
+        let mut r = [0.0, 0.0, w, h];
+        if let Some([x, y]) = project(self.cam, &self.basis, w, h, p) {
+            let z = (p - self.cam.pos).dot(self.basis.2).max(self.cam.z_near.max(1e-3));
+            let blur = self.spread * (1.0 / z - 1.0 / self.cam.focus_distance.max(1e-3)).abs();
+            r = [x - blur, y - blur, x + blur, y + blur];
+        }
+        rect.map_or(r, |a| [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])])
+    }
+}
+
 /// Every object over the `states` of one shutter (at least one).
 pub(crate) fn things(scene: &Scene, spec: &DeformSpec, cam: &Camera, states: &[FrameDeltas], w: u32, h: u32) -> Vec<Thing> {
     use std::hash::{Hash, Hasher};
-    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
-    let basis = cam.basis();
     let place: Vec<std::collections::HashMap<u32, Mat4>> = states.iter().map(|d| d.transforms.iter().copied().collect()).collect();
     let seen: Vec<std::collections::HashMap<u32, bool>> = states.iter().map(|d| d.visibility.iter().copied().collect()).collect();
     let bent: std::collections::HashMap<usize, &jolteon_gpu::DeformMesh> = spec.meshes.iter().map(|m| (m.object, m)).collect();
-    let spread = cam.aperture_radius() * h / (cam.fov_y_deg.to_radians() * 0.5).tan().max(1e-3) * 0.5;
+    let around = Around::new(cam, w, h);
     let one = |(oi, o): (usize, &jolteon_ir::SceneObject)| {
         let mut key = std::hash::DefaultHasher::new();
         let mut rect: Option<[f32; 4]> = None;
         let mesh = scene.meshes.get(o.mesh_idx);
-        let mut add = |p: Vec3| {
-            // what lies in part behind the camera can be anywhere
-            let mut r = [0.0, 0.0, w, h];
-            if let Some([x, y]) = project(cam, &basis, w, h, p) {
-                let z = (p - cam.pos).dot(basis.2).max(cam.z_near.max(1e-3));
-                let blur = spread * (1.0 / z - 1.0 / cam.focus_distance.max(1e-3)).abs();
-                r = [x - blur, y - blur, x + blur, y + blur];
-            }
-            rect = Some(rect.map_or(r, |a| [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])]));
-        };
+        let mut add = |p: Vec3| rect = Some(around.with(rect, p));
         for (d, (place, seen)) in states.iter().zip(place.iter().zip(&seen)) {
             let m = place.get(&(oi as u32)).copied().unwrap_or(o.transform);
             let visible = seen.get(&(oi as u32)).copied().unwrap_or(o.visible);

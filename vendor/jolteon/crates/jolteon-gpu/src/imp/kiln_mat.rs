@@ -529,7 +529,8 @@ impl GpuContext {
         use crate::upload::{kiln_build, kiln_parts, kiln_trial, BUILDS, PARTS};
         // one build for all pictures of a scene: what an earlier one needed stays (`Session::load` starts anew)
         let need = kiln_parts(scene, gpu.kiln_particles, kiln_trial(|k| std::env::var_os(k).is_some())) | BUILDS[self.kiln_build.get()].1;
-        let build = if self.kiln_whole.get() { BUILDS.len() - 1 } else { kiln_build(need) };
+        // the whole one is the last but one; water needs the last (k110)
+        let build = kiln_build(if self.kiln_whole.get() { need | BUILDS[BUILDS.len() - 2].1 } else { need });
         if std::env::var_os("JOLTEON_PROFILE").is_some() && (build != self.kiln_build.get() || build == 0) {
             let parts: Vec<&str> = PARTS.iter().enumerate().filter(|(i, _)| need >> i & 1 == 1).map(|(_, p)| p.0).collect();
             eprintln!("path tracer: {}, the scene needs [{}]", BUILDS[build].0, parts.join(", "));

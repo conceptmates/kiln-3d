@@ -47,6 +47,9 @@ pub fn run(
         return as_usual("code that moves corners is made frame by frame".into());
     }
     let low = crate::geolower::lowered(s, dir).0;
+    if low.has_sea() {
+        return as_usual("a sea goes on to the horizon and moves".into());
+    }
     let mut assets = Assets::new(dir);
     let moves = far::Moves::new(&low, &mut assets);
     let mut f = match far::plan(&low, &moves, frames, [req.w, req.h], want, &mut assets) {
@@ -139,7 +142,7 @@ fn pays(s: &Scene, dir: &Path, frames: &[i32], req: &FrameReq, layers: bool) -> 
     let low = crate::geolower::lowered(s, dir).0;
     let mut cache = kiln_oracle::geo::MeshCache::new(dir);
     let moves = far::Moves::new(&low, &mut cache.assets);
-    if moves.looks || !moves.lamps.is_empty() || low.objects.iter().any(|o| o.phys.as_ref().is_some_and(|p| p.smoke.is_some())) {
+    if moves.looks || !moves.lamps.is_empty() || low.has_sea() || low.objects.iter().any(|o| o.phys.as_ref().is_some_and(|p| p.smoke.is_some())) {
         return None;
     }
     let f = far::plan(&low, &moves, frames, [req.w, req.h], 0.0, &mut cache.assets).ok()?;

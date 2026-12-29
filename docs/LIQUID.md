@@ -50,10 +50,17 @@ liquid Water: simulated in 63.6 s (54.9 s drops, 8.7 s surface): 11895 drops of 
 ```
 
 A film or another job says `simulating liquid Water, frame 37 of 120` while it waits for that, and `wait jobs=<id> stop=true`
-ends it within a frame. Over MCP a single picture that is waited for says so after 20 s; the simulation goes on, and a later call finds it.
+ends it within a few seconds. Over MCP a single picture that is waited for says so after 20 s; the simulation goes on, and a later call finds it.
 
 The result lies in `.kiln-cache/phys` and is used again until the line, its things, gravity or the frames change; a new
 material or camera costs nothing (one exception: `disp=`, see below). All liquids of a project have 512 MB there, and what was not used for longest goes first. The scene's own always stay.
+A film opens one frame at a time: a long one needs room on the disk, not more memory.
+
+In a `pt` film with `render still=auto` a liquid counts as something that moves: where its surface changes, its place in the
+picture and all of the glass it touches are traced again.
+
+While the shutter is open (`render shutter=`) every point of the surface goes on with the speed of the drops around it, and
+at a wall with the wall: a stream is drawn out by its fall, in `fast` and in `pt`.
 
 ## Limits
 - `fast` sees through glass to the first thing that is not glass, so real glass would hide the water in it. Things of clear
@@ -79,9 +86,9 @@ material or camera costs nothing (one exception: `disp=`, see below). All liquid
   `relief=`): it stands between the stones as if they were flat.
 - `disp=` cuts a mesh as fine as the camera needs it, so with such a thing in the box a moved camera makes the liquid anew.
   Name a simpler thing in `around=`, or place the camera first.
-- It does not push things: a cork does not float, a body feels nothing. Two liquids do not meet.
-- No foam, no bubbles, no motion blur. Things that change their shape (cloth, skin) count as they stand in their mesh.
-- For a cup, a bowl or a bath, not for a sea.
+- It does not push things: a cork does not float, a body feels nothing. Two liquids do not meet, nor a liquid and a sea.
+- No foam, no bubbles. Things that change their shape (cloth, skin) count as they stand in their mesh.
+- For a cup, a bowl or a bath; a sea is a `water` line ([WATER.md](WATER.md)).
 - Blender engines and glTF get no liquid; the render says so.
 
 The method: position based fluids in small steps (Macklin and Müller 2013), a surface from averaged drops (Zhu and

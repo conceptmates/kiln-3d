@@ -1062,6 +1062,7 @@ fn load_gltf_core<'a>(
                 if let Some(r) = an.get("anisotropyRotation").and_then(|v| v.as_f32()) { pbr.specular_rotation = r / std::f32::consts::TAU; }
             }
             if let Some(ir) = ext.get("KHR_materials_iridescence") {
+                (pbr.thin_film_ior, pbr.thin_film_thickness_nm) = (1.3, 400.0); // kiln patch k223: as the extension says
                 if let Some(f) = ir.get("iridescenceFactor").and_then(|v| v.as_f32()) { pbr.thin_film_weight = f; }
                 if let Some(ior) = ir.get("iridescenceIor").and_then(|v| v.as_f32()) { pbr.thin_film_ior = ior; }
                 if let Some(th) = ir.get("iridescenceThicknessMaximum").and_then(|v| v.as_f32()) { pbr.thin_film_thickness_nm = th; }
@@ -1094,6 +1095,16 @@ fn load_gltf_core<'a>(
         if pbr.transmission_weight > 0.0 && extras.and_then(|e| e.get("jolteon_glass_tint")).and_then(|v| v.as_bool()).unwrap_or(false) {
             pbr.flags |= jolteon_ir::LOBE_GLASS_TINT;
             pbr.transmission_color = pbr.base_color.map(|c| c.clamp(0.0, 1.0).sqrt());
+        }
+        // kiln patch k223: the layers that glTF has no words for
+        if let Some(l) = extras.and_then(|e| e.get("jolteon_layers")) {
+            if let Some(c) = l.get("coat_color").and_then(JVal::as_vec3) { pbr.coat_color = c; }
+            if let Some(v) = l.get("coat_ior").and_then(JVal::as_f32) { pbr.coat_ior = v; }
+            if let Some(v) = l.get("matte").and_then(JVal::as_f32) { pbr.base_diffuse_roughness = v; }
+            if let Some(v) = l.get("coat_dark").and_then(JVal::as_f32) {
+                pbr.coat_darkening = v.clamp(0.0, 1.0);
+                pbr.flags |= jolteon_ir::LOBE_OPEN_COAT;
+            }
         }
         // kiln patch k118: window glass
         if pbr.transmission_weight > 0.0 && extras.and_then(|e| e.get("jolteon_clear_shadow")).and_then(|v| v.as_bool()).unwrap_or(false) {

@@ -20,7 +20,8 @@ pub fn lowered<'a>(s: &'a Scene, dir: &Path, anim: &Anim, frame: f32, cache: &mu
 
 /// Skinned meshes and things a bone holds, put at their place in the world at `frame` and taken off their parent. `low` is
 /// `pre` posed for this one frame only: a figure that travels would slide as one stiff piece while the shutter is open, the
-/// foot it stands on too. The figure keeps its keys, for the cameras and things that follow it.
+/// foot it stands on too. The figure keeps its keys, for the cameras and things that follow it. What stands on something
+/// that moves, a rider on a board, goes on with that.
 pub fn still(low: &mut Scene, pre: &Scene, anim: &Anim, frame: f32) {
     let goes = |t: &kiln_ir::Track| matches!(t.prop, Prop::Pos | Prop::Rot | Prop::Quat | Prop::Scale);
     let keyed = |id| anim.tracks.get(&id).is_some_and(|t| t.iter().any(goes));
@@ -38,8 +39,18 @@ pub fn still(low: &mut Scene, pre: &Scene, anim: &Anim, frame: f32) {
         }
     }
     let worlds = anim.pose(low, frame);
+    // the armature of a part, and what that stands on, if it moves
+    let carrier = |id| {
+        let o = pre.object(id)?;
+        let arm = pre.object(o.parent.filter(|_| o.parent_bone.is_some()).or(o.armature)?)?;
+        arm.parent.filter(|p| pre.object(*p).is_some_and(travels))
+    };
     for id in parts {
         let (Some(w), Some(o)) = (worlds.get(&id), low.objects.iter_mut().find(|o| o.id == id)) else { continue };
+        let on = carrier(id);
+        let back = on.and_then(|p| kiln_ir::math::mat4_affine_inverse(worlds.get(&p)?));
+        let (w, on) = back.map_or((*w, None), |b| (kiln_ir::math::mat4_mul(&b, w), on));
+        let w = &w;
         let mut xf = transform_of(w);
         // a new size grows fur again: no noise in it from frame to frame
         xf.scale = xf.scale.map(|v| (v * 1e4).round() / 1e4);
@@ -48,7 +59,7 @@ pub fn still(low: &mut Scene, pre: &Scene, anim: &Anim, frame: f32) {
         if off > 1e-3 * w.iter().flatten().fold(1.0, |m: f64, v| m.max(v.abs())) {
             continue;
         }
-        (o.xf, o.parent) = (xf, None);
+        (o.xf, o.parent, o.parent_bone) = (xf, on, None);
         for c in &mut low.clips {
             c.tracks.retain(|t| t.target != id || !goes(t));
         }
@@ -136,7 +147,7 @@ mod tests {
         let s = kiln_io::geo::lowered(&s, &mut a).0;
         assert!(has_rig(&s));
         let all = poured(&s, &Anim::load(&s, &mut a), &dir).unwrap();
-        let least = |f: usize| all[0].frames[f].pos.iter().map(|p| p[2]).fold(f32::MAX, f32::min);
+        let least = |f: usize| all[0].frames.get(f).unwrap().pos.iter().map(|p| p[2]).fold(f32::MAX, f32::min);
         assert!(least(0) > 0.99 && least(20) < 0.9, "{} {}", least(0), least(20));
         std::fs::remove_dir_all(&dir).unwrap();
     }

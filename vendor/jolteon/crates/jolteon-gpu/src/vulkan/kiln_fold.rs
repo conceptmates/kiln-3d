@@ -281,7 +281,8 @@ mod tests {
             let code = words(name);
             let sizes = BUILDS.map(|b| read(&fold(&code, b.1).unwrap()).unwrap().len());
             eprintln!("{name}: {} instructions, builds {sizes:?}", read(&code).unwrap().len());
-            assert!(sizes[0] * 3 < sizes[5] && sizes.iter().all(|n| *n <= sizes[5]), "{sizes:?}");
+            let most = sizes[sizes.len() - 1];
+            assert!(sizes[0] * 3 < sizes[5] && sizes[5] < most && sizes.iter().all(|n| *n <= most), "{sizes:?}");
         }
     }
 
@@ -307,7 +308,7 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(&dir).unwrap();
-        eprintln!("12 builds are valid");
+        eprintln!("{} builds are valid", NAMES.len() * BUILDS.len());
     }
 
     /// Code with something unknown in it stays as it was, apart from the constant.

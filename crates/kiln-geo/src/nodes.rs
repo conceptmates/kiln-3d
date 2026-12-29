@@ -63,6 +63,8 @@ const fn i(key: &'static str, ty: Ty, def: Def, bl: &'static str) -> In {
 }
 
 pub const FILL: &[&str] = &["none", "ngon", "tris"];
+pub const DELAUNAY: &[&str] = &["full", "inside", "holes"];
+pub const RULE: &[&str] = &["evenodd", "nonzero"];
 pub const SPACE: &[&str] = &["original", "relative"];
 pub const RTYPE: &[&str] = &["float", "vector", "int", "bool"];
 pub const LINE_MODE: &[&str] = &["offset", "end"];
@@ -857,6 +859,17 @@ pub const SPECS: &[Spec] = &[
         outs: &[("mesh", Geo)],
         help: "flat face inside each closed curve",
     },
+    Spec {
+        kind: "delaunay",
+        blender: "GeometryNodeDelaunayTriangulation",
+        ins: &[
+            i("geo", Geo, None, "Geometry"),
+            i("mode", Enum(DELAUNAY), E("full"), "Mode"),
+            i("rule", Enum(RULE), E("evenodd"), "Fill Rule"),
+        ],
+        outs: &[("mesh", Geo), ("crossing", Bool)],
+        help: "even flat triangles between points, along edges, faces and curves; crossing = where two edges met",
+    },
 ];
 
 /// Spec of a kind.
@@ -932,6 +945,8 @@ pub fn help() -> String {
 pub fn bl_enum(kind: &str, key: &str) -> &'static [(&'static str, &'static str)] {
     match (kind, key) {
         (_, "fill") => &[("none", "NONE"), ("ngon", "NGON"), ("tris", "TRIANGLE_FAN")],
+        ("delaunay", "mode") => &[("full", "Full"), ("inside", "Inside"), ("holes", "Inside With Holes")],
+        ("delaunay", "rule") => &[("evenodd", "Even-Odd"), ("nonzero", "Non-Zero")],
         (_, "space") => &[("original", "ORIGINAL"), ("relative", "RELATIVE")],
         ("random", "type") => &[
             ("float", "FLOAT"),
@@ -1063,6 +1078,7 @@ pub fn bl_out(kind: &str, key: &str) -> &'static str {
         ("raycast", "dist") => "Hit Distance",
         ("raycast", "value") => "Attribute",
         ("sample_surface", "valid") => "Is Valid",
+        (_, "crossing") => "Intersection Points",
         (_, "top") => "Top",
         (_, "side") => "Side",
         (_, "fac") => "Factor",

@@ -145,11 +145,14 @@ pub fn asset(b: &[u8]) -> Result<Asset, Error> {
 /// Write the visible meshes of `s` to `out` (`.obj`, `.stl` or `.ply`), as they stand on the first frame; the files.
 pub fn export_mesh(s: &kiln_ir::Scene, assets: &mut glb::Assets, out: &Path) -> Result<Vec<String>, Error> {
     let kind = out.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    // no file of these kinds takes a liquid or smoke: a box would stand there
+    // no file of these kinds takes a liquid, smoke or a sea: a box or a speck would stand there
     let dry = crate::liquid::without(s);
     let (mut low, _) = crate::phys::lowered_all(&dry, assets)?;
     if !assets.gas.is_empty() {
         crate::gas::hide(&assets.gas, low.to_mut());
+    }
+    if !assets.seas.is_empty() {
+        crate::water::hide(&assets.seas, low.to_mut());
     }
     let e = crate::export::export(&low, assets)?;
     let mut m = model(&asset(&e.glb)?);

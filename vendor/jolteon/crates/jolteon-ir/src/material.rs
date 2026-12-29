@@ -29,6 +29,8 @@ pub const LOBE_FOG_IN: u32 = 1 << 20;
 pub const LOBE_GRAPH_GLASS: u32 = 1 << 21;
 /// kiln patch k188: with [`LOBE_GRAPH_GLASS`]: the graph makes all of it glass, not only a part.
 pub const LOBE_ALL_GLASS: u32 = 1 << 22;
+/// kiln patch k223: the coat darkens and roughens what lies under it as in the OpenPBR specification (`coat_darkening` is its weight).
+pub const LOBE_OPEN_COAT: u32 = 1 << 23;
 
 /// Legacy Blender Glossy reflects a constant RGB tint at every angle.
 pub const LOBE_GLOSSY_TINT: u32 = 1 << 13;
@@ -156,7 +158,7 @@ pub const PATH_SPECTRAL_BANDS: [(f32, Vec3); 12] = [
 
 impl OpenPbrParams {
     pub fn recompute_flags(&mut self) {
-        let mut f = self.flags & (LOBE_THIN_WALLED | LOBE_UNLIT | LOBE_ALPHA_MASK | LOBE_ALPHA_BLEND | LOBE_DOUBLE_SIDED | LOBE_GLOSSY_TINT | LOBE_ASHIKHMIN_VELVET | LOBE_MIXED_GLOSSY | LOBE_CULL_BACK | LOBE_VERTEX_COLOR | LOBE_GLASS_TINT | LOBE_CLEAR_SHADOW | LOBE_FOG_IN);
+        let mut f = self.flags & (LOBE_THIN_WALLED | LOBE_UNLIT | LOBE_ALPHA_MASK | LOBE_ALPHA_BLEND | LOBE_DOUBLE_SIDED | LOBE_GLOSSY_TINT | LOBE_ASHIKHMIN_VELVET | LOBE_MIXED_GLOSSY | LOBE_CULL_BACK | LOBE_VERTEX_COLOR | LOBE_GLASS_TINT | LOBE_CLEAR_SHADOW | LOBE_FOG_IN | LOBE_OPEN_COAT);
         if self.base_metalness > 1e-4 { f |= LOBE_METAL; }
         if self.transmission_weight > 1e-4 || self.diffuse_transmission_weight > 1e-4 { f |= LOBE_TRANSMISSION; }
         if self.coat_weight > 1e-4 { f |= LOBE_COAT; }
@@ -923,6 +925,8 @@ pub struct MaterialTextures {
     pub kiln_coat_scale: f32,
     /// kiln patch k83: subsurface scattering (Principled Subsurface, "Random Walk"): mean free path per channel in
     /// metres, weight, anisotropy. Weight 0 = off.
+    /// kiln patch k110: weight -1 = water: light scattered per metre instead of the free path (absorption is
+    /// `transmission_color` at `transmission_depth`), and the mesh carries its hidden slopes (`GpuVertex.attr.z`).
     pub kiln_sss: [f32; 5],
     /// kiln patch k86: a body of fog instead of a surface, [`crate::KilnFogBody::volume`]. Density 0 = a surface.
     pub kiln_volume: [f32; 11],

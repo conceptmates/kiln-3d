@@ -29,6 +29,7 @@ pub mod matgraph;
 pub mod noise;
 pub mod paint;
 pub mod particles;
+pub mod water;
 pub mod phys;
 mod scene;
 mod select;

@@ -23,6 +23,7 @@ mat Tex base_tex=a.png mr_tex=a.png normal_tex=a.png ao_tex=a.png emit_tex=a.png
 shader wood(scale=1, dark=#2b1a10) { n = noise(obj, scale=4*scale); base = ramp(n, dark, #8a6a4a) }
 shader Spare(k=1) { base = noise(obj, scale=k) }
 mat Haze volume=3 volume_noise=0.3 volume_color=0.5,0.6,0.7
+mat Silk sheen=0.5 film=400
 mat Planks wood(scale=2) rough=0.4 # of the shed
 mat Bark {
   // the grain (along z
@@ -102,6 +103,10 @@ particles E from=hit:Rain count=2..3 life=0.2 vel=0,0,1 size=0.01
 smoke Fire pos=0,0,4 fire=1 around=A # camp
 smoke Cloud pos=3,0,4 file=c.vdb soot=0.5
 liquid Milk pos=0,0,6 what=milk pour=0.3 around=A # poured
+water Sea wind=6 color=ocean # open
+water Pond
+wave Sea height=4 # big
+float Rock on=Sea size=3 # adrift
 force Rain turbulence strength=3
 force Rain vortex strength=3
 force E flock
@@ -188,6 +193,7 @@ fn values(ty: &str) -> Vec<String> {
         "goal",
         "lower",
         "Main",
+        "Pond",
         "aces",
         "Lines",
         "A,B",

@@ -8,9 +8,9 @@ STEPS
 6 Each step: edit check=image, look; moving: 3 frames.
 
 TEN SETTINGS THAT HELP
-1 light Key area power=90 pos=-1.6,-1.4,2.3 aim=Hero | 45° aside, 30-50° up. power = 10 x distance² (area), 40 x (point, spot); sun strength=3
+1 light Key area power=120 pos=-2,-2,2 aim=Hero | 45° aside, 30-50° up. power = 10 x distance² (area), 40 x (point, spot); sun strength=3
 2 light Key size=1.5 | size / distance: 0.1 hard, 0.3 natural, 0.6 soft
-3 light Rim area power=80 size=0.4 pos=1,1.6,2 aim=Hero | behind: bright edge
+3 light Rim area power=80 size=0.4 pos=1,2,2 aim=Hero | behind: bright edge
 4 light Fill area power=20 size=2 temp=7500 pos=2,-2,1 aim=Hero | cool, a quarter of Key; Key temp=4000
 5 cam Cam lens=85 aim=Hero | room 24, person 35-50; hero fills 25-50 %
 6 cam Cam focus=Hero fstop=2.8 | portrait 2-4, product 8, wide none
@@ -23,7 +23,7 @@ YOU WANT -> USE
 shape: mesh ball sphere r=0.2 seg=64; obj Hero mesh=ball
 ready-made: add part=mug on=Table; add asset=polyhaven:food_apple_01 at=1,0
 own file: import "car.glb"
-any shape, row: code Row { for i in 0..9 { box(pos=[i,3,0], size=0.3) } }
+any shape, row: code Row { for i in 0..9 { box(pos=[i*2,3,0]) } }
 cut, join, bevel (fuse, shell): code Wall { cut(box(size=[4,0.2,3]), box(size=1)) }
 metal: mat Gold base=1,0.77,0.34 metal=1 rough=0.2
 real surface: mat Oak tex=polyhaven:oak_veneer_01, or a web photo: tex=<link> (photo)
@@ -46,8 +46,9 @@ hinge: joint Door hinge at=0,0,1 axis=0,0,1 (world)
 fur: strands Hero count=2000 length=0.03
 cloth, wind: cloth Flag silk pin=left; physics wind=5,0,0
 rain, smoke, fire: add preset=campfire; particles, force, rule
-water, milk: liquid Water pos=0,0,0.2 pour=0.2
-title, sound, join (own file): strip t text="THE END" frames=1..48 ch=2; seq, sound, time, finish
+water, milk: liquid Water pos=0,0,1 pour=0.2
+sea, boat: water Sea wind=8; wave, float
+title, sound, join (own file): strip t text="END" frames=1..48 ch=2; seq, sound, time, finish
 length: timeline fps=24 frames=1..96
 also: extra, try, save, paint, graph, shader, tune
 

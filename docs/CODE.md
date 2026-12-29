@@ -99,6 +99,12 @@ code House {
 | `shell(A, 0.01, open=true)` | hollow, with a wall of that thickness inwards; `open` takes the flat top away |
 | `inset(A, 0.08, depth=-0.04, side=top)` | a border on each face, the middle moved out or in; `side`: all top bottom front back left right sides |
 | `remesh(A, 0.02)` | one closed skin of even faces of that size, at most 128 along a side |
+| `hull(A, B, ..)` | one skin stretched around all of them, without a dent; of one shape it fills its hollows |
+| `wrap(A, B, 0.002)` | lays A on the surface of B, 2 mm off it; B stays (`keep=false` uses it up) |
+
+`wrap` drops A straight onto B, along `dir=` (from the surface to where you look from) or the way A is nearest. The side of
+A that is nearest to B touches it, the rest keeps its height. `around=z` bends A around B instead, for a label on a bottle:
+its width becomes the way around, so nothing is stretched. Where B is round, A gets the points it needs to stay on it. Engraving is `wrap(Name, Ring, -0.001)`, then `cut(Ring, Name)`.
 
 Sculpting, at a place in the world with a radius; `at=` may be a list of points, one stroke along them:
 
@@ -150,8 +156,26 @@ code Tent {
 }
 ```
 
-Library functions give such records: `lathe extrude sweep tube surface grid fill moved join`; `curve bezier circle`
-give points.
+Library functions give such records: `lathe extrude sweep tube surface grid fill moved join`; `curve bezier circle
+rounded` give points. `rounded(outline, 0.05, seg=6)` rounds the corners of an outline; a point `[x, y, 0.1]` has a radius of
+its own, and two corners that do not fit on their side share it. `closed=false` keeps both ends.
+
+`gear` and `hull` give a mesh: `obj(mesh=gear(24, r=0.24, h=0.06, hole=0.04), mat=Steel)`, `obj(mesh=hull(points))`.
+A gear lies around z with a tooth at +x, and `r=` goes to the middle of its teeth. Two gears fit when `r / teeth` is the same
+and their middles are `r + r` apart; the second is turned by `180 / teeth` degrees if its number of teeth is even.
+`helix=20` leans the teeth (the partner takes -20), `cone=45` makes a bevel gear, `ring=0.05` a ring with its teeth inside.
+
+```kiln
+mat Steel base=0.6,0.6,0.62 metal=1 rough=0.3
+code Drive {
+  obj(Big, mesh=gear(24, r=0.24, h=0.06, hole=0.04), mat=Steel)
+  obj(Small, mesh=gear(12, r=0.12, h=0.06, hole=0.02), pos=[0.36, 0, 0], rot=[0, 0, 15], mat=Steel)
+  plate = rounded([[-0.3, -0.3], [0.55, -0.3], [0.55, 0.3, 0.2], [-0.3, 0.3]], 0.05)
+  obj(Plate, mesh=extrude(plate, 0.02), pos=[0, 0, -0.06], mat=Steel)
+  key(Big, 1, rot=[0, 0, 0]); key(Big, 49, rot=[0, 0, 90])
+  key(Small, 1, rot=[0, 0, 15]); key(Small, 49, rot=[0, 0, -165])
+}
+```
 
 ```kiln
 code Shapes {

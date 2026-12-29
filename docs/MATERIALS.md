@@ -140,6 +140,34 @@ card once. A graph that sets `normal` and wants real relief says how high the su
 
 Their other parameters are in `crates/kiln-mat/src/library.kiln`, which is also a set of examples.
 
+## Layers: sheen, coloured coat, thin film
+Keys on the `mat` line, drawn by fast and pt as Cycles draws them; Blender gets its own sockets of the same name.
+
+| Key | What it is |
+|---|---|
+| `sheen=1 sheen_rough=0.5 sheen_color=1,1,1` | the soft light edge of velvet, felt, dust, peach skin |
+| `clearcoat_color=1,0.5,0.2 clearcoat_ior=1.5` | coloured lacquer: light takes the colour on its way in and out, more at a flat angle |
+| `clearcoat_dark=1` | what lies under the coat looks darker and rougher, as wet or varnished wood does (OpenPBR; Blender has no such switch) |
+| `film=400 film_ior=1.33 film_weight=1` | a film this many nanometres thick: soap, oil on water, tempered steel. Blender always has all of the film |
+| `diffuse_rough=1` | clay, plaster, moon dust: flatter than plain matt (Oren-Nayar) |
+| `dispersion=0.4` | glass that splits light into colours, 20 / Abbe number (pt) |
+| `glass_depth=0.05` | thick glass is darker: light has the colour of `base=` after so many metres inside. Without it every face tints the light. Not in Blender |
+
+glTF files carry sheen, film, dispersion and the glass (`KHR_materials_sheen`, `_iridescence`, `_dispersion`, `_volume`), both ways.
+Their pictures are left out, and the reply says so.
+
+**OpenPBR.** `mat X openpbr ...` takes the names, units and defaults of [OpenPBR 1.1](https://academysoftwarefoundation.github.io/OpenPBR/):
+
+```
+mat Car openpbr base_color=0.5,0.02,0.02 base_metalness=0.6 specular_roughness=0.4 coat_weight=1 coat_color=1,0.8,0.7
+mat Soap openpbr transmission_weight=1 specular_ior=1.33 thin_film_weight=1 thin_film_thickness=0.4
+```
+
+Lengths are centimetres, the film is in micrometres, `emission_luminance` in nits (683 are strength 1). Kiln's own keys and graphs work on
+the same line and go first. The line is kept in Kiln's keys. Not the same as in the specification: Kiln has one colour for the matt,
+the glass and the scattering part and mixes the three by their weights; a coat does not colour light that the surface gives off itself; a film does not
+colour light that goes through glass. Kiln has no `transmission_scatter`, no thin walls and no brushed coat, and says so. MaterialX files (`.mtlx`) are not read.
+
 ## On particles
 `particles ... mat=X` cards and copied objects take graphs too: the particle's colour, opacity and glow go on top of what the
 graph says. `rand` is the copied object's, the same for all its copies; in Blender every copy has its own.

@@ -15,6 +15,16 @@
   <a href="docs/INDEX.md">Docs</a>
 </p>
 
+<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/tokyo.mp4"><img src="docs/img/tokyo_loop.webp" alt="Tokyo: a stairway of red gates, Shibuya crossing from above, stone figures with knitted caps, Skytree, a pagoda at dusk, red lanterns and a lit facade, all rendered by Kiln" width="100%"></a>
+
+*Nothing here was filmed. Agents wrote scripts that build the models, Kiln path traced every picture: 1920x1012, 24 samples, 1 to 10 s a picture on a Mac mini (M6).*
+
+**Real video | Kiln**
+
+<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/tokyo_split.mp4"><img src="docs/img/tokyo_split.webp" alt="Left the real video of Tokyo, right the same shots rendered by Kiln" width="100%"></a>
+
+*Left: [Tokyo, Japan](https://www.youtube.com/watch?v=AcTym3OESBI) by [Around The World 4K](https://www.youtube.com/@aroundtheworld4k). Right: the same shots in Kiln. We only measured the video, no picture of it is in our scenes. [Credits](docs/CREDITS.md)*
+
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/mole.mp4"><img src="docs/img/mole_loop.webp" alt="A young mole gets his first glasses, sees a kitten and laughs, rendered by Kiln" width="100%"></a>
 
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/squirrel.mp4"><img src="docs/img/squirrel_loop.webp" alt="A leap through a misty forest onto a mossy branch, seen through the eyes of a squirrel, rendered by Kiln" width="100%"></a>
@@ -49,8 +59,11 @@ Then ask your agent for a picture or a film. Needs Rust 1.99+, ffmpeg, and Linux
 
 29 December 2026.
 
+- **The sea:** [one line](docs/WATER.md) makes an ocean to the horizon, one more line a big breaking wave with foam and spray. Boats and boards float on it and leave a wake.
 - **A real film to follow:** [`kiln ref`](docs/REF.md) takes your reference video apart shot by shot: a depth map, the camera with its way and lens, a colour graph. Then it holds your render against it, every frame and every pixel, worst shot first.
-- **Files for games:** [`kiln export --game`](docs/CLI.md#a-file-for-a-game-engine) writes one light file for a game engine or a web page: few draw calls, lighter meshes for far away, shapes to bump into. Opened in Godot, three.js and Babylon.js so far.
+- **Files for games:** [`kiln export --game`](docs/CLI.md#a-file-for-a-game-engine) writes one light file for a game engine or a web page: few draw calls, lighter meshes for far away, shapes to bump into, all light painted on if you like. Opened in Godot, three.js and Babylon.js so far.
+- **More shapes in code:** [gears that fit into each other, labels that lie on a bottle, one skin around several shapes](docs/CODE.md), round corners.
+- **Materials by their OpenPBR names:** [`mat X openpbr`](docs/MATERIALS.md) takes the names, units and defaults of that standard.
 - **Your photo as a place:** [`world photo=`](docs/PICTURES.md#a-place-from-one-ordinary-photo) puts a scene into an ordinary photo, with light and ground from it and a camera that fits.
 - **Films that find their own samples:** Kiln [tests](docs/CLI.md#kiln-tune) how few look the same as 64 and draws with those. A frame of our product shots took 0.46 s, with 64 samples 2.6 s; other scenes gain less or nothing.
 - **Many versions at once:** up to 24 in one edit, and [all of them as files](docs/CAMERAS.md#all-of-them-as-files) if you like.

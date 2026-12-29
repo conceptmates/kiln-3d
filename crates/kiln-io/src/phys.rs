@@ -126,7 +126,25 @@ pub fn lowered_all<'a>(
     let (s, _) = crate::code::lowered(s, assets).map_err(|e| Error::Code(e[0].to_string()))?;
     assets.gas.clear();
     assets.liquid.clear();
-    let (s, clouds) = if s.has_phys() {
+    // each sea becomes a speck, and what floats on it gets its keys
+    let (s, seas) = match crate::water::lowered(&s) {
+        (Cow::Owned(o), w) => (Cow::Owned(o), w),
+        _ => (s, vec![]),
+    };
+    assets.seas = seas;
+    let show = |s: &mut Cow<Scene>, on: &[Id], to: bool| {
+        if !on.is_empty() {
+            s.to_mut().objects.iter_mut().filter(|o| on.contains(&o.id)).for_each(|o| o.visible = to);
+        }
+    };
+    let seen = |s: &Scene, of: Vec<Id>| -> Vec<Id> {
+        of.into_iter().filter(|i| s.object(*i).is_some_and(|o| o.visible)).collect()
+    };
+    // nothing falls on the speck of a sea, no liquid flows round it, and no shot goes round it either
+    let mut s = s;
+    let mut hidden = seen(&s, assets.seas.iter().flat_map(|w| [Some(w.host), w.spray]).flatten().collect());
+    show(&mut s, &hidden, false);
+    let (mut s, clouds) = if s.has_phys() {
         let mut b = bake(&s, assets, Cache::Use)?;
         assets.gas = crate::gas::lower(&s, &mut b.scene, assets)?;
         assets.liquid = crate::liquid::lower(&s, &mut b.scene, assets)?;
@@ -136,17 +154,11 @@ pub fn lowered_all<'a>(
     };
     // after the physics: a camera can follow what was simulated
     // a shot goes round no box that stands for a liquid: `cam` and `check` know none either
-    let boxes: Vec<Id> = assets.liquid.iter().map(|f| f.object).collect();
-    let show = |s: &mut Cow<Scene>, on: &[Id], to: bool| {
-        if !on.is_empty() {
-            s.to_mut().objects.iter_mut().filter(|o| on.contains(&o.id)).for_each(|o| o.visible = to);
-        }
-    };
-    let mut s = s;
-    let seen: Vec<Id> = boxes.into_iter().filter(|i| s.object(*i).is_some_and(|o| o.visible)).collect();
-    show(&mut s, &seen, false);
+    let boxes = seen(&s, assets.liquid.iter().map(|f| f.object).collect());
+    show(&mut s, &boxes, false);
+    hidden.extend(boxes);
     let mut s = crate::stage::cameras(s, assets)?;
-    show(&mut s, &seen, true);
+    show(&mut s, &hidden, true);
     Ok((crate::pano::lit(crate::sky::lit(s, assets)?, assets)?, clouds))
 }
 

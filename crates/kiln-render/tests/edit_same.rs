@@ -126,6 +126,7 @@ fn what_is_worked_out_follows_the_edit() {
         Err(e) => return kiln_skip::skip(e),
     };
     let sky = SCENE.replace("color=0.42,0.55,0.8 strength=0.35", "strength=1 sky=true").replace("rot=50,0,-60", "rot=50,0,-60 sky=true");
+    let clouds = sky.replace("strength=1 sky=true", "strength=1 sky=true clouds=0.5");
     let shot = SCENE.replace("cam C pos=0,-5,1.8 rot=76,0,0 lens=35", "cam C shot=medium of=Ball");
     let orbit = format!("{SCENE}move C orbit of=Ball by=60 frames=1..5\n");
     let copies = SCENE
@@ -136,8 +137,9 @@ fn what_is_worked_out_follows_the_edit() {
     std::fs::create_dir_all(&dir).unwrap();
     // the edit, and is the scene loaded again?
     for (text, how, again) in [
-        (&sky, "turn Sun", true),
+        (&sky, "turn Sun", false),
         (&sky, "move Hub", false),
+        (&clouds, "turn Sun", true),
         (&shot, "move Ball", false),
         (&shot, "move Lamp", false),
         (&copies, "move Box2", false),
@@ -167,6 +169,97 @@ fn what_is_worked_out_follows_the_edit() {
         assert!(same(&there, &fresh, req.mode), "{how}: not what a fresh load draws");
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The light of the world (its colour or picture, how strong and how it is turned), one edit after the other in one session, with
+/// others between: it is set in place while its picture stays as large and has a sun or none, as before.
+#[test]
+fn the_light_of_the_world_is_edited_in_place() {
+    let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("{e}"),
+        Err(e) => return kiln_skip::skip(e),
+    };
+    let dir = std::env::temp_dir().join(format!("kiln-world-edit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // blue above, `low` below, a bright patch at column `x` and a sun beside it
+    let picture = |name: &str, w: u32, x: u32, low: [f32; 3], sun: f32| {
+        let px = |i: u32| {
+            let (u, v) = (i % w * 128 / w, i / w * 128 / w);
+            match (u.abs_diff(x), v) {
+                (0, 20) if sun > 0.0 => [sun, 0.9 * sun, 0.7 * sun],
+                (0..12, 14..28) => [3.0, 1.6, 0.6],
+                (_, 0..32) => [0.2, 0.35, 0.7],
+                _ => low,
+            }
+        };
+        let px: Vec<jolteon_ir::Vec3> = (0..w * w / 2).map(px).map(|p| jolteon_ir::Vec3::new(p[0], p[1], p[2])).collect();
+        std::fs::write(dir.join(name), jolteon_cpu::env::encode_radiance_hdr(w, w / 2, &px)).unwrap();
+    };
+    picture("a.hdr", 128, 30, [0.1, 0.09, 0.05], 0.0);
+    picture("b.hdr", 128, 90, [0.05, 0.3, 0.04], 0.0);
+    picture("large.hdr", 256, 60, [0.3, 0.1, 0.04], 0.0);
+    picture("sun.hdr", 256, 40, [0.1, 0.09, 0.05], 900.0);
+    picture("other_sun.hdr", 256, 80, [0.1, 0.09, 0.05], 500.0);
+    let world = "world color=0.42,0.55,0.8 strength=0.35";
+    // the last word: is the scene loaded again?
+    let chain = [
+        ("colour and strength", world, "world color=0.8,0.4,0.2 strength=0.6", false),
+        ("a lamp", "power=60 pos=1,-1,2", "power=90 pos=0.6,-1.2,2", false),
+        ("a picture", "world color=0.8,0.4,0.2 strength=0.6", "world hdri=a.hdr strength=0.8", true),
+        ("its strength and turn", "hdri=a.hdr strength=0.8", "hdri=a.hdr strength=0.5 rot=0,0,70", false),
+        ("another picture", "hdri=a.hdr", "hdri=b.hdr", false),
+        ("paint", "base=0.7,0.1,0.05", "base=0.1,0.6,0.3", false),
+        ("a larger one", "hdri=b.hdr", "hdri=large.hdr", true),
+        ("a sun", "hdri=large.hdr", "hdri=sun.hdr", true),
+        ("another sun", "hdri=sun.hdr strength=0.5", "hdri=other_sun.hdr strength=0.7", false),
+        ("the sun turns", "rot=0,0,70", "rot=0,0,200", false),
+        ("the camera", "pos=0,-5,1.8", "pos=0.4,-5,1.8", false),
+        ("fog", "strength=0.7", "strength=0.7 fog=0.03", true),
+        ("the sun in fog", "rot=0,0,200", "rot=0,0,120", false),
+    ];
+    let mut wrong = vec![];
+    for req in [RenderRequest::pt(96, 64, 4), RenderRequest::fast_final(96, 64, 4)] {
+        let draw = |s: &mut Session| {
+            s.set_frame(2).unwrap();
+            s.reset_history();
+            s.render(&req).unwrap().rgba
+        };
+        let mut text = SCENE.to_string();
+        let mut at = kiln_lang::parse(&text).unwrap();
+        let mut assets = Assets::new(&dir);
+        let id = s.load(&at, &mut assets).unwrap();
+        let mut was = draw(&mut s);
+        for (how, a, b, again) in chain {
+            assert_eq!(text.matches(a).count(), 1, "{how}");
+            text = text.replace(a, b);
+            let to = kiln_lang::parse(&text).unwrap();
+            s.activate(id).unwrap();
+            let r = s.apply(&to, &kiln_ir::diff(&at, &to), &mut assets).unwrap();
+            at = to;
+            if r.reloaded != again {
+                wrong.push(format!("{how}: {r:?}"));
+            }
+            let there = draw(&mut s);
+            // a session of its own: this one keeps the sky it was given
+            let mut new = Session::new().unwrap();
+            new.load(&at, &mut Assets::new(&dir)).unwrap();
+            let fresh = draw(&mut new);
+            if same(&was, &there, req.mode) {
+                wrong.push(format!("{:?}, {how}: does not show", req.mode));
+            }
+            if !same(&there, &fresh, req.mode) {
+                let off = there.iter().zip(&fresh).filter(|(a, b)| a != b).count();
+                let most = there.iter().zip(&fresh).map(|(a, b)| a.abs_diff(*b)).max();
+                wrong.push(format!("{:?}, {how}: {off} values, up to {most:?}", req.mode));
+            }
+            was = there;
+        }
+        s.unload(id).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The picture of a film for a frame, 128x64: a sky that gets brighter, a mark that wanders, dull ground.
@@ -347,7 +440,8 @@ fn what_is_simulated_stays_when_the_edit_does_not_touch_it() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The light of a room (k132) follows edits that stay on the card: a wall that moves, a roof that opens, a lamp, a new colour.
+/// The light of a room (k132) follows edits that stay on the card: a wall that moves, a roof that opens, a lamp, a new colour,
+/// other light outside.
 #[test]
 fn the_light_of_a_room_follows_the_edit() {
     let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -374,9 +468,11 @@ fn the_light_of_a_room_follows_the_edit() {
     let base = kiln_lang::parse(&room).unwrap();
     let req = RenderRequest::fast_final(96, 64, 8);
     let mut wrong = vec![];
-    for how in ["same -", "move Right", "hide Roof", "move Lamp", "paint Wall", "move C"] {
+    for how in ["same -", "move Right", "hide Roof", "move Lamp", "paint Wall", "move C", "world"] {
         let mut to = base.clone();
-        if how != "same -" {
+        if how == "world" {
+            to = kiln_lang::parse(&room.replace("color=0.2,0.5,1 strength=1", "color=1,0.6,0.1 strength=3")).unwrap();
+        } else if how != "same -" {
             edit(&mut to, how);
         }
         let mut assets = Assets::new(".");

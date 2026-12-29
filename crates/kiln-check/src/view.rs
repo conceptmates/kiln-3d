@@ -75,6 +75,8 @@ pub struct Lamp {
     pub rgb: [f32; 3],
     /// Its power in the scene's units, for a keyed one the strongest of the film: what it is meant to give.
     pub power: f32,
+    /// Of a sun of the real sky (`sky=true`): the power it has at this hour for each 1 that its line says; 1 for others.
+    pub times: f32,
     /// Share of [`Lamp::power`] it has at the check frame.
     pub now: f32,
     /// Mean brightness a white surface gets from it over the visible points (1 = scene linear 1), at full `power`.
@@ -92,7 +94,7 @@ pub struct Subject {
     pub bb: Aabb,
 }
 
-/// An HDRI, as far as light rules need it.
+/// An HDRI, the picture a scene stands in or its real sky, as far as light rules need it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sky {
     /// Mean radiance without the sun.
@@ -123,7 +125,7 @@ pub struct View<'a> {
     /// Per object of the scene: share of the frame of all that hangs on it, itself too.
     pub carries: Vec<f32>,
     /// Mean brightness a white surface gets from the world over the visible points, what blocks the sky included
-    /// (`None` = HDRI not readable).
+    /// (`None` = its picture is not readable).
     pub world_level: Option<f32>,
     /// Share of the sky the visible points look at (outdoors about 1, in a room near 0).
     pub open: f32,
@@ -732,10 +734,10 @@ impl<'a> View<'a> {
 
     fn light(&mut self, hits: &[(usize, V3, V3)]) {
         let w = &self.s.world;
-        self.world_level = match (&w.hdri, self.sky) {
-            (None, _) => Some(lum(w.color) * w.strength),
-            (Some(_), Some(s)) => Some(s.mean * w.strength),
-            (Some(_), None) => None,
+        self.world_level = match self.sky {
+            Some(s) => Some(s.mean * w.strength),
+            None if w.hdri.is_some() || w.pano.is_some() => None,
+            None => Some(lum(w.color) * w.strength),
         };
         let c = self.centre().map(|c| c.0).unwrap_or([0.0; 3]);
         for (i, o) in self.s.objects.iter().enumerate() {
@@ -755,10 +757,16 @@ impl<'a> View<'a> {
                 .flat_map(|t| &t.times);
             let (a, b) = (self.s.timeline.start as f32, self.s.timeline.end as f32);
             let power = keys.map(|f| at_frame(f.clamp(a, b))).fold(now, f32::max);
-            if !o.visible || power <= 0.0 {
+            let m = &self.world[i];
+            let one = Light {
+                power: 1.0,
+                ..l.clone()
+            };
+            let sun = kiln_io::daylight::shines(self.s, &one, m);
+            let times = sun.as_ref().map_or(1.0, |x| x.power);
+            if !o.visible || power * times <= 0.0 {
                 continue;
             }
-            let m = &self.world[i];
             let fwd = unit(xdir(m, [0.0, 0.0, -1.0]));
             let pos = at(m);
             self.lamps.push(Lamp {
@@ -766,8 +774,9 @@ impl<'a> View<'a> {
                 kind: l.kind,
                 pos,
                 fwd,
-                rgb: l.rgb(),
-                power,
+                rgb: sun.as_ref().unwrap_or(l).rgb(),
+                power: power * times,
+                times,
                 now: now / power,
                 level: 0.0,
                 dir: if l.kind == LightKind::Sun {

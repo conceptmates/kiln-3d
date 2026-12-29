@@ -188,6 +188,7 @@ key Rig.upper_arm_L frame=30 rot=0,0,-80         # bone keys; renders deform the
 `bind` writes the weighted mesh to `assets/rigs/<obj>-<hash>.glb` (JOINTS_0 / WEIGHTS_0, the 4
 strongest bones per vertex as glTF allows, renormalised; Blender keeps every group) and the joint
 names to the mesh's `kiln_joints` extra; the object's old mesh stays for other users.
+Mesh and bones are compared where they stand in the world, so put the mesh on its rig (`parent=Rig`) first.
 
 Parity (`kiln-parts/examples/metarig_parity.rs` + `parity/metarig_ssim.sh`): BoneDry's biped proxy
 mesh ×1.2 as the agent's `Body`, every landmark moved ×1.2, fitted, bound and posed on 7 bones.

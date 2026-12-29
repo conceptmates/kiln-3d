@@ -9,6 +9,7 @@
 // node_geo_curve_to_mesh.cc + geometry/intern/curve_to_mesh_convert.cc and
 // blenkernel/intern/curve_poly.cc (tangents, minimum-twist normals).
 //! Graph evaluation.
+use crate::delaunay::{delaunay, Keep};
 use crate::field::{as_b, as_f, as_i, as_v, Ctx, Field, RandTy};
 use crate::geom::*;
 use crate::hash::{hash2, hash_float3, normal_to_rotation, Rng};
@@ -878,6 +879,20 @@ impl Ev<'_> {
                 let x = self.geo(n, sp, "curve")?;
                 let cs = x.curves.clone().unwrap_or_default();
                 vec![mesh(more::fill(&cs).or_else(|e| err(&n.name, e))?)]
+            }
+            "delaunay" => {
+                let x = self.geo(n, sp, "geo")?;
+                let rule = self.text(n, sp, "rule")?;
+                let keep = match self.text(n, sp, "mode")?.as_str() {
+                    "full" => Keep::Full,
+                    "inside" => Keep::Inside,
+                    _ if rule == "nonzero" => Keep::NonZero,
+                    _ => Keep::EvenOdd,
+                };
+                let (mut m, new) = delaunay(&x, keep).or_else(|e| err(&n.name, e))?;
+                let name = format!("{}.crossing", n.name);
+                m.attrs.insert(name.clone(), Col::B(new));
+                vec![mesh(m), Val::Field(Field::Attr(name))]
             }
             k => return err(&n.name, format!("node kind '{k}' is not evaluated")),
         })

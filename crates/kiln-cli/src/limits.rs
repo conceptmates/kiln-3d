@@ -65,6 +65,17 @@ pub fn of(s: &Scene) -> Vec<Limit> {
             say("mat", &m.name, 0, "shadow", false, "light through it takes the plain colour base=, not the picture".into());
         }
     }
+    if s.render.mode == Mode::Fast && s.has_sea() {
+        let at = s.world_matrices();
+        let eye = |o: &&Object| matches!(o.kind, ObjKind::Camera(_)).then(|| at.get(&o.id).map(|m| m[2][3])).flatten();
+        for o in &s.objects {
+            let Some(w) = o.phys.as_ref().and_then(|p| p.water.as_ref()) else { continue };
+            for c in s.objects.iter().filter(|c| eye(c).is_some_and(|z| z < f64::from(w.level))) {
+                let t = format!("fast draws no view from under water, and this camera stands below {}: take mode=pt", o.name);
+                say("cam", &c.name, 0, "", false, t);
+            }
+        }
+    }
     let mut fogs = 0;
     for o in &s.objects {
         let fog = first_mat(s, o).filter(|m| m.volume.is_some());
@@ -184,6 +195,10 @@ mod tests {
         let l = of(&scene("render mode=pt spp=4096\nmesh c cube\nobj F mesh=c\nstrands F count=9 map=a.tif\n"));
         assert_eq!(l.iter().map(|l| (l.kw, l.key, l.fails)).collect::<Vec<_>>(), [("render", "spp", false), ("strands", "map", true)]);
         assert!(of(&scene("render mode=blender spp=4096\nmesh c cube\nobj F mesh=c\nstrands F count=9 map=a.PNG\n")).is_empty());
+        let sea = |mode: &str, z: f32| of(&scene(&format!("render mode={mode}\nwater Sea level=1\ncam Eye pos=0,0,{z}\n")));
+        let l = sea("fast", 0.5);
+        assert!(l.len() == 1 && (l[0].kw, l[0].name.as_str()) == ("cam", "Eye") && l[0].say.ends_with("mode=pt"), "{l:?}");
+        assert!(sea("pt", 0.5).is_empty() && sea("fast", 1.5).is_empty());
     }
 
     #[test]

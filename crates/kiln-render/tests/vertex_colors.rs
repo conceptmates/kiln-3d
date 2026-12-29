@@ -114,3 +114,33 @@ fn a_mesh_copy_keeps_the_vertex_colours_of_its_mesh() {
         assert!(ra[0] > 120 && ra[1] > 120, "the gradient is there: {ra:?}");
     }
 }
+
+/// Mean of the 8 x 8 pixels in the middle: the smallest leaf covers 16 of them each way.
+fn middle(f: &Frame) -> [f64; 3] {
+    let at = |x: u32, y: u32, k: usize| f64::from(f.rgba[((y * N + x) * 4) as usize + k]);
+    let r = N / 2 - 4..N / 2 + 4;
+    [0, 1, 2].map(|k| r.clone().flat_map(|y| r.clone().map(move |x| (x, y))).map(|(x, y)| at(x, y, k)).sum::<f64>() / 64.0)
+}
+
+/// `vary=` keeps a number in the same word as the flag for flat strands: at some sizes the colours were gone (k224).
+#[test]
+fn vary_keeps_the_vertex_colours_at_every_size() {
+    let Some(mut s) = session() else { return };
+    // the numbers of these sizes differ in every bit that counts
+    for size in ["0.5", "0.7", "1", "1.4", "2"] {
+        let mut look = |vary: &str| {
+            let t = format!(
+                "mat M base=1,1,1 rough=1 specular=0 vcol=true{vary}\ncode K {{\n  m = grid({size}, 4, 4); c = []\n  \
+                 for v in m.verts {{ c.push([0.05, 0.5, 0.1]) }}\n  obj(Leaf, mesh={{verts=m.verts, faces=m.faces, colors=c}}, mat=M)\n}}"
+            );
+            frames(&mut s, &t)
+        };
+        let (plain, uneven) = (look(""), look(" vary=0.25"));
+        for (mode, (a, b)) in ["pt", "fast"].iter().zip(plain.iter().zip(&uneven)) {
+            let (a, b) = (middle(a), middle(b));
+            eprintln!("{size} m, {mode}: {a:.1?}, with vary {b:.1?}");
+            assert!(a[1] > 2.0 * a[0], "{size} m, {mode}: a green leaf in view, {a:.1?}");
+            assert!((0..3).all(|k| (a[k] - b[k]).abs() < 4.0), "{size} m, {mode}: {a:.1?} became {b:.1?}");
+        }
+    }
+}

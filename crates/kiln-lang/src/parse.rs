@@ -46,6 +46,9 @@ const KEYWORDS: &[&str] = &[
     "particles",
     "force",
     "rule",
+    "water",
+    "wave",
+    "float",
     "move",
     "code",
 ];
@@ -58,6 +61,8 @@ pub(crate) mod shots;
 pub(crate) mod particles;
 #[path = "phys.rs"]
 pub(crate) mod phys;
+#[path = "water.rs"]
+pub(crate) mod water;
 #[path = "paint.rs"]
 pub(crate) mod paint;
 #[path = "smoke.rs"]
@@ -184,6 +189,7 @@ pub(crate) fn suggest<'a>(got: &str, opts: impl Iterator<Item = &'a str> + Clone
     }
 }
 
+#[derive(Clone)]
 struct St {
     no: usize,
     kw: String,
@@ -201,7 +207,7 @@ fn known(names: &Names, kind: Kind) -> Vec<&str> {
     v
 }
 
-fn p_num(t: &Tok, no: usize) -> Result<f32, Error> {
+pub(crate) fn p_num(t: &Tok, no: usize) -> Result<f32, Error> {
     match t.text.parse::<f32>() {
         Ok(v) if v.is_finite() => Ok(v),
         _ => Err(Error::new(
@@ -260,7 +266,7 @@ fn p_ang(t: &Tok, no: usize) -> Result<f32, Error> {
     )?))
 }
 
-fn p_vec(t: &Tok, no: usize, n: &[usize], key: &str) -> Result<Vec<f32>, Error> {
+pub(crate) fn p_vec(t: &Tok, no: usize, n: &[usize], key: &str) -> Result<Vec<f32>, Error> {
     if t.text.starts_with('#') && n.iter().any(|&k| k >= 3) {
         let c = hex_to_linear(&t.text).ok_or_else(|| {
             Error::new(
@@ -842,7 +848,7 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
     let mut geo_new: HashSet<String> = HashSet::new();
     for st in sts
         .iter()
-        .filter(|st| matches!(st.kw.as_str(), "geo" | "particles" | "smoke" | "liquid"))
+        .filter(|st| matches!(st.kw.as_str(), "geo" | "particles" | "smoke" | "liquid" | "water"))
     {
         if let Some(n) = st.pos.first().and_then(|t| unquote(t, st.no).ok()) {
             if !n.is_empty() && !names.contains_key(&(Kind::Object, n.clone())) {
@@ -862,6 +868,8 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
     let mut bare: Vec<(Id, usize)> = vec![];
     let mut phys_acc = phys::Acc::default();
     let mut parts = particles::Acc::default();
+    let mut seas = water::Acc::default();
+    let mut floats = vec![];
     let mut fur = strands::Acc::default();
     let mut smokes = smoke::Acc::default();
     let mut liquids = liquid::Acc::default();
@@ -1301,6 +1309,9 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 }
             }
             "mat" => {
+                let open = crate::openpbr::native(&st.pos, &st.kv, st.no, &mut errs);
+                let open = open.map(|(pos, kv)| St { pos, kv, ..st.clone() });
+                let st = open.as_ref().unwrap_or(st);
                 let Some(mid) = id(Kind::Material) else {
                     continue;
                 };
@@ -1377,6 +1388,26 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     .num("subsurface_anisotropy")
                     .unwrap_or(m.subsurface_anisotropy)
                     .clamp(-0.99, 0.99);
+                let d = kiln_ir::Layers::default();
+                // never the wrong way round: a colour or a roughness without its layer does nothing
+                for (k, of, hint) in [("sheen_rough", "sheen", "sheen=1"), ("sheen_color", "sheen", "sheen=1"), ("film_ior", "film", "film=400 (nanometres)"), ("film_weight", "film", "film=400 (nanometres)")] {
+                    c.needs(k, of, hint);
+                }
+                m.layers = kiln_ir::Layers {
+                    sheen: c.num("sheen").unwrap_or(d.sheen).clamp(0.0, 1.0),
+                    sheen_rough: c.num("sheen_rough").unwrap_or(d.sheen_rough).clamp(0.0, 1.0),
+                    sheen_color: c.v3("sheen_color").unwrap_or(d.sheen_color),
+                    coat_color: c.v3("clearcoat_color").unwrap_or(d.coat_color),
+                    coat_ior: c.num("clearcoat_ior").unwrap_or(d.coat_ior).clamp(1.0, 3.0),
+                    coat_dark: c.num("clearcoat_dark").map(|v| v.clamp(0.0, 1.0)),
+                    film: c.num("film").unwrap_or(d.film).max(0.0),
+                    film_ior: c.num("film_ior").unwrap_or(d.film_ior).clamp(1.0, 3.0),
+                    film_weight: c.num("film_weight").unwrap_or(d.film_weight).clamp(0.0, 1.0),
+                    dispersion: c.num("dispersion").unwrap_or(d.dispersion).max(0.0),
+                    diffuse_rough: c.num("diffuse_rough").unwrap_or(d.diffuse_rough).clamp(0.0, 1.0),
+                    glass_depth: c.num("glass_depth").unwrap_or(d.glass_depth).max(0.0),
+                }
+                .kept();
                 needs_density(&mut c, "volume", &["volume_color", "volume_aniso", "volume_soft", "volume_noise", "volume_noise_size", "volume_wind"], "volume=3");
                 let (vol, vol_color) = (c.num("volume"), c.v3("volume_color"));
                 let (vol_aniso, vol_soft) = (c.num("volume_aniso"), c.num("volume_soft"));
@@ -2303,6 +2334,18 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                 let raw = raw[st.no - 1];
                 particles::line(st, raw, &names, made, &mut parts, &mut errs)
             }
+            // after every sea, which may stand below: `water::line` further down
+            "float" => floats.push(st),
+            "water" | "wave" => {
+                if let Some(n) = st.pos.first().and_then(|t| unquote(t, st.no).ok()) {
+                    if st.kw == "water" && geo_new.remove(&n) {
+                        if let Some(&oid) = names.get(&(Kind::Object, n.clone())) {
+                            s.objects.push(Object::new(oid, &n));
+                        }
+                    }
+                }
+                water::line(st, &names, &mut seas, &mut errs)
+            }
             "geo" => {
                 let Some(on) = need_name(st, &mut errs) else {
                     continue;
@@ -2431,6 +2474,10 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
     particles::finish(parts, &mut s, &mut errs);
     smoke::finish(smokes, &mut s, &mut errs);
     liquid::finish(liquids, &mut s, &mut errs);
+    for st in floats {
+        water::line(st, &names, &mut seas, &mut errs);
+    }
+    water::finish(seas, &mut s, &mut errs);
     if errs.is_empty() {
         for i in s.validate() {
             errs.push(Error::new(0, 0, i.msg, i.hint));

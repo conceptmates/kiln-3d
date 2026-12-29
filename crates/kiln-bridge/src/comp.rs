@@ -195,6 +195,7 @@ pub fn spec(g: &Graph) -> Value {
                     BlurKernel::Cubic => "Cubic",
                     BlurKernel::Catrom => "Catrom",
                     BlurKernel::Gauss => "Gaussian",
+                    BlurKernel::Fast => "Fast Gaussian",
                     BlurKernel::Mitch => "Mitch",
                 };
                 s.set("Type", json!(ty));

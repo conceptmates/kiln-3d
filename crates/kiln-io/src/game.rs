@@ -5,8 +5,11 @@
 //! the screen. Physics has come to rest, rigs stand as at that frame; a scene with clips of its own keeps them, and what
 //! they move stays a node. A body with joints or shapes stays one: its triangles are held to its poses, its clips lose the
 //! keys nobody would miss. Materials made of nodes become plain pictures ([`crate::bake`]): no engine knows Kiln's nodes.
-use crate::bake::{bake, brushed, directions, joins, Job, Want, Whose};
+use crate::bake::{bake, brushed, covers, directions, joins, means, shaded, Job, Want, Whose};
 use crate::export::{self, Parts};
+use crate::flat;
+use crate::shade::{self, Light, Matt, On, Shade, Under};
+pub use crate::shade::{Beams, Seen};
 use crate::{conv, extras, glb::Assets, load, rig, stage::Stage, three, Error};
 use kiln_geo::lod;
 use kiln_ir::math::{self, Mat4};
@@ -85,6 +88,18 @@ pub enum Solid {
     Hull,
 }
 
+/// Light that is worked out ahead of time and painted on what stands still.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Paint {
+    /// Where things touch and corners are deep, less light from all around.
+    Shade,
+    /// All the light of the scene, on materials that need no lamp in the game.
+    Light,
+}
+
+/// Follows rays into a scene at a frame, in metres and with z up, and says what they bring: Kiln's path tracer, for `bake=light`.
+pub type Trace<'a> = dyn FnMut(&Scene, f64, &Beams, &mut Assets) -> Result<Seen, String> + 'a;
+
 /// Who reads the file. For these two the shapes to bump into get names, for all others they are numbers in the node's `extras`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Engine {
@@ -103,6 +118,8 @@ pub struct How {
     pub tris: usize,
     /// Levels for far away, each with half the triangles.
     pub lod: usize,
+    /// The last level is a few flat pictures of the thing ([`crate::flat`]).
+    pub card: bool,
     /// What stands still is cut into squares so wide, metres; 0 = stays whole.
     pub cell: f64,
     /// Widest picture.
@@ -125,6 +142,7 @@ pub struct How {
     pub small: bool,
     pub lights: bool,
     pub engine: Engine,
+    pub bake: Option<Paint>,
 }
 
 impl Default for How {
@@ -132,6 +150,7 @@ impl Default for How {
         How {
             tris: 0,
             lod: 0,
+            card: false,
             cell: 0.0,
             tex: 2048,
             dense: 0.0,
@@ -145,13 +164,14 @@ impl Default for How {
             small: false,
             lights: false,
             engine: Engine::Any,
+            bake: None,
         }
     }
 }
 
 /// The words [`How::parse`] takes.
 pub const WORDS: &str = "tris=N lod=N cell=METRES tex=PIXELS dense=TEXELS/M frame=N solid=box|hull keep=[NAME:]SELECTOR \
-without=SELECTOR for=godot|unreal|three each base one small lights";
+without=SELECTOR for=godot|unreal|three bake=shade|light card each base one small lights";
 
 impl How {
     /// From words.
@@ -194,6 +214,13 @@ impl How {
                         _ => return Err("for=godot, for=unreal or for=three (three.js, Babylon.js); every other engine reads the file as it is".into()),
                     }
                 }
+                "bake" => {
+                    h.bake = Some(match v {
+                        "shade" => Paint::Shade,
+                        "light" => Paint::Light,
+                        _ => return Err("bake=shade or bake=light".into()),
+                    })
+                }
                 "keep" if !v.is_empty() => {
                     let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'));
                     h.keep.push(match v.split_once(':').filter(|x| word(x.0)) {
@@ -202,6 +229,7 @@ impl How {
                     });
                 }
                 "without" if !v.is_empty() => h.without.push(v.into()),
+                "card" => h.card = true,
                 "each" => h.each = true,
                 "base" => h.base = true,
                 "one" => h.one = true,
@@ -315,6 +343,8 @@ struct Node {
     clear: bool,
     /// It is one square of a wide place.
     cut: bool,
+    /// Asked for by `keep=`: a door, a lid. The game may move it.
+    loose: bool,
     things: Vec<usize>,
     made: Option<usize>,
     /// Its mesh stands at all of these, each a place in this node; none: once, where the node is.
@@ -323,7 +353,7 @@ struct Node {
 
 impl Node {
     fn new(name: &str, up: usize, at: Mat4, id: Option<Id>) -> Node {
-        Node { name: name.into(), up, at, id, of: None, copy: None, clear: false, cut: false, things: vec![], made: None, places: vec![] }
+        Node { name: name.into(), up, at, id, of: None, copy: None, clear: false, cut: false, loose: false, things: vec![], made: None, places: vec![] }
     }
 }
 
@@ -344,9 +374,17 @@ struct Made {
     had: usize,
     lo: V,
     hi: V,
-    /// Meshes for far away, and from how many metres on.
-    far: Vec<(MeshData, f64)>,
+    /// Meshes for far away.
+    far: Vec<Far>,
     solids: Vec<Hard>,
+}
+
+/// What stands in for a mesh from so many metres on.
+struct Far {
+    d: MeshData,
+    from: f64,
+    /// Flat pictures have a material of their own; any other one has those of the parts, one by one.
+    mat: Option<usize>,
 }
 
 /// A shape to bump into, in the axes of its node.
@@ -367,7 +405,16 @@ enum Hard {
 /// assert_eq!((d.nodes().count(), d.materials().count(), d.meshes().next().unwrap().primitives().count()), (1, 1, 1));
 /// ```
 pub fn export(s: &Scene, name: &str, how: &How, assets: &mut Assets) -> Result<Game, Error> {
+    export_with(s, name, how, assets, None)
+}
+
+/// [`export`] with what `bake=light` needs.
+pub fn export_with(s: &Scene, name: &str, how: &How, assets: &mut Assets, trace: Option<&mut Trace>) -> Result<Game, Error> {
     let t0 = Instant::now();
+    let light = how.bake == Some(Paint::Light);
+    if light && trace.is_none() {
+        return Err(Error::Ref("bake=light needs Kiln's path tracer, which is not in this program; bake=shade works without it".into()));
+    }
     let mut left = Left::default();
     let mut st = stand(s, how, assets, &mut left)?;
     let (mut shapes, mut things, at, live) = take(&st, how, assets, &mut left)?;
@@ -398,8 +445,9 @@ pub fn export(s: &Scene, name: &str, how: &How, assets: &mut Assets) -> Result<G
         (true, true) => 5 * LISTED,
         _ => COPIES,
     };
-    copies(&st, &mut nodes, &things, &shapes, &at, most);
-    if how.lod > 0 {
+    // every place has light of its own
+    copies(&st, &mut nodes, &things, &shapes, &at, if light { usize::MAX } else { most });
+    if how.lod > 0 || how.card {
         bodies(&mut nodes);
     }
     st.whole = size_of(&things, &shapes, &bent);
@@ -410,23 +458,64 @@ pub fn export(s: &Scene, name: &str, how: &How, assets: &mut Assets) -> Result<G
     } else if how.base {
         left.add("base: a body that can move keeps its own origin");
     }
-    let mut made = join(&st, &mut nodes, &things, &shapes, &mats);
+    let mut made = join(&st, &mut nodes, &things, &shapes, &mats, light);
     let still = made.len();
     made.extend(along(&st, &bent, things.len(), &mats));
     let whose = whose(&st, &nodes, &things, &shapes, &bent);
-    let want = Want { tex: how.tex, one: how.one, web, seconds: (st.frame / f64::from(st.s.timeline.fps.max(1e-3))) as f32, frame: st.frame as f32 };
+    let seconds = (st.frame / f64::from(st.s.timeline.fps.max(1e-3))) as f32;
+    let want = Want { tex: how.tex, one: how.one || light, web, bake: how.bake, seconds, frame: st.frame as f32 };
     made.par_iter_mut().for_each(|m| directions(&mut m.parts, &mats));
+    let shades = how.bake.map(|_| cast(&st, &nodes, &things, &shapes, &whose, &made[..still], &mats, &want, assets, light)).transpose().map_err(Error::Ref)?;
+    let (mut lit, mut trace) = (None, trace);
+    let mut dull = None;
+    if let (Some((world, places)), Some(trace), true) = (&shades, trace.as_deref_mut(), light) {
+        let moves = by_clips(&nodes);
+        let still = nodes.iter().zip(moves).filter(|n| !n.1).flat_map(|n| &n.0.things).copied().collect();
+        let (s, matt) = studio(&st, &things, &shapes, &still, &whose, &mats, &want, assets).map_err(Error::Ref)?;
+        lit = lighten(&st, &at, (&s, &matt), &made, &mats, (world, places), &want, assets, trace).map_err(Error::Ref)?;
+        dull = Some(s);
+    }
+    // where all solid materials become one, their pictures have room for it
+    let mut under: Vec<Option<(Shade, Vec<Option<usize>>)>> = vec![];
+    if let Some((world, places)) = shades.as_ref().filter(|_| how.one && !light) {
+        for (m, place) in made.iter().zip(places) {
+            let mut on: Vec<On> = vec![];
+            let mut numbers = vec![None; m.parts.len()];
+            for (p, k) in m.parts.iter().zip(&mut numbers) {
+                if let Some((group, at)) = place.filter(|_| joins(&mats.list[p.mat])) {
+                    *k = Some(on.len());
+                    on.push(On { group, at, d: &p.d, from: &p.from, mat: p.mat });
+                }
+            }
+            under.push((on.len() > 1).then(|| (Shade::new(world, &on, how.tex), numbers)));
+        }
+    }
     let mut jobs: Vec<Job> = vec![];
     for (i, m) in made.iter_mut().enumerate() {
         let size = wide(m.lo, m.hi);
         let (own, by) = if i < still { ([dense(size, st.whole); 2], 1.0) } else { ([face(size), SHARP / 2.0 / FACE], scale(&bent[i - still].at)) };
         let [dense, sharp] = if how.dense > 0.0 { [how.dense; 2] } else { own }.map(|d| d * by);
-        jobs.push(Job { name: &m.name, dense, sharp, parts: &mut m.parts });
+        let shade = under.get(i).and_then(Option::as_ref).map(|(s, on)| (Under::Shade(s), on.clone()));
+        let light = lit.as_ref().and_then(|(l, on)| Some((Under::Light(l), on.get(i)?.clone())));
+        jobs.push(Job { name: &m.name, dense, sharp, parts: &mut m.parts, under: shade.or(light) });
     }
-    let pics = bake(&mut jobs, &mut mats, &whose, &want, assets, &mut left).map_err(Error::Ref)?;
+    let mut pics = bake(&mut jobs, &mut mats, &whose, &want, assets, &mut left).map_err(Error::Ref)?;
     // pictures may have new places now, or a normal map
     made.par_iter_mut().for_each(|m| directions(&mut m.parts, &mats));
+    if let (Some((world, places)), Some(trace), Some(s)) = (&shades, trace, dull) {
+        let parts = made.iter_mut().zip(places).filter(|m| m.1.is_some()).flat_map(|m| &mut m.0.parts);
+        let mut parts: Vec<&mut Part> = parts.filter(|p| crate::leaves::takes(&mats.list[p.mat])).collect();
+        if !parts.is_empty() {
+            let mut look = |b: &Beams, a: &mut Assets| trace(&s, st.frame, b, a);
+            crate::leaves::lit(&mut parts, world.near(), name, &want, &whose, &mut mats, assets, &mut look).map_err(Error::Ref)?;
+        }
+    }
     no_brighter(&mut made, &mut mats, &mut left);
+    let dark = match &shades {
+        _ if light => Some(unlit(&st, lit.as_ref().map(|l| &l.0), &made, &mats)),
+        Some((world, on)) => Some(darken(world, on, &mut made, &mut mats, name, &want, assets, &mut left).map_err(Error::Ref)?),
+        None => None,
+    };
     let still = squares(&mut nodes, &mut made, still, how.cell);
     if web {
         listed(&st, &mut nodes, how.cell);
@@ -438,10 +527,17 @@ pub fn export(s: &Scene, name: &str, how: &How, assets: &mut Assets) -> Result<G
         for p in &mut m.parts {
             order(&mut p.d, None);
         }
-        for d in m.far.iter_mut().flat_map(|f| &mut f.0.prims) {
+        for d in m.far.iter_mut().flat_map(|f| &mut f.d.prims) {
             order(d, None);
         }
     });
+    let mut none = None;
+    if how.card {
+        match cards(&nodes, &mut made, still, &mut mats, &want, assets)? {
+            Ok(line) => pics.insert(0, line),
+            Err(why) => none = Some(why),
+        }
+    }
     let mut had = HashSet::new();
     let first: Vec<(usize, usize)> = nodes.iter().enumerate().filter_map(|(n, x)| Some((n, x.made?))).filter(|x| had.insert(x.1)).collect();
     if let Some(k) = how.solid {
@@ -473,9 +569,10 @@ pub fn export(s: &Scene, name: &str, how: &How, assets: &mut Assets) -> Result<G
         let s = if all - less == 1 { "" } else { "s" };
         says.push(format!("one: {} draw call{s} instead of {}, with all solid materials on one set of pictures", n(all - less), n(all)));
     }
-    if how.lod > 0 && matches!(how.engine, Engine::Any | Engine::Three) && made.iter().any(|m| !m.far.is_empty()) {
+    if matches!(how.engine, Engine::Any | Engine::Three) && made.iter().any(|m| !m.far.is_empty()) {
         says.push("far away: three.js shows these only with a few lines of your page (docs/THREEJS.md, \"A game file in a page\")".into());
     }
+    says.extend(none.map(|why| format!("card: {why}")));
     if off > OFF {
         let edge = off / EDGE;
         says.push(format!("tris={}: from near edges are up to {edge:.1} pixels off and round surfaces {off:.1}, without that number {OFF}", how.tris));
@@ -484,6 +581,7 @@ pub fn export(s: &Scene, name: &str, how: &How, assets: &mut Assets) -> Result<G
         let more = if pics.len() > 6 { format!("; and {} more", pics.len() - 6) } else { String::new() };
         says.push(format!("pictures: {}{more}", pics[..pics.len().min(6)].join("; ")));
     }
+    says.extend(dark);
     let (glb, line, weighs) = write(&st, name, how, &nodes, &mut made, &bent, clips, &mats, assets, &mut left)?;
     says.extend(line);
     if glb.len() > HEAVY {
@@ -534,16 +632,216 @@ fn whose(st: &Still, nodes: &[Node], things: &[Thing], shapes: &[Shape], bent: &
     still.chain(bent.iter().map(|b| one(b.of[0], &b.d, math::IDENTITY, b.at))).collect()
 }
 
+/// A node and all above it.
+fn line(nodes: &[Node], i: usize) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(Some(i), |k| (*k > 0).then(|| nodes[*k].up))
+}
+
+/// Which nodes clips move.
+fn by_clips(nodes: &[Node]) -> Vec<bool> {
+    (0..nodes.len()).map(|i| line(nodes, i).any(|k| nodes[k].of.is_some())).collect()
+}
+
+/// What throws shade, in groups, and the group and the place of every mesh that gets some. What stands still is one group. What a
+/// game may move is one by itself, and so is a mesh that stands at many places: it has only the shade that is the same at all of
+/// them. What clips move throws none and gets none.
+/// With `whole` all that no clip moves is one group: it gets the light of the place where it is.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn cast(st: &Still, nodes: &[Node], things: &[Thing], shapes: &[Shape], whose: &[Whose], made: &[Made], mats: &Mats, want: &Want, assets: &mut Assets, whole: bool) -> Result<(shade::World, Vec<Option<(usize, Mat4)>>), String> {
+    let moves = by_clips(nodes);
+    let loose: Vec<Option<usize>> = (0..nodes.len()).map(|i| line(nodes, i).filter(|k| nodes[*k].loose && !whole).last()).collect();
+    let mut groups: Vec<Vec<usize>> = vec![vec![]];
+    let mut of: HashMap<Option<usize>, usize> = HashMap::from([(None, 0)]);
+    for i in (0..nodes.len()).filter(|i| !moves[*i]) {
+        let g = *of.entry(loose[i]).or_insert_with(|| {
+            groups.push(vec![]);
+            groups.len() - 1
+        });
+        groups[g].extend(&nodes[i].things);
+    }
+    let mut uses: Vec<Vec<usize>> = vec![vec![]; made.len()];
+    for (i, m) in nodes.iter().enumerate().filter_map(|(i, n)| Some((i, n.made?))) {
+        uses[m].push(i);
+    }
+    let on = uses.iter().map(|uses| {
+        let first = *uses.first().filter(|_| uses.iter().all(|i| !moves[*i]))?;
+        if uses.len() == 1 && nodes[first].copy.is_none() {
+            return Some((of[&loose[first]], nodes[first].at));
+        }
+        groups.push(nodes[first].things.clone());
+        Some((groups.len() - 1, nodes[first].at))
+    });
+    let on = on.collect();
+    let mut leaves: HashMap<(usize, usize, Option<Id>), f32> = HashMap::new();
+    let mut all = vec![];
+    for (t, who) in things.iter().zip(whose) {
+        let d = &shapes[t.shape].d;
+        let mut solid = vec![];
+        for (i, p) in d.prims.iter().enumerate() {
+            let id = t.mats.get(i).or(t.mats.last()).copied();
+            let m = &mats.list[mats.of[&id].0];
+            let glows = m.graph.is_none() && m.tex.iter().all(|t| t.slot != TexSlot::Emit) && m.emit.iter().any(|e| e * m.emit_strength > 0.0);
+            solid.push(match id.and_then(|i| st.s.material(i)) {
+                _ if glows || see_through(m) => 0.0,
+                Some(own) if own.alpha == AlphaMode::Mask => match leaves.get(&(t.shape, i, id)) {
+                    Some(x) => *x,
+                    None => *leaves.entry((t.shape, i, id)).or_insert(covers(own, p, who, want, assets)?),
+                },
+                _ => 1.0,
+            });
+        }
+        all.push(shade::Thing { shape: t.shape, d, at: &t.at, solid });
+    }
+    Ok((shade::World::new(all, &groups, st.whole), on))
+}
+
+/// Gives what stands still its shade; returns what is to be said about it.
+#[allow(clippy::too_many_arguments)]
+fn darken(world: &shade::World, places: &[Option<(usize, Mat4)>], made: &mut [Made], mats: &mut Mats, name: &str, want: &Want, assets: &mut Assets, left: &mut Left) -> Result<String, String> {
+    let mut others: HashSet<usize> = HashSet::new();
+    let mut with: HashSet<(usize, usize)> = HashSet::new();
+    let mut on: Vec<On> = vec![];
+    for (i, m) in made.iter().enumerate() {
+        for (k, p) in m.parts.iter().enumerate().filter(|p| !mats.shaded.contains(&p.1.mat)) {
+            let mat = &mats.list[p.mat];
+            let full = mat.tex.iter().any(|t| t.uv == 1 && t.slot != TexSlot::Ao);
+            match places.get(i).copied().flatten() {
+                Some((group, at)) if !full && !see_through(mat) && !mat.unlit => {
+                    on.push(On { group, at, d: &p.d, from: &p.from, mat: p.mat });
+                    with.insert((i, k));
+                }
+                place => {
+                    if full && place.is_some() {
+                        left.add(&format!("shade on {}, whose pictures lie on two sets of UVs already", mat.name));
+                    }
+                    others.insert(p.mat);
+                }
+            }
+        }
+    }
+    let n = mats.shaded.len();
+    let one = (n > 0).then(|| format!("in the pictures of {n} mesh{}", if n == 1 { "" } else { "es" }));
+    let own = if on.is_empty() {
+        None
+    } else {
+        let shade = Shade::new(world, &on, want.tex);
+        drop(on);
+        let parts = made.iter_mut().enumerate().flat_map(|(i, m)| m.parts.iter_mut().enumerate().map(move |(k, p)| ((i, k), p)));
+        let parts = parts.filter(|p| with.contains(&p.0)).enumerate().map(|(n, p)| (p.1, n)).collect();
+        Some(shaded(shade, parts, &others, name, want, mats, assets)?)
+    };
+    let all: Vec<String> = one.into_iter().chain(own).collect();
+    Ok(if all.is_empty() { "shade: nothing stands still here".into() } else { format!("shade: {}", all.join(", and ")) })
+}
+
+/// The light on all that stands still (the things `still`), and for every part of every mesh its number there.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn lighten(st: &Still, at: &HashMap<Id, Mat4>, (s, matt): (&Scene, &Matt), made: &[Made], mats: &Mats, (world, places): (&shade::World, &[Option<(usize, Mat4)>]), want: &Want, assets: &mut Assets, trace: &mut Trace) -> Result<Option<(Light, Vec<Vec<Option<usize>>>)>, String> {
+    let mut on: Vec<On> = vec![];
+    let mut numbers = vec![];
+    for (m, place) in made.iter().zip(places) {
+        numbers.push(m.parts.iter().map(|p| {
+            let (group, at) = place.filter(|_| joins(&mats.list[p.mat]))?;
+            on.push(On { group, at, d: &p.d, from: &p.from, mat: p.mat });
+            Some(on.len() - 1)
+        }).collect());
+    }
+    if on.is_empty() {
+        return Ok(None);
+    }
+    let eye = st.s.active_camera(st.frame.round() as i32).and_then(|c| at.get(&c)).map(|m| std::array::from_fn(|k| m[k][3] as f32));
+    let light = Light::new(world, &on, eye, matt, want.tex, |beams| trace(s, st.frame, beams, assets))?;
+    Ok(Some((light, numbers)))
+}
+
+/// The scene in which the light is worked out: the same lamps and sky, and what stands still as the file has it, but matt and every
+/// thing in its mean colour, so that light and colour can be told apart. The numbers say which colour that was.
+#[allow(clippy::too_many_arguments)]
+fn studio(st: &Still, things: &[Thing], shapes: &[Shape], still: &HashSet<usize>, whose: &[Whose], mats: &Mats, want: &Want, assets: &mut Assets) -> Result<(Scene, Matt), String> {
+    let mut s = st.s.clone();
+    for o in &mut s.objects {
+        (o.phys, o.strands) = (None, vec![]);
+        let lights = (o.backdrop() || !o.camera) && !o.shadow_catcher && !o.holdout;
+        match &mut o.kind {
+            ObjKind::Mesh(_) if !lights => o.kind = ObjKind::Empty,
+            ObjKind::Camera(c) => *c = Camera { clip: c.clip, ..Camera::default() },
+            _ => {}
+        }
+    }
+    (s.physics, s.lineart, s.world.fog) = (None, vec![], None);
+    (s.render.comp, s.render.shutter) = (vec![], 0.0);
+    let mut all: Vec<Part> = vec![];
+    for (i, t) in things.iter().enumerate().filter(|t| still.contains(&t.0)) {
+        all.extend(parts(std::iter::once((i as u32, &shapes[t.shape].d, &t.mats[..], t.at)), mats));
+    }
+    let means = means(&all, mats, whose, want, assets)?;
+    let mut matt = Matt::new();
+    let mut known: HashMap<String, Id> = HashMap::new();
+    for (p, [base, glow]) in all.into_iter().zip(means) {
+        let own = &mats.list[p.mat];
+        let solid = joins(own);
+        // of black one could not tell the light on it
+        let base = base.map(|c| c.clamp(0.02, 1.0));
+        let key = if solid { format!("{base:?} {glow:?}") } else { format!("{}", p.mat) };
+        let mat = *known.entry(key).or_insert_with(|| {
+            let id = s.alloc_id();
+            s.materials.push(if solid {
+                let [r, g, b] = base;
+                Material { base: [r, g, b, 1.0], rough: 1.0, metal: 0.0, specular: 0.0, emit: glow, emit_strength: 1.0, ..Material::new(id, &own.name) }
+            } else {
+                Material { id, ..own.clone() }
+            });
+            id
+        });
+        if solid {
+            matt.insert((p.from[0], p.mat), [base, glow]);
+        }
+        let mesh = s.alloc_id();
+        let name = format!("still_{}", mesh.0);
+        let src = MeshSrc::Inline(Box::new(MeshData { prims: vec![p.d] }));
+        s.meshes.push(Mesh { id: mesh, name: name.clone(), src, mats: vec![mat], targets: vec![], extras: Extras::new() });
+        let id = s.alloc_id();
+        let shadow = st.object(things[p.from[0] as usize].id).is_none_or(|o| o.shadow);
+        s.objects.push(Object { kind: ObjKind::Mesh(MeshInst { mesh, skin: None, morph: vec![], outline: None }), shadow, ..Object::new(id, &name) });
+    }
+    Ok((s, matt))
+}
+
+/// What is to be said about the light, also what still needs a lamp in the game.
+fn unlit(st: &Still, light: Option<&Light>, made: &[Made], mats: &Mats) -> String {
+    let mut need: Vec<&str> = made.iter().flat_map(|m| &m.parts).map(|p| &mats.list[p.mat]).filter(|m| !m.unlit).map(|m| m.name.as_str()).collect();
+    need.sort_unstable();
+    need.dedup();
+    let need = match need.len() {
+        0 => "nothing needs a lamp".into(),
+        n => format!("glass and what moves still need a lamp: {}{}", need[..n.min(6)].join(", "), if n > 6 { " ..." } else { "" }),
+    };
+    // the pictures that Kiln shows of such a scene may be brighter: there the camera measures the light
+    let dark = if st.s.render.exposure_set { "" } else { "; render sets no exposure=, so it is 0 here" };
+    let all = made.iter().flat_map(|m| &m.parts).any(|p| mats.list[p.mat].unlit);
+    match light {
+        Some(l) => format!("light: {} px, {:.0} texels a metre; {need}{dark}", l.n, l.dense),
+        None if all => format!("light: in the corners of the leaves; {need}{dark}"),
+        None => format!("light: nothing stands still here; {need}"),
+    }
+}
+
 // ---------------------------------------------------------------- the scene at its frame
 
 /// `s` with everything run that makes meshes or keys.
 fn stand(s: &Scene, how: &How, assets: &mut Assets, left: &mut Left) -> Result<Still, Error> {
     let (s, _) = crate::code::lowered(s, assets).map_err(|e| Error::Code(e[0].to_string()))?;
+    // a sea stays out, and what floats on it keeps its way
+    let mut s = crate::water::aboard(s).into_owned();
+    for o in s.objects.iter_mut().filter(|o| o.phys.as_ref().is_some_and(|p| p.water.is_some())) {
+        left.add("water");
+        let rest = o.phys.take().map(|p| Box::new(phys::Phys { water: None, ..*p }));
+        o.phys = rest.filter(|p| **p != phys::Phys::default());
+    }
     let falls = s.has_phys();
     if s.world.pano.as_ref().is_some_and(|p| p.photo.is_some()) {
         left.add("the photo around it");
     }
-    let mut s = s.into_owned();
     for o in &mut s.objects {
         let p = o.phys.as_ref();
         for (on, what) in [
@@ -1049,7 +1347,7 @@ fn nodes(st: &Still, name: &str, how: &How, things: &[Thing], at: &HashMap<Id, M
             let group = name.and_then(|n| out[1..].iter().position(|x| x.name == *n && x.of.is_none()));
             let i = group.map_or(out.len(), |i| i + 1);
             if i == out.len() {
-                out.push(node(name.unwrap_or(&o.name), stiff(&at[&id]), Some(id), None));
+                out.push(Node { loose: true, ..node(name.unwrap_or(&o.name), stiff(&at[&id]), Some(id), None) });
             }
             own.insert(id, i);
         }
@@ -1575,8 +1873,56 @@ fn levels(m: &mut Made, n: usize, whole: f64) {
             break;
         }
         had = now;
-        m.far.push((d, err * SHARP));
+        m.far.push(Far { d, from: err * SHARP, mat: None });
     }
+}
+
+/// Flat pictures for all that stands still and is a thing (what is wider than [`SQUARE`] is a place): from where on a texel of them is
+/// a pixel. Says on how wide a sheet they lie, or why there are none.
+fn cards(nodes: &[Node], made: &mut [Made], still: usize, mats: &mut Mats, want: &Want, assets: &mut Assets) -> Result<Result<String, String>, Error> {
+    let moves = |i: usize| std::iter::successors(Some(i), |k| (*k > 0).then(|| nodes[*k].up)).any(|k| nodes[k].of.is_some());
+    // how large each is shown at most; a square of a place is none, nor what one sees through
+    let mut size: Vec<Option<f64>> = vec![Some(0.0); still];
+    for (i, x) in nodes.iter().enumerate() {
+        let Some(s) = x.made.and_then(|m| size.get_mut(m)) else { continue };
+        *s = s.filter(|_| !x.cut && !x.clear && !moves(i)).map(|s| s.max(largest(x)));
+    }
+    let fits = |i: &usize| {
+        let m = &made[*i];
+        let tris = m.parts.iter().map(|p| p.d.indices.len() / 3).sum::<usize>();
+        size[*i].is_some_and(|s| s > 0.0) && tris >= flat::FEW && across(m) <= SQUARE && !m.parts.iter().any(|p| see_through(&mats.list[p.mat]))
+    };
+    let of: Vec<usize> = (0..still).filter(fits).collect();
+    // one material is all a flat picture has: lit by lamps, it would show painted light twice
+    let half = |i: &usize| {
+        let unlit = made[*i].parts.iter().filter(|p| mats.list[p.mat].unlit).count();
+        want.bake == Some(Paint::Light) && unlit > 0 && unlit < made[*i].parts.len()
+    };
+    let (halves, of): (Vec<usize>, Vec<usize>) = of.into_iter().partition(half);
+    let halves = match halves.len() {
+        0 => String::new(),
+        k => format!("{} with painted light on a part only: a flat picture would show it twice", n(k)),
+    };
+    if of.is_empty() && !halves.is_empty() {
+        return Ok(Err(format!("nothing here gets flat pictures: {halves}")));
+    }
+    if of.is_empty() {
+        let few = flat::FEW;
+        let not = format!("fewer than {few} triangles, moves, is a square of cell= or wider than {SQUARE} m");
+        return Ok(Err(format!("nothing here gets flat pictures: not what has {not}, nor what one sees through")));
+    }
+    let bodies: Vec<flat::Body> = of.iter().map(|i| flat::Body::new(&made[*i].parts, made[*i].lo, made[*i].hi, want.bake == Some(Paint::Shade))).collect();
+    let Some((all, wide)) = flat::cards(&bodies, mats, want, assets).map_err(Error::Ref)? else {
+        return Ok(Err(format!("{} things are too many for one picture of {} px: a larger tex=", n(of.len()), want.tex)));
+    };
+    for (i, c) in of.iter().zip(all) {
+        let from = c.texel * SHARP * size[*i].unwrap_or(1.0);
+        made[*i].far.retain(|f| f.from < from);
+        made[*i].far.push(Far { d: MeshData { prims: vec![c.d] }, from, mat: Some(c.mat) });
+    }
+    let s = if of.len() == 1 { "" } else { "s" };
+    let but = if halves.is_empty() { halves } else { format!("; none for {halves}") };
+    Ok(Ok(format!("{} thing{s} as flat pictures on {wide} px{but}", n(of.len()))))
 }
 
 // ---------------------------------------------------------------- materials
@@ -1589,6 +1935,8 @@ pub(crate) struct Mats {
     pub sets: Vec<Vec<u32>>,
     of: HashMap<Option<Id>, (usize, Option<TexXf>)>,
     keys: HashMap<String, usize>,
+    /// Those that have shade in their pictures already.
+    pub shaded: HashSet<usize>,
 }
 
 impl Mats {
@@ -1605,6 +1953,7 @@ impl Mats {
             (m.subsurface != 0.0, "subsurface"),
             (m.clear_shadow, "clear_shadow"),
             (m.toon.is_some(), "toon shading"),
+            (m.layers.is_some(), "sheen, thin film and other layers"),
         ] {
             if on {
                 left.add(what);
@@ -1614,6 +1963,7 @@ impl Mats {
         (m.subsurface_radius, m.subsurface_anisotropy, m.relief) = (plain.subsurface_radius, 0.0, plain.relief);
         m.tex.retain(|t| t.slot != TexSlot::Height);
         m.extras.clear();
+        m.layers = None;
         // the same place for all its pictures goes into the UVs, and so do pictures that differ in nothing else
         let xf = m.tex.first().and_then(|t| t.xf).filter(|x| m.graph.is_none() && m.tex.iter().all(|t| t.xf == Some(*x)));
         if xf.is_some() {
@@ -1772,15 +2122,19 @@ fn parts<'a>(all: impl Iterator<Item = (u32, &'a MeshData, &'a [Id], Mat4)>, mat
     parts.into_iter().filter(|p| !p.1.d.indices.is_empty()).map(|(mat, g)| Part { mat, d: g.d, from: g.from }).collect()
 }
 
-/// The meshes of all nodes; equal ones once.
-fn join(st: &Still, nodes: &mut [Node], things: &[Thing], shapes: &[Shape], mats: &Mats) -> Vec<Made> {
+/// The meshes of all nodes; equal ones once, but with `own` only where clips move them.
+fn join(st: &Still, nodes: &mut [Node], things: &[Thing], shapes: &[Shape], mats: &Mats, own: bool) -> Vec<Made> {
     let mut out: Vec<Made> = vec![];
+    let moves = by_clips(nodes);
     let mut known: HashMap<Vec<i64>, usize> = HashMap::new();
     let mut jobs: Vec<Vec<(u32, Mat4)>> = vec![];
     for i in (0..nodes.len()).filter(|i| !nodes[*i].things.is_empty()).collect::<Vec<_>>() {
         let list: Vec<(u32, Mat4)> = nodes[i].things.iter().map(|t| (*t as u32, into(st, nodes, i, &things[*t]))).collect();
         let mut key = vec![];
         list.iter().for_each(|(t, m)| said(&mut key, &things[*t as usize], m));
+        if own && !moves[i] {
+            key.push(i as i64);
+        }
         let name = nodes[i].name.clone();
         nodes[i].made = Some(*known.entry(key).or_insert_with(|| {
             jobs.push(list);
@@ -2001,7 +2355,8 @@ fn write(st: &Still, name: &str, how: &How, nodes: &[Node], made: &mut [Made], b
         let ids: Vec<Id> = m.parts.iter().map(|p| material(&mut o, &mut had, mats, p.mat)).collect();
         let near = mesh(&mut o, m.name.clone(), m.parts.iter_mut().map(|p| std::mem::take(&mut p.d)).collect(), ids.clone());
         let mut far = vec![];
-        for (i, (d, from)) in m.far.iter_mut().enumerate() {
+        for (i, Far { d, from, mat }) in m.far.iter_mut().enumerate() {
+            let ids = mat.map_or_else(|| ids.clone(), |k| vec![material(&mut o, &mut had, mats, k)]);
             let on = |k: &usize| !d.prims[*k].indices.is_empty();
             let keep: Vec<usize> = (0..d.prims.len()).filter(on).collect();
             let prims = keep.iter().map(|k| std::mem::take(&mut d.prims[*k])).collect();
@@ -2093,9 +2448,14 @@ fn kin(nodes: &[Node], far: &[(usize, Vec<usize>)]) -> (Vec<three::Kin>, Vec<thr
         }
         let k = by.entry(m).or_insert(three::Kin { nodes: vec![], scale: 0.0 });
         k.nodes.extend(own);
-        k.scale = k.scale.max(scale(&x.at) * x.places.iter().map(scale).reduce(f64::max).unwrap_or(1.0));
+        k.scale = k.scale.max(largest(x));
     }
     (by.into_values().collect(), many)
+}
+
+/// The largest size a node shows its mesh in.
+fn largest(x: &Node) -> f64 {
+    scale(&x.at) * x.places.iter().map(scale).reduce(f64::max).unwrap_or(1.0)
 }
 
 /// Lamps at their places.
@@ -2533,7 +2893,8 @@ fn report(nodes: &[Node], made: &[Made], bent: &[Bent], mats: &Mats) -> Vec<Stri
         let size: Vec<String> = (0..3).map(|k| format!("{:.2}", m.hi[k] - m.lo[k])).collect();
         out.push(format!("  {}{many}: {} m; {}{more}{}", m.name, size.join(" x "), list.collect::<Vec<_>>().join(", "), has.collect::<String>()));
         if !m.far.is_empty() {
-            let l = m.far.iter().map(|(d, from)| format!("{} from {:.0} m", n(lod::count(d)), from.max(1.0)));
+            let what = |f: &Far| if f.mat.is_some() { format!("flat pictures ({} triangles)", lod::count(&f.d)) } else { n(lod::count(&f.d)) };
+            let l = m.far.iter().map(|f| format!("{} from {:.0} m", what(f), f.from.max(1.0)));
             out.push(format!("    far away: {}", l.collect::<Vec<_>>().join(", ")));
         }
         if !m.solids.is_empty() {

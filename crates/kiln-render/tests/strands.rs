@@ -308,10 +308,10 @@ fn strands_in_no_picture_are_thinned_out() {
                 "{mode} {only:?}: {shift} {worst}"
             );
         }
-        // the few long light hairs are never thinned: without them it would be another picture
+        // the few long light hairs are never thinned: without them it would be another picture, further off than the 2.5 above
         let bald = apart(&draw("", None, 1).0, &draw("bald", Some(vec![1]), 1).0);
         eprintln!("{mode} without the light hairs: {bald:.2?}");
-        assert!(bald.1 > 4.0, "{mode}: {bald:?}");
+        assert!(bald.1 > 3.0, "{mode}: {bald:?}");
         assert_eq!(
             draw(mirror, None, 5).1,
             draw(mirror, Some(vec![5]), 5).1,

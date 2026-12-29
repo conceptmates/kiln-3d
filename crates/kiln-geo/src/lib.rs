@@ -18,6 +18,7 @@
 //! - [`terrain`]: land shaped by water and falling stones, cut for the camera;
 //! - [`recipe`]: the one-line `scatter` / `array` / `grid` / `tube` forms.
 pub mod curves;
+pub mod delaunay;
 pub mod displace;
 pub mod eval;
 pub mod field;

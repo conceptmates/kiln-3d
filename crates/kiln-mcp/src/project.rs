@@ -557,7 +557,7 @@ impl Project {
         if let Some((_, a)) = self.anims.iter().find(|(r, _)| *r == s.rev) {
             return a.clone();
         }
-        let a = Arc::new(Anim::load(s, &mut self.cache.assets));
+        let a = Arc::new(motion(s, &self.dir, &mut self.cache));
         self.anims.push((s.rev, a.clone()));
         if self.anims.len() > 3 {
             self.anims.remove(0);
@@ -1734,7 +1734,7 @@ impl Project {
                         );
                     }
                     if !aims.is_empty() {
-                        let anim = Anim::load(&s, &mut self.cache.assets);
+                        let anim = motion(&s, &self.dir, &mut self.cache);
                         for (no, name, to) in &aims {
                             // a camera is turned for the first frame of its cut, or the one its shot was for
                             let shot = |o: &&kiln_ir::Object| match &o.kind {
@@ -2153,8 +2153,10 @@ impl Project {
                 let own = |t: &&kiln_ir::Track| t.target == id && t.prop.group() == g;
                 s.clips.iter().flat_map(|c| &c.tracks).filter(own).cloned().collect()
             };
-            // a camera's shot and any moves are worked out from what the edit wrote
-            let made = !o.moves.is_empty() || matches!(&o.kind, ObjKind::Camera(c) if c.shot.is_some() || c.works_out().is_some());
+            // a camera's shot, any moves and a way over water are worked out from what the edit wrote
+            let made = !o.moves.is_empty()
+                || scene.floats_on(id).is_some()
+                || matches!(&o.kind, ObjKind::Camera(c) if c.shot.is_some() || c.works_out().is_some());
             let mut keyed: Vec<Prop> = vec![];
             for t in anim.tracks.get(&id).into_iter().flatten() {
                 let g = t.prop.group();
@@ -2830,11 +2832,13 @@ impl Project {
             // what is there to stand on needs nothing below
             let ground = matches!(sa, Support::Nothing)
                 && self.scene.object(ga.insts[ia].id).is_some_and(|o| crate::view::ground(o, &ga, ia));
+            let afloat = crate::view::sea_below(&after, &ga, ia, &sa).is_some();
             // a card, a glowing panel: nobody sees that it hangs in the air
             let helper = after.object(ga.insts[ia].id).is_some_and(|o| !o.camera);
             if !matches!(sa, Support::On(_) | Support::Hangs(..))
                 && !assembly
                 && !ground
+                && !afloat
                 && !helper
                 && !same_support(&ga, &sa, &gb, sb.as_ref())
             {
@@ -4078,6 +4082,14 @@ fn names_lamp(st: &str) -> bool {
     t.first().is_some_and(|w| w.text == "light") && t.get(1).is_some_and(|n| text::unquote(&n.text) == "Key")
 }
 
+/// All motion of `s`. With a sea its moves and code come first: what lies on the water goes with it.
+fn motion(s: &Scene, dir: &Path, cache: &mut MeshCache) -> Anim {
+    match s.has_sea() {
+        true => Anim::load(&crate::geolower::lowered(s, dir).0, &mut cache.assets),
+        _ => Anim::load(s, &mut cache.assets),
+    }
+}
+
 /// The names that `add part=.. name=N` and `add asset=.. name=N` lines of one edit give, and the asset's id.
 fn made_here(stmts: &[(usize, String)]) -> HashMap<String, Option<String>> {
     let mut out = HashMap::new();
@@ -4104,7 +4116,8 @@ fn made_here(stmts: &[(usize, String)]) -> HashMap<String, Option<String>> {
 /// make themselves (a lamp with `only=Mug`) is waited for as well, and later lines on the same thing keep their order.
 fn waiting(stmts: &[(usize, String)], mut names: HashSet<String>, has: &dyn Fn(&str) -> bool) -> HashSet<usize> {
     const KINDS: &[&str] = &[
-        "obj", "cam", "light", "body", "joint", "cloth", "strands", "particles", "force", "rule", "smoke", "geo", "con", "ik", "track", "shot", "move", "lineart",
+        "obj", "cam", "light", "body", "joint", "cloth", "strands", "particles", "force", "rule", "smoke", "liquid", "water", "wave", "float", "geo", "con", "ik",
+        "track", "shot", "move", "lineart",
     ];
     let (mut out, mut keys) = (HashSet::new(), HashSet::new());
     if names.is_empty() {
@@ -4128,7 +4141,7 @@ fn waiting(stmts: &[(usize, String)], mut names: HashSet<String>, has: &dyn Fn(&
             }
             out.insert(*no);
             keys.extend(key);
-            if matches!(kw.as_str(), "obj" | "cam" | "light" | "particles" | "smoke") && !has(&own) {
+            if matches!(kw.as_str(), "obj" | "cam" | "light" | "particles" | "smoke" | "liquid" | "water") && !has(&own) {
                 names.insert(own);
             }
         }

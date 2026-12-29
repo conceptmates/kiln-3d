@@ -294,6 +294,12 @@ impl Src {
             Src::Ir(s) => &s.clouds,
         }
     }
+    fn seas(&self) -> &[crate::water::Bound] {
+        match self {
+            Src::Dyn(_) => &[],
+            Src::Ir(s) => &s.seas,
+        }
+    }
     /// `world room_light=`: `fast` lights a closed room with its own light (k132).
     fn room_light(&self) -> bool {
         match self {
@@ -362,12 +368,14 @@ struct Shot {
     shade_on: bool,
     /// Time, camera and picture height the particles on the GPU were written for.
     particles_at: Option<crate::particles::Seen>,
+    /// The same for the seas.
+    sea_at: Option<(crate::particles::Seen, u32)>,
     /// The time the particles were last written for.
     particles_time: Option<f64>,
     /// The frame of the smoke on the GPU.
     gas_at: Option<i64>,
-    /// The frame whose liquids are on the GPU.
-    liquid_at: Option<i64>,
+    /// The frame whose liquids are on the GPU, and whether they were to move within its shutter.
+    liquid_at: Option<(i64, bool)>,
     /// Whether the glass around liquids is drawn as films (`fast`); `None` = not set yet.
     films: Option<bool>,
     /// The picture of the film around the scene that is shown.
@@ -497,7 +505,13 @@ impl Shot {
         let hidden: Vec<usize> = d.iter().flat_map(|d| seen(d, false)).collect();
         self.resident.set_awake(d.iter().flat_map(|d| seen(d, true)).filter(|o| hidden.contains(o)).collect());
         let own_camera = camera.is_none();
-        let paths = crate::particles::paths(self.source.clouds(), centre, len, 4096)?;
+        let mut paths = crate::particles::paths(self.source.clouds(), centre, len, 4096)?;
+        paths.extend(crate::liquid::paths(self.source.liquid(), (centre * tl.fps).round(), len, 4096).map_err(input_err)?);
+        if !self.source.seas().is_empty() {
+            let eye = camera.copied().unwrap_or(self.scene.camera);
+            let aspect = req.width as f32 / req.height.max(1) as f32;
+            paths.extend(crate::water::paths(self.source.seas(), centre, len, &eye, aspect));
+        }
         // the tiny picture of `still` always, or its random numbers would not be those of the frames that move
         if !tiny && paths.is_empty() && !motion::differs(a, b, own_camera) && !motion::differs(b, c, own_camera) {
             return Ok(None);
@@ -605,16 +619,21 @@ impl Shot {
     }
 
     /// Write the liquids of this frame, unless the GPU has them. True when they are others.
-    fn draw_liquid(&mut self, ctx: &GpuContext) -> Result<bool> {
+    /// With a `shutter` (seconds) they also move within it, so they are written anew every time.
+    fn draw_liquid(&mut self, ctx: &GpuContext, shutter: Option<f64>) -> Result<bool> {
         let tl = self.info.timeline;
         let frame = self.time.map_or(tl.start as f64, |t| t * tl.fps).round();
-        if self.source.liquid().is_empty() || self.liquid_at == Some(frame as i64) {
+        let now = (frame as i64, shutter.is_some());
+        if self.source.liquid().is_empty() || (shutter.is_none() && self.liquid_at == Some(now)) {
             return Ok(false);
         }
         crate::liquid::write(self.source.liquid(), &mut self.resident, &self.scene, frame).map_err(input_err)?;
+        if let Some(len) = shutter {
+            crate::liquid::blur(ctx, self.source.liquid(), &mut self.resident, &self.scene, frame, len).map_err(input_err)?;
+        }
         self.resident.commit(ctx).map_err(gpu_err)?;
-        self.liquid_at = Some(frame as i64);
-        Ok(true)
+        let last = self.liquid_at.replace(now);
+        Ok(last.is_none_or(|l| l.0 != now.0))
     }
 
     /// The state at `t`, a moment of the shutter that is open around `centre`: the timeline's, and on top what the caller has said.
@@ -641,6 +660,29 @@ impl Shot {
             self.resident.commit(ctx).map_err(gpu_err)?;
         }
         Ok(())
+    }
+
+    /// Write the seas for this moment and camera, unless the GPU has them. True when they changed.
+    /// With a `shutter` (seconds) they can also move within it, so they are written anew every time.
+    fn draw_water(&mut self, ctx: &GpuContext, width: u32, height: u32, shutter: Option<f64>) -> Result<bool> {
+        if self.source.seas().is_empty() {
+            return Ok(false);
+        }
+        let tl = self.info.timeline;
+        let time = self.time.unwrap_or_else(|| tl.time_of(tl.start));
+        let cam = self.scene.camera;
+        // its mesh fits what the camera sees, however many pixels that has
+        let aspect = width as f32 / height.max(1) as f32;
+        let now = (crate::particles::seen(time, &cam, 0), aspect.to_bits());
+        if shutter.is_none() && self.sea_at == Some(now) {
+            return Ok(false);
+        }
+        crate::water::update(ctx, self.source.seas(), &mut self.resident, &self.scene, time, shutter, &cam, aspect)?;
+        let t = Instant::now();
+        self.resident.commit(ctx).map_err(gpu_err)?;
+        crate::particles::split("sea build", t);
+        self.sea_at = shutter.is_none().then_some(now);
+        Ok(true)
     }
 
     /// Whether `d` changes anything besides the camera: a light that holds its value keeps the history of `fast`.
@@ -910,6 +952,38 @@ struct Sky {
     sun: Option<KilnWorldSun>,
     lamp: Option<KilnWorldSun>,
     wants_lamp: bool,
+}
+
+impl Sky {
+    /// The sky `env`: `kept` when it is that one, else made and kept.
+    fn of<'a>(kept: &'a mut Option<Sky>, env: &EnvConfig, wants_lamp: bool) -> &'a Sky {
+        if !kept.as_ref().is_some_and(|k| k.wants_lamp == wants_lamp && same_sky(&k.of, env)) {
+            *kept = None; // its memory first
+        }
+        kept.get_or_insert_with(|| {
+            let of = env.clone();
+            let (env, sun, lamp) = if wants_lamp {
+                BakedEnv::build_kiln_lamp(env, 10.0)
+            } else {
+                let (env, sun) = BakedEnv::build_kiln(env, 10.0);
+                (env, sun, None)
+            };
+            Sky { of, env, sun, lamp, wants_lamp }
+        })
+    }
+
+    /// Its lamps, to follow those of the scene.
+    fn lamps(&self) -> Vec<Light> {
+        // a face turned to a lamp so wide gets 0.87 of its strength
+        let all = [(&self.sun, "kiln_world_sun", 0.526, 1.0), (&self.lamp, "kiln_sky_lamp", KILN_SKY_LAMP, 0.87)];
+        let lamp = |(s, name, wide, gets): (&Option<KilnWorldSun>, &str, f32, f32)| {
+            let s = s.as_ref()?;
+            let m = s.irradiance.x.max(s.irradiance.y).max(s.irradiance.z);
+            let in_sky = name == "kiln_sky_lamp"; // k215
+            Some(Light { in_sky, ..Light::sun(name, s.dir_to_sun, s.irradiance / m, m / gets, wide) })
+        };
+        all.into_iter().filter_map(lamp).collect()
+    }
 }
 
 /// Do both make the same [`BakedEnv`], bit for bit?
@@ -1302,31 +1376,19 @@ impl Session {
         let _all = kiln_io::times::step("upload");
         let t = kiln_io::times::step("sky");
         let mut kept = self.sky.borrow_mut();
-        let wants_lamp = source.sky_lamp();
-        if !kept.as_ref().is_some_and(|k| k.wants_lamp == wants_lamp && same_sky(&k.of, &scene.env)) {
-            *kept = None; // its memory first
-            let (env, sun, lamp) = if wants_lamp {
-                BakedEnv::build_kiln_lamp(&scene.env, 10.0)
-            } else {
-                let (env, sun) = BakedEnv::build_kiln(&scene.env, 10.0);
-                (env, sun, None)
-            };
-            *kept = Some(Sky { of: scene.env.clone(), env, sun, lamp, wants_lamp });
-        }
-        let Sky { env, sun, lamp, .. } = kept.as_ref().expect("made above");
+        let sky = Sky::of(&mut kept, &scene.env, source.sky_lamp());
+        let env = &sky.env;
         drop(t);
         let mut world_sun = vec![];
-        // a face turned to a lamp so wide gets 0.87 of its strength
-        for (s, name, wide, gets) in [(sun, "kiln_world_sun", 0.526, 1.0), (lamp, "kiln_sky_lamp", KILN_SKY_LAMP, 0.87)] {
-            let Some(s) = s else { continue };
-            let m = s.irradiance.x.max(s.irradiance.y).max(s.irradiance.z);
-            world_sun.push((scene.lights.len(), m / gets));
-            scene.lights.push(Light::sun(name, s.dir_to_sun, s.irradiance / m, m / gets, wide));
+        for l in sky.lamps() {
+            world_sun.push((scene.lights.len(), l.power));
+            scene.lights.push(l);
         }
         scene.kiln_lut = source.lut();
         let clouds = source.clouds();
         let mut deform = snap.deform_mask();
         crate::particles::quads(clouds).for_each(|o| deform[o] = true);
+        source.seas().iter().flat_map(|w| [Some(w.object), w.spray.map(|s| s.0)]).flatten().for_each(|o| deform[o] = true);
         let room = source.room_light().then(|| crate::room::Room::world(env, scene.kiln_world_reflect, crate::room::ROWS));
         source.liquid().iter().for_each(|b| deform[b.object] = true);
         let t = kiln_io::times::step("to the card");
@@ -1344,6 +1406,14 @@ impl Session {
         .map_err(|e| RenderError::new(ErrorKind::Gpu, format!("upload '{}': {e}", snap.name)))?;
         drop(t);
         crate::particles::prepare(clouds, &mut resident, &mut scene).map_err(gpu_err)?;
+        source.liquid().iter().try_for_each(|b| resident.set_moving_mesh(b.object)).map_err(gpu_err)?;
+        for (oi, _) in source.seas().iter().filter_map(|w| w.spray) {
+            resident.set_particle_quads(oi, true, true, false).map_err(gpu_err)?;
+            resident.set_mist(oi).map_err(gpu_err)?;
+        }
+        for w in source.seas() {
+            resident.set_moving_mesh(w.object).map_err(gpu_err)?;
+        }
         if !snap.deform.is_empty() {
             resident
                 .attach_deform(&self.ctx, &snap.deform.as_input())
@@ -1365,6 +1435,13 @@ impl Session {
             Src::Dyn(s) => s.uploaded(),
             Src::Ir(s) => s.uploaded(),
         }
+        // the GPU holds the seas now and they are written anew for each frame: their first meshes are of no use
+        let own: Vec<usize> =
+            source.seas().iter().flat_map(|w| [Some(w.object), w.spray.map(|s| s.0)]).flatten().collect();
+        crate::water::forget(&mut scene, &own);
+        if let Src::Ir(s) = &mut source {
+            crate::water::forget(&mut s.snapshot_mut().scene, &own);
+        }
         Ok(Shot {
             source,
             time: None,
@@ -1378,6 +1455,7 @@ impl Session {
             shade,
             shade_on: true,
             particles_at: None,
+            sea_at: None,
             particles_time: None,
             gas_at: None,
             liquid_at: None,
@@ -1390,9 +1468,50 @@ impl Session {
         })
     }
 
+    /// Shot `i` as it came from kiln-ir.
+    fn ir_mut(&mut self, i: usize) -> Result<&mut IrSource> {
+        match &mut self.shot_mut(i)?.source {
+            Src::Ir(s) => Ok(s),
+            Src::Dyn(_) => Err(input_err("the active shot was not loaded from kiln-ir (use apply_deltas)")),
+        }
+    }
+
+    /// Light shot `i` with the sky `env`, in the place of its own (k214). `Err`: why the scene has to be loaded again.
+    fn other_sky(&mut self, i: usize, env: EnvConfig) -> std::result::Result<(), String> {
+        let sh = self.shots[i].as_mut().ok_or("no shot loaded")?;
+        let mut kept = self.sky.borrow_mut();
+        let sky = Sky::of(&mut kept, &env, sh.source.sky_lamp());
+        let lamps = sky.lamps();
+        if lamps.len() != sh.world_sun.len() || lamps.iter().zip(&sh.world_sun).any(|(l, held)| l.name != sh.scene.lights[held.0].name) {
+            return Err("the sun in the picture of the world came or went".into());
+        }
+        if !sh.resident.write_env(&env, &sky.env) {
+            return Err("the picture of the world has another size".into());
+        }
+        for (l, held) in lamps.into_iter().zip(&mut sh.world_sun) {
+            held.1 = l.power;
+            sh.scene.lights[held.0] = Light { power: if sh.world_sun_on { l.power } else { 0.0 }, ..l };
+        }
+        if !sh.world_sun.is_empty() {
+            sh.resident.write_lights(&pack_lights(&sh.scene).0)?;
+        }
+        if let Some(r) = &mut sh.rooms {
+            r.world = Some(Rc::new(crate::room::Room::world(&sky.env, sh.scene.kiln_world_reflect, crate::room::ROWS)));
+        }
+        if let Src::Ir(s) = &mut sh.source {
+            s.set_env(env.clone());
+        }
+        sh.scene.env = env;
+        if let Some(rt) = self.rt.as_mut() {
+            rt.mark_scene_changed();
+        }
+        Ok(())
+    }
+
     /// Apply a kiln-ir edit to the active shot. `scene` is the scene after the edit (`cs` turned the shot's
-    /// previous scene into it). Moves, visibility, base colour / metal / rough / glow and what lights and cameras are set
-    /// to update the resident scene in place; anything else re-exports and re-uploads this shot (same [`ShotId`], history reset).
+    /// previous scene into it). Moves, visibility, base colour / metal / rough / glow, what lights and cameras are set to and
+    /// the light of the world update the resident scene in place; anything else re-exports and re-uploads this shot (same
+    /// [`ShotId`], history reset).
     pub fn apply(
         &mut self,
         scene: &kiln_ir::Scene,
@@ -1401,14 +1520,12 @@ impl Session {
     ) -> Result<ApplyReport> {
         let i = self.active_index()?;
         self.edited();
-        let Src::Ir(src) = &mut self.shot_mut(i)?.source else {
-            return Err(input_err(
-                "the active shot was not loaded from kiln-ir (use apply_deltas)",
-            ));
-        };
-        let plan = src
-            .plan(scene, cs, assets)
-            .and_then(|e| src.commit_locals(&e.locals).map(|()| e));
+        let plan = self.ir_mut(i)?.plan(scene, cs, assets).and_then(|mut e| match e.sky.take() {
+            Some(env) => self.other_sky(i, env).map(|()| e),
+            None => Ok(e),
+        });
+        let src = self.ir_mut(i)?;
+        let plan = plan.and_then(|e| src.commit_locals(&e.locals).map(|()| e));
         match plan {
             Ok(mut e) => {
                 src.set_ir(scene, e.plain.take());
@@ -1831,7 +1948,7 @@ impl Session {
         self.ctx.parts()
     }
 
-    /// The build of the path tracer that the last `pt` picture came from: `lean`, `fur`, `film`, `sparks`, `plain` or `whole`.
+    /// The build of the path tracer that the last `pt` picture came from: `lean`, `fur`, `film`, `sparks`, `plain`, `whole` or `sea`.
     pub fn path_tracer(&self) -> &'static str {
         jolteon_gpu::upload::BUILDS[self.ctx.kiln_build.get()].0
     }
@@ -1886,6 +2003,7 @@ impl Session {
     fn no_still(&self, req: &RenderRequest) -> Option<&'static str> {
         let i = self.active_index().ok();
         let clouds = i.and_then(|i| self.shots[i].as_ref()).is_some_and(|s| !s.source.clouds().is_empty());
+        let seas = i.and_then(|i| self.shots[i].as_ref()).is_some_and(|s| !s.source.seas().is_empty());
         if req.mode != Mode::Pt || req.audit {
             return Some("only pt pictures without an audit");
         }
@@ -1895,6 +2013,7 @@ impl Session {
             _ => Some("Kiln's own denoiser needs the whole frame"),
         }
         .or(clouds.then_some("particles are everywhere"))
+        .or(seas.then_some("the sea moves everywhere"))
         .or(i.is_some_and(|i| !self.wanted_layers(i).is_empty()).then_some("layers need the whole frame"))
     }
 
@@ -1964,7 +2083,8 @@ impl Session {
             return whole(self, if moves { "the camera moves" } else { "a lamp changes" });
         }
         let shown = if open > 0.0 { &states[..] } else { &states[1..2] };
-        let things = motion::things(&sh.scene, &sh.source.get().snapshot().deform, &cam, shown, req.width, req.height);
+        let mut things = motion::things(&sh.scene, &sh.source.get().snapshot().deform, &cam, shown, req.width, req.height);
+        crate::liquid::changes(sh.source.liquid(), &mut things, &motion::Around::new(&cam, req.width, req.height), (t * tl.fps).round(), open).map_err(input_err)?;
         let ev = req.config(&sh.scene).exposure_ev;
 
         let grid = Grid { w: req.width, h: req.height };
@@ -2295,8 +2415,14 @@ impl Session {
         }
         sh.off_pose |= plan.is_some();
         let particles = !sh.source.clouds().is_empty();
-        let liquid = sh.draw_films(ctx, req.mode == Mode::Fast && !lay.glass).and_then(|f| Ok(sh.draw_liquid(ctx)? || f));
-        match liquid.and_then(|l| Ok(sh.draw_particles(ctx, req.height, plan.as_ref().map(|p| p.len))? || l)) {
+        let open = plan.as_ref().map(|p| p.len);
+        // real glass while a layer is measured
+        let films = req.mode == Mode::Fast && !lay.glass;
+        // with an open shutter liquids, seas and particles are written anew, and each says how it moves
+        sh.resident.clear_steps();
+        let wet = sh.draw_films(ctx, films).and_then(|f| Ok(sh.draw_liquid(ctx, open)? || f));
+        let wet = wet.and_then(|w| Ok(sh.draw_water(ctx, req.width, req.height, open)? || w));
+        match wet.and_then(|w| Ok(sh.draw_particles(ctx, req.height, open)? || w)) {
             Ok(true) => rt.iter_mut().for_each(|rt| rt.mark_scene_changed()),
             Ok(false) => {}
             Err(e) => {
@@ -2351,8 +2477,9 @@ impl Session {
                 rt.set_kiln_ao(near[0], near[1]);
                 // EEVEE samples mipmapped textures and clips foliage on the filtered alpha.
                 rt.set_kiln_tex_lod(true);
-                // EEVEE lights diffuse surfaces from the world with L1 spherical harmonics.
-                rt.set_kiln_world_sh_l1(true);
+                // EEVEE lights diffuse surfaces from the world with L1 spherical harmonics. In a photo there is no picture of EEVEE
+                // to match, and three bands have the light of its sky on every side (k216).
+                rt.set_kiln_world_sh_l1(!sh.source.sky_lamp());
                 // EEVEE draws blended materials unsorted (Transparency Overlap, Blender's default; NOTES k20).
                 rt.set_kiln_blend_overlap(true);
                 // particles are drawn sorted, many layers deep

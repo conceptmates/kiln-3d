@@ -4,9 +4,10 @@
 //! A material that is the same everywhere becomes numbers. One that only knows its UVs and repeats becomes one tile for
 //! all meshes. The rest is drawn on a layout of its own: one set of pictures for all such materials of a mesh, on which
 //! things of one colour take a few texels. No picture is sharper than its surface needs, or than what is on it.
-use crate::game::{Left, Mats, Part};
+use crate::game::{Left, Mats, Paint, Part};
 use crate::glb::Assets;
-use crate::paint::{blend, byte, cover, decode, frame, linear, own_layout, weights, Img, GUTTER};
+use crate::paint::{blend, byte, cover, decode, frame, linear, nearest, own_layout, weights, Img, GUTTER};
+use crate::shade::{fill, lay, Shade, Under};
 use crate::tex2d::srgb8;
 use kiln_geo::lod;
 use kiln_ir::math::{self, Mat4};
@@ -17,8 +18,8 @@ use std::array::from_fn;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
-type V3 = [f32; 3];
-type Uv = [f32; 2];
+pub(crate) type V3 = [f32; 3];
+pub(crate) type Uv = [f32; 2];
 type M34 = [[f32; 4]; 3];
 
 /// Places a material is tried at, and those of one thing.
@@ -47,7 +48,7 @@ fn sub(a: V3, b: V3) -> V3 {
 fn mul(a: V3, x: f32) -> V3 {
     a.map(|v| v * x)
 }
-fn dot(a: V3, b: V3) -> f32 {
+pub(crate) fn dot(a: V3, b: V3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 fn cross(a: V3, b: V3) -> V3 {
@@ -67,7 +68,7 @@ fn turn(m: &M34, p: V3) -> V3 {
     from_fn(|i| dot([m[i][0], m[i][1], m[i][2]], p))
 }
 /// Numbers spread evenly over a square, by their place in the row.
-fn even(k: usize) -> Uv {
+pub(crate) fn even(k: usize) -> Uv {
     [0.754_877_666, 0.569_840_291].map(|a: f64| (0.5 + k as f64 * a).fract() as f32)
 }
 
@@ -90,6 +91,8 @@ pub(crate) struct Job<'a> {
     /// Texels a metre of it gets, and how many it needs to look sharp.
     pub dense: f64,
     pub sharp: f64,
+    /// The shade or the light on it, and for every part its number there: with `one` it goes into the pictures of the mesh.
+    pub under: Option<(Under<'a>, Vec<Option<usize>>)>,
 }
 
 pub(crate) struct Want {
@@ -99,12 +102,14 @@ pub(crate) struct Want {
     pub one: bool,
     /// For a browser: it reads a JPEG in several goes, which is smaller.
     pub web: bool,
+    /// Light that is painted on.
+    pub bake: Option<Paint>,
     pub seconds: f32,
     pub frame: f32,
 }
 
 /// [`Whose`] as it is needed: points and normals of the mesh.
-struct Own {
+pub(crate) struct Own {
     back: M34,
     world: M34,
     /// Normals: into the world, into its own axes, and from the world back into the mesh.
@@ -119,7 +124,7 @@ struct Own {
 }
 
 impl Own {
-    fn new(w: &Whose) -> Own {
+    pub fn new(w: &Whose) -> Own {
         let back = math::mat4_affine_inverse(&w.into).unwrap_or(math::IDENTITY);
         let all = math::mat4_mul(&w.world, &back);
         let not = math::mat4_affine_inverse(&all).unwrap_or(math::IDENTITY);
@@ -223,17 +228,25 @@ fn less(i: &Img, w: usize, h: usize, srgb: bool) -> Img {
 
 /// Cut out at `cut`, `now` shows as much of itself as `was`. By the mean alone strings of a net get thicker, and thin ones go.
 fn as_full(was: &Img, now: &mut Img, cut: f32) {
-    // the alpha at four places of every texel, mixed with those beside it as when it is drawn
-    fn drawn(i: &Img) -> impl Iterator<Item = f32> + '_ {
-        let at = |x: usize, y: usize| f32::from(i.px[y % i.h * i.w + x % i.w][3]) / 255.0;
-        (0..4 * i.px.len()).map(move |k| {
-            let (x, y) = (k / 4 % i.w, k / 4 / i.w);
-            let (x2, y2) = (x + if k & 1 == 0 { 1 } else { i.w - 1 }, y + if k & 2 == 0 { 1 } else { i.h - 1 });
-            (at(x, y) * 9.0 + (at(x2, y) + at(x, y2)) * 3.0 + at(x2, y2)) / 16.0
-        })
-    }
-    let part = drawn(was).filter(|a| *a >= cut).count() as f64 / (4 * was.px.len()) as f64;
-    let mut all: Vec<f32> = drawn(now).collect();
+    let part = drawn(was, true).filter(|a| *a >= cut).count() as f64 / (4 * was.px.len()) as f64;
+    full(now, part, cut, true);
+}
+
+/// The alpha at four places of every texel, mixed with those beside it as when it is drawn. With `round` the picture repeats.
+fn drawn(i: &Img, round: bool) -> impl Iterator<Item = f32> + '_ {
+    let on = move |x: usize, n: usize| if round { x % n } else { x.min(n - 1) };
+    let at = move |x: usize, y: usize| f32::from(i.px[on(y, i.h) * i.w + on(x, i.w)][3]) / 255.0;
+    let less = move |x: usize, n: usize| if round { x + n - 1 } else { x.saturating_sub(1) };
+    (0..4 * i.px.len()).map(move |k| {
+        let (x, y) = (k / 4 % i.w, k / 4 / i.w);
+        let (x2, y2) = (if k & 1 == 0 { x + 1 } else { less(x, i.w) }, if k & 2 == 0 { y + 1 } else { less(y, i.h) });
+        (at(x, y) * 9.0 + (at(x2, y) + at(x, y2)) * 3.0 + at(x2, y2)) / 16.0
+    })
+}
+
+/// Cut out at `cut`, `now` shows this part of itself.
+pub(crate) fn full(now: &mut Img, part: f64, cut: f32, round: bool) {
+    let mut all: Vec<f32> = drawn(now, round).collect();
     let n = (part * all.len() as f64).round() as usize;
     if n == 0 || n == all.len() {
         return;
@@ -246,7 +259,7 @@ fn as_full(was: &Img, now: &mut Img, cut: f32) {
 
 /// Every picture that was read, by file and whether it is a colour.
 #[derive(Default)]
-struct Pics(HashMap<(String, bool), Arc<Pic>>);
+pub(crate) struct Pics(HashMap<(String, bool), Arc<Pic>>);
 
 impl Pics {
     fn get(&mut self, assets: &mut Assets, r: &AssetRef, srgb: bool) -> Result<Arc<Pic>, String> {
@@ -254,7 +267,11 @@ impl Pics {
         if let Some(p) = self.0.get(&key) {
             return Ok(p.clone());
         }
-        let b = crate::mask::bytes(assets, r)?;
+        // one that was just made is no file yet
+        let b = match assets.made.get(&r.file) {
+            Some(b) => b.clone(),
+            None => crate::mask::bytes(assets, r)?,
+        };
         let p = Arc::new(Pic::new(decode(&b).map_err(|e| format!("{r}: {e}"))?, srgb));
         self.0.insert(key, p.clone());
         Ok(p)
@@ -289,6 +306,14 @@ fn file(i: &Img, good: u8, web: bool) -> Result<(&'static str, Vec<u8>), String>
 }
 
 /// Keeps a picture for the file that is being made, by a name of its own.
+/// A colour picture that is `gain` times as bright, as a file of its own.
+pub(crate) fn keep_picture(assets: &mut Assets, had: &mut Pics, src: &AssetRef, gain: f32, name: &str, want: &Want) -> Result<AssetRef, String> {
+    let pic = had.get(assets, src, true)?;
+    let i = &pic.sizes[0];
+    let px = i.px.iter().map(|c| [0, 1, 2, 3].map(|k| if k == 3 { c[3] } else { srgb8(LIGHT[c[k] as usize] * gain) })).collect();
+    Ok(keep(assets, name, file(&Img { w: i.w, h: i.h, px }, good(TexSlot::Base, want.web), want.web)?))
+}
+
 fn keep(assets: &mut Assets, name: &str, f: (&str, Vec<u8>)) -> AssetRef {
     let word: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect();
     let mut file = format!("{word}.{}", f.0);
@@ -304,7 +329,7 @@ fn keep(assets: &mut Assets, name: &str, f: (&str, Vec<u8>)) -> AssetRef {
 // ---------------------------------------------------------------- one point
 
 /// A triangle of the mesh as it was.
-struct Face<'a> {
+pub(crate) struct Face<'a> {
     own: &'a Own,
     p: [V3; 3],
     world: [V3; 3],
@@ -314,7 +339,7 @@ struct Face<'a> {
 }
 
 /// A place on it.
-struct Spot<'a> {
+pub(crate) struct Spot<'a> {
     face: &'a Face<'a>,
     at: At,
     uv: [Uv; 2],
@@ -330,7 +355,7 @@ fn flat(uv: &[Uv; 3]) -> f32 {
 }
 
 impl<'a> Face<'a> {
-    fn new(d: &PrimData, t: [u32; 3], own: &'a Own) -> Face<'a> {
+    pub fn new(d: &PrimData, t: [u32; 3], own: &'a Own) -> Face<'a> {
         let t = t.map(|i| i as usize);
         let p = t.map(|i| d.positions[i]);
         Face {
@@ -343,7 +368,13 @@ impl<'a> Face<'a> {
         }
     }
 
-    fn spot(&'a self, w: V3) -> Spot<'a> {
+    /// The way it looks, in the world, on the side of its normals.
+    pub fn up(&self) -> Option<V3> {
+        let n = cross(sub(self.world[1], self.world[0]), sub(self.world[2], self.world[0]));
+        (len(n) > 0.0).then(|| crate::leaves::along(unit(n), turn(&self.own.out, self.n[0])))
+    }
+
+    pub fn spot(&'a self, w: V3) -> Spot<'a> {
         let o = self.own;
         let (p, n) = (blend(&self.p, w), unit(blend(&self.n, w)));
         let q = point(&o.back, p);
@@ -371,6 +402,13 @@ impl<'a> Face<'a> {
     }
 }
 
+impl Spot<'_> {
+    /// Where it is in the world.
+    pub fn pos(&self) -> V3 {
+        self.at.pos
+    }
+}
+
 /// A place that is nothing but its UVs: on a level square, a metre wide, that has them.
 fn only(uv: Uv) -> Spot<'static> {
     Spot {
@@ -395,24 +433,24 @@ fn only(uv: Uv) -> Spot<'static> {
 
 /// What is seen at a place; the normal is in the world.
 #[derive(Clone, Copy, Debug, Default)]
-struct Seen {
-    base: [f32; 4],
-    metal: f32,
-    rough: f32,
-    ao: f32,
+pub(crate) struct Seen {
+    pub base: [f32; 4],
+    pub metal: f32,
+    pub rough: f32,
+    pub ao: f32,
     emit: V3,
-    n: V3,
+    pub n: V3,
     /// Height of the bump, metres.
     h: f32,
 }
 
 impl Seen {
-    fn mean(of: &[Seen]) -> Seen {
+    pub fn mean(of: &[Seen]) -> Seen {
         let k = 1.0 / of.len().max(1) as f32;
         Seen::blend(of.iter().map(|s| (s, k)))
     }
 
-    fn blend<'a>(of: impl Iterator<Item = (&'a Seen, f32)>) -> Seen {
+    pub fn blend<'a>(of: impl Iterator<Item = (&'a Seen, f32)>) -> Seen {
         let mut s = Seen::default();
         for (x, k) in of {
             (0..4).for_each(|i| s.base[i] += x.base[i] * k);
@@ -433,14 +471,14 @@ impl Seen {
 
 /// Which copy of each picture is read.
 #[derive(Clone, Default)]
-struct Sizes {
+pub(crate) struct Sizes {
     own: Vec<usize>,
     prog: Vec<usize>,
 }
 
 /// A material that can be asked.
-struct Eval {
-    m: Material,
+pub(crate) struct Eval {
+    pub m: Material,
     prog: Option<Program>,
     pics: Vec<Arc<Pic>>,
     own: Vec<(Tex, Arc<Pic>)>,
@@ -452,7 +490,7 @@ fn place(t: &Tex, uv: Uv) -> Uv {
 }
 
 impl Eval {
-    fn new(m: &Material, want: &Want, assets: &mut Assets, had: &mut Pics) -> Result<Eval, String> {
+    pub fn new(m: &Material, want: &Want, assets: &mut Assets, had: &mut Pics) -> Result<Eval, String> {
         let mut prog = None;
         if let Some(g) = &m.graph {
             let mut p = kiln_mat::whole(g, m).map_err(|e| format!("material {}: {}", m.name, e.msg))?;
@@ -522,6 +560,25 @@ impl Eval {
         (o, At { base, metal: o.metal, rough: o.rough, emit, ..s.at })
     }
 
+    /// Is there anything at this place of a triangle, or did a picture cut it out? Only for a material without a graph.
+    pub fn there(&self, d: &PrimData, t: &[u32; 3], w: V3) -> bool {
+        let m = &self.m;
+        if m.alpha != AlphaMode::Mask {
+            return true;
+        }
+        let mix = |of: &dyn Fn(usize) -> f32| (0..3).map(|k| of(t[k] as usize) * w[k]).sum::<f32>();
+        let mut a = m.base[3];
+        if m.vertex_color {
+            a *= mix(&|i| d.colors.get(i).map_or(1.0, |c| c[3]));
+        }
+        if let Some((x, p)) = self.own.iter().find(|x| x.0.slot == TexSlot::Base) {
+            let of = if x.uv == 0 { &d.uv0 } else { &d.uv1 };
+            let uv = [0, 1].map(|k| mix(&|i| of.get(i).map_or(0.0, |u| u[k])));
+            a *= p.at(place(x, uv), 0, x.filter == Filter::Nearest, x.wrap)[3];
+        }
+        a >= m.cutoff
+    }
+
     /// What is seen at a place, and all the graph sets there by number.
     fn all(&self, s: &Spot, z: &Sizes) -> (Seen, [Option<[f32; 4]>; 17]) {
         let (mut o, at) = self.bare(s, z);
@@ -553,12 +610,12 @@ impl Eval {
         (o, c)
     }
 
-    fn at(&self, s: &Spot, z: &Sizes) -> Seen {
+    pub fn at(&self, s: &Spot, z: &Sizes) -> Seen {
         self.all(s, z).0
     }
 
     /// The copies to read where two places are as far apart as those of each pair.
-    fn sizes(&self, pairs: &[[Spot; 2]]) -> Sizes {
+    pub fn sizes(&self, pairs: &[[Spot; 2]]) -> Sizes {
         let px = |p: &Pic, a: Uv, b: Uv| ((a[0] - b[0]) * p.sizes[0].w as f32).hypot((a[1] - b[1]) * p.sizes[0].h as f32);
         let fit = |v: &mut Vec<f32>| {
             v.sort_by(f32::total_cmp);
@@ -636,7 +693,7 @@ enum Kind {
     Wide,
 }
 
-fn area(d: &PrimData, t: &[u32; 3]) -> f32 {
+pub(crate) fn area(d: &PrimData, t: &[u32; 3]) -> f32 {
     let p = t.map(|i| d.positions[i as usize]);
     len(cross(sub(p[1], p[0]), sub(p[2], p[0]))) * 0.5
 }
@@ -799,20 +856,20 @@ fn numbers(m: &mut Material, s: &Seen) {
 
 // ---------------------------------------------------------------- a sheet of pictures
 
-struct Texel {
-    s: Seen,
+pub(crate) struct Texel {
+    pub s: Seen,
     /// The normal along the UVs.
-    n: V3,
+    pub n: V3,
 }
 
 /// The pictures of one material while they are drawn.
-struct Sheet {
+pub(crate) struct Sheet {
     n: usize,
-    base: Vec<[u8; 4]>,
+    pub base: Vec<[u8; 4]>,
     gloss: Vec<[u8; 4]>,
     normal: Vec<[u8; 4]>,
     emit: Vec<V3>,
-    on: Vec<bool>,
+    pub on: Vec<bool>,
     /// Texels between two pieces; a tile has none and no end.
     free: usize,
 }
@@ -820,7 +877,7 @@ struct Sheet {
 impl Sheet {
     /// `corner` gives what is at the upper left corner of a texel, `texel` gets its four corners in the order of [`CORNERS`]. The
     /// lower and right edges of the sheet are corners too.
-    fn draw<C: Send>(n: usize, free: usize, corner: impl Fn(usize, usize) -> C + Sync, texel: impl Fn(usize, usize, [&C; 4]) -> Option<Texel> + Sync) -> Sheet {
+    pub fn draw<C: Send>(n: usize, free: usize, corner: impl Fn(usize, usize) -> C + Sync, texel: impl Fn(usize, usize, [&C; 4]) -> Option<Texel> + Sync) -> Sheet {
         let size = n * n;
         let mut s = Sheet { n, base: vec![[0; 4]; size], gloss: vec![[0; 4]; size], normal: vec![[0; 4]; size], emit: vec![[0.0; 3]; size], on: vec![false; size], free };
         // so many rows at once: the corners between two bands are drawn twice
@@ -847,7 +904,7 @@ impl Sheet {
     }
 
     /// Colours run a little over the edges of the pieces, the rest gets the mean, so views from afar blend in nothing strange.
-    fn grow(&mut self) {
+    pub fn grow(&mut self) {
         let n = self.n;
         let mut on = std::mem::take(&mut self.on);
         let mut edge: Vec<u32> = (0..(n * n) as u32).filter(|i| on[*i as usize]).collect();
@@ -906,7 +963,7 @@ impl Sheet {
     }
 
     /// Gives `m` these pictures, and numbers where a picture would say the same everywhere.
-    fn dress(mut self, m: &mut Material, name: &str, web: bool, assets: &mut Assets) -> Result<(), String> {
+    pub fn dress(mut self, m: &mut Material, name: &str, web: bool, assets: &mut Assets) -> Result<(), String> {
         let tex = |slot: TexSlot, src: AssetRef| Tex { slot, src, uv: 0, xf: None, wrap: Wrap::Repeat, filter: Filter::Linear };
         let level = |r: &[u8; 2]| r[1].saturating_sub(r[0]) <= 1;
         let mid = |r: &[u8; 2]| (f32::from(r[0]) + f32::from(r[1])) / 510.0;
@@ -1156,7 +1213,7 @@ fn weld(d: &mut PrimData) {
 }
 
 /// The size of a picture that needs `n` texels: not always the next larger one.
-fn round(n: f64, max: usize) -> usize {
+pub(crate) fn round(n: f64, max: usize) -> usize {
     ((n * 0.75) as usize).max(1).next_power_of_two().clamp(16.min(max), max)
 }
 
@@ -1175,7 +1232,8 @@ pub(crate) fn bake(jobs: &mut [Job], mats: &mut Mats, whose: &[Whose], want: &Wa
     for (i, of) in &uses {
         let m = mats.list[*i].clone();
         // a mesh with one material has nothing to join
-        let more = of.iter().any(|(j, _)| jobs[*j].parts.iter().filter(|p| joins(&mats.list[p.mat])).count() > 1);
+        let lit = |j: &usize| matches!(jobs[*j].under, Some((Under::Light(_), _)));
+        let more = of.iter().any(|(j, _)| lit(j) || jobs[*j].parts.iter().filter(|p| joins(&mats.list[p.mat])).count() > 1);
         let one = want.one && joins(&m);
         if m.graph.is_none() && !(one && more) {
             continue;
@@ -1246,9 +1304,12 @@ pub(crate) fn bake(jobs: &mut [Job], mats: &mut Mats, whose: &[Whose], want: &Wa
         }
         mats.list[*i] = new;
     }
+    let light = jobs.iter().any(|j| matches!(j.under, Some((Under::Light(_), _))));
     for job in jobs.iter_mut() {
         let mut sheets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (k, p) in job.parts.iter().enumerate() {
+        // what gets no light keeps its material as it is, if it has only that one
+        let alone = light && job.under.is_none() && job.parts.iter().filter(|p| joins(&mats.list[p.mat])).count() < 2;
+        for (k, p) in job.parts.iter().enumerate().filter(|p| !alone || mats.list[p.1.mat].graph.is_some()) {
             if let Some((_, m)) = evals.get(&p.mat) {
                 sheets.entry(like(&Material { id: Id(0), ..m.clone() }, want.one)).or_default().push(k);
             }
@@ -1259,7 +1320,12 @@ pub(crate) fn bake(jobs: &mut [Job], mats: &mut Mats, whose: &[Whose], want: &Wa
         let mut parts: Vec<Option<Part>> = std::mem::take(job.parts).into_iter().map(Some).collect();
         for of in sheets.into_values() {
             let list: Vec<Part> = of.iter().filter_map(|k| parts[*k].take()).collect();
-            let (part, line) = sheet(job.name, [job.dense, job.sharp], list, &evals, &owns, want, mats, assets)?;
+            let under = job.under.as_ref().map(|(s, on)| (*s, of.iter().map(|k| on[*k]).collect::<Vec<_>>()));
+            let under = under.filter(|s| s.1.iter().all(Option::is_some));
+            if under.is_some() {
+                mats.shaded.insert(mats.list.len());
+            }
+            let (part, line) = sheet(job.name, [job.dense, job.sharp], list, under, &evals, &owns, want, mats, assets)?;
             parts.push(Some(part));
             says.push(line);
         }
@@ -1273,7 +1339,7 @@ pub(crate) fn bake(jobs: &mut [Job], mats: &mut Mats, whose: &[Whose], want: &Wa
 
 /// Draws the materials of some parts of a mesh on one layout and makes one part of them.
 #[allow(clippy::too_many_arguments)]
-fn sheet(name: &str, [dense, sharp]: [f64; 2], list: Vec<Part>, evals: &HashMap<usize, (Eval, Material)>, owns: &[Own], want: &Want, mats: &mut Mats, assets: &mut Assets) -> Result<(Part, String), String> {
+fn sheet(name: &str, [dense, sharp]: [f64; 2], list: Vec<Part>, under: Option<(Under, Vec<Option<usize>>)>, evals: &HashMap<usize, (Eval, Material)>, owns: &[Own], want: &Want, mats: &mut Mats, assets: &mut Assets) -> Result<(Part, String), String> {
     // all triangles in one list, each with its material and thing
     let mut old = PrimData { mode: 4, ..Default::default() };
     let (mut of, mut from): (Vec<usize>, Vec<u32>) = (vec![], vec![]);
@@ -1303,6 +1369,21 @@ fn sheet(name: &str, [dense, sharp]: [f64; 2], list: Vec<Part>, evals: &HashMap<
     let tris = old.indices.as_chunks::<3>().0.to_vec();
     let areas: Vec<f32> = tris.iter().map(|t| area(&old, t)).collect();
     let face = |t: usize| Face::new(&old, tris[t], &owns[from[t] as usize]);
+    // where every triangle has its shade or its light
+    let under = under.map(|(s, on)| (s, on.iter().flatten().flat_map(|k| &s.uv()[*k]).map(|u| u.0).collect::<Vec<_>>()));
+    let light = matches!(under, Some((Under::Light(_), _)));
+    let with = |t: usize, w: V3, mut s: Seen| -> Seen {
+        let Some((under, uv)) = &under else { return s };
+        let at = bend(&uv[t], w);
+        match under {
+            Under::Shade(shade) => s.ao *= shade.at(at),
+            Under::Light(light) => {
+                let [r, g, b] = light.on(at, [s.base[0], s.base[1], s.base[2]], s.emit);
+                s = Seen { base: [r, g, b, 1.0], rough: 1.0, ao: 1.0, ..Seen::default() };
+            }
+        }
+        s
+    };
     // a thing of one colour takes a patch, and things of the same colour the same one
     let mut groups: BTreeMap<(usize, u32), Vec<u32>> = BTreeMap::new();
     for t in 0..tris.len() {
@@ -1320,7 +1401,7 @@ fn sheet(name: &str, [dense, sharp]: [f64; 2], list: Vec<Part>, evals: &HashMap<
     let mut known: HashMap<[i32; 10], u32> = HashMap::new();
     let mut patch = vec![u32::MAX; tris.len()];
     for ((_, of), s) in groups.iter().zip(&one) {
-        let Some(s) = s else { continue };
+        let Some(s) = s.as_ref().filter(|_| under.is_none()) else { continue };
         let key = s.steps(1.0).map(|x| (x * 255.0).round() as i32);
         let k = *known.entry(key).or_insert_with(|| {
             patches.push(*s);
@@ -1330,8 +1411,14 @@ fn sheet(name: &str, [dense, sharp]: [f64; 2], list: Vec<Part>, evals: &HashMap<
     }
     let wide: Vec<u32> = (0..tris.len() as u32).filter(|t| patch[*t as usize] == u32::MAX).collect();
     // the layout
-    let whole: f64 = wide.iter().map(|t| f64::from(areas[*t as usize])).sum();
-    let own = (patches.is_empty() && list.len() == 1).then(|| own_layout(&old, &areas)).flatten().filter(|f| *f > 0.35);
+    // things of one colour with shade or light on them need no more texels than that has
+    let mut less = vec![1.0f32; tris.len()];
+    if let Some((s, _)) = &under {
+        let by = (s.dense() / dense).min(1.0) as f32;
+        groups.iter().zip(&one).filter(|x| x.1.is_some()).flat_map(|x| &x.0.1).for_each(|t| less[*t as usize] = by);
+    }
+    let whole: f64 = wide.iter().map(|t| f64::from(areas[*t as usize] * less[*t as usize].powi(2))).sum();
+    let own = (patches.is_empty() && list.len() == 1 && under.is_none()).then(|| own_layout(&old, &areas)).flatten().filter(|f| *f > 0.35);
     let spots = patches.len() as f64 * f64::from(PATCH + 1.0 + GUTTER as f32).powi(2);
     let need = (whole / f64::from(own.unwrap_or(0.65)) * dense * dense + spots * 1.4).sqrt();
     let n = round(need, want.tex);
@@ -1344,6 +1431,15 @@ fn sheet(name: &str, [dense, sharp]: [f64; 2], list: Vec<Part>, evals: &HashMap<
     } else {
         let mut lay = PrimData { mode: 4, positions: old.positions.clone(), ..Default::default() };
         lay.indices = wide.iter().flat_map(|t| tris[*t as usize]).collect();
+        let mut small: HashMap<(u32, u32), u32> = HashMap::new();
+        for (i, t) in wide.iter().enumerate().filter(|x| less[*x.1 as usize] < 1.0) {
+            for v in &mut lay.indices[i * 3..i * 3 + 3] {
+                *v = *small.entry((*v, from[*t as usize])).or_insert_with(|| {
+                    lay.positions.push(mul(old.positions[*v as usize], less[*t as usize]));
+                    lay.positions.len() as u32 - 1
+                });
+            }
+        }
         let side = PATCH / got as f32;
         for k in 0..patches.len() {
             let at = [(k % 64) as f32, (k / 64 % 64) as f32, (k / 4096) as f32];
@@ -1364,8 +1460,12 @@ fn sheet(name: &str, [dense, sharp]: [f64; 2], list: Vec<Part>, evals: &HashMap<
         (uv, mid)
     };
     let mut map = vec![u32::MAX; n * n];
-    for (i, u) in uv.iter().enumerate() {
-        cover(u, n, |x, y| map[(y % n) * n + x % n] = i as u32);
+    if under.is_some() {
+        fill(uv.iter(), n, &mut map);
+    } else {
+        for (i, u) in uv.iter().enumerate() {
+            cover(u, n, |x, y| map[(y % n) * n + x % n] = i as u32);
+        }
     }
     // how closely each material looks at its pictures here
     let mut sizes: HashMap<usize, Sizes> = HashMap::new();
@@ -1378,7 +1478,7 @@ fn sheet(name: &str, [dense, sharp]: [f64; 2], list: Vec<Part>, evals: &HashMap<
     }
     // pieces that are smaller than a texel, all of them: one colour, the mean
     let mean = map.iter().all(|i| *i == u32::MAX).then(|| {
-        let at = spread(&areas, FEW).into_iter().map(|(t, w)| evals[&of[t]].0.at(&face(t).spot(w), &sizes[&of[t]]));
+        let at = spread(&areas, FEW).into_iter().map(|(t, w)| with(t, w, evals[&of[t]].0.at(&face(t).spot(w), &sizes[&of[t]])));
         Seen::mean(&at.collect::<Vec<_>>())
     });
     // the corners of the texels: one look at each does for all that meet there
@@ -1410,7 +1510,10 @@ fn sheet(name: &str, [dense, sharp]: [f64; 2], list: Vec<Part>, evals: &HashMap<
             Some((o, p, s)) if *o == t || ((of[*o], from[*o]) == (of[t], from[t]) && len(sub(*p, at[k])) <= off) => *s,
             _ => e.at(&f.spot(to(CORNERS[k])), z),
         });
-        let s = Seen::blend(four.iter().map(|s| (s, 0.125)).chain([(&mid, 0.5)]));
+        let s = with(t, nearest(u, [x, y].map(|x| (x as f32 + 0.5) / n as f32)), Seen::blend(four.iter().map(|s| (s, 0.125)).chain([(&mid, 0.5)])));
+        if light {
+            return Some(Texel { s, n: [0.0, 0.0, 1.0] });
+        }
         let v = if e.bumps() { tilted(s.n, at, four.map(|f| f.h)) } else { s.n };
         let v = unit(turn(&f.own.home, v));
         let up = unit(blend(&f.n, to([0.5; 2])));
@@ -1434,6 +1537,9 @@ fn sheet(name: &str, [dense, sharp]: [f64; 2], list: Vec<Part>, evals: &HashMap<
     m.cull = most.iter().all(|(i, _)| evals[i].1.cull);
     let names: Vec<&str> = most.iter().map(|(i, _)| evals[i].1.name.as_str()).collect();
     m.name = if names.len() > 1 { name.to_string() } else { names[0].to_string() };
+    if light {
+        m = Material { cull: m.cull, unlit: true, ..Material::new(Id(0), &m.name) };
+    }
     s.dress(&mut m, &if names.len() > 1 { name.to_string() } else { format!("{name}_{}", names[0]) }, want.web, assets)?;
     let flat = m.tex.is_empty();
     // the mesh on its new layout
@@ -1468,6 +1574,90 @@ fn sheet(name: &str, [dense, sharp]: [f64; 2], list: Vec<Part>, evals: &HashMap<
     mats.list.push(m);
     mats.sets.push(vec![0]);
     Ok((Part { mat: mats.list.len() - 1, d: to, from }, line))
+}
+
+/// The mean colour and glow of parts of one thing each, whose points are in the world.
+pub(crate) fn means(parts: &[Part], mats: &Mats, whose: &[Whose], want: &Want, assets: &mut Assets) -> Result<Vec<[V3; 2]>, String> {
+    let (mut had, mut evals) = (Pics::default(), HashMap::new());
+    for p in parts {
+        if let std::collections::hash_map::Entry::Vacant(e) = evals.entry(p.mat) {
+            e.insert(Eval::new(&mats.list[p.mat], want, assets, &mut had)?);
+        }
+    }
+    let one = |p: &Part| {
+        let w = &whose[p.from[0] as usize];
+        let own = Own::new(&Whose { into: w.world, ..*w });
+        let tris = p.d.indices.as_chunks::<3>().0;
+        let areas: Vec<f32> = tris.iter().map(|t| area(&p.d, t)).collect();
+        let at = spread(&areas, FEW).into_iter().map(|(t, w)| evals[&p.mat].at(&Face::new(&p.d, tris[t], &own).spot(w), &Sizes::default()));
+        let s = Seen::mean(&at.collect::<Vec<_>>());
+        [[s.base[0], s.base[1], s.base[2]], s.emit]
+    };
+    Ok(parts.par_iter().map(one).collect())
+}
+
+/// How much of a cut out picture is there on the triangles of `p`.
+pub(crate) fn covers(m: &Material, p: &PrimData, who: &Whose, want: &Want, assets: &mut Assets) -> Result<f32, String> {
+    let e = Eval::new(m, want, assets, &mut Pics::default())?;
+    let own = Own::new(who);
+    let tris = p.indices.as_chunks::<3>().0;
+    let areas: Vec<f32> = tris.iter().map(|t| area(p, t)).collect();
+    let at = spread(&areas, FEW);
+    let there = |(t, w): &(usize, V3)| e.at(&Face::new(p, tris[*t], &own).spot(*w), &Sizes::default()).base[3] >= m.cutoff;
+    Ok(at.iter().filter(|x| there(x)).count() as f32 / at.len().max(1) as f32)
+}
+
+/// Gives the parts the shade that lies on them, number `on` there: the picture, and the UVs that say where. What the material
+/// keeps out by itself, in the joints of a wall, is in it too, as a file has only one such picture.
+pub(crate) fn shaded(mut shade: Shade, parts: Vec<(&mut Part, usize)>, others: &HashSet<usize>, name: &str, want: &Want, mats: &mut Mats, assets: &mut Assets) -> Result<String, String> {
+    let mut had = Pics::default();
+    let n = shade.n;
+    let mut new: HashMap<(usize, u32), usize> = HashMap::new();
+    let mut more = false;
+    for (p, k) in parts {
+        let m = &mats.list[p.mat];
+        if let Some(t) = m.tex.iter().find(|t| t.slot == TexSlot::Ao) {
+            let pic = had.get(assets, &t.src, false)?;
+            more = true;
+            let uvs = if t.uv == 0 { &p.d.uv0 } else { &p.d.uv1 };
+            for ((u, _), c) in shade.uv[k].iter().zip(p.d.indices.as_chunks::<3>().0) {
+                let from = c.map(|i| place(t, uvs.get(i as usize).copied().unwrap_or_default()));
+                let wide = |u: &[Uv; 3], w: usize, h: usize| flat(u) * (w * h) as f32;
+                let size = (wide(&from, pic.sizes[0].w, pic.sizes[0].h) / wide(u, n, n).max(1e-9)).max(1.0).log2() * 0.5 + 0.25;
+                cover(u, n, |x, y| {
+                    let w = weights(u, [(x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32]);
+                    let own = 1.0 + m.ao * (pic.at(bend(&from, w), size as usize, false, t.wrap)[0] - 1.0);
+                    let to = &mut shade.px[y % n * n + x % n];
+                    *to = byte(f32::from(*to) / 255.0 * own);
+                });
+            }
+        }
+        let set = lay(&mut p.d, &shade.uv[k]);
+        let i = p.mat;
+        // a material of its own for each layout it is read on
+        let taken = others.contains(&i) || new.contains_key(&(i, 1 - set));
+        p.mat = *new.entry((i, set)).or_insert_with(|| {
+            if !taken {
+                return i;
+            }
+            mats.list.push(mats.list[i].clone());
+            mats.sets.push(mats.sets[i].clone());
+            mats.list.len() - 1
+        });
+    }
+    if more {
+        shade.grow();
+    }
+    let px = shade.px.iter().map(|v| [*v, *v, *v, 255]).collect();
+    let src = keep(assets, &format!("{name}_shade"), file(&Img { w: n, h: n, px }, good(TexSlot::Ao, want.web), want.web)?);
+    for ((_, set), i) in new {
+        let m = &mut mats.list[i];
+        m.tex.retain(|t| t.slot != TexSlot::Ao);
+        m.tex.push(Tex { slot: TexSlot::Ao, src: src.clone(), uv: set, xf: None, wrap: Wrap::Repeat, filter: Filter::Linear });
+        m.tex.sort_by_key(|t| t.slot);
+        m.ao = 1.0;
+    }
+    Ok(format!("{n} px, {:.0} texels a metre", shade.dense))
 }
 
 /// Pictures that are sharper than any surface shows them get smaller, and WebP becomes JPEG, as does a photo kept as PNG.

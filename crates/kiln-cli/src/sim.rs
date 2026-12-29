@@ -46,6 +46,7 @@ fn go(rest: &[String]) -> Result<ExitCode, String> {
     }
     // geo graphs first, as every renderer does: they can make the colliders
     let s = kiln_mcp::geolower::lowered(&s, &dir).0.into_owned();
+    let s = kiln_io::water::without(&s).into_owned();
     if !s.has_phys() {
         println!("no physics: the scene has no body, cloth or particles line (kiln guide physics)");
         return Ok(ExitCode::SUCCESS);

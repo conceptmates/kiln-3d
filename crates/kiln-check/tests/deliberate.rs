@@ -1,6 +1,6 @@
 //! What a scene means is no fault (second check of p2/real1: every test names its finding).
 use kiln_check::{apply, check, Finding, Report};
-use kiln_ir::Scene;
+use kiln_ir::{ObjKind, Scene};
 
 const MATS: &str = "mat ground base=0.35,0.3,0.25 rough=0.8 x={\"jolteon_shader\":\"rough=0.7+0.2*noise(pos*2);base=base*(0.8+0.4*noise(pos))\"}
 mat paint base=0.5,0.1,0.08 rough=0.4 bevel=0.01 x={\"jolteon_shader\":\"rough=0.3+0.2*noise(pos*5)\"}
@@ -163,6 +163,106 @@ fn soft_light_stays_soft() {
         &format!("{box_}light Sun sun strength=0.05 angle=1 rot=60,0,40\n"),
     );
     assert!(has(&s, "flat-light"));
+}
+
+/// A real sky (`sky=true`) with its sun has the light and the colours of its hour; without one its sun is missing, but not
+/// under closed clouds.
+#[test]
+fn a_real_sky_has_the_light_of_its_hour() {
+    let of = |clouds: &str, own: &str| {
+        let own = format!("obj Box mesh=box mat=paint pos=0,0,0.5\n{own}");
+        film("yard", &format!("world sky=true{clouds}\n"), &own)
+    };
+    // noon, late, dusk; and a sun lamp of the scene's own
+    for sun in [
+        "rot=20,0,40 sky=true",
+        "rot=84,0,40 sky=true",
+        "rot=95,0,40 sky=true",
+        "rot=50,0,40 strength=3",
+    ] {
+        let r = check(&of("", &format!("light Sun sun {sun}\n")), ".");
+        for rule in [
+            "flat-light",
+            "one-colour",
+            "weak-sun",
+            "light-level",
+            "no-key",
+        ] {
+            assert!(find(&r, rule).is_none(), "{sun}: {}", r.text());
+        }
+    }
+    let bare = of("", "");
+    let t = fixed(&bare, "flat-light");
+    let ObjKind::Light(l) = &obj(&t, "Sun").kind else {
+        panic!("no lamp")
+    };
+    assert!(l.sky && l.temp.is_none() && !has(&t, "flat-light"));
+    assert!(!has(&of(" clouds=overcast", ""), "flat-light"));
+    // the line of its sun has a factor: a hundredth is too dark, and the fix goes back to about 1, not to its 3 W/m2
+    let dark = of(
+        " strength=0.01",
+        "light Sun sun strength=0.01 rot=20,0,40 sky=true\n",
+    );
+    let lit = fixed(&dark, "light-level");
+    let ObjKind::Light(l) = &obj(&lit, "Sun").kind else {
+        panic!("no lamp")
+    };
+    let factor = l.power / kiln_ir::LUX_PER_W_M2;
+    assert!((0.7..1.4).contains(&factor), "{factor}");
+    // an evening sun behind the camera goes to the side and stays as low as it is
+    let low = fixed(&of("", "light Sun sun rot=80,0,0 sky=true\n"), "key-axis");
+    let tilt = obj(&low, "Sun").xf.rot[0].to_degrees();
+    assert!(
+        (tilt - 80.0).abs() < 0.6 && !has(&low, "key-axis"),
+        "{tilt}"
+    );
+}
+
+/// A photo and a 360 picture light what stands in them: no main light is missing. A sun lamp beside them is judged.
+#[test]
+fn a_picture_lights_what_stands_in_it() {
+    let dir = std::env::temp_dir().join(format!("kiln-check-place-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bark = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../kiln-io/tests/fixtures/pine_bark.jpg"
+    );
+    std::fs::copy(bark, dir.join("photo.jpg")).unwrap();
+    // grey all round, the sun at azimuth 90 degrees, 45 degrees high
+    let (w, h) = (64usize, 32usize);
+    let mut f = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n").into_bytes();
+    for i in 0..w * h {
+        f.extend([128, 128, 128, if i == 8 * w + 16 { 142 } else { 128 }]);
+    }
+    std::fs::write(dir.join("round.hdr"), f).unwrap();
+    let of = |world: &str, sun: &str| {
+        let own = format!("obj Box mesh=box mat=paint pos=0,0,0.5\n{sun}");
+        check(&film("yard", &format!("world {world}\n"), &own), &dir)
+    };
+    let sun = |rot: &str| format!("light Sun sun strength=3 {rot}\n");
+    for world in ["photo=photo.jpg lens=28", "pano=round.hdr ground=1.6"] {
+        for own in ["", &sun("angle=1 rot=40,0,180")] {
+            let r = of(world, own);
+            for rule in [
+                "flat-light",
+                "one-colour",
+                "weak-sun",
+                "light-level",
+                "sun-vs-sky",
+            ] {
+                assert!(find(&r, rule).is_none(), "{world} {own}: {}", r.text());
+            }
+        }
+        let r = of(world, &sun("angle=0 rot=40,0,180"));
+        assert!(find(&r, "hard-shadow").is_some(), "{world}: {}", r.text());
+    }
+    // the sun in the picture and the lamp throw two shadows
+    let r = of("pano=round.hdr ground=1.6", &sun("angle=1 rot=50,0,-50"));
+    assert!(r.text().contains("in the picture"), "{}", r.text());
+    // nobody can read it: no word on the light
+    let r = of("photo=gone.jpg", "");
+    assert!(find(&r, "flat-light").is_none(), "{}", r.text());
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Sceptic: colours in keys are colours.

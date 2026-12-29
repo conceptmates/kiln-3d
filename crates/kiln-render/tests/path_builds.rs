@@ -121,6 +121,13 @@ fn clouds_of_fog_take_the_whole_one() {
     compare("whole", YARD, SKY, "mat puff volume=2 volume_soft=0.5\nmesh p sphere r=0.5\nobj Puff mesh=p pos=0.7,-0.6,0.7 mat=puff");
 }
 
+/// Water has a build of its own, from the first frame on.
+#[test]
+fn water_takes_the_sea() {
+    let Some(took) = builds(SKY, "water Sea wind=5 detail=0.1") else { return };
+    assert_eq!(took, ["sea"; 2]);
+}
+
 /// What comes later in a film is in the path tracer from its first frame, so no picture waits for a second one, and all come from one.
 #[test]
 fn what_comes_later_counts_from_the_first_frame() {

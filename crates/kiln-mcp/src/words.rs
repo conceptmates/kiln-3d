@@ -57,6 +57,7 @@ pub const TAKEN: &[(&str, &str, &str, How)] = &[
     ("mat", "specularlevel speculariorlevel", "specular", Double),
     ("mat", "refractiveindex indexofrefraction", "ior", Same),
     ("mat", "transmissionweight transmissionfactor", "transmission", Same),
+    ("mat", "sheenweight fuzzweight", "sheen", Same),
     ("mat", "coat coatweight clearcoatfactor", "clearcoat", Same),
     ("mat", "coatroughness clearcoatroughness clearcoatroughnessfactor", "clearcoat_rough", Same),
     ("mat", "anisotropic anisotropy", "aniso", Same),
@@ -213,7 +214,7 @@ pub const TOLD: &[(&str, &str, &str)] = &[
     ("mat", "wet wetness puddles", "wet is darker and shinier: a darker base= and a small rough="),
     ("mat", "scale size", "of a pattern: bricks(scale=2); of a photo, metres across: size=2 beside its tex="),
     ("mat", "noise variation variety randomness", "colour that changes from place to place is a block: mat {n} { base = mix(#8a7a66, #5f5446, noise(obj, 4)) }"),
-    ("mat", "sheen sheenweight velvet", "cloth: `{st} weave(scale=2){on}` || cloth is a pattern: weave(scale=2)"),
+    ("mat", "velvet fuzz", "a soft light edge: `{st} sheen={num}` || a soft light edge: `{st} sheen=1{on}` || sheen= goes from 0 to 1"),
     ("world", "turbidity", "sky_dust= is close to it, beside sky=true, 1 is clear air"),
     ("world", "weather", "clouds=few|broken|overcast beside sky=true; rain: `add preset=rain`"),
     ("world", "haze atmosphere atmospheric", "thin fog: `{st} fog=0.01{on}`; the blue of a day: sky=true || thin fog is fog=0.01, the blue of a day sky=true"),
@@ -315,7 +316,7 @@ pub const SHORT: &[(&str, &str)] = &[
 ];
 
 /// Keys that hold a colour.
-const COLOURS: &[&str] = &["base", "color", "emit", "fog_color", "fill", "fill2", "bg", "specular_color", "volume_color", "translucency_color"];
+const COLOURS: &[&str] = &["base", "color", "emit", "fog_color", "fill", "fill2", "bg", "specular_color", "sheen_color", "clearcoat_color", "volume_color", "translucency_color"];
 
 pub(crate) fn norm(w: &str) -> String {
     text::unquote(w).chars().filter(|c| !matches!(c, '_' | '-')).flat_map(char::to_lowercase).collect()
@@ -625,6 +626,8 @@ pub fn read_each(st: Vec<Stmt>, things: &Things) -> (Vec<Stmt>, Vec<(usize, Stri
     let mut out = vec![];
     for (no, l) in st {
         let l = plain_numbers(&l).unwrap_or(l);
+        // first: `coat_weight=` and others mean more there than they do as Kiln's keys
+        let l = kiln_lang::edit::openpbr(&l).unwrap_or(l);
         let l = match crate::plain::read(&l, &things).filter(|_| !text::is_code(&l)) {
             Some((new, s)) => {
                 said.extend(s.into_iter().map(|s| (out.len(), s)));

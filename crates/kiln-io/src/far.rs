@@ -476,8 +476,8 @@ impl Cut {
     pub fn view(&self, f: &Sheet, fill: Fill) -> Scene {
         let mut s = self.scene.clone();
         hide(&mut s, &self.near);
-        // smoke and liquid go on: what of it hangs before the picture in this frame must not leave its trace there
-        s.objects.iter_mut().filter(|o| o.phys.as_ref().is_some_and(|p| p.smoke.is_some() || p.liquid.is_some())).for_each(|o| o.visible = false);
+        // smoke, liquid and a sea go on: what of it hangs before the picture in this frame must not leave its trace there
+        s.objects.iter_mut().filter(|o| o.phys.as_ref().is_some_and(|p| p.smoke.is_some() || p.liquid.is_some() || p.water.is_some())).for_each(|o| o.visible = false);
         if !matches!(fill, Fill::Open) {
             hide(&mut s, &self.far);
             sheet(&mut s, f, fill);

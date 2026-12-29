@@ -15,6 +15,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 mod brush;
 pub(crate) use brush::{blob, Brush, Warp};
+mod made;
+pub(crate) use made::{gear, hull, Gear};
 
 pub(crate) type V3 = [f64; 3];
 /// Message and hint.
@@ -805,17 +807,28 @@ pub(crate) enum Op {
         dir: Option<V3>,
     },
     Warp(Warp, usize),
+    /// One skin stretched around all of them.
+    Hull,
+    /// Laid on the surface of the second shape, `by` metres off it: straight along `dir`, or bent around `around`.
+    Wrap {
+        by: f64,
+        dir: Option<V3>,
+        around: Option<V3>,
+    },
 }
 
 impl Op {
     /// A brush is told in world space: into the space of the shape.
     pub fn within(&self, back: &Mat4) -> Op {
         let mut o = self.clone();
-        if let Op::Brush { at, dir, .. } = &mut o {
-            at.iter_mut().for_each(|p| *p = mat4_point(back, *p));
-            if let Some(d) = dir {
-                *d = sub(mat4_point(back, *d), mat4_point(back, [0.0; 3]));
+        let turn = |d: &mut V3| *d = sub(mat4_point(back, *d), mat4_point(back, [0.0; 3]));
+        match &mut o {
+            Op::Brush { at, dir, .. } => {
+                at.iter_mut().for_each(|p| *p = mat4_point(back, *p));
+                dir.iter_mut().for_each(turn);
             }
+            Op::Wrap { dir, around, .. } => dir.iter_mut().chain(around).for_each(turn),
+            _ => {}
         }
         o
     }
@@ -1042,6 +1055,12 @@ fn fresh(a: &Arc<Body>, op: &Op, tools: &[Arc<Body>], key: u64) -> R<Done> {
             b
         }
         Op::Warp(w, axis) => brush::warp(a, w, *axis, key)?,
+        Op::Wrap { by, dir, around } => made::wrap(a, &tools[0], *by, *dir, *around, key)?,
+        Op::Hull => {
+            let all: Vec<&Body> = std::iter::once(&**a).chain(tools.iter().map(|t| &**t)).collect();
+            let ps: Vec<V3> = all.iter().flat_map(|b| b.vs.iter().copied()).collect();
+            Body::take(&made::around(&ps)?, &all, ROUND, key)
+        }
         Op::Remesh { size } => {
             let r = sculta_core::remesh::remesh_voxel(&a.poly(false), *size, 1)
                 .map_err(|e| (e, "a size in metres: remesh(A, 0.02)".to_string()))?;

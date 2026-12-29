@@ -284,19 +284,77 @@ pub fn dense(p: &PrimData, scale: V3, dense: f32, free: usize, max: usize) -> (P
         .collect();
     let all: Vec<[u32; 3]> = t.iter().map(|t| t.map(|i| id[i as usize])).collect();
     let (pieces, _) = flat(&all, &pos);
+    let (place, n, k) = fit(&pieces, dense, 1e-6, free, max);
+    let n = (n.ceil() as usize).next_power_of_two().clamp(256.min(max), max);
+    let uv = spread(&pieces, &place, n as f32 / k, all.len());
+    (split(p, &t, |t, c| (uv[t].0[c], uv[t].1)), n, k)
+}
+
+/// Where the pieces lie on a picture `max` texels wide, how far they reach on it, and the density: less than `dense` where
+/// it is too small, down to `least`, where it is what it is.
+fn fit(pieces: &[Piece], dense: f32, least: f32, free: usize, max: usize) -> (Vec<[f32; 2]>, f32, f32) {
     let mut k = dense;
     // half a texel on every side of a piece belongs to it too
     let free = free as f32 + 1.0;
-    let (place, n) = loop {
-        let place = pack(&pieces, free / k);
-        let n = (span(&pieces, &place) + free / k) * k;
-        if n <= max as f32 || k < 1e-6 {
-            break (place, (n.ceil() as usize).next_power_of_two().clamp(256.min(max), max));
+    loop {
+        let place = pack(pieces, free / k);
+        let n = (span(pieces, &place) + free / k) * k;
+        if n <= max as f32 || k < least {
+            return (place, n, k);
         }
         k *= (max as f32 / n * 0.995).min(0.995);
+    }
+}
+
+/// UVs of a triangle and the number of its piece.
+pub type Laid = ([[f32; 2]; 3], u32);
+
+/// Several meshes on one picture `n` texels wide, each cut into pieces for itself: its triangles and their corners in metres.
+/// At most `dense` texels per metre, fewer where the picture is too small for that, and `free` texels between pieces, fewer
+/// where many small pieces would fill it with nothing else. Gives the triangles of every mesh with the number of their piece,
+/// which is one of its own over all meshes, and the density.
+///
+/// ```
+/// let square = (vec![[0, 1, 2], [0, 2, 3]], vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]);
+/// let (uv, dense) = kiln_geo::uv::together(&[square.clone(), square], 100.0, 2, 128);
+/// assert_eq!((uv[0][0].1, uv[0][1].1, uv[1][0].1), (0, 0, 1));
+/// assert!(dense > 50.0 && dense < 64.0);
+/// ```
+pub fn together(all: &[(Vec<[u32; 3]>, Vec<V3>)], dense: f32, free: usize, n: usize) -> (Vec<Vec<Laid>>, f32) {
+    use rayon::prelude::*;
+    let cut: Vec<Vec<Piece>> = all.par_iter()
+        .map(|(tris, at)| {
+            let mut weld: HashMap<[u32; 3], u32> = HashMap::new();
+            let mut pos: Vec<V3> = vec![];
+            let id = |q: &V3| {
+                *weld.entry(q.map(|x| (x + 0.0).to_bits())).or_insert_with(|| {
+                    pos.push(*q);
+                    pos.len() as u32 - 1
+                })
+            };
+            let id: Vec<u32> = at.iter().map(id).collect();
+            let tris: Vec<[u32; 3]> = tris.iter().map(|t| t.map(|i| id[i as usize])).collect();
+            flat(&tris, &pos).0
+        })
+        .collect();
+    let mut first = 0;
+    let mut pieces = vec![];
+    for (p, (tris, _)) in cut.into_iter().zip(all) {
+        pieces.extend(p.into_iter().map(|p| Piece { tris: p.tris.iter().map(|t| t + first).collect(), ..p }));
+        first += tris.len() as u32;
+    }
+    let mut free = free;
+    let (place, k) = loop {
+        let (place, wide, k) = fit(&pieces, dense, if free > 0 { dense * 0.1 } else { 1e-6 }, free, n);
+        if wide <= n as f32 || free == 0 {
+            break (place, k);
+        }
+        free -= 1;
     };
-    let uv = spread(&pieces, &place, n as f32 / k, all.len());
-    (split(p, &t, |t, c| (uv[t].0[c], uv[t].1)), n, k)
+    let uv = spread(&pieces, &place, n as f32 / k, first as usize);
+    let mut rest = &uv[..];
+    let uv = all.iter().map(|(tris, _)| rest.split_off(..tris.len()).unwrap_or_default().to_vec()).collect();
+    (uv, k)
 }
 
 /// The surface in flat pieces, and the texel that was reckoned with. Few triangles alone are laid on the narrow side,

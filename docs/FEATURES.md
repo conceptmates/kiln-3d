@@ -7,6 +7,7 @@
   preview frame once the scene is loaded (laptop RTX 3050). Linux (Vulkan) and Apple silicon (Metal).
 - [Materials](LOOKS.md): metal, clear coat, brushed metal, skin, wax and marble, thin leaves and cloth that let light
   through, rounded edges, normal maps, toon looks with outlines, or [your own, written as text](MATERIALS.md).
+  Velvet, coloured lacquer, soap film and clay too, or a whole material in the names of [OpenPBR](MATERIALS.md).
 - [Photos and 360° places](PICTURES.md) from a link or a file, [paint, splats and dirt](PAINT.md) on a mesh, and
   [picture layers](LAYERS.md) (depth, normals, masks) as EXR.
 - [Cameras](CAMERAS.md): real lenses and sensors, focus and aperture, 360° and stereo, and moves such as `orbit`,
@@ -17,11 +18,13 @@
 **Things that move**
 - [Physics](PHYSICS.md): solid bodies, soft bodies, joints and cloth.
 - [Liquids](LIQUID.md): water, milk, oil or honey that pours, splashes and fills a glass. [Smoke and fire](SMOKE.md).
+- [The open sea](WATER.md): waves to the horizon, big breakers with foam and spray, and things that float on them.
 - [Particles](PARTICLES.md): 12 ready presets (rain, snow, sparks, smoke, fireworks, a flock, ...), forces, rules,
   or your own code.
 - [Rigs](RIG.md): bones, IK, skinning and automatic weights.
 - [Code blocks](CODE.md): a small language inside the scene file. It builds meshes, places thousands of things and
-  moves them every frame, in a sandbox.
+  moves them every frame, in a sandbox. It cuts, joins and bevels shapes, pushes and smooths them with strokes, lays a label
+  on a jar, stretches a skin around things and makes gears that fit.
 
 **Building a scene**
 - 44 ready [parts](PARTS.md) (table, sofa, bottle, tree, fern, stone, ...) with sizes you set, [land](GEO.md#land-terrain), and
@@ -31,7 +34,7 @@
   `.blend` import through Blender.
 - [One light file for a game engine](CLI.md#a-file-for-a-game-engine) (`kiln export --game`): node materials as pictures, nothing
   that nobody would see, and bones, shapes and clips that move as before. Godot 4.8 opens it with skeleton, clips and shapes to
-  bump into; not tried inside Unreal or Unity yet. `for=three` makes [a smaller one for a web page](THREEJS.md#a-game-file-in-a-page).
+  bump into; not tried inside Unreal or Unity yet. `for=three` makes [a smaller one for a web page](THREEJS.md#a-game-file-in-a-page), `bake=shade` paints contact shade ahead of time, `bake=light` all the light.
 - [Plugins](PLUGINS.md) in WebAssembly or Python.
 
 **Films**
@@ -54,7 +57,7 @@
 - Glass renders too dark in some scenes, in `pt` and `fast`.
 - In `pt`, flat (`unlit`) colours are lit by the sun.
 - Outlines and Line Art are drawn in `fast` and Blender only; `pt` leaves them out.
-- Cloth does not push solid bodies. There is no sculpting.
+- Cloth does not push solid bodies. Sculpting is written as strokes in a [code block](CODE.md); there is no brush for the mouse.
 - Without [Open Image Denoise](START.md#1-install) `pt` pictures keep some grain in soft shadows.
 - `pt` takes seconds to a minute per 1080p frame. The first frame of a new kind of scene also waits for the
   graphics driver to compile, which can take minutes.

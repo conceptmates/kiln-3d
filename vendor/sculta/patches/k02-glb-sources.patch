@@ -1,9 +1,9 @@
 diff --git a/crates/sculta-core/src/export.rs b/crates/sculta-core/src/export.rs
-index 6441285..1456d9b 100644
+index e12516e5..792e3a77 100644
 --- a/crates/sculta-core/src/export.rs
 +++ b/crates/sculta-core/src/export.rs
-@@ -277,6 +277,13 @@ struct PackedGlbPrim {
-     indices: Vec<u32>,
+@@ -318,6 +318,13 @@ struct PackedGlbPrim {
+     quad_tri_starts: Vec<u32>,
      bmin: [f32; 3],
      bmax: [f32; 3],
 +    src: Vec<u32>, // kiln patch k02: mesh vertex each written vertex comes from
@@ -15,8 +15,40 @@ index 6441285..1456d9b 100644
 +    pack_glb_primitives(mesh, true, 1.0).into_iter().map(|p| p.src).collect()
  }
  
- #[inline]
-@@ -570,6 +577,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
+ impl PackedGlbPrim {
+@@ -340,6 +347,7 @@ impl PackedGlbPrim {
+             + bytes(&self.indices)
+             + bytes(&self.tri_surfaces)
+             + bytes(&self.quad_tri_starts)
++            + bytes(&self.src)
+     }
+ }
+ 
+@@ -884,6 +892,7 @@ fn pack_glb_primitives_with_mode(
+         let mut quad_tri_starts: Vec<u32> = Vec::with_capacity(n_quads);
+         let mut bmin = [f32::INFINITY; 3];
+         let mut bmax = [f32::NEG_INFINITY; 3];
++        let mut src: Vec<u32> = Vec::new(); // kiln patch k02
+         let mut keys: Vec<PlainKey> = Vec::with_capacity(v_est);
+         let mut slots: Vec<u32> = vec![u32::MAX; cap];
+         let mut mask = cap - 1;
+@@ -975,6 +984,7 @@ fn pack_glb_primitives_with_mode(
+                             bmin[2] = bmin[2].min(p[2]);
+                             bmax[2] = bmax[2].max(p[2]);
+                             positions.push(p);
++                            src.push(vi as u32);
+                             normals.push(n);
+                             break id;
+                         }
+@@ -1019,6 +1029,7 @@ fn pack_glb_primitives_with_mode(
+                 quad_tri_starts,
+                 bmin,
+                 bmax,
++                src,
+             }]
+         } else {
+             Vec::new()
+@@ -1058,6 +1069,7 @@ fn pack_glb_primitives_with_mode(
          keys: Vec<WeldKey>,
          slots: Vec<u32>,
          mask: usize,
@@ -24,7 +56,7 @@ index 6441285..1456d9b 100644
      }
  
      impl GroupBuilder {
-@@ -595,6 +603,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
+@@ -1096,6 +1108,7 @@ fn pack_glb_primitives_with_mode(
                  keys: Vec::with_capacity(v_est),
                  slots: vec![u32::MAX; cap],
                  mask: cap - 1,
@@ -32,19 +64,21 @@ index 6441285..1456d9b 100644
              }
          }
  
-@@ -748,6 +757,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
-                             grp.bmax[k] = grp.bmax[k].max(coord);
-                         }
-                         grp.positions.push(p);
-+                        grp.src.push(vi as u32);
-                         grp.normals.push(n);
-                         if let Some(uv) = uv_opt {
-                             grp.uvs.push(uv);
-@@ -790,6 +800,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
-                 indices: g.indices,
-                 bmin: g.bmin,
-                 bmax: g.bmax,
-+                src: g.src,
+@@ -1320,6 +1333,9 @@ fn pack_glb_primitives_with_mode(
+                     col_key,
+                 );
+                 tri_idx[slot] = grp.weld(key, p, n, uv_opt, col_opt);
++                if grp.src.len() < grp.positions.len() {
++                    grp.src.push(vi as u32); // kiln patch k02
++                }
              }
-         })
-         .collect()
+             if grp.add_triangle(tri_idx) {
+                 if has_surfaces {
+@@ -1357,6 +1373,7 @@ fn pack_glb_primitives_with_mode(
+             quad_tri_starts: g.quad_tri_starts,
+             bmin,
+             bmax,
++            src: g.src,
+         });
+     }
+     packed

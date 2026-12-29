@@ -1,8 +1,8 @@
 diff --git a/crates/sculta-core/src/ops.rs b/crates/sculta-core/src/ops.rs
-index 3c9eb010..b7484fc3 100644
+index 0b4d739a..a25f16fa 100644
 --- a/crates/sculta-core/src/ops.rs
 +++ b/crates/sculta-core/src/ops.rs
-@@ -477,6 +477,74 @@ fn bevel_edges_unchecked(
+@@ -1192,6 +1192,74 @@ fn bevel_edges_unchecked(
      Ok((out, join_warnings(warnings)))
  }
  
@@ -77,27 +77,25 @@ index 3c9eb010..b7484fc3 100644
  fn simplify_collinear_2d(pts: &[(f64, f64)], rel_eps: f64) -> Vec<(f64, f64)> {
      let mut cur: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
      for &p in pts {
-@@ -2335,6 +2403,7 @@ fn bevel_general_polyhedron(
-         if n_orig.len_sq() < 1e-12 {
+@@ -3329,6 +3397,7 @@ fn bevel_general_polyhedron(
              continue;
          }
+         let base = face_offsets[fi];
 +        let before = global_scale;
-         // Check each triangulated sub-triangle of the face using every mapped corner variant.
-         for [ia, ib, ic] in mesh.triangulate_face(fi) {
-             let Some(mas) = face_corner_map.get(&(fi, ia)) else {
-@@ -2385,11 +2454,42 @@ fn bevel_general_polyhedron(
-                 }
+         let fv = &mesh.faces[fi].verts;
+         let mut check_tri = |ca: usize, cb: usize, cc: usize| {
+             let mas = face_corners[base + ca];
+@@ -3392,11 +3461,40 @@ fn bevel_general_polyhedron(
+                 check_tri(ca, cb, cc);
              }
          }
 +        // Kiln k03: a thin helper triangle of a large flat face can turn over while the outline of the
 +        // face stays sound. Only the outline counts then, or one triangle shrinks every bevel of the solid.
 +        if global_scale < before && mesh.faces[fi].verts.len() > 3 {
-+            let ring: Vec<usize> = mesh.faces[fi]
-+                .verts
-+                .iter()
-+                .filter_map(|v| face_corner_map.get(&(fi, *v)))
-+                .flatten()
-+                .copied()
++            let ring: Vec<usize> = (0..fv.len())
++                .flat_map(|c| face_corners[base + c])
++                .filter(|v| *v != NO_CORNER_V)
++                .map(|v| v as usize)
 +                .collect();
 +            let at = |t: f64| -> Vec<Vec3> {
 +                ring.iter()

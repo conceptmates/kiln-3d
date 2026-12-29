@@ -16,7 +16,7 @@ constant float PI = 3.14159265359f;
 // kiln patch k155: parts of the path tracer that most scenes never ask for have names. `KILN_PARTS` is the mask of those a build has;
 // without it a build has them all. KILN_ALSO(name, x) is `x`, and false in a build without the part; KILN_SURE(name, x) is `x`, and
 // true there. `PARTS` in upload.rs has the same names in the same order and says what scenes need them.
-constant uint KP_fog = 1u, KP_detail = 2u, KP_bevel = 4u, KP_matte = 8u, KP_toon = 16u, KP_hologram = 32u, KP_program = 64u, KP_tinted_shadow = 128u, KP_trial = 256u, KP_hair = 512u, KP_skin = 1024u, KP_uneven = 2048u, KP_clouds = 4096u, KP_land = 8192u, KP_splats = 16384u, KP_bodies = 32768u, KP_particles = 65536u, KP_coat = 131072u;
+constant uint KP_fog = 1u, KP_detail = 2u, KP_bevel = 4u, KP_matte = 8u, KP_toon = 16u, KP_hologram = 32u, KP_program = 64u, KP_tinted_shadow = 128u, KP_trial = 256u, KP_hair = 512u, KP_skin = 1024u, KP_uneven = 2048u, KP_clouds = 4096u, KP_land = 8192u, KP_splats = 16384u, KP_bodies = 32768u, KP_particles = 65536u, KP_coat = 131072u, KP_water = 262144u, KP_layers = 524288u;
 #ifdef KILN_PARTS
 #define KILN_PART(name) ((KILN_PARTS & KP_##name) != 0u)
 #define KILN_ALSO(name, x) (KILN_PART(name) && (x))
@@ -128,6 +128,8 @@ struct GpuMaterial {
     uint4 det10;         // kiln k82: translucency weight texture id + 1, colour texture id + 1, colour = base colour (0/1); k83: subsurface anisotropy (float bits)
     float4 det11;        // kiln k83: subsurface mean free path.rgb (m), weight
     uint4 det12;         // kiln k175: clear coat: weight, roughness, normal texture id + 1, normal scale (float bits)
+    float4 det13;        // kiln k223: clear coat: colour.rgb, index
+    float4 det14;        // kiln k223: thin film: weight, thickness (nm), index; roughness of the matte part
 };
 
 struct GpuDecal {
@@ -156,7 +158,7 @@ struct GpuLight {
     float4 color_sy;
     float4 extra;
     float4 cdf_info;
-    float4 shape; // x = feather (0..0.98), y = spread_rad, z = 1: casts no shadow (kiln patch k100), w = 1: one shadow ray for the group (kiln patch k90)
+    float4 shape; // x = feather (0..0.98), y = spread_rad, z = 1: casts no shadow (kiln patch k100), w = 1: one shadow ray for the group (kiln patch k90), -1: the pictures of the sky hold it too (kiln patch k215)
 };
 
 // kiln patch k86: a body of fog (Kiln `mat volume=`): box, ellipsoid or cylinder.
@@ -170,7 +172,7 @@ struct GpuVolume {
 };
 
 struct GpuEnvHeader {
-    float4 sh_l2[9];
+    float4 sh_l2[18];  // soft light of the sky without its sun and the wide lamp (kiln patch k210), from KILN_WHOLE_SKY on with that lamp (k216)
     uint4 dims;
     uint4 mip_info;
     uint4 _pad;
@@ -1345,21 +1347,25 @@ inline float3 kiln_reflectance(float3 f0, float roughness, float nov) {
     return (f0 * ab.x + float3(f90 * ab.y)) * kiln_bounce_gain(f0, ab);
 }
 
-// kiln patch k16: `l2_w` scales the L2 band (0 = L1 irradiance, as Blender EEVEE's world lighting).
-inline float3 eval_env_sh(float3 n, device const GpuEnvHeader& eh, float l2_w = 1.0f) {
+// kiln patch k216: the table of the soft light in which the wide lamp of a photo's sky (k210) is still there: for what does not get
+// the light of the lamp itself.
+#define KILN_WHOLE_SKY 9u
+
+// kiln patch k16: `l2_w` scales the L2 band (0 = L1 irradiance, as Blender EEVEE's world lighting). `at`: 0 or KILN_WHOLE_SKY.
+inline float3 eval_env_sh(float3 n, device const GpuEnvHeader& eh, float l2_w = 1.0f, uint at = 0u) {
     float x = n.x, y = n.y, z = n.z;
     const float c0 = PI;
     const float c1 = (2.0f * PI) / 3.0f;
     const float c2 = PI * 0.25f * l2_w;
-    float3 c = eh.sh_l2[0].xyz * (0.282095f * c0)
-        + eh.sh_l2[1].xyz * (0.488603f * y * c1)
-        + eh.sh_l2[2].xyz * (0.488603f * z * c1)
-        + eh.sh_l2[3].xyz * (0.488603f * x * c1)
-        + eh.sh_l2[4].xyz * (1.092548f * x * y * c2)
-        + eh.sh_l2[5].xyz * (1.092548f * y * z * c2)
-        + eh.sh_l2[6].xyz * (0.315392f * (3.0f * z * z - 1.0f) * c2)
-        + eh.sh_l2[7].xyz * (1.092548f * x * z * c2)
-        + eh.sh_l2[8].xyz * (0.546274f * (x * x - y * y) * c2);
+    float3 c = eh.sh_l2[at].xyz * (0.282095f * c0)
+        + eh.sh_l2[at + 1u].xyz * (0.488603f * y * c1)
+        + eh.sh_l2[at + 2u].xyz * (0.488603f * z * c1)
+        + eh.sh_l2[at + 3u].xyz * (0.488603f * x * c1)
+        + eh.sh_l2[at + 4u].xyz * (1.092548f * x * y * c2)
+        + eh.sh_l2[at + 5u].xyz * (1.092548f * y * z * c2)
+        + eh.sh_l2[at + 6u].xyz * (0.315392f * (3.0f * z * z - 1.0f) * c2)
+        + eh.sh_l2[at + 7u].xyz * (1.092548f * x * z * c2)
+        + eh.sh_l2[at + 8u].xyz * (0.546274f * (x * x - y * y) * c2);
     return max(c, float3(0.0f));
 }
 
@@ -1375,7 +1381,7 @@ inline float3 kiln_probe_spec(float3 n, float3 wo, float roughness, device const
     float ratio = clamp(roughness / 0.7f, 0.0f, 1.0f);
     float3 c = eval_probe(d, ratio * 0.6f + sqrt(ratio) * 0.4f, eh, env_pix); // k132
     float f = clamp((roughness - 0.7f) / 0.2f, 0.0f, 1.0f);
-    return mix(c, eval_env_sh(d, eh, l2_w) * INV_PI, f * f);
+    return mix(c, eval_env_sh(d, eh, l2_w, KILN_WHOLE_SKY) * INV_PI, f * f);
 }
 
 inline float env_pdf_dir(float3 dir, device const GpuEnvHeader& eh, device const float4* env_pix) {
@@ -1480,10 +1486,19 @@ struct Surface {
     float3 sss_radius;   // kiln patch k83: subsurface mean free path per channel (m)
     float sss_w;         // Principled Subsurface Weight: this share of the diffuse goes through the volume
     float sss_g;         // its anisotropy
+    bool water;          // kiln patch k110: `sss_radius` = light scattered per metre inside
+    float foam;          // share of the water's surface under foam
+    bool foamy;          // this hit is on the foam
     float hair;          // kiln patch k87: 1 = a round strand, shaded by kiln_hair_*
     float hair_x;        // where across it, -1..1
     float hair_b;       // kiln patch k87: least width of a hair's lobes after a bounce (Cycles' filter glossy)
     float3 hair_t;       // its direction, root to tip
+#ifdef KILN_RICH
+    float3 coat_col;     // kiln patch k223: what the coat leaves of the light, seen from here (weight 0: white)
+    float coat_ior;
+    float3 film;         // thin film: weight, thickness (nm), index
+    float matte_r;       // roughness of the matte part
+#endif
 };
 
 inline void make_onb(float3 n, thread float3& t, thread float3& b) {
@@ -1683,6 +1698,318 @@ inline void kiln_strand_surface(HitInfo hit, GpuInstance inst, GpuVertex v0, Gpu
 #undef KM_PART
 #endif
 
+inline float fresnel_dielectric_gpu(float cos_i, float eta_i, float eta_t) {
+    float ci = clamp(cos_i, -1.0f, 1.0f);
+    float ei = (ci < 0.0f) ? eta_t : eta_i;
+    float et = (ci < 0.0f) ? eta_i : eta_t;
+    ci = abs(ci);
+    float sin_i2 = max(1.0f - ci * ci, 0.0f);
+    float e = ei / et;
+    float sin_t2 = e * e * sin_i2;
+    if (sin_t2 >= 1.0f) return 1.0f;
+    float ct = sqrt(max(1.0f - sin_t2, 0.0f));
+    float r_parl = (et * ci - ei * ct) / max(et * ci + ei * ct, 1e-6f);
+    float r_perp = (ei * ci - et * ct) / max(ei * ci + et * ct, 1e-6f);
+    return 0.5f * (r_parl * r_parl + r_perp * r_perp);
+}
+
+#ifdef KILN_RICH
+// kiln patch k223: the layers of OpenPBR that a plain material lacks: fuzz, a thin film, a coat with its own colour and index, and
+// rough matte. As Blender's Principled BSDF has them (intern/cycles/kernel/closure/{bsdf_sheen,bsdf_util,bsdf_oren_nayar}.h,
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation, SPDX-License-Identifier: Apache-2.0); where Blender leaves something out,
+// as in the OpenPBR 1.1 specification (Apache-2.0). Only scenes that ask for one come here (`layers` in upload.rs).
+//
+// Fuzz: Zeltner, Burley and Chiang 2022, "Practical Multiple-Scattering Sheen Using Linearly Transformed Cosines". Cycles' table,
+// 32 x 32 over dot(n, v) and roughness: the two numbers of the transform (the second + 0.2, times 2.5) and the share of light it sends back.
+constant uint kiln_sheen_ab[1024] = {
+    2153907103u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u,
+    2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u,
+    2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2122515704u, 2085094517u, 2064911309u, 2067995274u,
+    1884950524u, 2121481537u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u,
+    2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u,
+    2147483648u, 2147483648u, 2147483648u, 2147483648u, 1994523887u, 2124023002u, 2126645167u, 2106198532u, 2075724964u, 2028604777u, 2067337064u, 1976635569u,
+    2034504993u, 1986934271u, 1983193275u, 1994141879u, 2010457869u, 1925065333u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u,
+    2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u,
+    1620379621u, 2071202211u, 2122123806u, 2125859450u, 2115439449u, 2088832214u, 2057899586u, 2027098089u, 2008486157u, 1965757499u, 1971460570u, 1960844194u,
+    1929255736u, 1938432080u, 1894720426u, 1835018062u, 1872046397u, 1835738453u, 1818249062u, 1820604905u, 1713123447u, 1801073603u, 1777814909u, 1822908992u,
+    1759863792u, 1930393229u, 1869378134u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 2147483648u, 1001982603u, 1849822512u, 2070482599u, 2102267650u,
+    2109738813u, 2104627134u, 2091389058u, 2074874350u, 2054493159u, 2029458969u, 2004424870u, 1976703773u, 1962351472u, 1928339264u, 1907237462u, 1878729492u,
+    1861429031u, 1846486710u, 1805135152u, 1809592832u, 1788163412u, 1774269079u, 1775517173u, 1811960951u, 1792823038u, 1824417117u, 1804100138u, 1877109966u,
+    1804429945u, 1968401620u, 1827692029u, 2105177867u, 428870918u, 1551306906u, 2010649524u, 2047415638u, 2084967975u, 2093029097u, 2090473399u, 2081298652u,
+    2062424548u, 2045582320u, 2022186409u, 1994858447u, 1971921214u, 1947935395u, 1907238526u, 1884366546u, 1856055449u, 1809787558u, 1790848566u, 1793666595u,
+    1772499695u, 1786131969u, 1746614263u, 1725512981u, 1730953467u, 1763067425u, 1708411167u, 1760512678u, 1732659970u, 1763595687u, 1866030457u, 2160812848u,
+    200478591u, 1194922941u, 1846810751u, 1991121906u, 2034507326u, 2050367468u, 2054693164u, 2051023442u, 2038047572u, 2028283051u, 2002068964u, 1974150994u,
+    1941121234u, 1920281272u, 1893739759u, 1867656695u, 1837510345u, 1796354404u, 1772499816u, 1760179530u, 1748711282u, 1736522377u, 1735998775u, 1726758739u,
+    1710375943u, 1676952745u, 1732987300u, 1751273040u, 1714573297u, 1810782812u, 1893554959u, 2117295850u, 210244125u, 987174649u, 1615011057u, 1887838693u,
+    1972250020u, 2004363354u, 2018191993u, 2021076014u, 2018848133u, 2009607854u, 1996304351u, 1978806502u, 1954820690u, 1928344479u, 1907504402u, 1877292581u,
+    1844459400u, 1807301041u, 1757625211u, 1735146681u, 1715420722u, 1648705637u, 1671250706u, 1648837858u, 1678329800u, 1609845258u, 1631145461u, 1640779983u,
+    1698780475u, 1767725520u, 1864785740u, 2168545578u, 265098508u, 737090204u, 1278615902u, 1711023955u, 1886465061u, 1947348907u, 1973498459u, 1986606209u,
+    1990669893u, 1987786654u, 1981167858u, 1968716318u, 1953971027u, 1934310487u, 1912880474u, 1887190636u, 1864449967u, 1839219047u, 1811038894u, 1776501957u,
+    1749632551u, 1725384679u, 1659324996u, 1632390155u, 1611681339u, 1621053616u, 1627542468u, 1664833177u, 1684691631u, 1726045793u, 1856594621u, 2158519718u,
+    279517329u, 536551078u, 1031415265u, 1473391722u, 1750413791u, 1861105179u, 1912748356u, 1936800697u, 1948401080u, 1953120116u, 1951088875u, 1945387583u,
+    1933788001u, 1921664176u, 1906656742u, 1887061809u, 1867139125u, 1845840271u, 1820543699u, 1802718228u, 1781026164u, 1753829118u, 1730629895u, 1701860106u,
+    1683313977u, 1677612818u, 1654610386u, 1654545608u, 1696292842u, 1733125069u, 1820419944u, 2150132429u, 248454298u, 404890382u, 851389184u, 1204957582u,
+    1530476345u, 1730624505u, 1820606398u, 1866154646u, 1888502994u, 1901610708u, 1906198659u, 1907509774u, 1902332769u, 1895255200u, 1885031926u, 1872383798u,
+    1854886006u, 1840468368u, 1820283585u, 1803965485u, 1780569524u, 1759008584u, 1742559448u, 1726569081u, 1710447708u, 1703173726u, 1710907399u, 1704551125u,
+    1727030631u, 1743350061u, 1830055012u, 2149609609u, 219881714u, 330639378u, 683552831u, 982070983u, 1270889599u, 1539391915u, 1690518993u, 1769294111u,
+    1812024241u, 1836600795u, 1851150265u, 1858883945u, 1862619905u, 1860916308u, 1856066996u, 1848530654u, 1838438445u, 1826642258u, 1810782889u, 1797348309u,
+    1779326292u, 1764449960u, 1745707128u, 1740333552u, 1722901488u, 1717790149u, 1716479870u, 1729915251u, 1746037729u, 1783918149u, 1845785171u, 2148890059u,
+    219817373u, 290532772u, 554382780u, 809843761u, 1060127250u, 1297958731u, 1515670455u, 1641238363u, 1713590847u, 1756976285u, 1782273706u, 1799182450u,
+    1807637028u, 1813207977u, 1814191388u, 1810980471u, 1806786505u, 1801216266u, 1792696895u, 1781752717u, 1770087623u, 1761568327u, 1747216324u, 1736796493u,
+    1727621911u, 1722313987u, 1723363048u, 1731227866u, 1755869935u, 1794995540u, 1861974160u, 2147253184u, 236006116u, 268579726u, 460864350u, 685130240u,
+    901859313u, 1099189534u, 1296454041u, 1475106163u, 1580882099u, 1651858251u, 1694653832u, 1723162485u, 1742561578u, 1754030791u, 1763533892u, 1765107129u,
+    1768318744u, 1767729258u, 1763404225u, 1760324361u, 1754819673u, 1747545536u, 1740533569u, 1736274093u, 1734111811u, 1729065990u, 1730246130u, 1743353816u,
+    1763539484u, 1803975772u, 1859944269u, 2147189244u, 260911334u, 254491014u, 404504942u, 594954271u, 779636241u, 948982606u, 1109481447u, 1268276165u,
+    1415077660u, 1515348470u, 1584817245u, 1632855663u, 1664378949u, 1685744114u, 1701800834u, 1714449660u, 1720675949u, 1723690958u, 1724084525u, 1726902913u,
+    1729917913u, 1730114870u, 1727755934u, 1728411667u, 1726380450u, 1726905163u, 1736539392u, 1749974743u, 1775468766u, 1812693767u, 1880655233u, 2145224721u,
+    288438097u, 257834949u, 374294491u, 534597287u, 691819664u, 841701848u, 979721833u, 1109746291u, 1239770565u, 1351641279u, 1453550413u, 1519545738u,
+    1570795392u, 1605661001u, 1629844200u, 1654879349u, 1670936040u, 1673754437u, 1685354667u, 1694923273u, 1700690792u, 1702526143u, 1711636004u, 1714585489u,
+    1720811789u, 1728217745u, 1739490358u, 1756726768u, 1778550720u, 1822067130u, 1879804878u, 2147913262u, 316554715u, 275007048u, 367349429u, 498423174u,
+    632249186u, 765943988u, 887448919u, 998599009u, 1102867686u, 1200779241u, 1294430853u, 1381135574u, 1461352171u, 1513781453u, 1543273080u, 1581218839u,
+    1609137559u, 1631158027u, 1642430566u, 1651737016u, 1667400469u, 1674806375u, 1687520711u, 1702987570u, 1708951686u, 1726384661u, 1733856138u, 1755811092u,
+    1786482375u, 1827836023u, 1905169009u, 2148897922u, 351552655u, 308170053u, 376460768u, 485448899u, 602497707u, 718039015u, 825191559u, 923889814u,
+    1014133787u, 1100511051u, 1181776385u, 1255963757u, 1324908175u, 1394573435u, 1456570948u, 1494778852u, 1529972073u, 1558021856u, 1585154119u, 1608878496u,
+    1636076293u, 1649708106u, 1669434791u, 1684573945u, 1698009153u, 1711640974u, 1736479490u, 1756468321u, 1793889782u, 1842845585u, 1913100591u, 2148965146u,
+    396577703u, 350573713u, 400645465u, 489776193u, 591555112u, 690646862u, 786330598u, 877557765u, 958102423u, 1034452687u, 1105232288u, 1171686431u,
+    1234273882u, 1297123417u, 1353878064u, 1397787610u, 1440517481u, 1491308260u, 1515622464u, 1550487961u, 1587450613u, 1613403191u, 1638765949u, 1661638338u,
+    1679267827u, 1704892737u, 1732090505u, 1758174155u, 1796709673u, 1841143412u, 1917099996u, 2148901266u, 450974510u, 403856453u, 438330654u, 512322577u,
+    598962670u, 688420626u, 773028747u, 852787081u, 926843679u, 996968032u, 1060800827u, 1120897993u, 1176407570u, 1229099043u, 1280676358u, 1326814144u,
+    1369675096u, 1415616215u, 1448908857u, 1486526862u, 1533188839u, 1568316454u, 1602985310u, 1635950236u, 1663016900u, 1691918566u, 1712759276u, 1757324083u,
+    1802085486u, 1847043432u, 1923720862u, 2147264528u, 513170212u, 466117695u, 492465476u, 556758099u, 629766688u, 705462043u, 781681537u, 851937112u,
+    921537238u, 984124910u, 1041862846u, 1094161216u, 1146262929u, 1193514918u, 1238931855u, 1283431245u, 1326423282u, 1366007408u, 1404674007u, 1440850216u,
+    1478140531u, 1516872635u, 1553638635u, 1591059992u, 1629726527u, 1661446214u, 1700833623u, 1745070707u, 1796385662u, 1848159326u, 1925098815u, 2147724942u,
+    585524100u, 543517873u, 562984394u, 616660180u, 679576212u, 746686341u, 814451661u, 875663228u, 935891653u, 990746030u, 1045403731u, 1091934890u,
+    1139711199u, 1183686370u, 1224843456u, 1266721405u, 1304405017u, 1344972183u, 1381476094u, 1418635345u, 1453631895u, 1488890580u, 1523887096u, 1559604487u,
+    1599254062u, 1635954463u, 1678618665u, 1722855704u, 1781117479u, 1845474074u, 1931064303u, 2148119722u, 669609024u, 634484092u, 650280599u, 695043470u,
+    749898566u, 807571476u, 864523315u, 920623048u, 971676388u, 1023319465u, 1070637086u, 1112646221u, 1156555856u, 1194042923u, 1232775129u, 1271638383u,
+    1305062129u, 1341762648u, 1377217966u, 1413787374u, 1447342118u, 1481355599u, 1516352108u, 1551283078u, 1588638861u, 1629402494u, 1671935608u, 1719318370u,
+    1772206159u, 1836103973u, 1924250122u, 2147924668u, 769357167u, 740916876u, 753698700u, 792890987u, 840340477u, 889755817u, 937073822u, 984981515u,
+    1030071037u, 1074439575u, 1114154980u, 1154918892u, 1189653455u, 1226747258u, 1261022982u, 1294839925u, 1329443269u, 1360900880u, 1393865794u, 1427223907u,
+    1459336830u, 1494660979u, 1527429244u, 1561704825u, 1598077547u, 1639103300u, 1680325673u, 1725611277u, 1778892249u, 1842003627u, 1930280812u, 2148122692u,
+    885423835u, 863602623u, 875794579u, 907843387u, 946838680u, 989176082u, 1029743835u, 1069066265u, 1106291430u, 1144827215u, 1179955058u, 1213247837u,
+    1245754125u, 1275770015u, 1307620867u, 1336325979u, 1367652488u, 1398585768u, 1429060271u, 1458289599u, 1489288373u, 1519173022u, 1552793207u, 1585823575u,
+    1622327327u, 1658110213u, 1699856832u, 1746387581u, 1797899058u, 1861665775u, 1947255953u, 2148058473u, 1020823648u, 1004703979u, 1016437098u, 1041801165u,
+    1073128688u, 1107470638u, 1140632774u, 1172680666u, 1203483262u, 1232254148u, 1263580854u, 1291761775u, 1319877118u, 1346419565u, 1372372160u, 1398455787u,
+    1425129207u, 1450622973u, 1478541532u, 1505608144u, 1533330102u, 1561052038u, 1591329854u, 1622328576u, 1656669621u, 1690945135u, 1727907622u, 1770702793u,
+    1820969062u, 1883687136u, 1961019803u, 2148125241u, 1173066174u, 1163106781u, 1171825142u, 1192208400u, 1217244392u, 1243394279u, 1269806149u, 1294120746u,
+    1319680413u, 1343142838u, 1366015375u, 1387970346u, 1410187414u, 1432797660u, 1454621464u, 1476510754u, 1498334487u, 1521010169u, 1544931016u, 1568786306u,
+    1593559098u, 1619314930u, 1647167885u, 1674103344u, 1703725789u, 1735707526u, 1771686923u, 1809173667u, 1855311128u, 1908264379u, 1980747303u, 2148388531u,
+    1344248509u, 1337893475u, 1344776721u, 1360113610u, 1378071646u, 1397405740u, 1416477516u, 1435221491u, 1453310009u, 1470939702u, 1488241643u, 1505936733u,
+    1522910890u, 1540409292u, 1557055708u, 1574423000u, 1592576685u, 1610861446u, 1630522417u, 1649396966u, 1669909886u, 1690947106u, 1713295035u, 1738329917u,
+    1764085680u, 1792659459u, 1822085269u, 1856622864u, 1895158162u, 1940050454u, 2000605812u, 2147734235u, 1529652040u, 1526442609u, 1531621788u, 1541715717u,
+    1553840985u, 1566621411u, 1579467220u, 1592247375u, 1604765287u, 1617283115u, 1629538747u, 1641138975u, 1652935756u, 1666501956u, 1678954041u, 1691733786u,
+    1704251370u, 1718145177u, 1731645763u, 1747309010u, 1763103328u, 1779356391u, 1796592499u, 1815860201u, 1836307519u, 1858917534u, 1883034867u, 1910625613u,
+    1940837832u, 1978521108u, 2026362504u, 2147407583u, 1728555830u, 1726919144u, 1729804452u, 1735638442u, 1742913978u, 1750123787u, 1757661122u, 1765394945u,
+    1772997632u, 1780207018u, 1787350816u, 1794887761u, 1802621292u, 1810354781u, 1818284873u, 1826214943u, 1834538160u, 1843844428u, 1852757480u, 1863046754u,
+    1873401613u, 1885525815u, 1897125802u, 1910233104u, 1924585555u, 1939200189u, 1956174087u, 1975572826u, 1998248344u, 2024790472u, 2060311091u, 2147736184u,
+    1935782536u, 1934932166u, 1936113421u, 1938539462u, 1941751680u, 1944767150u, 1947782460u, 1950666589u, 1954009398u, 1957679780u, 1961022443u, 1963709727u,
+    1966986774u, 1970853630u, 1974654916u, 1978194040u, 1982388495u, 1986648481u, 1991301669u, 1996413588u, 2001918713u, 2007489357u, 2013191116u, 2019810319u,
+    2027347010u, 2035866728u, 2045172902u, 2055462110u, 2066865471u, 2081611114u, 2101009829u, 2147737060u, 2147531071u, 2147270404u, 2147534050u, 2147273026u,
+    2147208384u, 2147405731u, 2147406354u, 2147079194u, 2147276228u, 2147211055u, 2146949215u, 2147277164u, 2147539533u, 2147408677u, 2147408855u, 2147409021u,
+    2146950394u, 2147081598u, 2147278293u, 2147278419u, 2147409589u, 2147802908u, 2147737460u, 2147803038u, 2147934184u, 2147803167u, 2148130898u, 2147934322u,
+    2148130955u, 2148131050u, 2148458791u, 2147803435u,
+};
+constant uint kiln_sheen_e[512] = {
+    1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    0u, 0u, 0u, 0u, 3084019u, 65541u, 0u, 0u, 0u, 0u, 0u, 0u,
+    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 419521386u, 6423231u, 524314u, 131076u,
+    65537u, 65537u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    1281068464u, 157949464u, 12386948u, 1966146u, 589839u, 262151u, 131075u, 65537u, 65537u, 65537u, 1u, 0u,
+    0u, 0u, 0u, 0u, 1846780410u, 560086995u, 104402721u, 18612867u, 4522115u, 1703977u, 786448u, 393225u,
+    262149u, 196611u, 65538u, 65537u, 65537u, 65537u, 65537u, 65537u, 2181737362u, 956258369u, 316744204u, 86182374u,
+    24511140u, 8454356u, 3407952u, 1703975u, 917524u, 589836u, 393224u, 327685u, 196612u, 131075u, 65538u, 65537u,
+    2378870793u, 1271884049u, 578237550u, 220534166u, 79955934u, 30343910u, 13041962u, 6226059u, 3342403u, 1966119u, 1310744u, 851984u,
+    589835u, 458760u, 327685u, 262148u, 2502406620u, 1516926198u, 830751779u, 403317490u, 179638304u, 79234847u, 37094201u, 18088332u,
+    9765063u, 5570673u, 3407937u, 2228267u, 1441821u, 1048595u, 786446u, 589835u, 2581312171u, 1709473192u, 1060131158u, 599732248u,
+    314382890u, 160959858u, 82249440u, 42795909u, 23724512u, 13828368u, 8323234u, 5439591u, 3539011u, 2555949u, 1835039u, 1310744u,
+    2640294616u, 1860600897u, 1260674081u, 794180638u, 470754458u, 269227333u, 151981057u, 86574803u, 49808355u, 29360710u, 17891676u, 11600091u,
+    7667856u, 5308513u, 3735618u, 2621488u, 2682499786u, 1985448365u, 1427399957u, 975914745u, 632958710u, 396107243u, 242225787u, 148638547u,
+    90769135u, 56230973u, 35717802u, 22938036u, 15270172u, 10354877u, 7274627u, 5308509u, 2715071129u, 2088013260u, 1576561773u, 1140281408u,
+    790378699u, 531703491u, 349968862u, 227217636u, 147262194u, 95422232u, 62522528u, 41616143u, 28049931u, 18940254u, 13172977u, 9633965u,
+    2737877575u, 2172883344u, 1702785769u, 1288525989u, 939409884u, 668675952u, 468197751u, 322508593u, 219549666u, 148507328u, 101189445u, 68879611u,
+    47907692u, 32899678u, 23003555u, 16777515u, 2761536010u, 2246874180u, 1808824450u, 1417961422u, 1081821768u, 805844959u, 588654866u, 425139659u,
+    302781799u, 214372154u, 151325365u, 106760093u, 75760982u, 53412816u, 37880497u, 27394547u, 2777854455u, 2307495621u, 1905884478u, 1539466883u,
+    1215320490u, 936853441u, 711143615u, 532423875u, 396827505u, 292557915u, 213061343u, 154929884u, 113838062u, 82052546u, 59507756u, 43123466u,
+    2795024812u, 2363857133u, 1993507219u, 1648978991u, 1335318641u, 1062815503u, 833239077u, 644295635u, 497230252u, 378083802u, 286331801u, 214765249u,
+    160828179u, 119932999u, 88933931u, 65340571u, 2807607704u, 2415041285u, 2071037279u, 1747480999u, 1449746199u, 1182289453u, 950746931u, 759247580u,
+    599074877u, 471932855u, 367663309u, 283579205u, 218238693u, 167578479u, 127535287u, 94832273u, 2825302424u, 2463145197u, 2142865693u, 1838708372u,
+    1553884353u, 1295668383u, 1067337277u, 873216384u, 709177074u, 570435059u, 455417430u, 361502767u, 286659378u, 225054494u, 174394322u, 133105956u,
+    2838868444u, 2504761022u, 2206501969u, 1923447542u, 1651665497u, 1402559188u, 1176915137u, 984236064u, 814953856u, 673131582u, 549921856u, 447225235u,
+    362289163u, 291443550u, 232722306u, 181406802u, 2855252548u, 2542968938u, 2269089594u, 2000453426u, 1745448828u, 1505976510u, 1286886156u, 1092241058u,
+    922303470u, 776745614u, 647309883u, 537404208u, 445193520u, 366221357u, 299307956u, 240062480u, 2870391451u, 2584519184u, 2324861494u, 2075165476u,
+    1834185864u, 1602250328u, 1390172438u, 1198869742u, 1031553615u, 883439856u, 748892291u, 633874712u, 535569075u, 449191235u, 375003247u, 308352095u,
+    2891428652u, 2623054797u, 2381616388u, 2147190542u, 1916565787u, 1695640502u, 1491885803u, 1305367338u, 1138051212u, 988561198u, 851982013u, 735588147u,
+    632629393u, 540877528u, 458235302u, 386734370u, 2912334808u, 2660869544u, 2435684306u, 2215676561u, 1998683500u, 1786605779u, 1587963028u, 1407867166u,
+    1240616622u, 1093158249u, 957824256u, 837105004u, 732180130u, 636627116u, 550904650u, 473112177u, 2933634245u, 2699405164u, 2490407599u, 2280295953u,
+    2074706359u, 1874556290u, 1682467268u, 1505779429u, 1343706341u, 1197362075u, 1064977211u, 943274939u, 835990757u, 737029835u, 648685891u, 567288898u,
+    2957620659u, 2736630096u, 2540150072u, 2342556038u, 2146993576u, 1954380337u, 1770286843u, 1599693931u, 1444764333u, 1300320709u, 1168198016u, 1049117195u,
+    939670337u, 842282248u, 752365426u, 669526624u, 2983311099u, 2775296860u, 2589237190u, 2401342673u, 2211678592u, 2032959111u, 1858237425u, 1692625332u,
+    1540710481u, 1401509805u, 1271615382u, 1154893893u, 1046954391u, 947665754u, 859780550u, 776941745u, 3009460276u, 2811866416u, 2636227156u, 2457901049u,
+    2280820037u, 2104591014u, 1938520166u, 1780313784u, 1633707429u, 1500208465u, 1375753631u, 1261719187u, 1155483644u, 1058357749u, 969817198u, 888813407u,
+    3040393652u, 2852630351u, 2683479278u, 2515245812u, 2343932118u, 2177730211u, 2017950965u, 1865708456u, 1724410609u, 1595433713u, 1475500924u, 1365726344u,
+    1265913434u, 1171015814u, 1082540835u, 1003568668u, 3068771113u, 2891297137u, 2729158514u, 2567347676u, 2405405736u, 2244053658u, 2093973791u, 1948612716u,
+    1812951023u, 1688168498u, 1572823331u, 1466325623u, 1370379389u, 1281707767u, 1196837318u, 1118323945u, 3098590412u, 2929308543u, 2772937197u, 2620563647u,
+    2462881672u, 2310377004u, 2163574087u, 2024701121u, 1897559250u, 1777495395u, 1669949069u, 1567907933u, 1474845364u, 1389188431u, 1310937202u, 1236159451u,
+    3126902350u, 2967057787u, 2816322677u, 2666767204u, 2520160898u, 2372047320u, 2232125729u, 2099347722u, 1977579894u, 1864135285u, 1761176567u, 1664509440u,
+    1580753063u, 1499421636u, 1423529713u, 1353274032u, 3157966830u, 3004479352u, 2861412051u, 2714936894u, 2570493326u, 2431161614u, 2296155363u, 2171569421u,
+    2056224237u, 1949988704u, 1848733996u, 1760521096u, 1678009956u, 1603822007u, 1532255615u, 1468291414u,
+};
+inline float4 kiln_sheen_cell(uint i) {
+    uint ab = kiln_sheen_ab[i], e = kiln_sheen_e[i >> 1u] >> ((i & 1u) * 16u);
+    return float4(float(ab & 65535u), float(ab >> 16u) * 0.4f, float(e & 65535u), 0.0f) * (1.0f / 65535.0f) - float4(0.0f, 0.2f, 0.0f, 0.0f);
+}
+// x, y = the transform, z = the light sent back
+inline float3 kiln_sheen(float ndv, float roughness) {
+    float x = clamp(ndv, 0.0f, 1.0f) * 31.0f, y = clamp(roughness, 1e-3f, 1.0f) * 31.0f;
+    uint i = min(uint(x), 30u), j = min(uint(y), 30u);
+    float fx = x - float(i);
+    float4 a = mix(kiln_sheen_cell(j * 32u + i), kiln_sheen_cell(j * 32u + i + 1u), fx);
+    float4 b = mix(kiln_sheen_cell(j * 32u + i + 32u), kiln_sheen_cell(j * 32u + i + 33u), fx);
+    float3 r = mix(a, b, y - float(j)).xyz;
+    return (r.x < 1e-5f || r.z < 1e-5f) ? float3(0.0f) : r;
+}
+// 1/sr, without the cosine of the light
+inline float kiln_sheen_eval(float3 n, float3 wo, float3 wi, float roughness) {
+    float ndv = dot(n, wo), ndl = dot(n, wi);
+    float3 s = kiln_sheen(ndv, roughness);
+    if (s.z <= 0.0f || ndl <= 0.0f) return 0.0f;
+    float3 t = wo - n * ndv;
+    float len = length(t);
+    float lx = (len > 1e-5f) ? dot(wi, t) / len : 0.0f; // towards the eye, as Cycles' safe tangent
+    float ly2 = max(1.0f - ndl * ndl - lx * lx, 0.0f);
+    float ax = s.x * lx + s.y * ndl;
+    float q = s.x / (ax * ax + s.x * s.x * ly2 + ndl * ndl);
+    return s.z * q * q * INV_PI;
+}
+
+// A thin film: Belcour and Barla 2017, "A Practical Extension to Microfacet Theory for the Modeling of Varying Iridescence". What the eye makes of a path
+// difference of `opd` nanometres, as linear sRGB; their fit of the CIE curves (Khronos' KHR_materials_iridescence has the same).
+inline float3 kiln_film_eye(float opd) {
+    float p = TAU * opd * 1e-9f;
+    float3 xyz = float3(5.4856e-13f, 4.4201e-13f, 5.2481e-13f) * sqrt(TAU * float3(4.3278e+09f, 9.3046e+09f, 6.6121e+09f))
+        * cos(float3(1.6810e+06f, 1.7953e+06f, 2.2084e+06f) * p) * exp(-p * p * float3(4.3278e+09f, 9.3046e+09f, 6.6121e+09f));
+    xyz.x += 9.7470e-14f * sqrt(TAU * 4.5282e+09f) * cos(2.2399e+06f * p) * exp(-4.5282e+09f * p * p);
+    xyz /= 1.0685e-7f;
+    // white where no path is longer, as in Cycles' table
+    return float3(dot(xyz, float3(3.2404542f, -1.5371385f, -0.4985314f)) / 1.2047843f, dot(xyz, float3(-0.9692660f, 1.8760108f, 0.0415560f)) / 0.9483008f,
+                  dot(xyz, float3(0.0556434f, -0.2040259f, 1.0572252f)) / 0.9088427f);
+}
+// One polarisation: `r12` and `r23` are the amplitudes at the film's upper and lower face; the sign is the phase.
+inline float3 kiln_film_sum(float r12, float3 r23, float3 eye1, float3 eye2, float3 eye3) {
+    float R12 = r12 * r12, T = 1.0f - R12;
+    float3 R23 = min(r23 * r23, float3(0.9999f));
+    float3 back = R12 * R23;
+    float3 Rs = T * T * R23 / (float3(1.0f) - back);
+    float3 r = -r12 * r23; // = sqrt(back) with its sign: the odd terms change it
+    float3 c = Rs - float3(T);
+    return Rs + float3(R12) + 2.0f * c * r * (eye1 + r * (eye2 + r * eye3));
+}
+// Reflected by a film of `nm` nanometres and index `n1` between `n0` (the eye's side) and `n2` (one for each colour, for metal)
+inline float3 kiln_film(float cos0, float n0, float n1, float3 n2, float nm) {
+    n1 = mix(n0, n1, smoothstep(0.0f, 1.0f, nm));
+    float s0 = 1.0f - cos0 * cos0;
+    float s1 = s0 * (n0 / n1) * (n0 / n1);
+    if (s1 >= 1.0f) return float3(1.0f);
+    float c1 = sqrt(1.0f - s1);
+    float3 c2 = sqrt(max(float3(1.0f) - s0 * (n0 / n2) * (n0 / n2), float3(0.0f))); // 0: all of it is sent back below, r = 1
+    float rs = (n0 * cos0 - n1 * c1) / (n0 * cos0 + n1 * c1), rp = (n1 * cos0 - n0 * c1) / (n1 * cos0 + n0 * c1);
+    float3 qs = (n1 * c1 - n2 * c2) / (n1 * c1 + n2 * c2), qp = (n2 * c1 - n1 * c2) / (n2 * c1 + n1 * c2);
+    float opd = 2.0f * n1 * nm * c1;
+    float3 e1 = kiln_film_eye(opd), e2 = kiln_film_eye(2.0f * opd), e3 = kiln_film_eye(3.0f * opd);
+    return clamp(0.5f * (kiln_film_sum(rs, qs, e1, e2, e3) + kiln_film_sum(rp, qp, e1, e2, e3)), float3(0.0f), float3(1.0f));
+}
+// The index of a metal that sends back `f0` when seen from the front
+inline float3 kiln_metal_ior(float3 f0) {
+    float3 s = sqrt(clamp(f0, float3(0.0f), float3(0.998f)));
+    return (float3(1.0f) + s) / (float3(1.0f) - s);
+}
+// The reflection `f` of the layer below the coat at `c`, with its film
+inline float3 kiln_filmed(Surface sp, float c, float n0, float n2, float3 f) {
+    if (!KILN_ALSO(layers, sp.film.x > 1e-3f)) return f;
+    float3 d = kiln_film(c, n0, sp.film.z, float3(n2), sp.film.y) * (sp.spec_w * sp.coat_col);
+    if (sp.metalness > 1e-3f) d = mix(d, kiln_film(c, n0, sp.film.z, kiln_metal_ior(sp.base_color), sp.film.y), sp.metalness);
+    return mix(f, d, sp.film.x);
+}
+// The same as a reflection from the front, for what a whole world sends (three.js' `Schlick_to_F0`)
+inline float3 kiln_filmed_front(Surface sp, float ndv, float3 f0) {
+    if (!KILN_ALSO(layers, sp.film.x > 1e-3f)) return f0;
+    float om = 1.0f - ndv, x = min(om * om * om * om * om, 0.9999f);
+    float3 f = kiln_filmed(sp, ndv, 1.0f, max(sp.ior, 1.01f), f0 + (float3(1.0f) - f0) * x);
+    return clamp((f - float3(x)) / (1.0f - x), float3(0.0f), float3(1.0f));
+}
+
+// Rough matte: Fujii's Oren-Nayar with the light of several bounces, colour included; without the cosine of the light
+inline float kiln_matte_g(float c) {
+    if (c < 1e-6f) return (0.5f * PI - 2.0f / 3.0f) - c;
+    float s = sqrt(max(1.0f - c * c, 0.0f));
+    return s * (acos(min(c, 1.0f)) - 2.0f / 3.0f - s * c) + 2.0f / 3.0f * (s / c) * (1.0f - s * s * s);
+}
+inline float3 kiln_matte(float3 color, float roughness, float ndv, float ndl, float vol) {
+    float a = 1.0f / (PI + roughness * (0.5f * PI - 2.0f / 3.0f)), b = roughness * a;
+    float t = vol - ndl * ndv;
+    if (t > 0.0f) t /= max(max(ndl, ndv), 1e-6f);
+    float3 c = saturate(color);
+    float avg = a * PI + (TAU - 5.6f) / 3.0f * b;
+    float3 ems = INV_PI * c * (avg / (1.0f - avg)) / (float3(1.0f) - c * (1.0f - avg));
+    float lost = (1.0f - a * PI - b * kiln_matte_g(ndv)) * (1.0f - a * PI - b * kiln_matte_g(ndl));
+    return color * (a + b * t) + color * ems * lost;
+}
+
+// Once the picture maps are read: the coat colours, darkens and roughens what lies under it.
+inline void kiln_layers(thread Surface& sp, float4 coat, float4 film, float darkening, float3 wo) {
+    sp.coat_ior = coat.w;
+    sp.film = film.xyz;
+    sp.matte_r = film.w;
+    if (sp.coat_w <= 1e-3f) return;
+    float n = max(sp.coat_ior, 1.01f), c = clamp(dot(sp.n, wo), 0.01f, 1.0f);
+    float down = sqrt(1.0f - (1.0f - c * c) / (n * n));
+    float3 tint = mix(float3(1.0f), pow(clamp(coat.xyz, float3(1e-4f), float3(1.0f)), float3(1.0f / down)), sp.coat_w);
+    if ((sp.material_flags & (1u << 23)) != 0u) { // written as OpenPBR
+        // light that goes back and forth under the coat, 4.4.3 "Coat darkening"
+        float f = fresnel_dielectric_gpu(c, 1.0f, n);
+        float e = log((10893.0f * n - 1438.2f) / (-774.4f * n * n + 10212.0f * n + 1.0f));
+        float fs = (sp.ior - 1.0f) / (sp.ior + 1.0f);
+        float rough = mix(mix(1.0f, sp.roughness, saturate(sp.spec_w * fs * fs)), sp.roughness, sp.metalness);
+        float k = mix(f, 1.0f - (1.0f - e) / (n * n), rough);
+        tint *= mix(float3(1.0f), float3(1.0f - k) / (float3(1.0f) - saturate(sp.base_color) * k), sp.coat_w * darkening);
+        sp.coat_darkening = 0.0f;
+        float r2 = sp.roughness * sp.roughness, c2 = sp.coat_r * sp.coat_r;
+        sp.roughness = mix(sp.roughness, sqrt(sqrt(min(r2 * r2 + 2.0f * c2 * c2, 1.0f))), sp.coat_w);
+    }
+    sp.coat_col = tint;
+    sp.base_color *= tint;
+    sp.trans_col *= tint;
+}
+#endif
+
+// kiln patch k223: what a coat of the scene's own index sends back from the front, its curve, and what the layers above leave
+inline float kiln_coat_f0(Surface sp) {
+#ifdef KILN_RICH
+    if (KILN_ALSO(layers, sp.coat_ior != 1.5f)) return pow((sp.coat_ior - 1.0f) / (sp.coat_ior + 1.0f), 2.0f);
+#endif
+    return 0.04f;
+}
+inline float kiln_coat_f(Surface sp, float om5) {
+    float f0 = kiln_coat_f0(sp);
+    return f0 + (1.0f - f0) * om5;
+}
+// Under fuzz: the share of the light that reaches the rest. Not tinted, so as in Cycles by the brightest colour.
+inline float kiln_fuzz_keep(Surface sp, float3 wo) {
+#ifdef KILN_RICH
+    if (KILN_ALSO(layers, sp.fuzz_w > 1e-3f) && (sp.material_flags & (1u << 14)) == 0u)
+        return 1.0f - min(sp.fuzz_w * max(max(sp.fuzz_col.x, sp.fuzz_col.y), sp.fuzz_col.z) * kiln_sheen(dot(sp.n, wo), sp.fuzz_r).z, 1.0f);
+#endif
+    return 1.0f;
+}
+// For light that goes through
+inline float kiln_glass_keep(Surface sp, float3 wo, float ndv) {
+    float ior = 1.5f;
+#ifdef KILN_RICH
+    if (KILN_ALSO(layers, true)) ior = max(sp.coat_ior, 1.01f);
+#endif
+    return (sp.coat_w > 1e-3f ? 1.0f - sp.coat_w * fresnel_dielectric_gpu(ndv, 1.0f, ior) : 1.0f) * kiln_fuzz_keep(sp, wo);
+}
+
 inline Surface KM_RESOLVE(
     KM_CHAN_ARG
     HitInfo hit,
@@ -1796,7 +2123,24 @@ inline Surface KM_RESOLVE(
     sp.sss_radius = m.det11.xyz;
 #ifdef KILN_RICH // kiln patch k84: kernel_*_rich only; plain scenes keep the small kernels
     sp.sss_w = KILN_PART(skin) ? m.det11.w : 0.0f;
+    sp.water = false;
+    sp.foam = 0.0f;
+    sp.foamy = false;
+    if (KILN_ALSO(water, m.det11.w < 0.0f)) { // kiln patch k110
+        sp.water = true;
+        sp.sss_w = 0.0f;
+        if ((inst.meta.y & 2u) == 0u) { // no tangents: its corners hold hidden slopes and foam there
+            sp.foam = clamp(as_type<float>(v0.attr.w) * wb + as_type<float>(v1.attr.w) * hit.u + as_type<float>(v2.attr.w) * hit.v, 0.0f, 1.0f);
+            // slopes of waves smaller than the mesh: a wider lobe (Beckmann: alpha^2 = both axes' variance)
+            float hid = max(as_type<float>(v0.attr.z) * wb + as_type<float>(v1.attr.z) * hit.u + as_type<float>(v2.attr.z) * hit.v, 0.0f);
+            float a_w = sp.roughness * sp.roughness;
+            sp.roughness = sqrt(sqrt(min(a_w * a_w + hid, 0.25f)));
+        }
+    }
 #else
+    sp.water = false;
+    sp.foam = 0.0f;
+    sp.foamy = false;
     sp.sss_w = 0.0f;
 #endif
     sp.sss_g = as_type<float>(m.det10.w);
@@ -1845,8 +2189,9 @@ inline Surface KM_RESOLVE(
             : sample_tex_lod(m.tex_ids_a.x, uv, lod_uv, tex_descs, tex_pixels);
         sp.base_color *= bc.xyz;
     }
-    // kiln patch c01; not on a particle quad (k90, bit 5: attr.w is opacity and glow) or a strand (k87, bit 16: brightness)
-    if ((sp.material_flags & (1u << 17)) != 0u && (inst.meta.y & 65568u) == 0u) sp.base_color *= kiln_hit_color(v0.attr.w, v1.attr.w, v2.attr.w, wb, hit.u, hit.v);
+    // kiln patch c01; not on a particle quad (k90, bit 5: attr.w is opacity and glow) or a flat strand (k87: brightness).
+    // kiln patch k224: bit 16 means that on strands only (bit 11); elsewhere it belongs to the number of `mat vary=` or to a row
+    if ((sp.material_flags & (1u << 17)) != 0u && (inst.meta.y & 32u) == 0u && (inst.meta.y & 67584u) != 67584u) sp.base_color *= kiln_hit_color(v0.attr.w, v1.attr.w, v2.attr.w, wb, hit.u, hit.v);
     if (m.tex_ids_a.y >= 0) {
         float4 mr = fast_tex
             ? sample_tex_nearest(m.tex_ids_a.y, uv, tex_descs, tex_pixels)
@@ -1854,10 +2199,15 @@ inline Surface KM_RESOLVE(
         sp.roughness = clamp(sp.roughness * mr.y, 0.02f, 1.0f);
         sp.metalness = clamp(sp.metalness * mr.z, 0.0f, 1.0f);
     }
-    if (bounce == 0u && m.tex_ids_a.w >= 0) {
+#if !defined(KILN_MAT) || !defined(KM_PATH) // kiln patch k226: no graph sets this, and with these branches in kernel_kiln_mat_path NVIDIA's compiler hung the card (k148)
+    if (bounce == 0u && m.tex_ids_a.w >= 0 && m.tex_ids_b.z < 0.0f) {
+        // kiln patch k222: a leaf of Kiln's own trees has the light of the sky it does not see in the whole part of its U, 64 and eighths
+        sp.baked_ao = 1.0f - clamp(floor((uv0.x + uv1.x + uv2.x) / 3.0f) - 64.0f, 0.0f, 7.0f) / 8.0f;
+    } else if (bounce == 0u && m.tex_ids_a.w >= 0) {
         float occ = sample_tex_lod(m.tex_ids_a.w, uv, lod_uv, tex_descs, tex_pixels).x;
         sp.baked_ao = mix(1.0f, occ, m.tex_ids_b.z);
     }
+#endif
     int em_id = int(as_type<uint>(m.tex_ids_b.x));
     if (em_id >= 0) {
         float4 em = fast_tex
@@ -1917,9 +2267,13 @@ inline Surface KM_RESOLVE(
         km_shade(sp, m, inst, hit.inst_id, hit.prim_id, float2(hit.u, hit.v), ray_d, cone_spread <= -2.0f ? -2.0f - cone_spread : hit.t * abs(cone_spread), lod_uv, verts, tri_indices, tri_mats, tex_descs, tex_pixels);
 #ifdef KM_PATH
         km_ch = km_grab(sp, m);
-#endif
+    }
+#define KM_ENDS 1
+#else
     } else
 #endif
+#endif
+#ifndef KM_ENDS // kiln patch k226: kernel_kiln_mat_path ends with its graph, nobody reads what comes after it
 #ifdef KM_PAUSE
     if (m.shader_range.y >= 0x80000000u) km_put(sp, m, km_ch);
 #endif
@@ -1932,6 +2286,17 @@ inline Surface KM_RESOLVE(
     // Clamp shading normal facing view to avoid dark grazing rims on decimated/normal-mapped meshes
     float3 wo = normalize(-ray_d);
     sp.n = kiln_seen(sp.n, sp.geom_n, wo);
+#ifdef KILN_RICH
+    sp.coat_col = float3(1.0f);
+    sp.coat_ior = 1.5f;
+    sp.film = float3(0.0f);
+    sp.matte_r = 0.0f;
+#if defined(KM_PAUSE) || (defined(KILN_MAT) && !defined(KM_HOOK)) // the graph is on the surface already (km_put, km_shade)
+    if (KILN_ALSO(layers, m.det13.w > 0.0f)) kiln_layers(sp, m.det13, m.det14, m.det6.w, wo);
+#else
+    if (KILN_ALSO(layers, m.det13.w > 0.0f && m.shader_range.y < 0x80000000u)) kiln_layers(sp, m.det13, m.det14, m.det6.w, wo); // a graph: after km_apply
+#endif
+#endif
     float3 t_o = sp.tangent - sp.n * dot(sp.tangent, sp.n);
     float tl_o = length(t_o);
     if (tl_o > 1e-4f) {
@@ -1960,6 +2325,7 @@ inline Surface KM_RESOLVE(
     }
 #ifdef KILN_RICH
     if (KILN_ALSO(hair, (inst.meta.y & 2048u) != 0u)) kiln_strand_surface(hit, inst, v0, v1, v2, ray_d, sp); // kiln patch k87
+#endif
 #endif
     return sp;
 }
@@ -3244,21 +3610,6 @@ inline float fresnel_schlick_s(float cos_t, float f0) {
     return f0 + (1.0f - f0) * (om2 * om2 * om);
 }
 
-inline float fresnel_dielectric_gpu(float cos_i, float eta_i, float eta_t) {
-    float ci = clamp(cos_i, -1.0f, 1.0f);
-    float ei = (ci < 0.0f) ? eta_t : eta_i;
-    float et = (ci < 0.0f) ? eta_i : eta_t;
-    ci = abs(ci);
-    float sin_i2 = max(1.0f - ci * ci, 0.0f);
-    float e = ei / et;
-    float sin_t2 = e * e * sin_i2;
-    if (sin_t2 >= 1.0f) return 1.0f;
-    float ct = sqrt(max(1.0f - sin_t2, 0.0f));
-    float r_parl = (et * ci - ei * ct) / max(et * ci + ei * ct, 1e-6f);
-    float r_perp = (ei * ci - et * ct) / max(ei * ci + et * ct, 1e-6f);
-    return 0.5f * (r_parl * r_parl + r_perp * r_perp);
-}
-
 inline float ggx_d_iso(float3 n, float3 h, float a) {
     float ndh = max(dot(n, h), 0.0f);
     float3 c = cross(n, h);
@@ -3335,7 +3686,7 @@ inline bool eval_rough_transmission_gpu(Surface sp, float3 wo, float3 wi,
     if (ndv <= 1e-5f || ndl >= -1e-5f) return false;
     float p_trans = gpu_trans_pick_prob(sp, ndv);
     if (p_trans <= 1e-4f) return false;
-    float coat_atten = (sp.coat_w > 1e-3f) ? (1.0f - sp.coat_w * fresnel_dielectric_gpu(ndv, 1.0f, 1.5f)) : 1.0f;
+    float coat_atten = kiln_glass_keep(sp, wo, ndv);
     float3 tint = (sp.transmission_depth > 0.0f) ? float3(1.0f) : sp.trans_col;
     float3 scale = tint * (coat_atten * (1.0f - sp.metalness) * sp.trans_w);
     float a = sp.roughness * sp.roughness;
@@ -3388,7 +3739,7 @@ inline float3 kiln_coat_normal(Surface sp) {
 // EEVEE do. Weighed by each light's own Fresnel term, coated rims gave back up to a tenth more light than came in.
 inline float kiln_coat_keep(Surface sp, float3 wo) {
     if (sp.coat_w <= 1e-3f) return 1.0f;
-    return 1.0f - sp.coat_w * kiln_reflectance(float3(0.04f), sp.coat_r, clamp(dot(kiln_coat_normal(sp), wo), 0.01f, 1.0f)).x;
+    return 1.0f - sp.coat_w * kiln_reflectance(float3(kiln_coat_f0(sp)), sp.coat_r, clamp(dot(kiln_coat_normal(sp), wo), 0.01f, 1.0f)).x;
 }
 
 // ── kiln patch k87: hair shading ──
@@ -3572,6 +3923,14 @@ inline void kiln_eval_principled(Surface sp, float3 wo, float3 wi, thread float3
     float f_diel = fresnel_dielectric_gpu(voh, leaving ? ior : 1.0f, leaving ? 1.0f : ior);
     float3 metal_f = (sp.material_flags & (1u << 13)) ? sp.base_color : mix(sp.base_color, float3(1.0f), om5);
     float3 F = mix(float3(sp.spec_w * f_diel), metal_f, sp.metalness);
+    float back = sp.spec_w * f_diel; // what the matte layer does not get
+#ifdef KILN_RICH // kiln patch k223
+    if (KILN_ALSO(layers, sp.coat_w > 1e-3f)) F = mix(sp.coat_col * back, metal_f * mix(float3(1.0f), sp.coat_col, om5), sp.metalness);
+    if (KILN_ALSO(layers, sp.film.x > 1e-3f)) {
+        F = kiln_filmed(sp, voh, leaving ? ior : 1.0f, leaving ? 1.0f : ior, F);
+        back = mix(back, sp.spec_w * dot(kiln_film(voh, 1.0f, sp.film.z, float3(ior), sp.film.y), float3(1.0f / 3.0f)), sp.film.x);
+    }
+#endif
     if (sp.roughness > 0.1f) { // kiln patch k103: below that less than 1 % is missing
         float r = (abs(sp.alpha_x - sp.alpha_y) <= 1e-4f) ? sp.roughness : sqrt(sqrt(sp.alpha_x * sp.alpha_y));
         float3 f0 = mix(float3(f0_d), sp.base_color, sp.metalness);
@@ -3592,7 +3951,7 @@ inline void kiln_eval_principled(Surface sp, float3 wo, float3 wi, thread float3
         float ca = max(sp.coat_r * sp.coat_r, 0.004f);
         float Dc = ggx_d_iso(sp.n, h, ca);
         float visc = 0.5f / max(ndl * (ndv * (1.0f - ca) + ca) + ndv * (ndl * (1.0f - ca) + ca), 1e-5f);
-        float Fc = 0.04f + 0.96f * om5;
+        float Fc = kiln_coat_f(sp, om5);
 #ifdef KILN_COAT_N
         if (dot(sp.coat_n, sp.coat_n) > 0.0f) {
         // the caller multiplies by dot(n, wi)
@@ -3614,6 +3973,13 @@ inline void kiln_eval_principled(Surface sp, float3 wo, float3 wi, thread float3
         float velvet_d = exp(-ndh * ndh / (sin2 * sigma2)) / (PI * sigma2 * sin2 * sin2);
         float velvet_g = min(1.0f, 2.0f * ndh * min(ndl, ndv) / max(voh, 1e-5f));
         sheen = sp.fuzz_col * (sp.fuzz_w * velvet_d * velvet_g / max(4.0f * ndl * ndv, 1e-6f));
+#ifdef KILN_RICH // kiln patch k223
+    } else if (KILN_ALSO(layers, sp.fuzz_w > 1e-3f)) {
+        sheen = sp.fuzz_col * (sp.fuzz_w * kiln_sheen_eval(sp.n, wo, wi, sp.fuzz_r));
+        float keep = kiln_fuzz_keep(sp, wo);
+        coat_atten *= keep;
+        coat *= keep;
+#endif
     } else if (sp.fuzz_w > 1e-3f) {
         float rim = (1.0f - ndv) * (1.0f - ndv);
         sheen = sp.fuzz_col * (sp.fuzz_w * (0.30f + 0.70f * rim) * INV_PI * 0.85f);
@@ -3622,9 +3988,12 @@ inline void kiln_eval_principled(Surface sp, float3 wo, float3 wi, thread float3
     // kiln patch k35: Principled layering (Blender EEVEE/Cycles): the metallic lobe takes `metalness` of the weight and the
     // lower layers keep (1 - metalness); the diffuse is then attenuated by the DIELECTRIC reflectance only. `1 - F` with
     // the metal-tinted F tinted partial metals' diffuse with the complement of the base colour (brass -> teal).
-    float kd = (1.0f - sp.spec_w * f_diel) * (1.0f - sp.metalness) * (1.0f - sp.trans_w) * (1.0f - sp.sss_w); // kiln patch k83
+    float kd = (1.0f - back) * (1.0f - sp.metalness) * (1.0f - sp.trans_w) * (1.0f - sp.sss_w); // kiln patch k83
     float3 mb_ao = multi_bounce_ao_gpu(sp.base_color, sp.micro_ao);
     float3 diff = sp.base_color * (kd * INV_PI) * mb_ao;
+#ifdef KILN_RICH // kiln patch k223
+    if (KILN_ALSO(layers, sp.matte_r > 1e-5f)) diff = kiln_matte(sp.base_color, sp.matte_r, ndv, ndl, dot(wi, wo)) * kd * mb_ao;
+#endif
     out_diff = diff * coat_atten * coat_darken + sheen;
     out_spec = spec * coat_atten + coat;
 }
@@ -3671,7 +4040,7 @@ inline float specular_pick_probability(Surface sp) {
 inline float kiln_coat_pick(Surface sp, float ndv) {
     if (sp.coat_w <= 1e-3f || (sp.material_flags & (1u << 15)) != 0u) return 0.0f;
     float om = 1.0f - clamp(ndv, 0.0f, 1.0f);
-    float f = 0.04f + 0.96f * om * om * om * om * om;
+    float f = kiln_coat_f(sp, om * om * om * om * om);
     float base = mix(sp.spec_w * f, max(max(sp.base_color.x, sp.base_color.y), sp.base_color.z), sp.metalness);
     return clamp(sp.coat_w * f / max(sp.coat_w * f + base, 1e-5f), 0.1f, 0.9f);
 }
@@ -4191,6 +4560,7 @@ inline float light_proxy_weight(GpuLight l, float3 pos, float3 n, uint sets) {
 // kiln patch k118: window glass with `shadow=clear`. Light rays and the rays of matt and glossy bounces go straight through it,
 // as through Blender's Mix Shader of the glass and a Transparent BSDF; the camera and sharp reflections see the glass.
 #define KILN_CLEAR 32768u     // opts.x: the scene has such glass
+#define KILN_WATER 0x1000000u // kiln patch k110: in `opts.x`, some material is water
 #define KILN_SOLID 0x80000000u // with it in the flags of a light ray: the ray starts inside glass, whose own far side stops it
 #define KILN_PASSES 0x80000000u // in `last_sets`: a light ray was asked at the last surface, so this ray passes clear glass
 
@@ -4526,9 +4896,11 @@ inline float3 kiln_direct_light(Surface sp, float3 wo, float3 wi, float ndl, Gpu
     float keep = 1.0f - sp.transl_w;
     float ca = max(sp.coat_r * sp.coat_r, 0.004f);
     bool plain = (sp.material_flags & (1u << 15)) == 0u;
+    // kiln patch k215: the wide lamp of the sky lights only what is matt: the sky that a surface mirrors, sharp or soft, holds its light
+    bool shines = l.shape.w > -0.5f;
     // a light much smaller than the lobe is all light samples
-    bool lb = plain && abs(sp.alpha_x - sp.alpha_y) <= 1e-4f && size > 0.1f * sp.alpha_x;
-    bool lc = plain && sp.coat_w > 1e-3f && size > 0.1f * ca;
+    bool lb = plain && shines && abs(sp.alpha_x - sp.alpha_y) <= 1e-4f && size > 0.1f * sp.alpha_x;
+    bool lc = plain && shines && sp.coat_w > 1e-3f && size > 0.1f * ca;
     float3 e = rad_in / max(pdf, 1e-5f);
     if (int(l.pos_kind.w + 0.5f) <= 2) pdf = 1.0f / max(PI * size * size, 1e-9f);
     float3 cn = kiln_coat_normal(sp);
@@ -4537,13 +4909,13 @@ inline float3 kiln_direct_light(Surface sp, float3 wo, float3 wi, float ndl, Gpu
         float3 h = normalize(wo + wi);
         float cl = max(dot(cn, wi), 0.0f), cv = max(dot(cn, wo), 0.01f);
         float om = 1.0f - clamp(dot(wo, h), 0.0f, 1.0f);
-        coat = keep * sp.coat_w * (0.04f + 0.96f * om * om * om * om * om) * ggx_d_iso(cn, h, ca) * cl / ndl
+        coat = keep * kiln_fuzz_keep(sp, wo) * sp.coat_w * kiln_coat_f(sp, om * om * om * om * om) * ggx_d_iso(cn, h, ca) * cl / ndl
              * 0.5f / max(cl * (cv * (1.0f - ca) + ca) + cv * (cl * (1.0f - ca) + ca), 1e-5f);
     }
     float3 base = max(fs - float3(coat), float3(0.0f)) * gain;
     if (lb) base *= kiln_share(pdf, kiln_lobe_pdf(sp.n, wo, wi, sp.alpha_x));
     if (lc) coat *= kiln_share(pdf, kiln_lobe_pdf(cn, wo, wi, ca));
-    float3 col = (fd + base + float3(coat)) * e * ndl;
+    float3 col = (shines ? fd + base + float3(coat) : fd) * e * ndl;
     float voh;
     if (lb) {
         float3 rad = kiln_lobe_light(l, sp.pos, sp.n, wo, sp.alpha_x, u, voh, descs, pixels);
@@ -4552,12 +4924,17 @@ inline float3 kiln_direct_light(Surface sp, float3 wo, float3 wi, float ndl, Gpu
         float f_d = (sp.trans_w > 1e-4f) ? fresnel_dielectric_gpu(voh, 1.0f, max(sp.ior, 1.01f))
                                          : mix(pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f), 1.0f, om5);
         float3 f_m = (sp.material_flags & (1u << 13)) ? sp.base_color : mix(sp.base_color, float3(1.0f), om5);
-        col += rad * mix(float3(sp.spec_w * f_d), f_m, sp.metalness) * gain * (keep * kiln_coat_keep(sp, wo));
+        float3 f_b = mix(float3(sp.spec_w * f_d), f_m, sp.metalness);
+#ifdef KILN_RICH // kiln patch k223
+        if (KILN_ALSO(layers, sp.coat_w > 1e-3f)) f_b = mix(sp.coat_col * (sp.spec_w * f_d), f_m, sp.metalness);
+        f_b = kiln_filmed(sp, voh, 1.0f, max(sp.ior, 1.01f), f_b) * kiln_fuzz_keep(sp, wo);
+#endif
+        col += rad * f_b * gain * (keep * kiln_coat_keep(sp, wo));
     }
     if (lc) {
         float3 rad = kiln_lobe_light(l, sp.pos, cn, wo, ca, u.yx, voh, descs, pixels);
         float om = 1.0f - voh;
-        col += rad * (keep * sp.coat_w * (0.04f + 0.96f * om * om * om * om * om));
+        col += rad * (keep * kiln_fuzz_keep(sp, wo) * sp.coat_w * kiln_coat_f(sp, om * om * om * om * om));
     }
     return col;
 }
@@ -5148,11 +5525,11 @@ inline float3 kiln_body_unit(uint i, float3 p, float w, device const GpuEnvHeade
 // block in its buffer, which Vulkan binds a second time as words.
 inline uint kv_word(uint i, device const GpuEnvHeader& eh) {
 #if defined(KV_TAIL)
-    return kv_tail[440u + i];
+    return kv_tail[476u + i];
 #elif defined(KV_NO_TAIL)
     return 0u;
 #else
-    return ((device const uint*)&eh)[440u + i];
+    return ((device const uint*)&eh)[476u + i];
 #endif
 }
 
@@ -5655,9 +6032,10 @@ inline uint kiln_matte(HitInfo h, device const uint* tri_mats, device const GpuI
 
 // The part of the light of all lamps and the world that reaches a shadow catcher past the objects of the scene, as on a matte
 // white surface. Other catchers cast no shadow there: they stand for things in the footage, which has their shadows.
-// Light that the objects themselves throw on it is left out. `sky_d`: a direction of the world, picked by the light from there.
+// Light that the objects themselves throw on it is left out. `sky`: the light of the world, `sky_d`: a direction of it, picked by the
+// light from there.
 inline float kiln_catch_in(
-    float3 p, float3 n, float3 sky_d, uint rays, uint shadow_flags,
+    float3 p, float3 n, float sky, float3 sky_d, uint rays, uint shadow_flags,
     instance_acceleration_structure accel,
     device const GpuVertex* verts,
     device const uint* tri_indices,
@@ -5691,7 +6069,6 @@ inline float kiln_catch_in(
         }
     }
     float scale = each ? 1.0f / float(max(rays, 1u)) : 1.0f / float(max(picks, 1u));
-    float sky = max(luma(eval_env_sh(n, eh, 0.0f)), 0.0f);
     float sky_v = 1.0f;
     if (sky > 1e-6f && dot(sky_d, n) > 0.0f) sky_v = luma(shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o, sky_d, 1e6f, ~MASK_FLAG_SHADOW));
     all = all * scale + sky;
@@ -5714,7 +6091,8 @@ KILN_CALL float kiln_catch(
     device const GpuEnvHeader& eh,
     thread uint& rng
 ) {
-    return kiln_catch_in(p, n, sky_d, rays, shadow_flags, accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, lights, n_lights, eh, rng);
+    float sky = luma(eval_env_sh(n, eh, (shadow_flags & 32u) != 0u ? 0.0f : 1.0f));
+    return kiln_catch_in(p, n, sky, sky_d, rays, shadow_flags, accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, lights, n_lights, eh, rng);
 }
 
 // Light at an event: one light and one direction of the world, shadowed by meshes and fog. `mis`: the path goes on
@@ -6207,6 +6585,9 @@ inline void km_apply(thread Surface& sp, GpuMaterial m, GpuPixelOut r, float3 wo
         sp.n = decode_oct_u32(as_type<uint>(r.meta.z));
         sp.n = kiln_seen(sp.n, sp.geom_n, wo); // as in resolve_surface
     }
+#ifdef KILN_RICH
+    if (KILN_ALSO(layers, m.det13.w > 0.0f)) kiln_layers(sp, m.det13, m.det14, m.det6.w, wo); // kiln patch k223
+#endif
     float aniso = ((on & 16384u) != 0u) ? clamp(an.x, -0.98f, 0.98f) : clamp(m.det6.y, -0.98f, 0.98f);
     float rot = ((on & 32768u) != 0u) ? (an.y - m.det6.z) * TAU : 0.0f;
     float3 t = sp.tangent - sp.n * dot(sp.tangent, sp.n), bt;
@@ -6249,10 +6630,10 @@ inline float3 kiln_sss_layer(Surface sp, float3 wo) {
     float3 col = float3(keep);
     if (sp.coat_w > 1e-3f) {
         float3 dark = clamp(sp.base_color * 0.65f + 0.12f, 0.08f, 1.0f);
-        col *= (1.0f - sp.coat_w * env_brdf_approx(float3(0.04f), sp.coat_r, nov).x)
+        col *= (1.0f - sp.coat_w * env_brdf_approx(float3(kiln_coat_f0(sp)), sp.coat_r, nov).x)
             * mix(float3(1.0f), dark, clamp(sp.coat_w * sp.coat_darkening * (1.0f - sp.metalness), 0.0f, 1.0f));
     }
-    return col;
+    return col * kiln_fuzz_keep(sp, wo);
 }
 
 // Nearest hit on one instance (Cycles' scene_intersect_local); surfaces of other objects are passed.
@@ -6391,6 +6772,242 @@ inline bool kiln_sss_walk(
     thru = w;
     return hit && alive && all(isfinite(w));
 }
+
+// kiln patch k110: what the inside of a water does to light, a metre of way (`kiln_sss` weight -1 marks its material).
+struct KilnWater {
+    float3 lost, spread; // taken away, scattered
+    float g, ior;
+};
+inline KilnWater kiln_water_in(uint inst, device const uint* tri_mats, device const GpuInstance* instances, device const GpuMaterial* mats) {
+    GpuMaterial m = mats[resolve_mat_idx(instances[inst], 0u, tri_mats)];
+    KilnWater w;
+    w.lost = -log(clamp(m.trans_col_w.xyz, 0.01f, 1.0f)) / max(as_type<float>(m.shader_range.z), 1e-3f);
+    w.spread = max(m.det11.xyz, float3(0.0f));
+    w.g = as_type<float>(m.det10.w);
+    w.ior = max(m.spec_rough_ior_w.y, 1.01f);
+    return w;
+}
+
+#ifdef KILN_RICH
+// kiln patch k110: share of a water surface under foam at a hit.
+inline float kiln_foam(HitInfo h, device const GpuVertex* verts, device const uint* tri_indices, device const GpuInstance* instances) {
+    GpuInstance inst = instances[h.inst_id];
+    uint vo = as_type<uint>(inst.nrm_r0.w);
+    uint i = (as_type<uint>(inst.nrm_r1.w) + h.prim_id) * 3u;
+    float a = as_type<float>(verts[vo + tri_indices[i]].attr.w);
+    float b = as_type<float>(verts[vo + tri_indices[i + 1u]].attr.w);
+    float c = as_type<float>(verts[vo + tri_indices[i + 2u]].attr.w);
+    return clamp(a + (b - a) * h.u + (c - a) * h.v, 0.0f, 1.0f);
+}
+
+// kiln patch k110: a surface under foam.
+inline void kiln_foam_look(thread Surface& sp) {
+    sp.foamy = true;
+    sp.base_color = float3(0.93f, 0.95f, 0.96f);
+    sp.trans_w = 0.0f;
+    sp.transl_w = 0.32f;
+    sp.transl_col = float3(0.90f, 0.95f, 0.95f);
+    sp.roughness = 0.75f;
+    sp.alpha_x = sp.alpha_y = 0.56f;
+    sp.spec_w = 0.25f;
+}
+
+// kiln patch k112: the water that a camera at `p` is in: the nearest one straight above it decides, seen from inside.
+KILN_CALL uint kiln_water_above(
+    instance_acceleration_structure accel, bool has_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    float3 p
+) {
+    const float3 up = float3(0.0f, 0.0f, 1.0f);
+    float t_min = 1e-4f;
+    for (uint k = 0u; k < 16u; ++k) {
+        HitInfo h;
+        if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, p, up, t_min, 1e6f, h, true, MASK_ALL_BOUNCE)) return INVALID_PRIM;
+        if (mats[resolve_mat_idx(instances[h.inst_id], h.prim_id, tri_mats)].det11.w < 0.0f)
+            return dot(kiln_hit_geom_n(h, verts, tri_indices, instances), up) > 0.0f ? h.inst_id : INVALID_PRIM;
+        t_min = kiln_beyond(p, h.t);
+    }
+    return INVALID_PRIM;
+}
+
+// kiln patch k110: lamp light that goes straight on through water in its way (a lip, a crest), as a factor. Every way in and
+// out costs what is mirrored there, foam holds back its share, the water takes and scatters the rest away; the bend at
+// the surface is left out. Anything else in the way blocks.
+KILN_CALL float3 kiln_through_water(
+    instance_acceleration_structure accel, bool has_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    float3 o, float3 wi, float t_max
+) {
+    float3 tr = float3(1.0f);
+    float t_min = 1e-4f, t_in = 0.0f; // `t_in`: where the light came into this water
+    bool under = false;
+    float bxi = kiln_hash01(as_type<uint>(o.x) * 73856093u ^ as_type<uint>(o.y) * 19349663u ^ as_type<uint>(o.z) * 83492791u);
+    for (uint k = 0u; k < 24u; ++k) {
+        HitInfo b;
+        if (t_min >= t_max || !hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o, wi, t_min, t_max, b, true, MASK_ALL_BOUNCE, bxi)) return tr;
+        if ((instances[b.inst_id].meta.y & 1056u) == 1056u) { // mist (quads marked as a closed body) scatters nearly all of it forward
+            tr *= 0.8f;
+        } else {
+            if (mats[resolve_mat_idx(instances[b.inst_id], b.prim_id, tri_mats)].det11.w >= 0.0f) return float3(0.0f);
+            bool enters = dot(kiln_hit_geom_n(b, verts, tri_indices, instances), wi) < 0.0f;
+            if (enters && under) return float3(0.0f);
+            if (!enters) {
+                KilnWater w = kiln_water_in(b.inst_id, tri_mats, instances, mats);
+                tr *= exp(-(b.t - t_in) * (w.lost + w.spread));
+            }
+            tr *= 0.96f * (1.0f - 0.62f * kiln_foam(b, verts, tri_indices, instances));
+            under = enters;
+            t_in = b.t;
+        }
+        if (all(tr < 1e-3f)) return float3(0.0f);
+        t_min = kiln_beyond(o, b.t);
+    }
+    return float3(0.0f);
+}
+
+// kiln patch k110: how much a rippled surface gathers the light that comes in at `h` by the time it is at `p`: the triangle there
+// against the patch its light falls on, each corner bent by its own normal. 1 = calm water. Folds beyond a focus count
+// once, and the sun is no point: at most 7 times.
+inline float kiln_water_focus(HitInfo h, device const GpuVertex* verts, device const uint* tri_indices, device const GpuInstance* instances,
+                              float3 p, float3 q, float3 wi, float3 din, float ior) {
+    GpuInstance inst = instances[h.inst_id];
+    if ((inst.meta.y & 1u) == 0u) return 1.0f;
+    uint vo = as_type<uint>(inst.nrm_r0.w);
+    uint i = (as_type<uint>(inst.nrm_r1.w) + h.prim_id) * 3u;
+    bool is_static = (inst.meta.y & 16u) != 0u;
+    GpuVertex v0 = verts[vo + tri_indices[i]], v1 = verts[vo + tri_indices[i + 1u]], v2 = verts[vo + tri_indices[i + 2u]];
+    float3 at[3] = { v0.pos_u.xyz, v1.pos_u.xyz, v2.pos_u.xyz };
+    float3 up_l[3] = { decode_oct_u32(v0.attr.x), decode_oct_u32(v1.attr.x), decode_oct_u32(v2.attr.x) };
+    float3 mid = at[0] * (1.0f - h.u - h.v) + at[1] * h.u + at[2] * h.v;
+    float3 a[3], b[3];
+    for (uint k = 0u; k < 3u; ++k) {
+        float3 e = at[k] - mid, n = up_l[k];
+        if (!is_static) {
+            e = inst_xform_dir(inst, e);
+            n = inst_xform_normal(inst, n);
+        }
+        n = normalize(n);
+        if (dot(n, din) < 0.0f) n = -n;
+        float c = dot(wi, n);
+        if (c <= 0.02f) return 1.0f;
+        float3 side = (wi - n * c) / ior;
+        float3 bent = side + n * sqrt(max(1.0f - dot(side, side), 1e-4f));
+        // onto the plane through p across the light
+        float gap = dot(q + e - p, din);
+        a[k] = e - din * dot(e, din);
+        b[k] = e - bent * (gap / max(dot(bent, din), 0.2f));
+    }
+    float whole = abs(dot(cross(a[1] - a[0], a[2] - a[0]), din));
+    float now = abs(dot(cross(b[1] - b[0], b[2] - b[0]), din));
+    return whole > 1e-12f ? whole / max(now, whole / 7.0f) : 1.0f;
+}
+
+// kiln patch k110: light of a distant or near lamp that reaches a point inside water, as a factor. The way in is a straight
+// line bent once at the surface (some steps towards the right place), with what the water takes (`sig` a metre) and Fresnel at the
+// surface; above it, water in the way (a lip) only takes its share, anything else blocks. `gather`: ripples gather and spread the
+// light, for floors and things. A ray that leaves the water carries its light on unchanged here, though what comes out is spread over a cone
+// ior^2 as wide: so that part is taken off on the way in, as it is for the sky, whose light a path finds by itself.
+// Not for the water itself (shafts of light): not tested enough yet. `din` = where the light comes from down here.
+KILN_CALL float3 kiln_water_light(
+    instance_acceleration_structure accel, bool has_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    uint inst, float3 p, float3 wi, float dist, float3 sig, float ior, bool gather, thread float3& din
+) {
+    float3 n = float3(0.0f, 0.0f, 1.0f);
+    HitInfo h;
+    float3 q = p;
+    float cos_o = 0.0f, cos_i = 1.0f;
+    for (uint it = 0u; it < (gather ? 3u : 2u); ++it) {
+        cos_o = dot(wi, n);
+        if (cos_o <= 0.02f) {
+            if (it > 0u) return float3(0.0f);
+            din = wi;
+        } else {
+            float3 side = (wi - n * cos_o) / ior;
+            din = normalize(side + n * sqrt(max(1.0f - dot(side, side), 1e-4f)));
+        }
+        if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, p, din, 1e-4f, 1e6f, h, true, MASK_ALL_BOUNCE)) return float3(0.0f);
+        if (h.inst_id != inst) return float3(0.0f);
+        q = p + din * h.t;
+        float3 sn;
+        resolve_hit_oid_and_normal(h, verts, tri_indices, tri_mats, instances, sn);
+        n = (dot(sn, din) < 0.0f) ? -sn : sn;
+    }
+    cos_o = dot(wi, n);
+    cos_i = dot(din, n);
+    if (cos_o <= 1e-3f || cos_i <= 1e-3f) return float3(0.0f);
+    float3 tr = (1.0f - kiln_foam(h, verts, tri_indices, instances)) * exp(-sig * h.t) * ((1.0f - fresnel_dielectric_gpu(cos_o, 1.0f, ior)) * min(cos_o / cos_i, 1.0f) / (ior * ior));
+    if (gather) tr *= kiln_water_focus(h, verts, tri_indices, instances, p, q, wi, din, ior);
+    return tr * kiln_through_water(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, q + wi * 2e-3f, wi, dist - h.t);
+}
+#endif
+
+#ifdef KILN_RICH
+// kiln patch k221: what a deep sea sends back up of light that comes through its surface, times pi: all of it for an even sky, and for a
+// lamp what was turned more than once. `w` is the share of the light taken from a ray that is turned, not swallowed. Fitted within 0.5 % to a
+// simulation (`kiln_water_in`'s way of turning: Henyey-Greenstein 0.6), as the mean over the directions that light has in water.
+inline float3 kiln_water_sky(float3 w) { return w * (0.0301f + w * (0.0109f + w * 0.0109f)) / (1.0f - 0.95f * w); }
+inline float3 kiln_water_many(float3 w) { return w * w * (0.0403f + w * (0.0080f + w * 0.0023f)) / (1.0f - 0.95f * w); }
+
+// kiln patch k221: the light of the water itself along `way` metres of a ray of `fast` from `o` to `d`. What is turned once is worked out as in
+// `pt`, at one place of the ray and for one lamp a sample, with all that keeps the light from there; the rest comes from the two lines above.
+KILN_CALL float3 kiln_water_glow(
+    instance_acceleration_structure accel, bool has_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    device const GpuLight* lights, uint n_lights,
+    device const GpuEnvHeader& eh, device const float4* env_pix,
+    uint inst, KilnWater w, float3 o, float3 d, float way, float sh_l2w, float ao, float4 u
+) {
+    float3 c = max(w.lost + w.spread, float3(1e-5f)), turned = w.spread / c;
+    float3 deep = (1.0f - exp(-2.0f * way * (w.lost + w.spread * (1.0f - w.g)))) * INV_PI; // of a sea without a floor
+    // a slanted way meets more light near the surface; not so where the light goes round for long
+    float3 even = 0.65f * turned * turned * turned * turned;
+    float3 slant = mix(float3(0.84f / max(-d.z, 0.4f)), float3(1.0f), even);
+    float3 sum = eval_env_sh(float3(0.0f, 0.0f, 1.0f), eh, sh_l2w) * kiln_water_sky(turned) * slant * deep * (0.934f * ao / (w.ior * w.ior));
+    if (n_lights == 0u) return sum;
+    GpuLight l = lights[pick_light_cdf(lights, n_lights, u.x)];
+    // the place: where one of the three colours still has light after the way there and back
+    float3 far = max(1.0f - exp(-2.0f * c * way), float3(1e-9f));
+    uint k = min(uint(u.y * 3.0f), 2u);
+    float t = min(-log(max(1.0f - u.z * far[k], 1e-12f)) / (2.0f * c[k]), way);
+    float3 at = 2.0f * c * exp(-2.0f * c * t) / far;
+    float3 p = o + d * t, wi, lrad, din = d;
+    float dist, lpdf;
+    bool is_d;
+    if (!sample_gpu_light(l, KILN_PASSES, p, float2(fract(u.y * 3.0f), u.w), wi, dist, lrad, lpdf, is_d, tex_descs, tex_pixels)) return sum;
+    float3 tr = kiln_water_light(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, inst, p, wi, dist, c, w.ior, false, din);
+    if (!any(tr > 0.0f)) return sum;
+    lrad *= kiln_cloud_shade(l, p, wi, eh, env_pix) / max(lpdf * l.cdf_info.x, 1e-6f);
+    if (kiln_vol_on(eh)) lrad *= kiln_vol_tr_fast(p, wi, dist, u.w, eh, env_pix);
+    sum += lrad * tr * w.spread * exp(-c * t) * (3.0f * vol_eval_hg(dot(d, din), w.g) / max(at.x + at.y + at.z, 1e-12f));
+    float up = max(wi.z, 0.0f);
+    return sum + lrad * kiln_water_many(turned) * slant * mix(float3(0.84f / max(din.z, 0.4f)), float3(1.0f), even) * deep * (up * (1.0f - fresnel_dielectric_gpu(up, 1.0f, w.ior)) / (w.ior * w.ior));
+}
+#endif
 
 // Fast mode: the diffusion profile of the same medium (Christensen and Burley 2015, "Approximate Reflectance Profiles
 // for Efficient Subsurface Scattering"): R(r) = (e^(-r/d) + e^(-r/3d)) / (8 pi d r), d = mean free path / s(albedo).
@@ -6723,11 +7340,24 @@ KILN_SHADE_BLEND_FN kiln_shade_blend(
 #ifdef KM_HOOK
     , uint4 km_rec = uint4(0u)
 #endif
+#ifdef KILN_RICH
+    , uint w_inst = INVALID_PRIM, float w_deep = 0.0f // kiln patch k221: the water this lies in, and how many metres of it lie above
+#endif
 ) {
     float3 wo = -ray_d;
     Surface sp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, 0u, cone_spread);
 #ifdef KM_HOOK
     if (km_rec.w != 0u) km_apply_small(sp, km_rec);
+#endif
+#ifdef KILN_RICH
+    bool wet = KILN_ALSO(water, w_inst != INVALID_PRIM); // kiln patch k221
+    float3 w_sig = float3(0.0f);
+    float w_ior = 1.33f;
+    if (wet) {
+        KilnWater w = kiln_water_in(w_inst, tri_mats, instances, mats);
+        w_sig = w.lost + w.spread * (1.0f - w.g); // most of what is turned goes on nearly as before
+        w_ior = w.ior;
+    }
 #endif
     if ((sp.material_flags & 256u) != 0u) return sp.base_color;
     kiln_round_edges(sp, hit, normalize(-ray_d), hit.t * max(cone_spread, 0.0f), true, as_type<uint>(eh.glow_info.z), verts, tri_indices, tri_mats, instances, mats); // k119
@@ -6762,6 +7392,17 @@ KILN_SHADE_BLEND_FN kiln_shade_blend(
             bool is_d;
             float2 u = vogel_light_uv(lkind, tap, l_taps, l_ign1, l_ign2);
             if (!sample_gpu_light(l, sp.light_sets, sp.pos, u, wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) continue;
+#ifdef KILN_RICH
+            if (KILN_ALSO(water, wet)) { // kiln patch k221: under water a lamp's light comes bent, gathered by the ripples and weaker, as in `pt`
+                float3 din = wi, tr = exp(-w_sig * w_deep);
+                if (l.shape.z < 0.5f) tr = kiln_water_light(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, w_inst, sh_o, wi, ldist, w_sig, w_ior, true, din);
+                float down = dot(sp.n, din);
+                if (down > 1e-4f && any(tr > 0.0f)) {
+                    col += kiln_direct_light(sp, wo, din, down, l, 0.0f, lpdf, lrad * tr, m_gain, fract(l_ign + float2(0.37f, 0.71f)), tex_descs, tex_pixels) * inv_taps;
+                }
+                continue;
+            }
+#endif
             float ndl = dot(sp.n, wi);
             bool behind = sp.transl_w > 0.0f && ndl < 0.0f; // kiln patch k82
             if (behind && !soft) ndl = -ndl;
@@ -6806,15 +7447,26 @@ KILN_SHADE_BLEND_FN kiln_shade_blend(
     float nov = clamp(dot(sp.n, wo), 0.01f, 1.0f);
     float f0_d = pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f) * sp.spec_w;
     float3 f0 = mix(float3(f0_d), sp.base_color, sp.metalness);
+#ifdef KILN_RICH // kiln patch k223
+    if (KILN_ALSO(layers, sp.coat_w > 1e-3f)) f0 = mix(sp.coat_col * f0_d, sp.base_color, sp.metalness);
+    f0 = kiln_filmed_front(sp, nov, f0);
+#endif
     float3 f_spec = kiln_reflectance(f0, sp.roughness, nov);
     float3 world = kiln_probe_spec(sp.n, wo, sp.roughness, eh, env_pix, sh_l2w) * f_spec;
     float f_spec_d = kiln_reflectance(float3(f0_d), sp.roughness, nov).x;   // kiln patch k35
     world += eval_env_sh(sp.n, eh, sh_l2w) * sp.base_color * ((1.0f - f_spec_d) * (1.0f - sp.metalness) * INV_PI);
     if (sp.coat_w > 1e-3f) { // kiln patch m11
         float3 cn = kiln_coat_normal(sp);
-        float rc = sp.coat_w * kiln_reflectance(float3(0.04f), sp.coat_r, clamp(dot(cn, wo), 0.01f, 1.0f)).x;
+        float rc = sp.coat_w * kiln_reflectance(float3(kiln_coat_f0(sp)), sp.coat_r, clamp(dot(cn, wo), 0.01f, 1.0f)).x;
         world = world * (1.0f - rc) + kiln_probe_spec(cn, wo, sp.coat_r, eh, env_pix, sh_l2w) * rc;
     }
+#ifdef KILN_RICH // kiln patch k223
+    if (KILN_ALSO(layers, sp.fuzz_w > 1e-3f && (sp.material_flags & (1u << 14)) == 0u))
+        world = world * kiln_fuzz_keep(sp, wo) + eval_env_sh(sp.n, eh, sh_l2w) * sp.fuzz_col * (sp.fuzz_w * kiln_sheen(nov, sp.fuzz_r).z * INV_PI);
+#endif
+#ifdef KILN_RICH
+    if (KILN_ALSO(water, wet)) world *= 0.934f / (w_ior * w_ior) * exp(-1.2f * w_deep * w_sig); // k221
+#endif
     return col + world;
 }
 
@@ -6857,6 +7509,11 @@ kernel void kernel_realtime(
     float frame_f = float(fp.flags_seed.w & 31u);
     float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y) + 0.137f * frame_f));
     float ign2 = fract(52.9829189f * fract(0.06711056f * float(gid.x + 17u) + 0.00583715f * float(gid.y + 31u) + 0.293f * frame_f));
+    // kiln patch k225: `ign` moves with the sample, and times 5 or 11 its steps fight those of a sequence. Where a sequence is
+    // added, the noise of the pixel stays and the sequence goes on past 32: foam, fog and water had grain that no sample took away.
+    float2 px = float2(fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y))),
+                       fract(52.9829189f * fract(0.06711056f * float(gid.x + 17u) + 0.00583715f * float(gid.y + 31u))));
+    float sample_n = float(fp.flags_seed.w);
 
     HitInfo hit;
     GpuPixelOut po;
@@ -6962,6 +7619,14 @@ kernel void kernel_realtime(
         if ((km_m.shader_range.y & 0x80000000u) != 0u) km_apply(sp, km_m, out_buf[idx], normalize(-ray_d));
     }
     kiln_round_edges(sp, hit, normalize(-ray_d), hit.t * max(cone_spread, 0.0f), true, as_type<uint>(env_hdr->glow_info.z), verts, tri_indices, tri_mats, instances, mats); // k119
+#ifdef KILN_RICH
+    // kiln patch k221: foam as in `pt`: this sample meets it or the water. Next to nothing comes up through it from the water.
+    if (KILN_ALSO(water, sp.foam > 0.0f) && fract(px.x * 5.17f + px.y * 2.39f + sample_n * 0.61803399f) < sp.foam) {
+        kiln_foam_look(sp);
+        sp.base_color *= 1.0f - sp.transl_w;
+        sp.transl_w = 0.0f;
+    }
+#endif
     // kiln patch k38: isotropic specular with `opts.x` bit 7 (Blender EEVEE has no anisotropy).
     if ((fp.opts.x & 128u) != 0u) {
         sp.alpha_x = max(sp.roughness * sp.roughness, 0.004f);
@@ -7201,6 +7866,10 @@ kernel void kernel_realtime(
     float nov = clamp(dot(sp.n, wo), 0.01f, 1.0f);
     float f0_d = pow((sp.ior - 1.0f) / (sp.ior + 1.0f), 2.0f) * sp.spec_w;
     float3 f0 = mix(float3(f0_d), sp.base_color, sp.metalness);
+#ifdef KILN_RICH // kiln patch k223
+    if (KILN_ALSO(layers, sp.coat_w > 1e-3f)) f0 = mix(sp.coat_col * f0_d, sp.base_color, sp.metalness);
+    f0 = kiln_filmed_front(sp, nov, f0);
+#endif
     float3 f_spec = kiln_reflectance(f0, sp.roughness, nov);
     // kiln patch k16: L1 world irradiance when `opts.x` bit 5 is set.
     float sh_l2w = ((fp.opts.x & 32u) != 0u) ? 0.0f : 1.0f;
@@ -7214,7 +7883,7 @@ kernel void kernel_realtime(
         float m2 = sp.roughness * sp.roughness;
         float sm = 1.0f - m2;
         float3 d_dom = normalize(mix(sp.n, reflect(-wo, sp.n), sm * (sqrt(sm) + m2)));
-        float3 fast_gi = eval_env_sh(d_dom, *env_hdr, sh_l2w) * INV_PI;
+        float3 fast_gi = eval_env_sh(d_dom, *env_hdr, sh_l2w, KILN_WHOLE_SKY) * INV_PI;
         float rt_mix = clamp(sp.roughness * 5.0f - 2.5f, 0.0f, 1.0f);
         float3 traced = fast_gi;
         if (rt_mix < 1.0f) {
@@ -7283,6 +7952,11 @@ kernel void kernel_realtime(
     float3 sheen_ibl = (sp.fuzz_w > 1e-3f)
         ? eval_env_sh(sp.n, *env_hdr, sh_l2w) * sp.fuzz_col * (sp.fuzz_w * (0.28f + 0.72f * pow(1.0f - nov, 3.0f)) * INV_PI) * mb_ao
         : float3(0.0f);
+#ifdef KILN_RICH // kiln patch k223
+    float fuzz_keep = kiln_fuzz_keep(sp, wo);
+    if (KILN_ALSO(layers, sp.fuzz_w > 1e-3f && (sp.material_flags & (1u << 14)) == 0u))
+        sheen_ibl = eval_env_sh(sp.n, *env_hdr, sh_l2w) * sp.fuzz_col * (sp.fuzz_w * kiln_sheen(nov, sp.fuzz_r).z * INV_PI) * mb_ao;
+#endif
     float3 trans_ibl = float3(0.0f);
     if (sp.trans_w > 1e-3f) {
         float eta = 1.0f / max(sp.ior, 1.01f);
@@ -7307,7 +7981,7 @@ kernel void kernel_realtime(
         // kiln patch m07: without raytracing EEVEE reads the probe after the same two events.
         if (sp.front && sp.dispersion <= 0.0f) {
             float t0 = kiln_through(hit, sp.pos, verts, tri_indices, instances);
-            KilnRefract rt = kiln_refract(sp, wo, kiln_hit_thickness(instances[hit.inst_id], hit.prim_id, mats[hit_mat].specular_color.w, tri_mats, instances), t0);
+            KilnRefract rt = kiln_refract(sp, wo, KILN_ALSO(water, sp.water) ? 0.0f : kiln_hit_thickness(instances[hit.inst_id], hit.prim_id, mats[hit_mat].specular_color.w, tri_mats, instances), t0); // k221: a sea has no far side
             float3 r_o = rt.o;
             float3 r_d = ((fp.opts.x & 4096u) != 0u) ? kiln_refract_ray(rt, gid, frame_f) : rt.d;
             float pq = min(rt.rough, 0.6f) / 0.7f;
@@ -7316,6 +7990,10 @@ kernel void kernel_realtime(
             float2 l_px = float2(fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y))),
                                  fract(52.9829189f * fract(0.06711056f * float(gid.x + 17u) + 0.00583715f * float(gid.y + 31u))));
             float2 l_ign = fract(l_px + frame_f * float2(0.7548777f, 0.5698403f));
+#ifdef KILN_RICH
+            float way = 1e5f; // kiln patch k221: how far the ray goes in this water, unless it has `left` it again
+            bool left = false;
+#endif
             // kiln patch k212: past four faces of glass: the first is mostly the far side of this one, right behind the start (`kiln_refract`)
             for (uint layer = 0u; layer < 5u && (fp.opts.x & 4096u) != 0u; ++layer) {
                 HitInfo th;
@@ -7328,13 +8006,25 @@ kernel void kernel_realtime(
                     km_rec = km_aux[idx * 4u + 3u];
                 } else if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, r_o, r_d, t0, fp.cam_fwd_far.w, th, false, MASK_ALL_VISIBLE, prim_bxi, 0.0f)) break;
                 if ((km_on & 6u) == 0u && mats[resolve_mat_idx(instances[th.inst_id], th.prim_id, tri_mats)].trans_col_w.w > 1e-3f) {
+#ifdef KILN_RICH
+                    if (KILN_ALSO(water, sp.water && th.inst_id == hit.inst_id)) { // out of a crest, and into the next wave as if there was no gap
+                        left = !left;
+                        way = left ? th.t : 1e5f;
+                    }
+#endif
                     t0 = kiln_beyond(r_o, th.t);
                     continue;
                 }
+#ifdef KILN_RICH
+                if (!left) way = th.t;
+#endif
                 float3 c = kiln_shade_blend(th, r_o, r_d, 0.0f, min(n_lights, 16u), has_mask, sh_l2w, l_ign, sh_spp, (fp.opts.x & 128u) != 0u,
                                             accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, lights, *env_hdr, env_pix, shader_ops
 #ifdef KM_HOOK
                                             , km_rec
+#endif
+#ifdef KILN_RICH
+                                            , (KILN_ALSO(water, sp.water) && !left) ? hit.inst_id : INVALID_PRIM, way * max(-r_d.z, 0.0f)
 #endif
                                             );
                 float cm = max(max(c.x, c.y), c.z);
@@ -7354,8 +8044,9 @@ kernel void kernel_realtime(
             // casts none there)
             float a_t = max(rt.rough * rt.rough, 0.004f);
             float3 out_n = rt.n, in_d = reflect(-rt.d, out_n); // a mirror there would send `in_d` to `rt.d`
-            for (uint li = 0u; li < min(n_lights, 16u); ++li) {
+            for (uint li = 0u; li < (KILN_ALSO(water, sp.water) ? 0u : min(n_lights, 16u)); ++li) { // k221: none of them stands in the sea
                 GpuLight l = lights[li];
+                if (l.shape.w < -0.5f) continue; // kiln patch k215: the world behind the glass holds it
                 int lkind = int(l.pos_kind.w + 0.5f);
                 float soft_r = light_soft_radius(l);
                 uint l_taps = (soft_r > 1e-4f) ? sh_spp : 1u;
@@ -7385,9 +8076,19 @@ kernel void kernel_realtime(
                     if (open) transmitted += c * (1.0f / float(l_taps));
                 }
             }
+#ifdef KILN_RICH
+            if (KILN_ALSO(water, sp.water)) { // kiln patch k221: what the water takes on the way, and its own light
+                KilnWater w_in = kiln_water_in(hit.inst_id, tri_mats, instances, mats);
+                float4 w_u = fract(float4(px, fract(px.x * 7.13f + px.y * 3.7f), fract(px.y * 5.31f + px.x * 11.7f)) + sample_n * float4(0.8566749f, 0.7338919f, 0.6287067f, 0.5385973f));
+                transmitted = transmitted * exp(-way * (w_in.lost + w_in.spread * (1.0f - w_in.g))) +
+                              kiln_water_glow(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, lights, n_lights, *env_hdr, env_pix,
+                                              hit.inst_id, w_in, r_o, r_d, way, sh_l2w, ao, w_u);
+            }
+#endif
         }
         // kiln patch m20: EEVEE squares the tint of an object with a thickness, whose far side the ray crosses too
         float3 tint = mats[hit_mat].specular_color.w > 0.0f && sp.transmission_depth <= 0.0f ? sp.trans_col * sp.trans_col : sp.trans_col;
+        if (KILN_ALSO(water, sp.water)) tint = float3(1.0f);
         trans_ibl = transmitted * tint * (sp.trans_w * (1.0f - fresnel_schlick_s(nov, f0_d)) * (1.0f - sp.metalness));
     }
 
@@ -7396,15 +8097,15 @@ kernel void kernel_realtime(
     float3 glow = float3(0.0f);
 #ifdef KILN_RICH
     bool hair = sp.hair > 0.0f;
-    float4 h_u = fract(float4(ign, ign2, fract(ign * 7.13f + ign2 * 3.7f), fract(ign2 * 5.31f + ign * 11.7f)) + frame_f * float4(0.8566749f, 0.7338919f, 0.6287067f, 0.5385973f));
+    float4 h_u = fract(float4(px, fract(px.x * 7.13f + px.y * 3.7f), fract(px.y * 5.31f + px.x * 11.7f)) + sample_n * float4(0.8566749f, 0.7338919f, 0.6287067f, 0.5385973f));
 #else
     bool hair = false;
 #endif
     if (kiln_vol_on(*env_hdr) && (sp.material_flags & 256u) == 0u) {
-        float2 g_u = fract(float2(ign2 * 3.7f + ign, ign * 5.3f + ign2 * 2.1f) + frame_f * float2(0.7548777f, 0.5698403f));
+        float2 g_u = fract(float2(px.y * 3.7f + px.x, px.x * 5.3f + px.y * 2.1f) + sample_n * float2(0.7548777f, 0.5698403f));
         float g_r = sqrt(g_u.x);
         float3 g_d = normalize(t_b * (g_r * cos(TAU * g_u.y)) + b_b * (g_r * sin(TAU * g_u.y)) + sp.n * sqrt(max(1.0f - g_u.x, 1e-4f)));
-        float3 g_x = fract(float3(ign * 9.1f + ign2, ign2 * 7.7f + ign * 1.9f, ign * 2.3f + ign2 * 11.9f) + frame_f * float3(0.8191725f, 0.6710436f, 0.5497005f));
+        float3 g_x = fract(float3(px.x * 9.1f + px.y, px.y * 7.7f + px.x * 1.9f, px.x * 2.3f + px.y * 11.9f) + sample_n * float3(0.8191725f, 0.6710436f, 0.5497005f));
         float3 g_o = sh_o;
 #ifdef KILN_RICH
         if (hair) {
@@ -7442,13 +8143,19 @@ kernel void kernel_realtime(
     float3 coat_ibl = float3(0.0f);
     if (sp.coat_w > 1e-3f) {
         float3 cn = kiln_coat_normal(sp);
-        float rc = sp.coat_w * kiln_reflectance(float3(0.04f), sp.coat_r, clamp(dot(cn, wo), 0.01f, 1.0f)).x;
+        float rc = sp.coat_w * kiln_reflectance(float3(kiln_coat_f0(sp)), sp.coat_r, clamp(dot(cn, wo), 0.01f, 1.0f)).x;
         coat_ibl = kiln_probe_spec(cn, wo, sp.coat_r, *env_hdr, env_pix, sh_l2w) * (rc * spec_ao * (1.0f - sp.transl_w));
         diff_ibl *= 1.0f - rc;
         spec_ibl *= 1.0f - rc;
         trans_ibl *= 1.0f - rc;
     }
 
+#ifdef KILN_RICH // kiln patch k223
+    diff_ibl *= fuzz_keep;
+    spec_ibl *= fuzz_keep;
+    trans_ibl *= fuzz_keep;
+    coat_ibl *= fuzz_keep;
+#endif
     float3 col = direct + diff_ibl + spec_ibl + sheen_ibl + trans_ibl + coat_ibl;
 #ifdef KILN_RICH
     if (sp.hair > 0.0f && (sp.material_flags & 256u) == 0u) { // kiln patch k87
@@ -8798,6 +9505,7 @@ kernel void kernel_pathtrace(
         km_st[km_at + 21u] = uint4(0u, 0u, 0u, last_sets); \
         km_st[km_at + 22u] = km_bits(float4(0.0f, 0.0f, 0.0f, ray_past)); \
     } \
+    if (KILN_PART(water)) km_st[km_at + 23u].w = (w_inst & 0xffffffu) | (uint(w_lit) << 24u) | (uint(w_seen) << 25u) | (uint(w_nee) << 26u); /* k110 */ \
     if (km_cut) km_sh[km_slot * KM_RAYS] = uint4(km_n, seg, 0u, 0u); \
     km_left[km_round[0]] = 1u; \
     return; \
@@ -8901,6 +9609,15 @@ kernel void kernel_pathtrace(
     probe_cache.concavity = 0.0f;
     probe_cache.joint_prox = 0.0f;
 
+    uint cam_inst = INVALID_PRIM; // kiln patch k112: a camera under water, all its paths start in there
+    KilnWater cam_in = {float3(0.0f), float3(0.0f), 0.0f, 1.333f};
+#ifdef KILN_RICH
+    if (KILN_ALSO(water, (fp.opts.x & KILN_WATER) != 0u)) {
+        cam_inst = kiln_water_above(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, fp.cam_pos_near.xyz);
+        if (cam_inst != INVALID_PRIM) cam_in = kiln_water_in(cam_inst, tri_mats, instances, mats);
+    }
+#endif
+
 #ifdef KM_PAUSE
     if (km_on) {
         float4 v = km_floats(km_st[km_at + 5u]);
@@ -8991,6 +9708,11 @@ kernel void kernel_pathtrace(
             uint vol_n = 0u;                   // kiln patch k86: how often the path scattered in fog
             bool sss_exit = false;             // kiln patch k83: the last event was a walk; `sss_hit` is where it came out
             HitInfo sss_hit;
+            uint w_inst = cam_inst; // kiln patch k110: the path is in the water of this instance
+            KilnWater w_in = cam_in;
+            bool w_lit = false;     // it scattered there last: the lamps were asked then
+            bool w_seen = false;    // a surface on it asked the lamps, through the water in the way
+            bool w_nee = false;     // where it comes from in the water all lamps were asked: its ray does not count them again
             bool first_is_spec = false;
             bool on_prim = false; // k85
             float min_r = 0.0f;
@@ -9017,6 +9739,14 @@ kernel void kernel_pathtrace(
                 term_next = (km_0.x & (1u << 16u)) != 0u;
                 kiln_skips = (km_0.x >> 22u) & 31u;
                 vol_n = km_0.z >> 24u;
+                if (KILN_PART(water)) { // k110
+                    uint i = km_st[km_at + 23u].w;
+                    w_inst = (i & 0xffffffu) == 0xffffffu ? INVALID_PRIM : (i & 0xffffffu);
+                    w_lit = (i & (1u << 24u)) != 0u;
+                    w_seen = (i & (1u << 25u)) != 0u;
+                    w_nee = (i & (1u << 26u)) != 0u;
+                    if (w_inst != INVALID_PRIM) w_in = kiln_water_in(w_inst, tri_mats, instances, mats);
+                }
             }
 #endif
             uint kiln_last = (fp.path_clamp.z != 0.0f) ? max_b + 1u : max_b; // kiln patch k50: as past a per-type limit, the last ray still finds emission and the world
@@ -9113,18 +9843,81 @@ kernel void kernel_pathtrace(
                 bool fog_last = KILN_ALSO(fog, vol_n > uint(env_hdr->vol_more.z + 0.5f));
                 bool area_hit = false, lamps = has_area_lights && !sss_exit && !fog_last KM_NEW;
                 float3 area_emission = float3(0.0f);
+                if (KILN_PART(water)) lamps = lamps && !w_nee; // kiln patch k110
                 if (lamps && bounce == 0u) {
                     float t_lamp = t_ends;
                     area_hit = intersect_area_lights(lights, n_lights, ray_o, ray_d, t_min, t_lamp, area_emission, tex_descs, tex_pixels);
                     if (area_hit) t_best = min(t_best, t_lamp);
                 }
 
+#ifdef KILN_RICH
+                // kiln patch k110: the way through water. Free flight with the colours' own rates (one is picked by what the
+                // path still carries, all are weighed), light sampling through the surface, then on in a new direction.
+                if (KILN_ALSO(water, w_inst != INVALID_PRIM && !sss_exit KM_NEW)) {
+                    // a path that slipped out past the edge of a hole is not in the water any more (down there is no bottom: it fades)
+                    if ((t_best > 1e5f && ray_d.z > 0.0f) || (mesh_hit && hit.inst_id == w_inst && dot(kiln_hit_geom_n(hit, verts, tri_indices, instances), ray_d) < 0.0f)) w_inst = INVALID_PRIM;
+                }
+                if (KILN_ALSO(water, w_inst != INVALID_PRIM && !sss_exit KM_NEW)) {
+                    float3 w_t = max(w_in.lost + w_in.spread, float3(1e-5f));
+                    float3 cw = max(thru, float3(0.0f));
+                    float cs = cw.x + cw.y + cw.z;
+                    cw = (cs > 1e-20f) ? cw / cs : float3(1.0f / 3.0f);
+                    float uc = rng_f32(rng);
+                    float st = (uc < cw.x) ? w_t.x : ((uc < cw.x + cw.y) ? w_t.y : w_t.z);
+                    float t_w = -log(max(1.0f - rng_f32(rng), 1e-12f)) / st;
+                    float way_w = t_best - ray_past; // up to there the water is counted already (k182)
+                    float t_seg = min(t_w, min(way_w, 1e5f));
+                    float3 tr_w = exp(-w_t * t_seg);
+                    if (t_w >= way_w) {
+                        thru *= tr_w / max(dot(cw, tr_w), 1e-20f);
+                    } else {
+                        thru *= w_in.spread * tr_w / max(dot(cw, w_t * tr_w), 1e-20f);
+                        float3 p_w = ray_o + ray_d * (ray_past + t_seg);
+                        if (n_lights > 0u) {
+                            uint li = pick_light_cdf(lights, n_lights, rng_f32(rng));
+                            float3 wi_w, lrad_w, din_w = ray_d;
+                            float ldist_w, lpdf_w;
+                            bool d_w;
+                            if (sample_gpu_light(lights[li], KILN_PASSES, p_w, rng_f32_2(rng), wi_w, ldist_w, lrad_w, lpdf_w, d_w, tex_descs, tex_pixels)) {
+                                float3 tr_l = kiln_water_light(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels,
+                                                               w_inst, p_w, wi_w, ldist_w, w_t, w_in.ior, false, din_w);
+                                tr_l *= kiln_cloud_shade(lights[li], p_w, wi_w, *env_hdr, env_pix); // k125
+                                if (KILN_ALSO(fog, kiln_vol_on(*env_hdr))) tr_l *= kiln_vol_tr(p_w, wi_w, ldist_w, *env_hdr, env_pix, rng);
+                                float3 c = thru * lrad_w * tr_l * (vol_eval_hg(dot(ray_d, din_w), w_in.g) / max(lpdf_w * lights[li].cdf_info.x, 1e-6f));
+                                c = clamp_path(c, bounce, fp.path_clamp);
+                                rad += c;
+                                if (first_is_spec) s_spec += c; else s_diff += c;
+                            }
+                        }
+                        if (bounce >= max_b) break;
+                        float mt = max(max(thru.x, thru.y), thru.z);
+                        float live = clamp(mt * 1.5f, 0.05f, 1.0f);
+                        if (rng_f32(rng) > live) break;
+                        thru /= live;
+                        float3 was = ray_d;
+                        ray_d = vol_sample_hg(was, w_in.g, rng_f32_2(rng));
+                        ray_o = p_w;
+                        t_min = 0.0f;
+                        t_max = 1e6f;
+                        last_delta = false;
+                        last_glossy = false;
+                        last_pdf = max(vol_eval_hg(dot(was, ray_d), w_in.g), 1e-5f);
+                        kiln_min_pdf = min(kiln_min_pdf, last_pdf);
+                        w_lit = true;
+                        w_nee = true;
+                        ray_past = 0.0f;
+                        last_sets = KILN_PASSES;
+                        continue;
+                    }
+                }
+#endif
                 // Physically based participating media:
                 // - Bounce 0 (camera ray): variance-reduced transmittance split (deterministic T on surface +
                 //   truncated-CDF single-scattering NEE weighted by 1 - T on every sample, keeping MetalRR G-buffer 100% intact).
                 // - Bounce >= 1: full free-flight volumetric multi-scattering with Henyey-Greenstein phase sampling.
-                if (fog_last KM_NEW) thru *= kiln_vol_tr(seg_o, ray_d, t_best - ray_past, *env_hdr, env_pix, rng);
-                bool in_fog = KILN_ALSO(fog, kiln_vol_on(*env_hdr)) && !sss_exit && !fog_last KM_NEW, scat = false; // kiln patch k86
+                bool in_air = KILN_SURE(water, w_inst == INVALID_PRIM); // kiln patch k112: no fog in water
+                if (in_air && fog_last KM_NEW) thru *= kiln_vol_tr(seg_o, ray_d, t_best - ray_past, *env_hdr, env_pix, rng);
+                bool in_fog = KILN_ALSO(fog, kiln_vol_on(*env_hdr)) && in_air && !sss_exit && !fog_last KM_NEW, scat = false; // kiln patch k86
                 if (in_fog && bounce == 0u && mesh_hit) { // kiln patch k133: not before a picture that holds its fog
                     in_fog = (as_type<uint>(mats[resolve_mat_idx(instances[hit.inst_id], hit.prim_id, tri_mats)].tex_ids_b.w) & 1048576u) == 0u;
                 }
@@ -9253,7 +10046,8 @@ kernel void kernel_pathtrace(
                             w_sum += w;
                             if (w > 0.0f && rng_f32(rng) * w_sum <= w) sky_d = d;
                         }
-                        keep = kiln_catch_in(ray_o + ray_d * hit.t, c_n, sky_d, 1u, fp.opts.x, accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, lights, n_lights, *env_hdr, rng);
+                        float sky = luma(eval_env_sh(c_n, *env_hdr, 0.0f, KILN_WHOLE_SKY));
+                        keep = kiln_catch_in(ray_o + ray_d * hit.t, c_n, sky, sky_d, 1u, fp.opts.x, accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, lights, n_lights, *env_hdr, rng);
                     }
                     if (fp.opts.y != 0u) s_alpha = 1.0f - thru.x * keep;
                     else if (matte >= 2u) rad += thru * eval_env_bg(ray_d, *env_hdr, env_pix) * keep;
@@ -9340,6 +10134,10 @@ kernel void kernel_pathtrace(
                     sp.spec_w = 0.0f;
                     sp.coat_w = 0.0f;
                     sp.fuzz_w = 0.0f;
+#ifdef KILN_RICH
+                    sp.film.x = 0.0f; // k223
+                    sp.matte_r = 0.0f;
+#endif
                     sp.trans_w = 0.0f;
                     sp.transl_w = 0.0f;
                     sp.sss_w = 0.0f;
@@ -9350,6 +10148,11 @@ kernel void kernel_pathtrace(
                     sp.material_flags = 0u;
                 }
                 if (n_d > 0u) sp.sss_w = 0.0f;
+#ifdef KILN_RICH
+                // kiln patch k110: foam is a layer of bubbles: white, rough, and it lets a part of the light through.
+                float water_foam = KILN_ALSO(water, sp.water) ? sp.foam : -1.0f;
+                if (KILN_ALSO(water, sp.foam > 0.0f) && rng_f32(rng) < sp.foam) kiln_foam_look(sp);
+#endif
                 if (!KILN_PART(detail) && bounce <= 1u && !from_sss) kiln_align(sp, ray_d);
                 if (KILN_ALSO(detail, bounce <= 1u && !from_sss)) {
                     GpuInstance s_inst = instances[hit.inst_id];
@@ -9383,7 +10186,7 @@ kernel void kernel_pathtrace(
                     kiln_turn_normal(sp, n_sm, bn);
                 }
                 if (!from_sss) kiln_round_edges(sp, hit, normalize(-ray_d), 0.0f, false, as_type<uint>(env_hdr->glow_info.z), verts, tri_indices, tri_mats, instances, mats); // k119
-                if (!sp.front && sp.transmission_depth > 1e-4f && sp.trans_w > 0.01f) {
+                if (!sp.front && sp.transmission_depth > 1e-4f && sp.trans_w > 0.01f && !KILN_ALSO(water, sp.water)) { // k110: water took its share on the way
                     // k182: a ray that went on through the front face has its start before the glass
                     float inside = ((sp.material_flags & 524288u) != 0u && (last_sets & KILN_PASSES) != 0u) ? hit.t - ray_past : hit.t;
                     thru *= pow(clamp(sp.trans_col, 0.01f, 1.0f), float3(inside / sp.transmission_depth));
@@ -9418,6 +10221,9 @@ kernel void kernel_pathtrace(
                 bool prim_here = bounce == eye && (eye == 0u || (sp.material_flags & (256u | 524288u)) == 0u);
                 if (pass == 0u && prim_here && prim_valid < 0.5f && (s == s_beg || has_mask)) {
                     prim_alb = KILN_ALSO(toon, toon_tex >= 0) ? sp.emission : sp.base_color; // kiln patch k65: a toon surface's colour
+#ifdef KILN_RICH
+                    if (KILN_ALSO(water, water_foam >= 0.0f)) prim_alb = mix(float3(0.15f), float3(0.95f), water_foam); // k110: the same for every sample
+#endif
                     prim_n = ((sp.material_flags & 256u) != 0u) ? float3(0.0f) : sp.n; // k101
                     prim_z = hit.t;
                     prim_r = sp.roughness;
@@ -9446,7 +10252,11 @@ kernel void kernel_pathtrace(
 #ifdef KILN_RICH
                     if (kiln_splats_on(*env_hdr)) seen = thru.x; // kiln patch k120
 #endif
-                    sum_alb += seen * (KILN_ALSO(toon, toon_tex >= 0) ? sp.emission : sp.base_color);
+                    float3 c_alb = KILN_ALSO(toon, toon_tex >= 0) ? sp.emission : sp.base_color;
+#ifdef KILN_RICH
+                    if (KILN_ALSO(water, water_foam >= 0.0f)) c_alb = mix(float3(0.15f), float3(0.95f), water_foam); // k110: as `prim_alb`
+#endif
+                    sum_alb += seen * c_alb;
                     if ((sp.material_flags & 256u) == 0u) sum_n += seen * sp.n; // unlit (k101): no normal
                     aux_cnt += 1.0f;
                 }
@@ -9492,7 +10302,7 @@ kernel void kernel_pathtrace(
                         if (lights[li].shape.z < 0.5f && hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, toon_o, wi_t, 1e-4f, ldist_t - 1e-4f)) continue;
                         toon_e += lrad_t * (ndl_t / max(lpdf_t, 1e-5f));
                     }
-                    float3 l_diff = (0.8f * INV_PI) * (toon_e + eval_env_sh(sp.n, *env_hdr, 0.0f));
+                    float3 l_diff = (0.8f * INV_PI) * (toon_e + eval_env_sh(sp.n, *env_hdr, 0.0f, KILN_WHOLE_SKY));
                     float fac_t = dot(l_diff, float3(0.2126f, 0.7152f, 0.0722f));
                     float3 tcol = kiln_toon_ramp(toon_tex, fac_t, tex_descs, tex_pixels) * sp.emission; // kiln patch k68
                     // kiln patch k66: toon rim, as in fast.
@@ -9512,7 +10322,7 @@ kernel void kernel_pathtrace(
 #endif
                 if (max(max(sp.emission.x, sp.emission.y), sp.emission.z) > 0.0f) {
                     float3 em = thru * sp.emission;
-                    if (bounce > 0u && !last_delta && has_area_lights) {
+                    if (bounce > 0u && (!last_delta || KILN_ALSO(water, w_nee)) && has_area_lights) {
                         for (uint i = 0u; i < n_lights; ++i) {
                             GpuLight l = lights[i];
                             if (l.pos_kind.w != 5.0f) continue;
@@ -9522,7 +10332,7 @@ kernel void kernel_pathtrace(
                                 abs(dot(offset, l.up_sx.xyz)) > 0.5f * l.up_sx.w ||
                                 abs(dot(offset, l.extra.xyz)) > 0.5f * l.color_sy.w) continue;
                             float pdf = (hit.t * hit.t * l.cdf_info.x) / max(cosine * l.up_sx.w * l.color_sy.w, 1e-6f);
-                            em *= power_heuristic(fog_last ? 0.0f : last_pdf, pdf);
+                            em *= KILN_ALSO(water, w_nee) ? 0.0f : power_heuristic(fog_last ? 0.0f : last_pdf, pdf); // k110: that lamp was asked in the water
                             break;
                         }
                     }
@@ -9549,8 +10359,13 @@ kernel void kernel_pathtrace(
                 // Light asked for at this point: one lamp (four candidates by weight at the first bounce, else by power), then one direction
                 // of the sky (MIS). kiln patch k156: both in one loop; the surface and the light ray stood here twice.
                 bool sky_on = as_type<float>(env_hdr->dims.z) > 1e-6f;
-                for (uint way = (n_lights > 0u) ? 0u : 1u; way < (sky_on ? 2u : 1u); ++way) {
-                    float3 wi = float3(0.0f), scale = float3(0.0f);
+                bool nee = n_lights > 0u;
+                if (KILN_PART(water)) { // kiln patch k110: the lamps were asked where the light scattered, or at the surface before, through the water
+                    if ((w_lit || w_seen) && sp.water && !sp.front && !sp.foamy) nee = false;
+                    if (!sp.water || sp.foamy) w_seen = true;
+                }
+                for (uint way = nee ? 0u : 1u; way < (sky_on ? 2u : 1u); ++way) {
+                    float3 wi = float3(0.0f), scale = float3(0.0f), w_tr = float3(-1.0f);
                     float ldist = 1e6f, p_src = 1.0f;
                     bool is_d = false, shadow = true, found = false;
                     if (way == 0u) {
@@ -9599,11 +10414,19 @@ kernel void kernel_pathtrace(
                         float2 u_l = kiln_u2(qmc, gid, s, log2_spp, fp.flags_seed.z, q_dim, rng);
                         found = sample_gpu_light(lights[li], sp.light_sets, sh_o, u_l, wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels);
                         if (found) {
+#ifdef KILN_RICH
+                            float3 to_lamp = wi;
+                            // kiln patch k110: things in the water (its mist is none): the light comes in bent, and gathered by the ripples
+                            if (KILN_ALSO(water, w_inst != INVALID_PRIM && !sp.water && !from_sss && lights[li].shape.z < 0.5f && (instances[hit.inst_id].meta.y & 1056u) != 1056u)) {
+                                w_tr = kiln_water_light(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels,
+                                                        w_inst, sh_o, to_lamp, ldist, w_in.lost + w_in.spread, w_in.ior, true, wi);
+                            }
+#endif
                             p_src = max(lpdf * l_pick_pdf, 1e-6f);
                             scale = thru * lrad * ((abs(dot(sp.n, wi)) * ris_mul) / p_src);
                             shadow = lights[li].shape.z < 0.5f;
 #ifdef KILN_RICH
-                            scale *= kiln_cloud_shade(lights[li], sh_o, wi, *env_hdr, env_pix); // kiln patch k125
+                            scale *= kiln_cloud_shade(lights[li], sh_o, to_lamp, *env_hdr, env_pix); // kiln patch k125
 #endif
                         }
                     } else {
@@ -9629,20 +10452,31 @@ kernel void kernel_pathtrace(
                             float sh_max_t = (way == 0u) ? max(ldist - 1e-4f, 1e-4f) : 1e6f;
                             float3 to = wi; // k188: the lamp was picked from the other side
                             if (way == 0u && below) sh_max_t = kiln_to_lamp(sh_o, sh_o_use, to, ldist);
+                            // kiln patch k110: under water this lamp is asked here alone (`w_nee`); `known`: what comes in of its light, already
+                            bool alone = KILN_ALSO(water, way == 0u && w_inst != INVALID_PRIM && (!sp.water || sp.foamy));
+                            bool known = KILN_ALSO(water, w_tr.x >= 0.0f);
+                            if (known) shadow = false;
 #ifdef KM_PAUSE
                             if (km_cut) {
-                                float w_mis = is_d ? 1.0f : power_heuristic(p_src, eval_bsdf_pdf_pbr(sp, wo, wi));
+                                if (known) scale *= w_tr;
+                                float w_mis = (is_d || alone) ? 1.0f : power_heuristic(p_src, eval_bsdf_pdf_pbr(sp, wo, wi));
                                 if (KILN_ALSO(fog, kiln_vol_on(*env_hdr))) w_mis *= kiln_vol_tr(sh_o_use, wi, ldist, *env_hdr, env_pix, rng);
                                 km_light(km_sh, km_slot, km_n, sh_o_use, shadow ? sh_max_t : KM_NO_SHADOW, to, sh_flags_use, bounce, bounce == 0u ? 0u : (first_is_spec ? 2u : 1u), way == 0u,
                                          fd * scale * w_mis, fs * scale * w_mis);
                             } else
 #endif
                             {
-                                float3 tr = float3(1.0f);
+                                float3 tr = known ? w_tr : float3(1.0f);
                                 if (shadow) tr = shadow_transmittance(accel, sh_flags_use, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, to, sh_max_t, MASK_ALL_BOUNCE, true);
+#ifdef KILN_RICH
+                                // kiln patch k110: a lamp's light goes on through a lip or a crest; that of the sky finds its way by bent rays
+                                if (KILN_ALSO(water, shadow && way == 0u && (fp.opts.x & KILN_WATER) != 0u) && !any(tr > 0.0f)) {
+                                    tr = kiln_through_water(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, to, sh_max_t);
+                                }
+#endif
                                 if (any(tr > 0.0f)) {
                                     if (KILN_ALSO(fog, kiln_vol_on(*env_hdr))) tr *= kiln_vol_tr(sh_o_use, wi, ldist, *env_hdr, env_pix, rng);
-                                    float w_mis = is_d ? 1.0f : power_heuristic(p_src, eval_bsdf_pdf_pbr(sp, wo, wi));
+                                    float w_mis = (is_d || alone) ? 1.0f : power_heuristic(p_src, eval_bsdf_pdf_pbr(sp, wo, wi));
                                     float3 c = clamp_path(unocc * tr * w_mis, bounce, fp.path_clamp);
                                     rad += c;
                                     if (bounce == 0u) {
@@ -9770,7 +10604,7 @@ kernel void kernel_pathtrace(
                             lobe_kind = 1u; // kiln patch k50: total internal reflection is a glossy bounce
                             wi = normalize(reflect(-wo, h));
                             if (dot(sp.n, wi) <= 1e-5f) break;
-                            float coat_atten = (sp.coat_w > 1e-3f) ? (1.0f - sp.coat_w * fresnel_dielectric_gpu(ndv_s, 1.0f, 1.5f)) : 1.0f;
+                            float coat_atten = kiln_glass_keep(sp, wo, ndv_s);
                             float tir_w = min(coat_atten * (1.0f - sp.metalness) * sp.trans_w / max(p_trans, 1e-5f), 4.0f);
                             thru *= tir_w;
                             last_delta = true;
@@ -9797,7 +10631,7 @@ kernel void kernel_pathtrace(
                             min_r = max(min_r, min(sp.roughness, 0.35f));
                         } else {
                             float fr = fresnel_dielectric_gpu(cosi, eta_i, eta_t);
-                            float coat_atten = (sp.coat_w > 1e-3f) ? (1.0f - sp.coat_w * fresnel_dielectric_gpu(ndv_s, 1.0f, 1.5f)) : 1.0f;
+                            float coat_atten = kiln_glass_keep(sp, wo, ndv_s);
                             float3 tint = (sp.transmission_depth > 0.0f) ? float3(1.0f) : sp.trans_col;
                             float trans_num = coat_atten * (1.0f - sp.metalness) * sp.trans_w * (1.0f - fr);
                             thru *= tint * min(trans_num / max(p_trans, 1e-5f), 4.0f);
@@ -9876,6 +10710,16 @@ kernel void kernel_pathtrace(
                         thru *= (1.0f / p_surv);
                     }
                 }
+#ifdef KILN_RICH
+                if (KILN_PART(water)) { // kiln patch k110
+                    if (sp.water && lobe_kind == 2u && dot(sp.geom_n, wi) < 0.0f) { // through the surface
+                        w_inst = sp.front ? hit.inst_id : INVALID_PRIM;
+                        if (sp.front) w_in = kiln_water_in(hit.inst_id, tri_mats, instances, mats);
+                        w_lit = false;
+                    }
+                    if (!sp.water || sp.foamy) w_nee = w_inst != INVALID_PRIM && !last_delta;
+                }
+#endif
                 ray_d = wi;
                 t_min = start;
                 ray_past = 0.0f;

@@ -259,6 +259,7 @@ near 35, litter and snow lie below 30.
 | `points`, `ico` | Points, Ico Sphere |
 | `spiral`, `star`, `rect`, `arc`, `bezier` | Curve primitives |
 | `trim`, `to_points`, `fill` | Trim Curve (share of length), Curve to Points (count), Fill Curve (a curve inside another is a hole) |
+| `delaunay` | Delaunay Triangulation (Blender 5.4; `mode=full\|inside\|holes`, `rule=evenodd\|nonzero`) |
 
 What they are good for:
 
@@ -280,6 +281,10 @@ geo Lamps p=to_points curve=c count=24
 geo Lamps l=object obj=Lamp
 geo Lamps i=instance points=p inst=l rot=p.rot
 ```
+- `delaunay geo=` joins points to even triangles at z = 0, seen from above. Edges, faces and curves in `geo` stay edges.
+  `mode=full` goes out to the tightest outline, `inside` keeps what is closed in, `holes` leaves every second ring out
+  (`rule=nonzero`: a hole runs the other way round). `d.crossing` picks the points that were made where edges cross. Values
+  of the points come along. Good for a floor with even triangles from an outline and scattered points: `join` both first.
 - `sel=` takes a `compare` or `bool` node, or `e.top` / `e.side` of an `extrude`. On `extrude`, `scale_faces`, `shade` and
   `domain=faces` it is asked once per face, else once per point.
 - `shade angle=40` smooths round walls and keeps folds over 40 degrees sharp; big faces weigh more, so flat faces beside a

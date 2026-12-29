@@ -57,6 +57,7 @@ pub mod keys;
 pub mod layerfile;
 pub mod lamp;
 pub mod library;
+pub mod light;
 pub mod lightrig;
 pub mod likeness;
 pub mod look;

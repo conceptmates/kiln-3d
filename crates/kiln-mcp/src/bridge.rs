@@ -532,6 +532,7 @@ impl KilnBridge {
             })?;
             let mut s = baked.0.into_owned();
             kiln_io::gas::hide(&assets.gas, &mut s);
+            kiln_io::water::hide(&assets.seas, &mut s);
             Some((s, !baked.1.is_empty()))
         } else {
             None

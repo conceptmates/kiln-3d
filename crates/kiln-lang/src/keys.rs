@@ -12,7 +12,7 @@ pub enum Shape {
     /// One line for each thing: `body Ball ..`.
     On,
     /// Several lines for one thing, told apart by the third word: `force P vortex`, `move Cam orbit`, `rule P size=..`;
-    /// coats of `strands` by their `near=`.
+    /// coats of `strands` by their `near=`, the `wave` lines of a sea by their order.
     Many,
     Extra,
     Track,
@@ -67,8 +67,11 @@ pub const SHAPES: &[(&str, Shape)] = &[
     ("particles", Shape::On),
     ("smoke", Shape::On),
     ("liquid", Shape::On),
+    ("water", Shape::On),
+    ("float", Shape::On),
     ("force", Shape::Many),
     ("rule", Shape::Many),
+    ("wave", Shape::Many),
     ("move", Shape::Many),
     ("strands", Shape::Many),
 ];
@@ -188,6 +191,7 @@ pub fn key(t: &[Tok]) -> Option<Key> {
 /// assert_eq!(of("move Cam orbit of=Ball").as_deref(), Some("orbit"));
 /// assert_eq!(of("strands Fox count=24 near=0,-1.0,0,0.2").as_deref(), Some("near=0,-1,0,0.2"));
 /// assert_eq!(of("strands Fox count=60000").as_deref(), Some(""));
+/// assert_eq!(of("wave Sea height=6").as_deref(), Some(""));
 /// assert_eq!(of("obj Ball pos=0,0,0"), None);
 /// ```
 pub fn part(line: &str) -> Option<(String, String, String)> {
@@ -195,6 +199,10 @@ pub fn part(line: &str) -> Option<(String, String, String)> {
     let kw = keyword(&t.first()?.text);
     if shape(&kw) != Some(Shape::Many) {
         return None;
+    }
+    // any word of a wave means the wave: they go by their order
+    if kw == "wave" {
+        return Some((kw, unquote(&t.get(1)?.text), String::new()));
     }
     if kw == "strands" {
         let near = t.iter().find_map(|x| kv(&x.text).filter(|k| k.0 == "near"));

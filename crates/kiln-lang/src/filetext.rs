@@ -77,7 +77,7 @@ fn groups(lines: &[&str]) -> HashMap<Id, Vec<usize>> {
 }
 
 /// Lines that alone make their object, which is printed as a line of its own: `particles Rain pos=..`, `smoke Fire pos=..`.
-const MAKERS: [&str; 3] = ["particles", "smoke", "liquid"];
+const MAKERS: [&str; 4] = ["particles", "smoke", "liquid", "water"];
 
 /// Whether the line `by` can be what makes the object `id`.
 fn made_by(id: &Id, by: &Id) -> bool {

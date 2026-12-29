@@ -1150,3 +1150,32 @@ fn strands_survive_the_glb_round_trip() {
     assert_eq!(text(&r.scene), text(&a), "{:?}", r.dropped);
     assert!(text(&a)[0].contains("mat=fur"));
 }
+
+/// Sheen, thin film, dispersion and the colour inside glass have glTF extensions of their own, the rest lives in `kiln.ir.mat`.
+#[test]
+fn layers_survive_the_glb_round_trip_and_other_programs_read_them() {
+    let t = "kiln 1\nscene r\nmat silk sheen=0.5 sheen_rough=0.25 sheen_color=1,0.5,0.25\nmat soap metal=1 film=380 film_ior=1.25 film_weight=0.5\n\
+             mat prism base=0.5,0.75,1 transmission=1 dispersion=0.5 glass_depth=0.125\nmat paint clearcoat=1 clearcoat_color=1,0.5,0.25 clearcoat_dark=1 diffuse_rough=0.5\n\
+             mat plain rough=0.4\nmesh b cube size=1\nobj A mesh=b mat=silk\nobj B mesh=b mat=soap\nobj C mesh=b mat=prism\nobj D mesh=b mat=paint\nobj E mesh=b mat=plain\n";
+    let a = kiln_lang::parse(t).unwrap();
+    let d = tmp("layers");
+    let path = d.join("scene.glb");
+    kiln_io::export::export_glb(&a, &mut Assets::new(&d), &path).unwrap();
+    let ex: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join("extras.json")).unwrap()).unwrap();
+    let read = |extras: Option<serde_json::Value>| {
+        let opts = kiln_io::import::ImportOpts { asset_ref: "scene.glb".into(), extras, base: Some(d.clone()), name: None };
+        kiln_io::import::import_gltf(&path, &opts).unwrap().scene
+    };
+    let of = |s: &kiln_ir::Scene, n: &str| s.materials.iter().find(|m| m.name == n).unwrap().clone();
+    let b = read(Some(ex));
+    for want in &a.materials {
+        let got = of(&b, &want.name);
+        assert_eq!((got.layers, got.base), (want.layers.clone(), want.base), "{}", want.name);
+    }
+    // without Kiln's own notes, as any other program sees the file
+    let c = read(None);
+    for n in ["silk", "soap", "prism"] {
+        assert_eq!((of(&c, n).layers, of(&c, n).base), (of(&a, n).layers, of(&a, n).base), "{n}");
+    }
+    assert!(of(&c, "plain").layers.is_none());
+}

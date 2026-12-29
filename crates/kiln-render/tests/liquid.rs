@@ -112,6 +112,31 @@ fn session(t: &str, name: &str) -> Option<(Session, std::path::PathBuf)> {
     Some((s, dir))
 }
 
+/// Milk that falls is drawn out while the shutter is open, and sharp again when it is shut.
+#[test]
+fn an_open_shutter_draws_it_out() {
+    let t = "kiln 1\nscene t\nrender res=64x64 view=Standard\ntimeline fps=24 frames=0..6\nworld color=1,1,1\nmat Red base=0.8,0.02,0.02 rough=1\n\
+        cam C pos=0,-0.5,0 rot=90,0,0 lens=50 clip=0.01,10\nliquid Milk pos=0,0,0.12 what=milk mat=Red pour=0.004 time=0,0.05 radius=0.012 drops=1000\n";
+    let Some((mut s, dir)) = session(t, "blur") else { return };
+    s.set_frame(4).unwrap();
+    // rows of the picture with some red in the middle columns
+    let rows = |f: &Frame| {
+        let all = f.rgba.as_chunks::<4>().0;
+        (0..N as usize).filter(|y| (26..38).any(|x| all[y * N as usize + x][1] < 225)).count()
+    };
+    for req in [RenderRequest::pt(N, N, 64), RenderRequest::fast_final(N, N, 32)] {
+        let mut shot = |open: f64| {
+            s.set_shutter(Some(open));
+            s.render(&req).unwrap()
+        };
+        let (sharp, long, again) = (shot(0.0), shot(1.0), shot(0.0));
+        eprintln!("rows: sharp {}, open {}", rows(&sharp), rows(&long));
+        assert!(rows(&long) >= rows(&sharp) + 3, "it falls about 40 mm, 5 rows, in this frame");
+        assert_eq!(rows(&sharp), rows(&again));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A red liquid in a white dish, seen from above.
 const DISH: &str = "kiln 1\nscene t\nrender res=64x64 view=Standard\ntimeline fps=24 frames=0..4\nworld color=1,1,1\nmat White base=0.8,0.8,0.8 rough=1\nmat Red base=0.8,0.02,0.02 rough=1\nobj Dish mat=White\n\
     geo Dish lathe path=\"0,0 0.06,0 0.06,0.04 0.055,0.04 0.055,0.004 0,0.004\" as=poly sides=48\n\

@@ -108,6 +108,42 @@ fn a_moving_toy_is_traced_alone_and_the_picture_stays_the_same() {
     s.set_shutter(None);
 }
 
+/// Milk that rises slowly in a glass and a thin thread of it: the liquid keeps its place and only its surface is another one,
+/// by less than the tiny picture shows. The parts that are traced hold every pixel that changes.
+#[test]
+fn a_liquid_is_traced_wherever_it_changes() {
+    let Some(mut s) = session() else { return };
+    let t = format!(
+        "kiln 1\nscene two\ntimeline fps=24 frames=0..23\nrender res={W}x{H} view=Standard\nworld color=0.6,0.65,0.7\nmat Clear transmission=1 rough=0 ior=1.45\n\
+         mat Table base=0.42,0.28,0.17 rough=1\nmesh Box cube size=1\nobj Top mesh=Box mat=Table pos=0,0.1,-0.02 scale=1.4,0.9,0.04\nobj B mat=Clear pos=0,0,0.0002\n\
+         geo B lathe path=\"0,0 0.033,0 0.036,0.1 0.034,0.1 0.031,0.006 0,0.006\" as=poly sides=48\ncam C pos=0,-0.55,0.2 rot=76,0,0 lens=45 clip=0.01,10\n\
+         liquid Milk pos=0,0,0.17 what=milk pour=0.012 time=0,1 radius=0.0015 drops=2000\n"
+    );
+    let dir = std::env::temp_dir().join(format!("kiln-still-liquid-{}", std::process::id()));
+    let mut a = Assets::new(&dir);
+    let scene = kiln_io::geo::lowered(&kiln_lang::parse(&t).unwrap(), &mut a).0;
+    s.load(&scene, &mut a).unwrap();
+    s.set_still(true);
+    let joined: Vec<Frame> = (0..24).map(|f| s.render_frame(f, &pt(32)).unwrap()).collect();
+    let how = s.last_still().unwrap();
+    assert!(how.whole.is_none() && how.traced < 0.5, "{how:?}");
+    s.set_still(false);
+    for f in (1..24).step_by(2) {
+        s.set_frame(f as i64).unwrap();
+        let plain = s.render(&pt(32)).unwrap();
+        s.set_pt_seed(7);
+        let truth = s.render(&pt(1024)).unwrap();
+        s.set_pt_seed(42);
+        let (e, p) = (off(&joined[f], &truth), off(&plain, &truth));
+        // pixels that show milk in one of both and not in the other
+        let milk = |p: &Frame| p.rgba.chunks(4).map(|c| c[2] > 150).collect::<Vec<_>>();
+        let lost = milk(&joined[f]).iter().zip(milk(&plain)).filter(|(a, b)| **a != *b).count();
+        eprintln!("frame {f}: joined {e:.4?}, traced in full {p:.4?} (worst 20 px block, rms), {lost} px differ");
+        assert!(lost <= 2 && e.0 < p.0 + 0.003, "frame {f}: {lost} px, {e:?} {p:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A red dot of less than a pixel of the tiny picture walks over the wall.
 #[test]
 fn a_thing_smaller_than_a_pixel_of_the_tiny_picture_is_not_missed() {

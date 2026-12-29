@@ -61,7 +61,7 @@ fn brighter(v: &View, l: &Lamp, k: f32) -> Vec<String> {
         return vec![format!(
             "light {} {}",
             who(o),
-            power_kv(l.kind, l.power * k)
+            power_kv(l.kind, l.power / l.times * k)
         )];
     }
     let mine = |t: &&kiln_ir::Track| t.target == o.id && t.prop == Power;
@@ -171,15 +171,20 @@ fn free_name(v: &View, name: &str) -> String {
 fn new_key(v: &View) -> Option<String> {
     let (c, r) = v.centre()?;
     let r = r.max(0.05);
-    let key = free_name(v, "Key");
     let mut best: Option<(f32, V3)> = None;
     for side in [50.0, -50.0, 70.0, -70.0] {
         let d = beside(v, c, side, 40.0);
         let way = free_way(v, c, r, d);
         if way == f32::MAX {
             let (rx, rz) = aim(d.map(|x| -x));
+            // a real sky has a sun of its own
+            let (name, what) = match v.s.world.sky {
+                Some(_) => ("Sun", "sky=true"),
+                None => ("Key", "strength=3 temp=5000 angle=2"),
+            };
             return Some(format!(
-                "light {key} sun strength=3 temp=5000 angle=2 rot={},0,{}",
+                "light {} sun {what} rot={},0,{}",
+                free_name(v, name),
                 degs(rx),
                 degs(rz)
             ));
@@ -194,7 +199,8 @@ fn new_key(v: &View) -> Option<String> {
     let size = (far * 0.35).clamp(0.05, 2.0);
     let p = KEY * PI * PI * far * far;
     Some(format!(
-        "light {key} area power={} temp=4500 size={} pos={} rot={},0,{}",
+        "light {} area power={} temp=4500 size={} pos={} rot={},0,{}",
+        free_name(v, "Key"),
         n(p),
         n(size),
         n3(add(c, d, far)),
@@ -209,24 +215,39 @@ const FILL: f32 = 0.15;
 fn world_line(v: &View, key: f32) -> Option<String> {
     let w = v.world_level?;
     let want = key * FILL;
-    (v.s.world.hdri.is_none() && w > want * 1.5)
+    (!placed(v) && w > want * 1.5)
         .then(|| format!("world strength={}", n(v.s.world.strength * want / w)))
 }
 
-/// Soft light on purpose: fog, a sun behind clouds (a wide disc), or a name that says so.
+/// Does the light come from the picture of a place: an HDRI, a 360 picture, a photo? It has sides and colours of its own.
+fn placed(v: &View) -> bool {
+    v.s.world.hdri.is_some() || v.s.world.pano.is_some()
+}
+
+/// Does the light of a real sky follow a sun lamp? Then the scene has the light of an hour that was chosen.
+fn at_an_hour(v: &View) -> bool {
+    let sun = |o: &Object| o.visible && matches!(&o.kind, ObjKind::Light(l) if l.sky);
+    v.s.world.sky.is_some() && v.s.objects.iter().any(sun)
+}
+
+/// Soft light on purpose: fog, a closed layer of clouds, a sun behind them (a wide disc), or a name that says so.
 fn soft(v: &View) -> bool {
     const ON: &[&str] = &[
         "overcast", "fog", "foggy", "mist", "misty", "haze", "hazy", "cloudy", "rain", "rainy",
         "snow", "snowy", "dusk", "twilight",
     ];
     let wide = |l: &Lamp| l.kind == LightKind::Sun && v.light_of(l).angle.to_degrees() >= 10.0;
-    v.s.world.fog.is_some() || v.lamps.iter().any(wide) || says(&v.s.name, ON)
+    let clouds = v.s.world.sky.and_then(|k| k.clouds);
+    v.s.world.fog.is_some()
+        || clouds.is_some_and(|c| c.cover > 0.8)
+        || v.lamps.iter().any(wide)
+        || says(&v.s.name, ON)
 }
 
 /// yt_light: key : fill of 3:1 or more; a scene lit by the world alone has no form.
 pub fn flat(cx: &mut Cx, r: &Rule) {
     let v = cx.v;
-    if unknown(v) || v.s.world.hdri.is_some() {
+    if unknown(v) || placed(v) || at_an_hour(v) {
         return;
     }
     let (lamps, world) = (mean_lamps(v), v.world_level.unwrap_or(0.0));
@@ -248,6 +269,7 @@ pub fn flat(cx: &mut Cx, r: &Rule) {
         ),
         None => {
             let why = match (v.lamps.is_empty(), world > 0.0) {
+                (true, true) if v.s.world.sky.is_some() => "a sky without its sun",
                 (true, true) => "lit by the plain world only, no main light",
                 (true, false) => "no light at all",
                 _ => "no lamp reaches what the camera sees",
@@ -442,8 +464,13 @@ pub fn axis(cx: &mut Cx, r: &Rule) {
     let li = v.light_of(l);
     let d = len(sub(l.pos, c));
     let rad = v.centre().map(|c| c.1).unwrap_or(1.0);
+    // a sun of the real sky keeps its height: that is the hour
+    let up = match v.s.world.sky {
+        Some(_) if li.sky => l.dir[2].clamp(-1.0, 1.0).asin().to_degrees(),
+        _ => 40.0,
+    };
     let ok = |side: f32| {
-        let u = beside(v, c, side, 40.0);
+        let u = beside(v, c, side, up);
         let need = if li.kind == LightKind::Sun { 1e4 } else { d };
         (free_way(v, c, rad, u) >= need).then_some(u)
     };
@@ -633,8 +660,10 @@ pub fn two_suns(cx: &mut Cx, r: &Rule) {
 /// sun patch reads indoors.
 pub fn weak_sun(cx: &mut Cx, r: &Rule) {
     let v = cx.v;
+    // (the light of a photo steps back for a sun by itself, to a third at least)
     if v.points.is_empty()
         || cx.fired("flat-light")
+        || v.s.world.pano.is_some()
         || soft(v)
         || v.sky.is_some_and(|k| k.sun.is_some())
         || v.open < 1e-4
@@ -660,7 +689,7 @@ pub fn weak_sun(cx: &mut Cx, r: &Rule) {
         format!(
             "light {} strength={}",
             who(o),
-            n(l.power / LUX_PER_W_M2 * x)
+            n(l.power / l.times / LUX_PER_W_M2 * x)
         )
     };
     // the picture stays about as bright: the sky gives way to a third at most, the sun brings the rest
@@ -673,7 +702,7 @@ pub fn weak_sun(cx: &mut Cx, r: &Rule) {
     cx.hit(r, 1.0 - ratio / 7.0, vec![o.name.clone()], why, fix);
 }
 
-/// The lamp has to come from where the HDRI shows its sun.
+/// The lamp has to come from where the HDRI, the 360 picture or the photo shows its sun.
 pub fn sky_sun(cx: &mut Cx, r: &Rule) {
     let v = cx.v;
     let Some((d, e)) = v.sky.and_then(|k| k.sun) else {
@@ -695,8 +724,13 @@ pub fn sky_sun(cx: &mut Cx, r: &Rule) {
     let (rx, rz) = aim(d.map(|x| -x));
     let o = &v.s.objects[l.i];
     let why = format!(
-        "{}° from the sun in the HDRI: two shadow directions",
-        degs(cos.clamp(-1.0, 1.0).acos().to_degrees())
+        "{}° from the sun in the {}: two shadow directions",
+        degs(cos.clamp(-1.0, 1.0).acos().to_degrees()),
+        if v.s.world.hdri.is_some() {
+            "HDRI"
+        } else {
+            "picture"
+        }
     );
     cx.hit(
         r,
@@ -743,7 +777,7 @@ pub fn hard(cx: &mut Cx, r: &Rule) {
 /// yt_light: warm key against cool fill (or the reverse); one neutral colour everywhere reads as a viewport.
 pub fn one_colour(cx: &mut Cx, r: &Rule) {
     let v = cx.v;
-    if unknown(v) || v.s.world.hdri.is_some() || cx.fired("flat-light") || studio(v) {
+    if unknown(v) || v.s.world.pictured() || cx.fired("flat-light") || studio(v) {
         return;
     }
     // a colour in keys is a colour

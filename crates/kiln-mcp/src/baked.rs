@@ -34,13 +34,15 @@ impl Bake {
     pub fn new(s: &Scene, dir: &Path) -> Result<Bake, ToolError> {
         let t = Instant::now();
         let mut assets = Assets::new(dir);
-        let (scene, clouds) = kiln_io::phys::lowered_all(&kiln_io::liquid::without(s), &mut assets).map(|(s, c)| (s.into_owned(), c)).map_err(|e| {
+        let (mut scene, clouds) = kiln_io::phys::lowered_all(&kiln_io::liquid::without(s), &mut assets).map(|(s, c)| (s.into_owned(), c)).map_err(|e| {
             ToolError::new(
                 "E_PHYS",
                 e.to_string(),
                 "inspect what=help sel=physics,body,cloth,particles",
             )
         })?;
+        // nothing stands where a sea is
+        kiln_io::water::hide(&assets.seas, &mut scene);
         let anim = Anim::load(&scene, &mut assets);
         Ok(Bake {
             start: kiln_phys::setup::span(s)[0],

@@ -292,3 +292,79 @@ fn shade_by_angle_keeps_the_edge_and_smooths_the_wall() {
     }
     assert!(wall > 100 && cap > 30, "{wall} {cap}");
 }
+
+/// Area and corners of the triangles, all of them left round and with nobody's corner on their edges.
+fn flat(g: &kiln_geo::geom::Geometry) -> (f64, usize) {
+    let m = g.mesh.as_ref().expect("a mesh");
+    let mut area = 0.0;
+    for f in 0..m.faces() {
+        let [a, b, c] = [0, 1, 2].map(|k| m.pos[m.face(f)[k] as usize].map(f64::from));
+        assert_eq!(m.face(f).len(), 3);
+        let d = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        assert!(d > 0.0, "triangle {f} lies on its face");
+        area += d / 2.0;
+    }
+    (area, m.faces())
+}
+
+#[test]
+fn even_triangles_between_points() {
+    let run = |s: &str| graph(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+    let is = |s: &str, area: f64| {
+        let g = run(s);
+        let (a, _) = flat(&g);
+        assert!((a - area).abs() < 1e-5, "{s}: {a} is not {area}");
+        g
+    };
+    // the hull of points, and of a grid with one point for each place
+    let g = is("g=grid size_x=2 size_y=3 vx=5 vy=4; p=mesh_to_points mesh=g; d=delaunay geo=p", 6.0);
+    assert_eq!((g.mesh.as_ref().unwrap().pos.len(), flat(&g).1), (20, 24));
+    is("r=rect x=3 y=2; t=transform geo=r; j=join a=r b=t; d=delaunay geo=j", 6.0);
+    // no edge of the circle is lost, no circle through three corners has another point in it
+    let two = "a=rect x=4 y=4; b=rect x=2 y=2; ";
+    is(&format!("{two}j=join a=a b=b; d=delaunay geo=j mode=full"), 16.0);
+    is(&format!("{two}j=join a=a b=b; d=delaunay geo=j mode=inside"), 16.0);
+    is(&format!("{two}j=join a=a b=b; d=delaunay geo=j mode=holes"), 12.0);
+    // both run the same way round: no hole for `nonzero`
+    is(&format!("{two}j=join a=a b=b; d=delaunay geo=j mode=holes rule=nonzero"), 16.0);
+    // a mirrored one runs the other way
+    is(&format!("{two}m=transform geo=b scale=-1,1,1; j=join a=a b=m; d=delaunay geo=j mode=holes rule=nonzero"), 12.0);
+    // two squares that overlap: their edges cross twice
+    let cross = "a=rect x=2 y=2; b=transform geo=a pos=1,1,0; j=join a=a b=b; ";
+    let g = is(&format!("{cross}d=delaunay geo=j mode=inside; s=store geo=d name=w value=d.crossing"), 7.0);
+    let m = g.mesh.as_ref().unwrap();
+    assert_eq!(m.pos.len(), 10);
+    let w = kiln_geo::field::as_f(m.attrs["w"].clone());
+    let new: Vec<_> = m.pos.iter().zip(&w).filter(|x| *x.1 != 0.0).map(|x| *x.0).collect();
+    assert!(new.len() == 2 && new.contains(&[0.0, 1.0, 0.0]) && new.contains(&[1.0, 0.0, 0.0]), "{new:?}");
+    is(&format!("{cross}d=delaunay geo=j mode=holes"), 6.0);
+    is(&format!("{cross}d=delaunay geo=j mode=holes rule=nonzero"), 7.0);
+    // an open line closes nothing in; two points and none make nothing
+    is("c=arc r=2 sweep=300 res=40; d=delaunay geo=c mode=inside", 0.0);
+    is("l=line count=5; d=delaunay geo=l", 0.0);
+    assert!(run("d=delaunay").mesh.is_none_or(|m| m.pos.is_empty()));
+}
+
+#[test]
+fn triangles_are_as_even_as_they_can_be() {
+    // points strewn over a floor: no corner of another triangle lies in the circle around one
+    let g = graph("g=grid size_x=4 size_y=4; s=scatter mesh=g density=12 seed=3; d=delaunay geo=s").unwrap();
+    let m = g.mesh.as_ref().unwrap();
+    let (_, n) = flat(&g);
+    assert!(n > 200, "{n}");
+    let at = |v: u32| [f64::from(m.pos[v as usize][0]), f64::from(m.pos[v as usize][1])];
+    for f in 0..n {
+        let [a, b, c] = [0, 1, 2].map(|k| at(m.face(f)[k]));
+        for v in 0..m.pos.len() as u32 {
+            if m.face(f).contains(&v) {
+                continue;
+            }
+            let p = at(v);
+            let r = [a, b, c].map(|q| [q[0] - p[0], q[1] - p[1]]);
+            let l = r.map(|q| q[0] * q[0] + q[1] * q[1]);
+            let d = l[0] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]) - l[1] * (r[0][0] * r[2][1] - r[0][1] * r[2][0])
+                + l[2] * (r[0][0] * r[1][1] - r[0][1] * r[1][0]);
+            assert!(d < 1e-9, "point {v} lies in the circle of triangle {f}");
+        }
+    }
+}

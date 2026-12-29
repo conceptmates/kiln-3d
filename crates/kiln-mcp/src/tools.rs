@@ -208,6 +208,8 @@ pub fn statement_keys(kw: &str) -> Option<String> {
         "cloth" => "obj K\ncloth K cotton zz_probe=1".to_string(),
         "joint" => "obj K\njoint K hinge zz_probe=1".to_string(),
         "force" => "particles K rate=1\nforce K turbulence zz_probe=1".to_string(),
+        "wave" => "water K\nwave K zz_probe=1".to_string(),
+        "float" => "obj K\nwater S\nfloat K zz_probe=1".to_string(),
         "move" => "cam K\nmove K orbit zz_probe=1".to_string(),
         "con" => "obj K\ncon K track_to zz_probe=1".to_string(),
         "bone" | "pose" | "ik" => format!("obj K\n{kw} K.b zz_probe=1"),
@@ -1736,7 +1738,7 @@ left out, send again what is still wanted:";
         match goal {
             Goal::Game(how) => {
                 let name = to.file_stem().map_or("scene".into(), |n| n.to_string_lossy());
-                let g = kiln_io::game::export(&s, &name, how, assets).map_err(bad)?;
+                let g = kiln_io::game::export_with(&s, &name, how, assets, crate::light::tracer().as_deref_mut()).map_err(bad)?;
                 crate::backend::write_file(to, &g.glb)?;
                 // size and time stand in front of its first line; the list of its meshes and pictures is for a file alone
                 let first = g.says[0].split_once(": ").map_or(&*g.says[0], |x| x.1);
@@ -2007,7 +2009,7 @@ left out, send again what is still wanted:";
                 }
             }
             l += " ";
-            l += &report::support(&geo, oracle::support(&geo, i));
+            l += &crate::view::stands(&scene, &geo, i, oracle::support(&geo, i));
             lines.push(l);
         }
         if list.len() > 8 {
@@ -2505,6 +2507,14 @@ left out, send again what is still wanted:";
                 i += 1;
                 continue;
             }
+            // a sea has no mesh, and no place but its level
+            if let Some(w) = o.phys.as_ref().and_then(|p| p.water.as_ref()) {
+                let on: Vec<&str> = w.floats.iter().filter_map(|f| scene.object(f.obj)).map(|o| o.name.as_str()).collect();
+                let on = if on.is_empty() { String::new() } else { format!(", carries {}", on.join(", ")) };
+                lines.push(format!("{} a sea to the horizon, level={}{on}", crate::text::quote(&o.name), report::num(f64::from(w.level), 2)));
+                i += 1;
+                continue;
+            }
             let inst = geo.inst(id);
             let mut parts: Vec<String> = vec![];
             let wpos = geo
@@ -2529,7 +2539,7 @@ left out, send again what is still wanted:";
                     };
                     let mut hits = oracle::intersections(&geo, k);
                     hits.retain(|(j, _)| Some(*j) != sunk_in);
-                    let mut c = report::support(&geo, s);
+                    let mut c = crate::view::stands(&scene, &geo, k, s);
                     let h = report::hits(&geo, &hits);
                     if !h.is_empty() {
                         c += " ";
@@ -2544,7 +2554,7 @@ left out, send again what is still wanted:";
                                 let g = &v.geo;
                                 let t = g
                                     .inst(id)
-                                    .map(|k| report::support(g, oracle::support(g, k)));
+                                    .map(|k| crate::view::stands(&scene, g, k, oracle::support(g, k)));
                                 (v.frame, t.unwrap_or_default())
                             })
                             .collect();
@@ -4038,7 +4048,10 @@ struct SelLines {
 
 impl SelLines {
     /// Statements that are about the object they name first, next to its own line.
-    const ABOUT: [&'static str; 10] = [
+    const ABOUT: [&'static str; 13] = [
+        "water",
+        "wave",
+        "float",
         "particles",
         "smoke",
         "liquid",

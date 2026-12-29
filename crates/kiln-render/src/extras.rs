@@ -719,6 +719,15 @@ fn npr_materials(json: &mut Value, ex: &Value) {
             let extras = o.entry("extras").or_insert_with(|| json!({}));
             extras["jolteon_sss"] = json!([r[0], r[1], r[2], w, g]);
         }
+        // Kiln's layers (k223): sheen, film, dispersion and the inside of glass stand in the glTF, these have no place there.
+        if let Some(l) = mat_ir.and_then(|m| m.get("layers")) {
+            let mut own = json!({"coat_color": l["coat_color"], "coat_ior": l["coat_ior"], "matte": l["diffuse_rough"]});
+            if l["coat_dark"].is_number() {
+                own["coat_dark"] = l["coat_dark"].clone();
+            }
+            let extras = o.entry("extras").or_insert_with(|| json!({}));
+            extras["jolteon_layers"] = own;
+        }
         if inks.contains(&name.as_str()) {
             o.insert(
                 "pbrMetallicRoughness".into(),
@@ -749,7 +758,13 @@ pub(crate) fn tint_glass(json: &mut Value) -> Vec<String> {
         if !tints_glass(m) {
             continue;
         }
-        if m.get("extensions").is_some_and(|e| e.get("KHR_materials_volume").is_some()) {
+        if m.get("extensions").is_some_and(|e| e.get("KHR_materials_volume").is_some_and(|v| v.get("attenuationColor").is_some())) {
+            // Kiln's own `glass_depth=`: the volume has the base colour
+            let inside = &m["extensions"]["KHR_materials_volume"]["attenuationColor"];
+            let face = m.get("pbrMetallicRoughness").map_or(&Value::Null, |p| &p["baseColorFactor"]);
+            if (0..3).all(|i| face[i].is_number() && face[i] == inside[i]) {
+                continue;
+            }
             let name = m.get("name").and_then(Value::as_str).unwrap_or("?");
             notes.push(format!("mat {name}: glass with a volume takes the volume's colour, its base colour is left out"));
             continue;

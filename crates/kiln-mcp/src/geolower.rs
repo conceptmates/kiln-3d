@@ -42,11 +42,13 @@ pub fn lowered_at<'a>(
     frames: Option<(i32, i32)>,
 ) -> (Cow<'a, Scene>, Vec<kiln_geo::Stat>) {
     if !kiln_geo::has_geo(s) && s.code.is_empty() && !s.things_move() {
-        return (Cow::Borrowed(s), vec![]);
+        // what lies on a sea is where the water takes it
+        return (kiln_io::water::afloat(s), vec![]);
     }
     let mut assets = kiln_io::glb::Assets::new(dir);
     assets.frames = frames;
     let s = kiln_io::code::lowered(s, &mut assets).map_or(Cow::Borrowed(s), |r| r.0);
+    let s = kiln_io::water::aboard(s);
     if !kiln_geo::has_geo(&s) {
         return (s, vec![]);
     }

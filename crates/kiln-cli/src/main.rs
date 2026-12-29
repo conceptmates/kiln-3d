@@ -35,7 +35,7 @@ const USAGE: &str = "usage:
   kiln edit <scene.kiln> '<lines>'      change it as the MCP tool `edit` does: add, import, key, aim=, undo; replies the same
   kiln inspect <scene.kiln> what=..     measure it as the MCP tool `inspect` does (what=help lists what)
   kiln export <scene.kiln> -o <out.glb|obj|stl|ply|sequence.json>   (+ extras.json next to the glb)
-  kiln export <scene.kiln> -o <out.glb> --game [tris=N lod=N solid=box|hull base ..]   one light file for a game engine
+  kiln export <scene.kiln> -o <out.glb> --game [tris=N lod=N card solid=box|hull base ..]   one light file for a game engine
   kiln sel <scene.kiln> <selector>
   kiln render <scene.kiln> [--mode fast|pt|blender] [--frames 0..59] [-o out.png|out.mp4] ...
   kiln render <film.kiln> --hosts local,mini [-o out.mp4]   one film on several machines (ssh + rsync)
@@ -615,11 +615,15 @@ fn cmd_export(a: &Args) -> Result<ExitCode, String> {
         let (s, _) = kiln_mcp::geolower::lowered(&s, &dir_of(path));
         let f = kiln_io::convert::export_mesh(&s, &mut assets, Path::new(out)).map_err(|e| format!("{path}: {e}"))?;
         println!("{} in {:.1} ms", f.join(" "), t0.elapsed().as_secs_f64() * 1e3);
-        let phys = |o: &&kiln_ir::Object| o.phys.as_ref().is_some_and(|p| p.liquid.is_some() || p.smoke.is_some());
-        let wet: Vec<String> = s.objects.iter().filter(phys).map(|o| o.name.clone()).collect();
-        if !wet.is_empty() {
-            eprintln!("dropped: liquid and smoke ({}): only fast and pt draw them", capped(&wet, 12));
-        }
+        let left = |what: &str, has: fn(&kiln_ir::phys::Phys) -> bool| {
+            let all = s.objects.iter().filter(|o| o.phys.as_ref().is_some_and(|p| has(p)));
+            let all: Vec<String> = all.map(|o| o.name.clone()).collect();
+            if !all.is_empty() {
+                eprintln!("dropped: {what} ({}): only fast and pt draw them", capped(&all, 12));
+            }
+        };
+        left("liquid and smoke", |p| p.liquid.is_some() || p.smoke.is_some());
+        left("water", |p| p.water.is_some());
         return Ok(ExitCode::SUCCESS);
     }
     if a.flags.iter().any(|f| f == "--game") {
@@ -628,7 +632,7 @@ fn cmd_export(a: &Args) -> Result<ExitCode, String> {
         }
         let how = kiln_io::game::How::parse(&a.pos[1..]).map_err(|e| format!("export --game: {e}"))?;
         let name = Path::new(out).file_stem().map_or("scene".into(), |n| n.to_string_lossy().into_owned());
-        let g = kiln_io::game::export(&s, &name, &how, &mut assets).map_err(|e| format!("{path}: {e}"))?;
+        let g = kiln_io::game::export_with(&s, &name, &how, &mut assets, kiln_mcp::light::tracer().as_deref_mut()).map_err(|e| format!("{path}: {e}"))?;
         write(out, &g.glb)?;
         println!("{out}: {}", g.says.join("\n"));
         return Ok(ExitCode::SUCCESS);

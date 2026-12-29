@@ -83,6 +83,31 @@ fn what_a_bone_holds_stays_put_while_the_shutter_is_open() {
     assert!(far(&b.pose(&low, 10.25)[&id("Rig")], &rig) < 1e-9);
 }
 
+/// A rider goes with the board while the shutter is open, and stands where the sea has put the board.
+#[test]
+fn a_rider_goes_with_the_board() {
+    let s = kiln_lang::parse(
+        "kiln 1\nscene s\ntimeline fps=24 frames=0..20\nmesh m cube size=0.1\nobj Board mesh=m\nobj Rig parent=Board pos=0,0,0.1\n\
+         bone Rig.hand head=0,0,0 tail=0,0,1\nobj Cup mesh=m parent=Rig bone=hand pos=0,0,0.1\nwater Sea\nwave Sea height=5 peel=-6\n\
+         float Board on=Sea ahead=9 up=0.4\nclip c\ntrack c Rig.pos linear 0:0,0,0.1 20:0,0,0.5\n",
+    )
+    .unwrap();
+    let on = kiln_io::water::afloat(&s);
+    let a = anim(&on);
+    let id = |n: &str| s.objects.iter().find(|o| o.name == n).unwrap().id;
+    let mut low = riglower::lowered(&on, Path::new("."), &a, 10.0, &mut Default::default()).0.into_owned();
+    riglower::still(&mut low, &on, &a, 10.0);
+    let low = kiln_io::water::lowered(&low).0;
+    let b = Anim::load(&low, &mut kiln_io::glb::Assets::new("."));
+    let place = |f: f32, n: &str| { let m = b.pose(&low, f)[&id(n)]; [m[0][3], m[1][3], m[2][3]] };
+    let far = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt();
+    // 0.3 up to the figure, 1 up its bone, 0.1 to the side
+    for f in [9.75, 10.0, 10.25] {
+        assert!((far(place(f, "Cup"), place(f, "Board")) - (1.3f64.powi(2) + 0.01).sqrt()).abs() < 2e-3, "{f}");
+    }
+    assert!(far(place(9.75, "Cup"), place(10.25, "Cup")) > 0.1);
+}
+
 #[test]
 fn a_sliding_foot_is_told_and_a_standing_one_is_not() {
     // legs on a sine, as keys are written by hand
@@ -119,4 +144,25 @@ fn a_changed_pose_is_seen() {
     let (a, b) = (at(0), at(40));
     assert_eq!(at(0), a);
     assert!((a[1] - b[1]).abs() > 0.3, "{a:?} {b:?}");
+}
+
+/// A board on a wave is where the wave takes it, for all who ask: checks, lamps, `aim=`.
+#[test]
+fn a_board_goes_with_its_wave() {
+    let s = kiln_lang::parse(
+        "kiln 1\nscene s\ntimeline fps=24 frames=0..12\nmesh m cube size=0.5\nobj Board mesh=m\nobj Rider mesh=m pos=0,0,1 parent=Board\n\
+         water Sea wind=5\nwave Sea height=5 peel=-6\nfloat Board on=Sea ahead=9 up=0.4\n",
+    )
+    .unwrap();
+    let id = |n: &str| s.objects.iter().find(|o| o.name == n).unwrap().id;
+    let at = |s: &Scene| {
+        let m = anim(s).pose(s, 10.0)[&id("Board")];
+        [m[0][3], m[1][3], m[2][3]]
+    };
+    let low = kiln_mcp::geolower::lowered(&s, Path::new(".")).0;
+    let far = |p: [f64; 3]| p.iter().map(|x| x * x).sum::<f64>().sqrt();
+    assert!(far(at(&s)) == 0.0 && far(at(&low)) > 3.0, "{:?} {:?}", at(&s), at(&low));
+    // the rider goes with it
+    let (sea, by) = s.floats_on(id("Rider")).unwrap();
+    assert!(sea.name == "Sea" && by == id("Board") && s.floats_on(sea.id).is_none());
 }

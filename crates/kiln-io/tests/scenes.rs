@@ -182,14 +182,17 @@ fn real_scenes_roundtrip() {
     // Third-party (Sketchfab) scenes are not in the repo: use them when present.
     let mut sk: Vec<PathBuf> = match std::fs::read_dir(root.join("sketchfab/scenes")) {
         Ok(rd) => rd.map(|e| e.unwrap().path()).collect(),
-        Err(_) => {
-            kiln_skip::skip(format!("only the third-party scenes, no {}", root.join("sketchfab/scenes").display()));
-            vec![]
-        }
+        Err(_) => vec![],
     };
+    // (the folder can be there without its big files)
+    sk.retain(|d| d.join("scene.glb").exists());
     sk.sort();
+    if sk.is_empty() {
+        let at = root.join("sketchfab/scenes");
+        kiln_skip::skip(format!("only the third-party scenes, none in {}", at.display()));
+    }
     let want = if sk.is_empty() { 4 } else { 14 };
-    dirs.extend(sk.into_iter().filter(|d| d.join("scene.glb").exists()));
+    dirs.extend(sk);
     assert_eq!(
         dirs.len(),
         want,

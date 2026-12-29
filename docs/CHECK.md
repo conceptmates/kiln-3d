@@ -68,7 +68,7 @@ makes it go away, and scenes where it must stay silent (`crates/kiln-check/tests
 |---|---|---|---|
 | `simple-object` | a big thing built from a few plain shapes | plant on 2.3% of the picture, 4 plain shapes | `add asset=polyhaven:potted_plant_01 at=2.2,1.55,0 scale=1.10` |
 | `bare-material` | leather, wood, cloth or glaze by name, one flat value by content | no grain, weave or wear on 27% of the picture | `mat RugField tex=polyhaven:wool_boucle base=0.597,0.509,0.376` |
-| `sun-vs-sky` | the sun lamp and the sun in the HDRI disagree | 65° from the sun in the HDRI: two shadow directions | `light Sun rot=42,0,-54` |
+| `sun-vs-sky` | the sun lamp and the sun in the HDRI, 360 picture or photo disagree | 65° from the sun in the HDRI: two shadow directions | `light Sun rot=42,0,-54` |
 | `clipped` | highlights or shadows lost in the last preview | 9% of the last preview is burnt out | `render exposure=-0.7` |
 | `flat-light` | the world lights everything equally, no main light | world gives 100% of the light, lamps too weak | `light Key strength=5.48` |
 | `light-level` | lamp power does not fit the scene's size | too dark, x974 off for this scene size | `light Key power=1460` |
@@ -159,6 +159,9 @@ Each of these wrecked a scene in a review and is now a test (`crates/kiln-check/
   after a day, is no fault. The fix of a lamp with keys changes the keys. A small spot in a dark room is judged by its circle.
 - Left as they are: white and black backdrops and the neutral light of a studio; fog, overcast and dusk (`flat-light`,
   `weak-sun`); a flashlight or torch, or a lamp that hangs on the camera (`key-axis`).
+- An HDRI, a photo or a 360 picture (`world photo=`, `pano=`) lights what stands in it, and a real sky (`world sky=true`) with its
+  sun has the light and colours of its hour: `flat-light` and `one-colour` are silent there. A real sky without a sun gets one;
+  `key-axis` turns a sun of the sky to the side and keeps its height, which is the hour.
 - `bare-material` keeps the gloss of wet, polished and varnished things (`rough=` below 0.35) and takes only the relief.
 - `linear-keys` writes into the clip the track came from. `in-sync` keeps a single wave a single wave that ends inside the
   shot. `speed-jump` is a key off the path of something that moves or rests, on keys as dense as the rest: a blink or a blow is

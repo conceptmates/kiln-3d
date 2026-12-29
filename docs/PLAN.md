@@ -423,7 +423,7 @@ Kiln designs these out. Every saving must pass the agent test (§14) with the sa
 - **Rust** for the core and engines; **WGSL** for GPU shaders. Library packs use C++ through FFI.
 - **Rattle** (Anthropic, 2026-12-17): a research preview that runs only on x86-64 Linux, with no graphics or macOS support. It isn't used; its Rust-style syntax keeps a later move possible.
 - **License: GPL-3.0-or-later.**
-  - Sculta requires it (GPL-3).
+  - Sculta required it when this was decided (GPL-3). It is MIT since 0.6.0.
   - It allows porting Blender code (GPL-2.0-or-later).
   - The packs' licenses (Apache-2.0, MIT, BSD, zlib, MPL-2.0) are compatible with GPL-3.
   - Whether plugins must be GPL needs a legal check before launch.

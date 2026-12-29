@@ -4,8 +4,12 @@
 /// `GpuInstance.meta.y` of a mesh copy: the bits from here on number its object (m02). Of anything else: the object's
 /// `SceneObject::kiln_vary` (m19).
 pub const ROW_SHIFT: u32 = 12;
-/// Of `inst::STRANDS`: the strands are flat blades with the object's material (k87). Bits 12-15 hold their segments.
+/// Of `inst::STRANDS` and of nothing else (k224: ask for both bits): the strands are flat blades with the object's material (k87). Bits 12-15 hold their segments.
 pub const BLADES: u32 = 1 << (ROW_SHIFT + 4);
+
+/// Mist over water: light goes on through it with little loss (k110). Quads are never a closed body, so the pair is free.
+/// The path tracer has it as the number 1056.
+pub const MIST: u32 = inst::QUADS | inst::SOLID;
 
 macro_rules! bits {
     ($(#[$m:meta])* $vis:vis mod $name:ident { $($(#[$d:meta])* $id:ident = $bit:expr;)* }) => {
@@ -106,6 +110,8 @@ bits! {
         FEW = 21;
         /// k132: camera rays count as rays that left a surface
         EYE_IS_SURFACE = 22;
+        /// k110: some material is water
+        WATER = 24;
     }
 }
 
@@ -141,6 +147,7 @@ const _: () = {
             LOBE_FOG_IN,
             LOBE_GRAPH_GLASS,
             LOBE_ALL_GLASS,
+            LOBE_OPEN_COAT,
         ]),
         "two material flags share a bit"
     );
@@ -175,6 +182,7 @@ mod tests {
         for b in used {
             assert_eq!(b & !all, 0, "frame flag {b} is not in flags::frame");
         }
+        assert!(shader.contains(&format!("#define KILN_WATER {:#x}u", frame::WATER)) && shader.contains(&format!(".meta.y & {MIST}u) != {MIST}u")));
         assert!(!distinct(&[1, 2, 2]) && !distinct(&[3]) && !distinct(&[0]) && distinct(&[1, 4, 2]));
     }
 }

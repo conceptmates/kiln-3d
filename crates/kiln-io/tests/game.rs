@@ -76,6 +76,8 @@ struct Skin {
     mr: [f32; 2],
     light: V,
     pics: [Option<image::RgbaImage>; 4],
+    /// The picture of the shade, and where it is read.
+    shade: Option<(Vec<[f32; 2]>, image::RgbaImage)>,
 }
 
 /// What the file shows at a place.
@@ -141,6 +143,7 @@ impl File {
             mr: [pbr.metallic_factor(), pbr.roughness_factor()],
             light: mat.emissive_factor().map(|e| e * k),
             pics: pics.map(|t| t.map(|t| self.picture(t.source()))),
+            shade: mat.occlusion_texture().map(|t| (r.read_tex_coords(t.tex_coord()).unwrap().into_f32().collect(), self.picture(t.texture().source()))),
         }
     }
 
@@ -207,6 +210,19 @@ fn at(skins: &[Skin], p: V) -> Look {
         light: std::array::from_fn(|k| flat(l[k]) * s.light[k]),
         n: up,
     }
+}
+
+/// The same surfaces with their shade as roughness, for [`at`].
+fn dark(f: &File) -> Vec<Skin> {
+    let mut all = f.skins();
+    for s in &mut all {
+        (s.mr, s.pics) = ([1.0; 2], [const { None }; 4]);
+        if let Some((uv, mut i)) = s.shade.take() {
+            i.pixels_mut().for_each(|p| p.0[1] = p.0[0]);
+            (s.uv, s.pics[1]) = (uv, Some(i));
+        }
+    }
+    all
 }
 
 #[test]
@@ -1210,4 +1226,619 @@ fn small_numbers_say_the_same() {
     let turns: Vec<_> = f.animations().flat_map(|a| a.channels().collect::<Vec<_>>()).filter(|c| c.target().property() == gltf::animation::Property::Rotation).map(|c| c.sampler().output().data_type()).collect();
     assert!(!turns.is_empty() && turns.iter().all(|t| *t == I16), "{turns:?}");
     assert!(f.as_json().extensions_required.is_empty());
+}
+
+/// Every place of the surface has texels of its own on the picture of the shade.
+fn apart(all: &[Skin]) {
+    let n = all.iter().find_map(|s| s.pics[1].as_ref()).unwrap().width() as usize;
+    let mut on = vec![0u8; n * n];
+    for (s, t) in all.iter().filter(|s| s.pics[1].is_some()).flat_map(|s| s.tris.iter().map(move |t| (s, t))) {
+        let u = t.map(|i| s.uv[i as usize]);
+        assert!(u.iter().flatten().all(|x| (0.0..=1.0).contains(x)), "{u:?}");
+        let u = u.map(|p| p.map(|x| x * n as f32 - 0.5));
+        let e = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+        let way = e(u[0], u[1], u[2]).signum();
+        let lo = [0, 1].map(|k| u.iter().map(|p| p[k]).fold(f32::MAX, f32::min).ceil() as usize);
+        let hi = [0, 1].map(|k| u.iter().map(|p| p[k]).fold(0.0, f32::max) as usize);
+        for (x, y) in (lo[1]..=hi[1]).flat_map(|y| (lo[0]..=hi[0]).map(move |x| (x, y))) {
+            on[y * n + x] += u8::from((0..3).all(|k| e(u[k], u[(k + 1) % 3], [x as f32, y as f32]) * way > 1e-2));
+        }
+    }
+    assert_eq!(on.iter().filter(|h| **h > 1).count(), 0);
+    assert!(on.iter().filter(|h| **h > 0).count() * 4 > n * n, "a picture that is mostly empty");
+}
+
+/// `bake=shade`: the floor is dark beside a thing that stands on it and free far away, on a picture where all surfaces lie apart.
+#[test]
+fn where_things_touch_it_is_darker() {
+    let t = "mesh Box cube size=1\nmesh Floor plane size=12\nmat Tiles { base = mix(#c04010, #102040, step(0.5, fract(uv.x * 8))) } rough=0.9\n\
+             mat Grey base=#808080\nobj Floor mesh=Floor mat=Tiles\nobj Box mesh=Box mat=Grey pos=0,0,0.5\n";
+    for words in [&["bake=shade"][..], &["bake=shade", "small"], &["bake=shade", "one"]] {
+        let f = made(t, words);
+        let all = dark(&f);
+        apart(&all);
+        let see = |x: f32, y: f32, z: f32| at(&all, [x, y, z]).rough;
+        let (beside, near, far) = (see(0.53, 0.0, 0.0), see(0.8, 0.0, 0.0), see(4.5, 4.5, 0.0));
+        assert!((far - 1.0).abs() < 0.02 && beside < 0.7 && near > beside + 0.05 && near < 0.95, "{words:?}: {beside} {near} {far}: {}", f.says);
+        // nobody sees the floor under the box: what is beside it goes on there
+        assert!(see(0.2, 0.1, 0.0) < 0.75, "{}", see(0.2, 0.1, 0.0));
+        // the same on all four sides, and on the box itself: dark below, free above
+        for (x, y) in [(-0.53, 0.0), (0.0, 0.53), (0.0, -0.53)] {
+            assert!((see(x, y, 0.0) - beside).abs() < 0.04, "{} {beside}", see(x, y, 0.0));
+        }
+        let (low, high, top) = (see(0.5, 0.0, 0.03), see(0.5, 0.0, 0.97), see(0.1, 0.1, 1.0));
+        assert!(low < 0.65 && high > low + 0.2 && top > 0.98, "{low} {high} {top}");
+    }
+    // plain things that have no other picture need no second layout, and nothing is there without the word
+    let f = made(t, &["bake=shade"]);
+    let sets = |name: &str| f.d.materials().find(|m| m.name() == Some(name)).unwrap().occlusion_texture().unwrap().tex_coord();
+    assert_eq!((sets("Tiles"), sets("Grey")), (1, 0), "{}", f.says);
+    assert!(made(t, &[]).skins().iter().all(|s| s.shade.is_none()));
+}
+
+/// Lamps that glow throw no shade. The same lamp at two places is looked at by itself: there nothing is left that could.
+#[test]
+fn the_same_lamp_twice_throws_no_shade() {
+    let t = "mesh Box cube size=1\nmat Grey base=#808080\nmat Lamp base=0.2,0.2,0.2 emit=1,1,1\nobj Box mesh=Box mat=Grey pos=0,0,0.5\nobj Lamp mesh=Box mat=Lamp pos=1.2,0,0.5\nobj Same mesh=Box mat=Lamp pos=-1.2,0,0.5\n";
+    let f = made(t, &["bake=shade", "each"]);
+    assert!(at(&dark(&f), [0.5, 0.0, 0.5]).rough > 0.98, "{}", f.says);
+}
+
+/// A closed room from inside: corners get less light than the middle of a wall, all of them the same.
+#[test]
+fn corners_of_a_room_are_dark() {
+    let mut t = String::from("mesh Box cube size=1\nmat White base=1,1,1\n");
+    for (i, k) in (0..3).flat_map(|k| [(2 * k, k), (2 * k + 1, k)]) {
+        let far = if i % 2 == 0 { 1.05 } else { -1.05 };
+        let [p, s] = [0.0, 2.2].map(|x| [0, 1, 2].map(|j| if j == k { if x == 0.0 { far } else { 0.1 } } else { x }));
+        t += &format!("obj W{i} mesh=Box mat=White pos={},{},{} scale={},{},{}\n", p[0], p[1], p[2], s[0], s[1], s[2]);
+    }
+    let f = made(&t, &["bake=shade"]);
+    let all = dark(&f);
+    // on all six walls: the middle, the four edges and the four corners
+    let see = |a: f32, b: f32| -> Vec<f32> {
+        (0..6).flat_map(|i| [(a, b), (-a, b), (a, -b), (-a, -b)].map(|(a, b)| (i, a, b))).map(|(i, a, b)| {
+            let w = if i % 2 == 0 { 1.0 } else { -1.0 };
+            at(&all, [[w, a, b], [a, w, b], [a, b, w]][i / 2]).rough
+        }).collect()
+    };
+    let (mid, edge, corner) = (see(0.05, 0.05), see(0.94, 0.05), see(0.94, 0.94));
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    for v in [&mid, &edge, &corner] {
+        assert!(v.iter().all(|x| (x - mean(v)).abs() < 0.03), "{v:?}");
+    }
+    assert!(mean(&corner) < mean(&edge) - 0.05 && mean(&edge) < mean(&mid) - 0.15, "{} {} {}", mean(&corner), mean(&edge), mean(&mid));
+}
+
+/// What the game may move, and what stands at many places, has only the shade it throws on itself. What moves has none.
+#[test]
+fn copies_have_the_shade_of_their_own() {
+    let d = dir("shade");
+    // a ball on a foot, forty times on one floor
+    let mut t = String::from("mesh Ball sphere r=0.5 seg=128 rings=64\nmesh Foot cube size=1\nmesh Floor plane size=30\nmat A base=#808080 rough=0.8\nmat B base=#304050\nobj Floor mesh=Floor mat=B\n");
+    for i in 0..40 {
+        t += &format!("obj S{i} pos={},{},0\nobj Ball{i} mesh=Ball mat=A parent=S{i} pos=0,0,0.8\nobj Foot{i} mesh=Foot mat=A parent=S{i} pos=0,0,0.2 scale=0.8,0.8,0.4\n", i % 8 * 3 - 10, i / 8 * 3 - 6);
+    }
+    let web = game(&t, &["for=three", "bake=shade", "lod=2"], &d);
+    let (j, _) = json(&web.glb);
+    let says = web.says.join("\n");
+    assert!(web.says[0].contains("2 draw calls") && j["images"].as_array().unwrap().len() == 1, "{says}");
+    let f = again(&web, &d).0;
+    let all = dark(&f);
+    let see = |x: f32, y: f32, z: f32| at(&all, [x, y, z]).rough;
+    // the underside of a ball over its foot, its top, and the floor beside the foot; the foot is free where it meets the floor
+    let (under, top, floor, low) = (see(-10.0 + 0.3535, -6.0, 0.4465), see(-10.0, -6.0, 1.3), see(-9.56, -6.0, 0.0), see(-9.6, -6.0, 0.03));
+    assert!(under < 0.85 && top > 0.98 && floor < 0.7 && low > 0.9, "{under} {top} {floor} {low}");
+    // meshes for far away read the same picture
+    let far = j["nodes"].as_array().unwrap().iter().find(|n| n["name"].as_str().is_some_and(|n| n.ends_with("_LOD1"))).unwrap();
+    let prim = &j["meshes"][far["mesh"].as_u64().unwrap() as usize]["primitives"][0];
+    let m = &j["materials"][prim["material"].as_u64().unwrap() as usize];
+    let set = m["occlusionTexture"]["texCoord"].as_u64().unwrap_or(0);
+    assert!(prim["attributes"].get(format!("TEXCOORD_{set}")).is_some(), "{prim} {m}");
+
+    let t = "mesh Box cube size=1\nmat A base=#808080\nobj Wall mesh=Box mat=A pos=0,0,1 scale=4,0.2,2\nobj Door mesh=Box mat=A pos=0,-0.15,0.5 scale=0.5,0.1,1\n\
+             obj Lift mesh=Box mat=A pos=0,-3,0.5 scale=0.5,0.5,1\n";
+    let (kept, moved) = (made(t, &["bake=shade", "keep=Door"]), made(&format!("{t}clip Up\ntrack Up Lift.pos linear 0:0,-3,0.5 24:0,-3,2\n"), &["bake=shade"]));
+    let see = |f: &File, p: V| at(&dark(f), p).rough;
+    // beside the door the wall is free only if the door may go
+    let by = [0.28, -0.1, 0.5];
+    assert!(see(&kept, by) > see(&moved, by) + 0.1, "{} {}", see(&kept, by), see(&moved, by));
+    let lift = moved.node("Lift").mesh().unwrap().primitives().next().unwrap();
+    assert!(lift.material().occlusion_texture().is_none() && moved.d.materials().count() == 2, "{}", moved.says);
+    std::fs::remove_dir_all(d).ok();
+}
+
+/// `bake=light`: what a tracer brings goes on every thing, over its own colours; here one that knows the answer, with noise.
+#[test]
+fn light_is_painted_on() {
+    let t = "mesh Box cube size=1\nmesh Floor plane size=6\nmat Tiles { base = mix(#c04010, #1060a0, step(0.5, fract(uv.x * 8))) }\nmat Grey base=#808080\n\
+             mat Glass base=1,1,1 transmission=1\nmat Lamp base=0.2,0.2,0.2 emit=0.3,0.1,0\nobj Floor mesh=Floor mat=Tiles\nobj Box mesh=Box mat=Grey pos=0,0,0.5\n\
+             obj Same mesh=Box mat=Grey pos=2,0,0.5\nobj Pane mesh=Box mat=Glass pos=0,2,0.5\nobj Glow mesh=Box mat=Lamp pos=-2,0,0.5\nobj Lift mesh=Box mat=Grey pos=0,-2,0.5\n\
+             clip Up\ntrack Up Lift.pos linear 0:0,-2,0.5 24:0,-2,2\ncam C pos=0,-6,3 rot=60,0,0\n";
+    let s = kiln_lang::parse(t).unwrap_or_else(|e| panic!("{e:?}"));
+    let how = How::parse(&["bake=light", "keep=Same"]).unwrap();
+    let Err(e) = game::export(&s, "thing", &how, &mut Assets::new(".")) else { panic!("no light without a tracer") };
+    assert!(e.to_string().contains("bake=shade"), "{e}");
+
+    let light = |p: V| [0.5 + 0.1 * p[0], 0.5, 0.3 + 0.5 * p[2]];
+    let bend = |c: f32| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    let mut trace = |s: &ir::Scene, _: f64, b: &game::Beams, _: &mut Assets| {
+        assert_eq!(b.rays.len(), (b.n + 1) * (b.n + 1));
+        // the glass and all that stands still, but neither the lift nor what was there before
+        let still: Vec<&ir::Object> = s.objects.iter().filter(|o| matches!(o.kind, ir::ObjKind::Mesh(_))).collect();
+        assert_eq!(still.len(), 5);
+        let base = |on: &dyn Fn(V) -> bool| {
+            let o = still.iter().find(|o| {
+                let ir::ObjKind::Mesh(m) = &o.kind else { return false };
+                matches!(&s.mesh(m.mesh).unwrap().src, ir::MeshSrc::Inline(d) if d.prims[0].positions.iter().all(|p| on(*p)))
+            });
+            let ir::ObjKind::Mesh(m) = &o.unwrap().kind else { unreachable!() };
+            let m = s.material(s.mesh(m.mesh).unwrap().mats[0]).unwrap();
+            assert!(m.graph.is_none() && m.specular == 0.0 && m.rough == 1.0);
+            ([m.base[0], m.base[1], m.base[2]], m.emit)
+        };
+        let (floor, grey, glow) = (base(&|p| p[2].abs() < 1e-4), base(&|p| p[0].abs() < 0.6 && p[1].abs() < 0.6), base(&|p| p[0] < -1.0 && p[2] > -1.0 && p[1].abs() < 0.6));
+        let px = (0..b.n * b.n).map(|i| {
+            let k = i / b.n * (b.n + 1) + i % b.n;
+            let four = [k, k + 1, k + b.n + 1, k + b.n + 2].map(|k| b.rays[k]);
+            if four.iter().any(|r| r[1] == [0.0; 3]) {
+                return ([f32::NAN; 3], 0.0);
+            }
+            let p: V = std::array::from_fn(|c| four.iter().map(|r| (r[0][c] + r[1][c] * 1e-3) * 0.25).sum());
+            assert!(p[1] > -1.4 || p[2] < 0.01, "a ray at what moves: {p:?}");
+            let (m, e) = if p[2] < 0.002 { floor } else if p[0] < -1.0 { glow } else { grey };
+            let off = 0.08 * ((i * 7919 % 101) as f32 / 50.0 - 1.0);
+            (std::array::from_fn(|c| m[c] * (light(p)[c] + off) + e[c]), (0.047 * dot(m, [0.2126, 0.7152, 0.0722])).powi(2))
+        });
+        Ok(game::Seen { px: px.collect(), show: Box::new(move |c| c.map(bend)) })
+    };
+    let g = game::export_with(&s, "thing", &how, &mut Assets::new("."), Some(&mut trace)).unwrap_or_else(|e| panic!("{e}"));
+    let f = File { d: gltf::Gltf::from_slice(&g.glb).unwrap(), says: g.says.join("\n") };
+    let (all, flat) = (f.skins(), |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) });
+    let hex = |h: u32| [h >> 16, h >> 8 & 255, h & 255].map(|c| flat(c as f32 / 255.0));
+    let (grey, dim) = (hex(0x808080), [0.2; 3]);
+    for (p, m, e) in [
+        ([-2.8, 2.2, 0.0], hex(0xc04010), [0.0; 3]), ([-2.45, 1.2, 0.0], hex(0x1060a0), [0.0; 3]), ([2.7, -2.0, 0.0], hex(0x1060a0), [0.0; 3]),
+        ([0.5, 0.1, 0.5], grey, [0.0; 3]), ([0.1, 0.1, 1.0], grey, [0.0; 3]), ([2.1, 0.2, 1.0], grey, [0.0; 3]), ([1.5, 0.2, 0.7], grey, [0.0; 3]), ([-2.1, 0.1, 1.0], dim, [0.3, 0.1, 0.0]),
+    ] {
+        let l = at(&all, p);
+        let want: V = std::array::from_fn(|c| m[c] * light(p)[c] + e[c]);
+        assert!(close(l.base, want, 0.02), "{p:?}: {:?} not {want:?}\n{}", l.base, f.says);
+        assert!(l.light == [0.0; 3] && l.metal == 0.0);
+    }
+    // what stands still needs no lamp, the glass and the lift do
+    let (j, _) = json(&g.glb);
+    let lit: Vec<&str> = j["materials"].as_array().unwrap().iter().filter(|m| m["extensions"].get("KHR_materials_unlit").is_none()).map(|m| m["name"].as_str().unwrap()).collect();
+    assert!(lit.len() == 2 && f.says.contains("still need a lamp: Glass, Grey"), "{lit:?} {}", f.says);
+}
+
+/// Leaves that are cut out of a dark picture have painted light too, in their corners: that of both sides, looked at where the picture is
+/// not cut out, and as bright as the scene shows them, which is brighter than the picture.
+#[test]
+fn light_is_painted_on_leaves() {
+    let d = dir("leaves_lit");
+    let on = |u: f32, v: f32| (0.4..0.9).contains(&((u - 0.5).hypot(v - 0.5) * 2.0));
+    let leaf = |x: u32, y: u32| image::Rgba([60, 90, 40, if on((x as f32 + 0.5) / 128.0, (y as f32 + 0.5) / 128.0) { 255 } else { 0 }]);
+    image::RgbaImage::from_fn(128, 128, leaf).save(d.join("leaf.png")).unwrap();
+    let mut t = String::from("mesh Leaf plane size=1\nmat Leaf base=1,1,1 base_tex=leaf.png alpha=mask cull=false\nmat Front base=1,1,1 base_tex=leaf.png alpha=mask cull=true\n");
+    for i in 0..4 {
+        t += &format!("obj L{i} mesh=Leaf mat={} pos={},0,{}\n", ["Leaf", "Front"][i / 3], i * 2, i as f32 * 0.5);
+    }
+    t += "obj Lift mesh=Leaf mat=Leaf pos=0,5,0\nclip Up\ntrack Up Lift.pos linear 0:0,5,0 24:0,5,2\n";
+    let flat = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let own = [60.0f32, 90.0, 40.0].map(|c| flat(c / 255.0));
+    let light = |z: f32, top: bool| if top { 1.0 + 2.0 * z } else { 0.5 };
+    let mut trace = |_: &ir::Scene, _: f64, b: &game::Beams, _: &mut Assets| {
+        let px = (0..b.n * b.n).map(|i| {
+            let k = i / b.n * (b.n + 1) + i % b.n;
+            let four = [k, k + 1, k + b.n + 1, k + b.n + 2].map(|k| b.rays[k]);
+            if four.iter().any(|r| *r != four[0]) || four[0][1] == [0.0; 3] {
+                return ([f32::NAN; 3], 0.0);
+            }
+            let [p, way] = four[0];
+            assert!(p[1] < 1.0, "a ray at what moves: {p:?}");
+            assert!(on(p[0] - (p[0] / 2.0).round() * 2.0 + 0.5, p[1] + 0.5), "a ray through a hole: {p:?}");
+            assert!(way[2].abs() > 0.999 && (p[2] - (p[2] * 2.0).round() / 2.0) * way[2] < 0.0, "{p:?} {way:?}");
+            (own.map(|c| c * light((p[2] * 2.0).round() / 2.0, way[2] < 0.0)), 0.0)
+        });
+        Ok(game::Seen { px: px.collect(), show: Box::new(|c| c.map(|c| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 })) })
+    };
+    let g = game::export_with(&kiln_lang::parse(&t).unwrap(), "thing", &How::parse(&["bake=light"]).unwrap(), &mut Assets::new(&d), Some(&mut trace));
+    let g = g.unwrap_or_else(|e| panic!("{e}"));
+    let f = File { d: gltf::Gltf::from_slice(&g.glb).unwrap(), says: g.says.join("\n") };
+    let (mut corners, mut lamps) = (0, 0);
+    for q in f.d.meshes().flat_map(|m| m.primitives()) {
+        let m = q.material();
+        assert_eq!(m.alpha_mode(), gltf::material::AlphaMode::Mask);
+        if !m.unlit() {
+            lamps += 1;
+            continue;
+        }
+        let i = f.d.views().nth(match m.pbr_metallic_roughness().base_color_texture().unwrap().texture().source().source() {
+            gltf::image::Source::View { view, .. } => view.index(),
+            gltf::image::Source::Uri { .. } => panic!("a picture outside"),
+        });
+        let i = i.unwrap();
+        let pic = image::load_from_memory(&f.d.blob.as_ref().unwrap()[i.offset()..i.offset() + i.length()]).unwrap().to_rgba8();
+        // in the ring, on the right
+        let c = pic.get_pixel(pic.width() * 82 / 100, pic.height() / 2).0;
+        assert!(c[3] == 255 && pic.get_pixel(pic.width() / 2, pic.height() / 2).0[3] == 0);
+        let by = m.pbr_metallic_roughness().base_color_factor();
+        let r = q.reader(|_| f.d.blob.as_deref());
+        for (p, v) in r.read_positions().unwrap().zip(r.read_colors(0).expect("no light").into_rgba_f32()) {
+            let z = p[1];
+            let l = if p[0] > 5.0 { light(z, true) } else { (light(z, true) + light(z, false)) / 2.0 };
+            for k in 0..3 {
+                let (got, want) = (flat(f32::from(c[k]) / 255.0) * by[k] * v[k], own[k] * l);
+                assert!((got / want - 1.0).abs() < 0.05, "{p:?}: {got} not {want}\n{}", f.says);
+            }
+            corners += 1;
+        }
+    }
+    assert!(corners >= 16 && lamps == 1 && f.says.contains("still need a lamp: Leaf"), "{corners} {lamps}\n{}", f.says);
+    assert!(!f.says.contains("brighter than white"), "{}", f.says);
+    std::fs::remove_dir_all(d).ok();
+}
+
+/// A leg two texels thick and a small ball have the light of their own places, not that of what lies beside them on the picture.
+#[test]
+fn small_things_have_light_of_their_own() {
+    let mut t = String::from("mesh Box cube size=1\nmesh Ball sphere r=0.5 seg=48 rings=24\nmesh Post cylinder r=0.5 depth=1\nmesh Floor plane size=6\nmat Grey base=#808080\nobj Floor mesh=Floor mat=Grey\n\
+                              obj Ball mesh=Ball mat=Grey pos=1,1,0.5 scale=0.24,0.24,0.24\nobj Post mesh=Post mat=Grey pos=-1,1,0.7 scale=0.06,0.06,1.4\n");
+    for i in 0..4 {
+        t += &format!("obj Leg{i} mesh=Box mat=Grey pos={},-1,0.2 scale=0.05,0.05,0.4\n", i as f32 * 0.6);
+    }
+    let s = kiln_lang::parse(&t).unwrap_or_else(|e| panic!("{e:?}"));
+    let light = |p: V| [0.5 + 0.15 * p[0], 0.5 + 0.15 * p[1], 0.3 + 0.4 * p[2]];
+    let bend = |c: f32| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    let grey = ((128.0f32 / 255.0 + 0.055) / 1.055).powf(2.4);
+    let mut trace = |_: &ir::Scene, _: f64, b: &game::Beams, _: &mut Assets| {
+        let px = (0..b.n * b.n).map(|i| {
+            let k = i / b.n * (b.n + 1) + i % b.n;
+            let p: V = std::array::from_fn(|c| [k, k + 1, k + b.n + 1, k + b.n + 2].iter().map(|k| b.rays[*k][0][c] * 0.25).sum());
+            let off = 0.08 * ((i * 7919 % 101) as f32 / 50.0 - 1.0);
+            (light(p).map(|l| (l + off) * grey), (0.047 * grey).powi(2))
+        });
+        Ok(game::Seen { px: px.collect(), show: Box::new(move |c| c.map(bend)) })
+    };
+    let g = game::export_with(&s, "thing", &How::parse(&["bake=light"]).unwrap(), &mut Assets::new("."), Some(&mut trace)).unwrap_or_else(|e| panic!("{e}"));
+    let f = File { d: gltf::Gltf::from_slice(&g.glb).unwrap(), says: g.says.join("\n") };
+    let (all, mut bad, mut n) = (f.skins(), vec![], 0);
+    let mut look = |p: V| {
+        let (l, want) = (at(&all, p).base, light(p).map(|l| l * grey));
+        n += 1;
+        if !close(l, want, 0.03) {
+            bad.push(format!("{p:.3?}: {l:.3?} not {want:.3?}"));
+        }
+    };
+    for k in 0..40 {
+        let (a, h) = (k as f32 * 2.4, k as f32 / 39.0 * 1.9 - 0.95);
+        let r = (1.0 - h * h).sqrt();
+        look([1.0 + a.cos() * r * 0.119, 1.0 + a.sin() * r * 0.119, 0.5 + h * 0.119]);
+        look([-1.0 + a.cos() * 0.0299, 1.0 + a.sin() * 0.0299, 0.05 + k as f32 / 40.0 * 1.3]);
+        let ([x, y], leg) = ([[0.025, 0.01], [-0.025, 0.01], [0.01, 0.025], [0.01, -0.025]][k % 4], (k / 4 % 4) as f32 * 0.6);
+        look([leg + x, -1.0 + y, 0.03 + k as f32 / 40.0 * 0.34]);
+    }
+    assert!(bad.is_empty(), "{} of {n}\n{}\n{}", bad.len(), bad[..bad.len().min(30)].join("\n"), f.says);
+}
+
+/// A small ball that is lit from one side, by a tracer that is not sure: it stays round, and one does not see where its pieces meet.
+#[test]
+fn painted_light_has_no_seams() {
+    let t = "mesh Ball sphere r=0.12 seg=48 rings=24\nmesh Floor plane size=6\nmat Grey base=#808080\nobj Floor mesh=Floor mat=Grey pos=0,0,-1\nobj Ball mesh=Ball mat=Grey\n\
+             mesh Post cylinder r=0.03 depth=1 verts=32\nobj Post mesh=Post mat=Grey pos=1,0,0\n";
+    let light = |p: V| if p[2] < -0.9 { 0.5 } else { 0.5 + 0.3 * dot(unit(p), unit([1.0, -0.6, 0.5])) };
+    let grey = 0.2159;
+    let mut trace = |_: &ir::Scene, _: f64, b: &game::Beams, _: &mut Assets| {
+        let px = (0..b.n * b.n).map(|i| {
+            let k = i / b.n * (b.n + 1) + i % b.n;
+            let four = [k, k + 1, k + b.n + 1, k + b.n + 2].map(|k| b.rays[k]);
+            let p: V = std::array::from_fn(|c| four.iter().map(|r| r[0][c] * 0.25).sum());
+            // nobody looks from inside the ball or the post, not from between the corners of a texel either
+            if p[2] > -0.45 && p[2] < 0.45 && four.iter().all(|r| r[1] != [0.0; 3]) {
+                let deep = if p[0] < 0.5 { 0.1195 - dot(p, p).sqrt() } else { 0.0298 - (p[0] - 1.0).hypot(p[1]) };
+                assert!(deep < 0.0, "{p:?} is {deep} inside");
+            }
+            let off = 0.2 * ((i * 7919 % 101) as f32 / 50.0 - 1.0);
+            ([(light(p) + off) * grey; 3], (0.117 * grey).powi(2))
+        });
+        Ok(game::Seen { px: px.collect(), show: Box::new(|c| c.map(|c| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 })) })
+    };
+    let g = game::export_with(&kiln_lang::parse(t).unwrap(), "thing", &How::parse(&["bake=light"]).unwrap(), &mut Assets::new("."), Some(&mut trace));
+    let g = g.unwrap_or_else(|e| panic!("{e}"));
+    let all = File { d: gltf::Gltf::from_slice(&g.glb).unwrap(), says: String::new() }.skins();
+    let see = |p: V| at(&all, p).base[0] / grey;
+    // rings round all three axes, in steps of two degrees
+    let (mut jump, mut off, mut sum) = (0.0f32, 0.0f32, 0.0);
+    for ring in 0..9 {
+        let on = |k: usize| -> V {
+            let ((s, c), h) = ((k as f32 * 2.0 + 0.7).to_radians().sin_cos(), [0.03, 0.5, -0.6][ring / 3]);
+            let r = (1.0f32 - h * h).sqrt();
+            let mut p = [c * r * 0.1195, s * r * 0.1195, h * 0.1195];
+            p.rotate_left(ring % 3);
+            p
+        };
+        for k in 0..180 {
+            let (a, b) = (see(on(k)), see(on(k + 1)));
+            (jump, off, sum) = (jump.max((a - b).abs()), off.max((a - light(on(k))).abs()), sum + (a - light(on(k))).abs() / 1620.0);
+        }
+    }
+    assert!(jump < 0.08 && off < 0.12 && sum < 0.035, "jump {jump}, off {off}, mean {sum}");
+}
+
+/// What is right, what is up and where one stands who looks at a thing from +x, -x, +y, -y and from above.
+const SIDES: [[V; 3]; 5] = [
+    [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+    [[0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]],
+    [[-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
+    [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+];
+
+impl File {
+    /// The flat pictures of `thing`: a skin for each side they are seen from. Every triangle turns its front there.
+    fn flat(&self) -> Vec<(V, Skin)> {
+        let m = self.node("thing_LOD1").mesh().unwrap();
+        let one: M = std::array::from_fn(|c| std::array::from_fn(|r| f32::from(c == r)));
+        assert_eq!(m.primitives().count(), 1, "{}", self.says);
+        let all = self.skin(&m.primitives().next().unwrap(), &one);
+        let mut out: Vec<(V, Skin)> = vec![];
+        for t in &all.tris {
+            let p = t.map(|i| all.p[i as usize]);
+            let n = unit(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+            assert!(t.iter().all(|i| close(all.n[*i as usize], n, 1e-3)), "{n:?} {:?}", t.map(|i| all.n[i as usize]));
+            match out.iter_mut().find(|x| close(x.0, n, 1e-3)) {
+                Some(x) => x.1.tris.push(*t),
+                None => out.push((n, Skin { p: all.p.clone(), n: all.n.clone(), uv: all.uv.clone(), tris: vec![*t], pics: all.pics.clone(), shade: all.shade.clone(), ..all })),
+            }
+        }
+        out
+    }
+}
+
+/// Every side of a block has four colours. The pictures of a block lie on its sides, and each colour is where it was: nothing is
+/// mirrored, upside down or seen from the inside.
+#[test]
+fn a_block_far_away_has_the_right_sides() {
+    let half = [0.5, 0.3, 0.4];
+    let paint = |side: usize, right: bool, up: bool| [(side as f32 + 1.0) / 6.0, f32::from(right), f32::from(up)];
+    let mut p = ir::PrimData::default();
+    let below = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]];
+    for (side, [r, u, f]) in SIDES.iter().chain([&below]).enumerate() {
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let first = p.positions.len() as u32;
+            for (a, b) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+                let (a, b) = ((x + a) as f32 - 1.0, (y + b) as f32 - 1.0);
+                p.positions.push(std::array::from_fn(|k| (r[k] * a + u[k] * b + f[k]) * half[k]));
+                p.normals.push(*f);
+                let [r, g, b] = paint(side, x == 1, y == 1);
+                p.colors.push([r, g, b, 1.0]);
+            }
+            p.indices.extend([0, 1, 2, 0, 2, 3].map(|i| i + first));
+        }
+    }
+    let f = of(&thing("mat Paint base=1,1,1 vcol=true\n", p), &["card"], Path::new("."));
+    let flat = f.flat();
+    assert_eq!((flat.len(), flat.iter().map(|x| x.1.tris.len()).sum::<usize>()), (5, 10), "{}", f.says);
+    for (side, [r, u, n]) in SIDES.iter().enumerate() {
+        let skin = &flat.iter().find(|x| close(x.0, *n, 1e-3)).unwrap().1;
+        for (x, y) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5), (-0.9, 0.9), (0.9, -0.9)] {
+            let l = at(std::slice::from_ref(skin), std::array::from_fn(|k| (r[k] * x + u[k] * y + n[k]) * half[k]));
+            assert!(close(l.base, paint(side, x > 0.0, y > 0.0), 0.02) && close(l.n, *n, 0.02), "side {side} at {x} {y}: {l:?}");
+        }
+    }
+}
+
+/// A ball fills no rectangle: planes that cross in its middle, with a picture for either side. Each shows what a ball shows
+/// there, its colours and the way it bulges, so that a lamp lights it from the right side.
+#[test]
+fn a_ball_far_away_is_still_round() {
+    let f = made("mesh S sphere r=0.5 seg=64 rings=32\nmat D { base = obj + 0.5 } rough=0.7 metal=0\nobj S mesh=S mat=D\n", &["card"]);
+    let flat = f.flat();
+    assert_eq!((flat.len(), flat.iter().map(|x| x.1.tris.len()).sum::<usize>()), (4, 8), "{}", f.says);
+    for (r, u, n) in SIDES[..4].iter().map(|s| (s[0], s[1], s[2])) {
+        let skin = &flat.iter().find(|x| close(x.0, n, 1e-3)).unwrap().1;
+        for (x, y) in [(0.0, 0.0), (0.3, 0.0), (-0.3, 0.0), (0.0, 0.3), (0.0, -0.3), (0.2, 0.25), (-0.25, -0.2)] {
+            let z = (0.25f32 - x * x - y * y).sqrt();
+            let on: V = std::array::from_fn(|k| r[k] * x + u[k] * y + n[k] * z);
+            let l = at(std::slice::from_ref(skin), std::array::from_fn(|k| r[k] * x + u[k] * y));
+            assert!(close(l.base, on.map(|v| v + 0.5), 0.03), "from {n:?} at {x} {y}: {l:?} not {on:?}");
+            assert!(close(l.n, unit(on), 0.05) && (l.rough - 0.7).abs() < 0.03, "from {n:?} at {x} {y}: {l:?} not {:?}", unit(on));
+        }
+        // a lamp far away at +x
+        let lit = |x: f32| at(std::slice::from_ref(skin), std::array::from_fn(|k| r[k] * x)).n[0].max(0.0);
+        if r[0] != 0.0 {
+            assert!(lit(0.35 * r[0]) > 0.6 && lit(-0.35 * r[0]) == 0.0, "{n:?}");
+        }
+    }
+}
+
+/// Where nothing is there is a hole, through the middle of a ring and between the leaves of a picture, and as much is left as there was.
+#[test]
+fn holes_far_away_stay_holes() {
+    // as a game draws it: mixed between texels, then cut
+    let part = |s: &Skin| {
+        let i = s.pics[0].as_ref().unwrap();
+        let (w, h) = (i.width() as f32, i.height() as f32);
+        let uv: Vec<[f32; 2]> = s.tris.iter().flatten().map(|i| s.uv[*i as usize]).collect();
+        let [lo, hi] = [f32::min, f32::max].map(|f| [0, 1].map(|k| uv.iter().map(|u| u[k]).reduce(f).unwrap()));
+        let seen = |x: f32, y: f32| {
+            let (x, y) = ((lo[0] + (hi[0] - lo[0]) * x) * w - 0.5, (lo[1] + (hi[1] - lo[1]) * y) * h - 0.5);
+            let a = |k: f32, l: f32| f32::from(i.get_pixel(((x.floor() + k) as u32).min(i.width() - 1), ((y.floor() + l) as u32).min(i.height() - 1)).0[3]) / 255.0;
+            let (p, q) = (x - x.floor(), y - y.floor());
+            (a(0.0, 0.0) * (1.0 - p) + a(1.0, 0.0) * p) * (1.0 - q) + (a(0.0, 1.0) * (1.0 - p) + a(1.0, 1.0) * p) * q >= 0.5
+        };
+        let n = (0..400 * 400).filter(|k| seen(((k % 400) as f32 + 0.5) / 400.0, ((k / 400) as f32 + 0.5) / 400.0)).count();
+        (n as f32 / 160_000.0, seen(0.5, 0.5))
+    };
+    let f = made("mesh T torus r=0.5 minor=0.06 seg=96\nmat A base=0.5,0.4,0.3\nobj T mesh=T mat=A\n", &["card"]);
+    let q = f.node("thing_LOD1").mesh().unwrap().primitives().next().unwrap();
+    assert!(q.material().alpha_mode() == gltf::material::AlphaMode::Mask && q.material().alpha_cutoff().unwrap_or(0.5) == 0.5);
+    let flat = f.flat();
+    let (now, middle) = part(&flat.iter().find(|x| x.0[2] > 0.9).expect("a ring that lies is seen from above").1);
+    let want = std::f32::consts::PI * (0.56f32.powi(2) - 0.44f32.powi(2)) / 1.12f32.powi(2);
+    assert!((now - want).abs() < 0.03 && !middle, "{now} not {want}");
+
+    // a row of leaves cut out of a picture, as thin as paper
+    let d = dir("leaves");
+    let far = |x: u32, y: u32| ((x as f32 - 127.5) / 128.0).hypot((y as f32 - 127.5) / 128.0);
+    let leaf = |x, y| image::Rgba([60, 160, 40, if (0.4..0.9).contains(&far(x, y)) { 255 } else { 0 }]);
+    image::RgbaImage::from_fn(256, 256, leaf).save(d.join("leaf.png")).unwrap();
+    let mut p = ir::PrimData::default();
+    for i in 0..16 {
+        let first = p.positions.len() as u32;
+        for (a, b) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            p.positions.push([0.0, ((i % 4) as f32 + a) * 0.3, ((i / 4) as f32 + b) * 0.3]);
+            p.normals.push([1.0, 0.0, 0.0]);
+            p.uv0.push([a, b]);
+        }
+        p.indices.extend([0, 1, 2, 0, 2, 3].map(|i| i + first));
+    }
+    let f = of(&thing("mat Leaf base=1,1,1 base_tex=leaf.png alpha=mask cull=false\n", p), &["card"], &d);
+    let want = std::f32::consts::PI * (0.81 - 0.16) / 4.0;
+    for (n, s) in f.flat().iter().filter(|x| x.0[0].abs() > 0.9) {
+        let (now, middle) = part(s);
+        assert!((now - want).abs() < 0.03 && !middle, "from {n:?}: {now} not {want}: {}", f.says);
+    }
+    std::fs::remove_dir_all(d).ok();
+}
+
+/// Forty bushes in a list: their flat pictures are one list more, at the same places. The reply says from where on.
+#[test]
+fn copies_far_away_are_one_list_too() {
+    let d = dir("flat-list");
+    let mut t = String::from("mesh Ball sphere r=0.5 seg=128 rings=64\nmat A base=#408030 rough=0.8\n");
+    (0..40).for_each(|i| t += &format!("obj S{i} mesh=Ball mat=A pos={},{},0.3 rot=0,0,{}\n", i % 8 * 2, i / 8 * 2, i * 9));
+    let (near, far) = (game(&t, &["for=three", "lod=2"], &d), game(&t, &["for=three", "lod=2", "card"], &d));
+    let (near, says) = (near.says.join("\n"), far.says.join("\n"));
+    assert!(!near.contains("flat"), "{near}");
+    let (j, _) = json(&far.glb);
+    let list = |n: &serde_json::Value| n["extensions"]["EXT_mesh_gpu_instancing"]["attributes"].clone();
+    let all: Vec<_> = j["nodes"].as_array().unwrap().iter().filter(|n| list(n).is_object()).collect();
+    let of = all.iter().find(|n| n["extensions"].get("MSFT_lod").is_some()).unwrap();
+    let ids = of["extensions"]["MSFT_lod"]["ids"].as_array().unwrap();
+    assert_eq!(all.len(), 1 + ids.len(), "{says}");
+    assert!(all.iter().all(|n| list(n) == list(of)), "{all:?}");
+    assert_eq!(j["accessors"][list(of)["TRANSLATION"].as_u64().unwrap() as usize]["count"], 40);
+    let last = &j["nodes"][ids.last().unwrap().as_u64().unwrap() as usize];
+    let mesh = &j["meshes"][last["mesh"].as_u64().unwrap() as usize]["primitives"][0];
+    assert_eq!(j["accessors"][mesh["indices"].as_u64().unwrap() as usize]["count"], 24);
+    let from: Vec<f64> = of["extras"]["lod_metres"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    assert!(from.len() == ids.len() && from.is_sorted(), "{from:?}");
+    // a metre on 96 texels, more or less
+    assert!((from.last().unwrap() - 935.0 / 96.0).abs() < 2.0, "{from:?}");
+    assert!(says.contains(&format!("flat pictures (8 triangles) from {:.0} m", from.last().unwrap())), "{says}");
+    std::fs::remove_dir_all(d).ok();
+}
+
+/// What gets no flat pictures says so, and stays as it is.
+#[test]
+fn a_box_is_light_enough() {
+    let t = "mesh B cube size=1\nmat A base=1,0,0\nobj B mesh=B mat=A\n";
+    let f = made(t, &["card"]);
+    assert!(f.names() == ["thing"] && f.says.contains("card: nothing here gets flat pictures"), "{}", f.says);
+}
+
+/// A house has walls that stand and a roof that leans: its pictures lie where they are, and nothing lies across the ridge.
+#[test]
+fn a_roof_far_away_still_leans() {
+    let mut p = ir::PrimData::default();
+    // four corners, seen from outside; four colours keep it from becoming two triangles
+    let mut quad = |c: [V; 4], paint: V| {
+        let n = unit(cross(sub(c[1], c[0]), sub(c[2], c[0])));
+        for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let first = p.positions.len() as u32;
+            for (a, b) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+                let (x, y) = ((i + a) as f32 / 2.0, (j + b) as f32 / 2.0);
+                p.positions.push(std::array::from_fn(|k| (c[0][k] * (1.0 - x) + c[1][k] * x) * (1.0 - y) + (c[3][k] * (1.0 - x) + c[2][k] * x) * y));
+                p.normals.push(n);
+                p.colors.push([paint[0], paint[1], paint[2] + 0.02 * (i + 2 * j) as f32, 1.0]);
+            }
+            p.indices.extend([0, 1, 2, 0, 2, 3].map(|i| i + first));
+        }
+    };
+    let (wall, tile, gable) = ([0.8, 0.7, 0.5], [0.6, 0.1, 0.05], [0.3, 0.5, 0.7]);
+    for s in [1.0, -1.0] {
+        let to = |x: f32, y: f32, z: f32| [x * s, y * s, z];
+        quad([to(-0.4, -0.3, 0.0), to(0.4, -0.3, 0.0), to(0.4, -0.3, 0.5), to(-0.4, -0.3, 0.5)], wall);
+        quad([to(-0.4, -0.3, 0.5), to(0.4, -0.3, 0.5), to(0.4, 0.0, 0.8), to(-0.4, 0.0, 0.8)], tile);
+        quad([to(0.4, -0.3, 0.0), to(0.4, 0.3, 0.0), to(0.4, 0.3, 0.5), to(0.4, -0.3, 0.5)], gable);
+        quad([to(0.4, -0.3, 0.5), to(0.4, 0.3, 0.5), to(0.4, 0.01, 0.79), to(0.4, -0.01, 0.79)], gable);
+    }
+    let f = of(&thing("mat Paint base=1,1,1 vcol=true\n", p), &["card"], Path::new("."));
+    let flat: Vec<Skin> = f.flat().into_iter().map(|x| x.1).collect();
+    assert_eq!(flat.iter().map(|s| s.tris.len()).sum::<usize>(), 12, "{}", f.says);
+    for s in [1.0, -1.0] {
+        for x in [-0.2, 0.1, 0.25] {
+            let (l, r) = (at(&flat, [x, -0.3 * s, 0.2]), at(&flat, [x, -0.15 * s, 0.65]));
+            assert!(close(l.base, wall, 0.08) && close(l.n, [0.0, -s, 0.0], 0.05), "{l:?}");
+            assert!(close(r.base, tile, 0.08) && close(r.n, unit([0.0, -s, 1.0]), 0.05), "{r:?}");
+        }
+        let l = at(&flat, [0.4 * s, 0.05, 0.3]);
+        assert!(close(l.base, gable, 0.08) && close(l.n, [s, 0.0, 0.0], 0.05), "{l:?}");
+    }
+}
+
+/// Flat pictures of things with painted light or shade have it too, and once: they are drawn from the finished materials.
+#[test]
+fn far_away_painted_light_is_there_once() {
+    // a ball between two slabs: it gets less light where it meets them
+    let t = "mesh Box cube size=1\nmesh Ball sphere r=0.4 seg=48 rings=24\nmat Grey base=#808080\nobj Low mesh=Box mat=Grey pos=0,0,0.05 scale=1.2,1.2,0.1\n\
+             obj Ball mesh=Ball mat=Grey pos=0,0,0.5\nobj Up mesh=Box mat=Grey pos=0,0,0.95 scale=1.2,1.2,0.1\n";
+    let side = |f: &File| f.flat().into_iter().find(|x| x.0[0] > 0.9).unwrap().1;
+    let on_ball = |y: f32, z: f32| [(0.16 - y * y - z * z).sqrt(), y, 0.5 + z];
+    let places = [(0.0, 0.0), (0.0, -0.2), (0.0, 0.2), (0.15, -0.25), (-0.2, 0.25), (0.0, -0.3), (0.1, 0.3)];
+    let look = |s: &Skin, p: V| {
+        let x = s.p[s.tris[0][0] as usize][0];
+        at(std::slice::from_ref(s), [x, p[1], p[2]])
+    };
+    let (plain, both) = (made(t, &["card"]), made(t, &["card", "bake=shade"]));
+    let (near, card, had) = (dark(&both), side(&both), side(&plain));
+    assert!(had.shade.is_none(), "{}", plain.says);
+    let (uv, mut i) = card.shade.clone().unwrap_or_else(|| panic!("no shade on the flat pictures\n{}", both.says));
+    i.pixels_mut().for_each(|p| p.0[1] = p.0[0]);
+    let dim = Skin { uv, mr: [1.0; 2], pics: [None, Some(i), None, None], shade: None, p: card.p.clone(), n: card.n.clone(), tris: card.tris.clone(), ..card };
+    // the colour has what the ball keeps from itself already: with the shade it is as dark as the darker of the two, not as both
+    let (mut bad, mut least) = (vec![], 1.0f32);
+    for (y, z) in places {
+        let p = on_ball(y, z);
+        let (was, now, shade) = (look(&had, p).base[0], look(&card, p).base[0], look(&dim, p).rough);
+        let (all, want) = (now / 0.2159 * shade, at(&near, p).rough.min(now / 0.2159));
+        least = least.min(shade);
+        if (was - now).abs() > 0.01 || (all - want).abs() > 0.08 {
+            bad.push(format!("{y} {z}: colour {was} {now}, shade {shade}, together {all} not {want}"));
+        }
+    }
+    assert!(bad.is_empty() && least < 0.85, "{least}\n{}\n{}", bad.join("\n"), both.says);
+
+    // all light: the pictures have it and need no lamp, nor normals
+    let light = |p: V| [0.4 + 0.5 * p[2], 0.5, 0.9 - 0.5 * p[2]];
+    let mut trace = |_: &ir::Scene, _: f64, b: &game::Beams, _: &mut Assets| {
+        let px = (0..b.n * b.n).map(|i| {
+            let r = b.rays[i / b.n * (b.n + 1) + i % b.n];
+            (light(r[0]).map(|l| l * 0.2159), 0.0)
+        });
+        Ok(game::Seen { px: px.collect(), show: Box::new(|c| c.map(|c| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 })) })
+    };
+    let mut lit = |t: &str| {
+        let g = game::export_with(&kiln_lang::parse(t).unwrap(), "thing", &How::parse(&["card", "bake=light"]).unwrap(), &mut Assets::new("."), Some(&mut trace));
+        let g = g.unwrap_or_else(|e| panic!("{e}"));
+        File { d: gltf::Gltf::from_slice(&g.glb).unwrap(), says: g.says.join("\n") }
+    };
+    let f = lit(t);
+    let m = f.node("thing_LOD1").mesh().unwrap().primitives().next().unwrap().material();
+    assert!(m.unlit() && m.normal_texture().is_none() && m.occlusion_texture().is_none(), "{}", f.says);
+    let card = side(&f);
+    for (y, z) in places {
+        let p = on_ball(y, z);
+        let (l, want) = (look(&card, p).base, light(p).map(|l| l * 0.2159));
+        assert!(close(l, want, 0.02), "{y} {z}: {l:?} not {want:?}\n{}", f.says);
+    }
+
+    // leaves have their light in their corners, cut out of a picture or not, so all of it is painted and there is a flat picture
+    for mat in ["base=#208020 alpha=mask", "base=#208020 translucency=0.5"] {
+        let f = lit(&format!("{t}mat Leaf {mat} cull=false\nmesh Leaf plane size=0.5\nobj Leaf mesh=Leaf mat=Leaf pos=0,0,1.2\n"));
+        assert!(f.d.materials().all(|m| m.unlit()) && f.says.contains("nothing needs a lamp"), "{mat}\n{}", f.says);
+        assert!(f.node("thing_LOD1").mesh().unwrap().primitives().all(|p| p.material().unlit()), "{mat}\n{}", f.says);
+    }
 }

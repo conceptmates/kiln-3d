@@ -1,5 +1,5 @@
 //! Changing and removing simulation lines and camera moves. `body`, `cloth`, `joint`, `particles` and `physics` stand once
-//! for each thing and have a [`Key`]. `force`, `rule` and `move` may stand several times, so an edit line is matched to the
+//! for each thing and have a [`Key`]. `force`, `rule`, `wave` and `move` may stand several times, so an edit line is matched to the
 //! line of the same kind on the same thing ([`same`]); before, it was added beside it and both counted.
 use crate::text::{self, Key, Tok};
 use kiln_lang::keys::{shape, Shape, SHAPES};
@@ -62,8 +62,8 @@ fn clear(i: usize, no: usize, lines: &mut Lines) {
     lines[i].1 = Some(no);
 }
 
-/// `rm body Ball`, `rm force P [vortex]`, `rm rule P [size]`, `rm move Cam [orbit]`, `rm physics`: `true` when `args[*i]`
-/// was such a word and a line went.
+/// `rm body Ball`, `rm force P [vortex]`, `rm rule P [size]`, `rm move Cam [orbit]`, `rm wave Sea [2]`, `rm physics`:
+/// `true` when `args[*i]` was such a word and a line went.
 pub(crate) fn rm(
     w: &str,
     args: &[Tok],
@@ -83,14 +83,18 @@ pub(crate) fn rm(
         return false;
     };
     if once(w) {
-        let Some(j) = index.remove(&Key::Rig(w.into(), n, String::new())) else {
+        let Some(j) = index.remove(&Key::Rig(w.into(), n.clone(), String::new())) else {
             return false;
         };
         clear(j, no, lines);
+        if w == "water" {
+            // without their sea these say nothing
+            rest(&n, |w| matches!(w, "wave" | "float"), no, lines, index);
+        }
         *i += 2;
         return true;
     }
-    let all: Vec<(usize, String)> = lines
+    let mut all: Vec<(usize, String)> = lines
         .iter()
         .enumerate()
         .filter_map(|(j, l)| Some((j, part(&l.0)?)))
@@ -99,6 +103,10 @@ pub(crate) fn rm(
         .collect();
     if all.is_empty() {
         return false;
+    }
+    if w == "wave" {
+        // waves go by their order
+        all.iter_mut().enumerate().for_each(|(k, a)| a.1 = (k + 1).to_string());
     }
     let sub = args.get(*i + 2).map(|t| t.text.to_lowercase());
     let sub = sub.filter(|s| all.iter().any(|a| a.1 == *s));
@@ -111,28 +119,38 @@ pub(crate) fn rm(
     true
 }
 
-/// Object `n` goes: so does what makes it fall, hang, spray or move, and joints that hold something to it.
+/// What stands beside the lines a thing has once: those it may have several of, and what holds something to it
+/// (`joint Lamp to=n`, `float Boat on=n`); `of` says which words.
+fn rest(n: &str, of: impl Fn(&str) -> bool, no: usize, lines: &mut Lines, index: &mut HashMap<Key, usize>) {
+    for j in 0..lines.len() {
+        let t = text::tokens(&lines[j].0);
+        let kw = t.first().map_or("", |t| t.text.as_str());
+        let key = match kw {
+            "joint" => "to",
+            "float" => "on",
+            _ => "",
+        };
+        let holds = |t: &Tok| text::kv(&t.text).is_some_and(|(k, v)| k == key && text::unquote(v) == n);
+        let to = !key.is_empty() && of(kw) && t.iter().any(holds);
+        if to {
+            if let Some(k) = text::key(&t) {
+                index.remove(&k);
+            }
+        }
+        if to || part(&lines[j].0).is_some_and(|p| of(&p.0) && p.1 == n) {
+            clear(j, no, lines);
+        }
+    }
+}
+
+/// Object `n` goes: so does what makes it fall, hang, spray or move, joints that hold something to it, and what floats on it.
 pub(crate) fn rm_obj(n: &str, no: usize, lines: &mut Lines, index: &mut HashMap<Key, usize>) {
     for w in SHAPES.iter().map(|s| s.0).filter(|w| once(w)) {
         if let Some(j) = index.remove(&Key::Rig(w.into(), n.into(), String::new())) {
             clear(j, no, lines);
         }
     }
-    for j in 0..lines.len() {
-        let t = text::tokens(&lines[j].0);
-        let to = t.first().is_some_and(|t| t.text == "joint")
-            && t.iter().any(|t| {
-                text::kv(&t.text).is_some_and(|(k, v)| k == "to" && text::unquote(v) == n)
-            });
-        if to {
-            if let Some(k) = text::key(&t) {
-                index.remove(&k);
-            }
-        }
-        if to || part(&lines[j].0).is_some_and(|p| p.1 == n) {
-            clear(j, no, lines);
-        }
-    }
+    rest(n, |_| true, no, lines, index);
 }
 
 /// A line for each particle system that the world's wind blows past: without drag nothing holds on to the air.

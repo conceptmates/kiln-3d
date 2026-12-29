@@ -173,6 +173,72 @@ impl Sum {
     }
 }
 
+/// Samples of one go of [`Session::along`], and how many a texel gets at most.
+const GO: u32 = 32;
+const MOST: u32 = 1024;
+
+impl Session {
+    /// What comes back along rays into `scene` at a frame of it, from the path tracer: a scene of its own, gone afterwards. After `secs`
+    /// seconds no new samples begin.
+    pub fn along(&mut self, scene: &kiln_ir::Scene, frame: f64, beams: &kiln_io::game::Beams, assets: &mut Assets, secs: f64) -> Result<kiln_io::game::Seen> {
+        let n = beams.n;
+        // of the picture, right and up are x and z, and into it goes y; its table begins at the bottom
+        let entry = |[o, d]: [[f32; 3]; 2]| {
+            let on = if d == [0.0; 3] { 0.0 } else { 1.0 };
+            [[o[0], o[2], o[1], 1.0], [d[0], d[2], d[1], on]]
+        };
+        let rays = beams.rays.chunks(n + 1).rev().flatten().map(|r| entry(*r)).collect();
+        let mut src = IrSource::new(scene, assets, &IrOptions { levels: false, ..Default::default() })?;
+        src.look_along(rays);
+        let shot = self.upload(Src::Ir(Box::new(src)))?;
+        let (was, eye) = (self.active, self.camera_override);
+        let shot = self.push_shot(shot);
+        let r = self.gather(frame, n as u32, secs);
+        self.camera_override = eye;
+        self.unload(shot)?;
+        if let Some(i) = was {
+            self.set_active(i);
+        }
+        r
+    }
+
+    fn gather(&mut self, frame: f64, n: u32, secs: f64) -> Result<kiln_io::game::Seen> {
+        let t0 = Instant::now();
+        self.set_time(frame / self.timeline()?.fps.max(1e-6))?;
+        self.set_camera_override(Some(Camera {
+            pos: Vec3::ZERO,
+            target: Vec3::Y,
+            up: Vec3::Z,
+            // the rays begin close before what they are to see
+            z_near: 0.0,
+            projection: jolteon_ir::CameraProjection::Rays { size: [n + 1; 2] },
+            ..Camera::default()
+        }));
+        let req = RenderRequest { denoise: kiln_ir::Denoise::Off, ..RenderRequest::pt(n, n, GO) };
+        let mut sum = vec![(Vec3::ZERO, 0.0f32); (n * n) as usize];
+        let mut goes = 0;
+        while goes < 2 || (goes * GO < MOST && t0.elapsed().as_secs_f64() < secs) {
+            let (new, _) = self.trace_raw(&req, grain(f64::from(goes)), &[])?;
+            sum.par_iter_mut().zip(new.beauty.par_iter().zip(&new.variance)).for_each(|(s, (c, v))| *s = (s.0 + *c, s.1 + *v));
+            goes += 1;
+        }
+        let k = 1.0 / goes as f32;
+        let px = sum.into_iter().map(|(c, v)| ((c * k).to_array(), v * k * k)).collect();
+        let scene = &self.shot(self.active_index()?)?.scene;
+        let (c, lut) = (req.config(scene), scene.kiln_lut.clone());
+        let show = move |c: [f32; 3], cfg: &RenderConfig| {
+            let c = Vec3::new(c[0], c[1], c[2]) * cfg.exposure_ev.exp2();
+            let c = match cfg.kiln_look.filter(|_| cfg.tonemap == ToneMapper::Agx) {
+                Some(look) => jolteon_cpu::agx_exact::agx(c, Some(look)),
+                None => jolteon_cpu::postfx::apply_tonemap(c, cfg.tonemap),
+            };
+            let c = [c.x, c.y, c.z].map(jolteon_ir::math::linear_to_srgb);
+            lut.as_ref().map_or(c, |l| l.at(c)).map(|v| v.clamp(0.0, 1.0))
+        };
+        Ok(kiln_io::game::Seen { px, show: Box::new(move |v| show(v, &c)) })
+    }
+}
+
 /// A number that looks like chance, another one for every `n` (splitmix64).
 fn scattered(n: u64) -> u64 {
     let n = n.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -511,7 +577,12 @@ impl Shot {
                 o.visible = *v;
             }
         }
-        let paths = crate::particles::paths(self.source.clouds(), 0.5 * (t + u), u - t, 1024)?;
+        let mut paths = crate::particles::paths(self.source.clouds(), 0.5 * (t + u), u - t, 1024)?;
+        paths.extend(crate::liquid::paths(self.source.liquid(), f as f64, u - t, 1024).map_err(input_err)?);
+        if !self.source.seas().is_empty() {
+            let (eye, aspect) = (eye.or(here.camera).unwrap_or(self.scene.camera), size[0] as f32 / size[1].max(1) as f32);
+            paths.extend(crate::water::paths(self.source.seas(), 0.5 * (t + u), u - t, &eye, aspect));
+        }
         let cam = eye.unwrap_or(self.scene.camera);
         let way = |s: &Self, to: &FrameDeltas| {
             let spec = &s.source.get().snapshot().deform;

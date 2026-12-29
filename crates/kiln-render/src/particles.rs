@@ -6,7 +6,7 @@ use crate::error::{input_err, Result};
 use crate::source::SceneSnapshot;
 use jolteon_gpu::upload::{kiln_oct_encode, GpuVertex};
 use jolteon_gpu::{GpuContext, MeshCopy, ResidentScene};
-use jolteon_ir::{Camera, Mesh, SceneObject, Vec2, Vec3};
+use jolteon_ir::{Camera, Mesh, SceneObject, Vec3};
 use kiln_io::cloud::{Cloud, FrameOut, InstanceStep, View};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -63,26 +63,7 @@ pub(crate) fn bind(
             let Some(&oi) = objects_of(cloud.host).first() else {
                 continue; // hidden
             };
-            let s = &mut snap.scene;
-            let old = &s.meshes[s.objects[oi].mesh_idx];
-            let mat = old.tri_materials.first().copied().unwrap_or(0);
-            let n = (cloud.quads_each() * cloud.peak()).max(1);
-            let mut m = Mesh {
-                name: old.name.clone(),
-                positions: vec![Vec3::ZERO; 4 * n],
-                normals: vec![Vec3::Z; 4 * n],
-                uvs: vec![Vec2::default(); 4 * n],
-                indices: Vec::with_capacity(2 * n),
-                tri_materials: vec![mat; 2 * n],
-                ..Mesh::default()
-            };
-            for q in 0..n as u32 {
-                let a = 4 * q;
-                m.indices.extend([[a, a + 1, a + 2], [a, a + 2, a + 3]]);
-            }
-            m.bounds = old.bounds;
-            s.objects[oi].mesh_idx = push(s, m);
-            snap.dynamic[oi] = true;
+            quad_mesh(snap, oi, (cloud.quads_each() * cloud.peak()).max(1));
             Draw::Quads(oi)
         } else {
             let mut all = vec![];
@@ -143,6 +124,27 @@ pub(crate) fn bind(
         out.push(Bound { cloud, draw });
     }
     out
+}
+
+/// Give object `oi` a mesh with room for `n` quads.
+pub(crate) fn quad_mesh(snap: &mut SceneSnapshot, oi: usize, n: usize) {
+    let s = &mut snap.scene;
+    let old = &s.meshes[s.objects[oi].mesh_idx];
+    let mat = old.tri_materials.first().copied().unwrap_or(0);
+    let mut m = Mesh {
+        name: old.name.clone(),
+        positions: vec![Vec3::ZERO; 4 * n],
+        indices: Vec::with_capacity(2 * n),
+        tri_materials: vec![mat; 2 * n],
+        ..Mesh::default()
+    };
+    for q in 0..n as u32 {
+        let a = 4 * q;
+        m.indices.extend([[a, a + 1, a + 2], [a, a + 2, a + 3]]);
+    }
+    m.bounds = old.bounds;
+    s.objects[oi].mesh_idx = push(s, m);
+    snap.dynamic[oi] = true;
 }
 
 fn push(s: &mut jolteon_ir::Scene, m: Mesh) -> usize {
@@ -327,7 +329,7 @@ pub(crate) fn seen(time: f64, c: &Camera, height: u32) -> Seen {
     )
 }
 
-fn view(c: &Camera) -> View {
+pub(crate) fn view(c: &Camera) -> View {
     let fwd = (c.target - c.pos).normalize();
     let mut right = fwd.cross(c.up).normalize();
     if !right.x.is_finite() || right.len_sq() < 0.5 {
@@ -369,7 +371,7 @@ pub(crate) fn paths(all: &[Bound], time: f64, len: f64, max: usize) -> Result<Ve
 }
 
 /// Write the particles of `time` (seconds) as `cam` sees them in a picture `height` pixels high. With a `shutter`
-/// (seconds) they get their steps for [`ResidentScene::move_particles`] too.
+/// (seconds) they get their steps for [`ResidentScene::move_particles`] too (the old ones are cleared by the caller).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update(
     ctx: &GpuContext,
@@ -382,7 +384,6 @@ pub(crate) fn update(
     height: u32,
 ) -> Result<()> {
     let v = view(cam);
-    r.clear_steps();
     let mut protos: Vec<usize> = vec![];
     let mut sets: Vec<Set> = vec![];
     let mut slots = 0;
@@ -529,6 +530,7 @@ pub(crate) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jolteon_ir::Vec2;
 
     /// A coarser version stays within the distance it states, keeps its materials and loses most triangles.
     #[test]

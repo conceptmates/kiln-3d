@@ -30,7 +30,7 @@ pub struct Look {
     pub risk: &'static str,
     /// Lines that switch the main effect off in the look's own scene (the control picture).
     pub without: Vec<String>,
-    /// Hide the target's own lamps?
+    /// Hide the target's own lamps? If not (`lamps: keep`, signs and street lamps at night), only its suns go.
     pub hide_lamps: bool,
     /// It is night: daylight goes (suns, large area lamps), the scene's own small lamps stay.
     pub night: bool,
@@ -285,20 +285,19 @@ pub fn use_look(
     // a room: the walls stop lamps and sun that stand outside
     let indoors = v.open < 0.25;
     let mut own_lamp = false;
-    if look.hide_lamps || look.night {
-        for o in &s.objects {
-            let ObjKind::Light(li) = &o.kind else {
-                continue;
-            };
-            let day = li.kind == LightKind::Sun
-                || li.kind == LightKind::Area && li.size[0].max(li.size[1]) > 0.4 * to.r;
-            if look.night && !day {
-                own_lamp |= o.visible && !o.name.starts_with("Look");
-                continue;
-            }
-            if o.visible && !o.name.starts_with("Look") && !o.name.is_empty() {
-                out.push(format!("light {} hide=on", q(&o.name)));
-            }
+    for o in &s.objects {
+        let ObjKind::Light(li) = &o.kind else {
+            continue;
+        };
+        let sun = li.kind == LightKind::Sun;
+        let day = sun || li.kind == LightKind::Area && li.size[0].max(li.size[1]) > 0.4 * to.r;
+        let theirs = o.visible && !o.name.starts_with("Look");
+        if look.night && !day {
+            own_lamp |= theirs;
+            continue;
+        }
+        if theirs && !o.name.is_empty() && (look.hide_lamps || look.night || sun) {
+            out.push(format!("light {} hide=on", q(&o.name)));
         }
     }
     if own_lamp {
@@ -605,7 +604,7 @@ fn inside(v: &View, to: &Stage, line: &str, name: &str) -> Result<String, String
     Ok(with(&[("rot", r)]))
 }
 
-/// The look's world; fog thins with the size of the place, an HDRI makes way.
+/// The look's world; fog thins with the size of the place, an HDRI or a real sky makes way (a photo is the place itself).
 fn world(line: &str, own: &Scene, s: &Scene, k: f32, indoors: bool) -> String {
     let mut out: Vec<String> = vec![];
     for t in kiln_lang::edit::tokens(line) {
@@ -623,6 +622,9 @@ fn world(line: &str, own: &Scene, s: &Scene, k: f32, indoors: bool) -> String {
     }
     if s.world.hdri.is_some() {
         out.push("hdri=\"\"".into());
+    }
+    if s.world.sky.is_some() {
+        out.push("sky=false".into());
     }
     out.join(" ")
 }

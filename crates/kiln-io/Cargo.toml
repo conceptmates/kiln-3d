@@ -25,6 +25,8 @@ kiln-rig = { path = "../kiln-rig" }
 # the renderer's own AgX, to read it backwards for photos (`pano`)
 jolteon-cpu = { path = "../../vendor/jolteon/crates/jolteon-cpu" }
 jolteon-ir = { path = "../../vendor/jolteon/crates/jolteon-ir" }
+# `float` lines: where a thing on the water is
+kiln-water = { path = "../kiln-water" }
 serde_json = { version = "1", features = ["raw_value"] }
 # `tex` lines: generated images written as PNG (MIT/Apache-2.0)
 png = "0.18"

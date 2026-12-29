@@ -500,6 +500,28 @@ fn written(s: &Scene) -> String {
             d.subsurface_anisotropy,
             f
         );
+        if let Some(l) = &m.layers {
+            let d = kiln_ir::Layers::default();
+            // what a line may not have without its layer is not written without it
+            nd!(kv, "clearcoat_color", l.coat_color, d.coat_color, |v: &[f32; 3]| nums(v));
+            nd!(kv, "clearcoat_ior", l.coat_ior, d.coat_ior, f);
+            if let Some(x) = &l.coat_dark {
+                kv.push(("clearcoat_dark".into(), f(x)));
+            }
+            nd!(kv, "sheen", l.sheen, d.sheen, f);
+            if l.sheen != 0.0 {
+                nd!(kv, "sheen_rough", l.sheen_rough, d.sheen_rough, f);
+                nd!(kv, "sheen_color", l.sheen_color, d.sheen_color, |v: &[f32; 3]| nums(v));
+            }
+            nd!(kv, "film", l.film, d.film, f);
+            if l.film != 0.0 {
+                nd!(kv, "film_ior", l.film_ior, d.film_ior, f);
+                nd!(kv, "film_weight", l.film_weight, d.film_weight, f);
+            }
+            nd!(kv, "dispersion", l.dispersion, d.dispersion, f);
+            nd!(kv, "diffuse_rough", l.diffuse_rough, d.diffuse_rough, f);
+            nd!(kv, "glass_depth", l.glass_depth, d.glass_depth, f);
+        }
         if let Some(v) = &m.volume {
             let d = kiln_ir::Volume::default();
             kv.push(("volume".into(), f(&v.density)));
@@ -733,6 +755,7 @@ fn written(s: &Scene) -> String {
     p.out += &crate::parse::particles::print(s);
     p.out += &crate::parse::smoke::print(s);
     p.out += &crate::parse::liquid::print(s);
+    p.out += &crate::parse::water::print(s);
     p.out += &crate::code::print(s);
     let _ = p.s;
     p.out
