@@ -659,7 +659,7 @@ pub fn film(file: &str) -> bool {
 
 /// The YUV matrix to read a film with that names none, as players do: BT.709 from 720 lines on, BT.601 below. ffmpeg takes BT.601 for
 /// all of them, and red comes out orange. `None`: the film says it, or its pictures are RGB.
-pub(crate) fn unsaid(path: &Path) -> Option<&'static str> {
+pub fn unsaid(path: &Path) -> Option<&'static str> {
     let ask = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height,pix_fmt,color_space", "-of", "default=nw=1"];
     let o = std::process::Command::new("ffprobe").args(ask).arg(path).output().ok()?;
     let o = String::from_utf8_lossy(&o.stdout);

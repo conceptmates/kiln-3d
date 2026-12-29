@@ -27,13 +27,22 @@ fn ratio(s: &str) -> Option<f64> {
     (v.is_finite() && v > 0.0).then_some(v)
 }
 
-impl Video {
-    /// Open the frames `frames` (counted at the clip's rate; `None`: all).
-    pub fn open(path: &Path, frames: Option<[usize; 2]>) -> Result<Video, Error> {
+/// What a clip says of itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clip {
+    /// Its size, upright.
+    pub full: [usize; 2],
+    pub fps: f64,
+    /// Seconds, 0 when it does not say.
+    pub long: f64,
+}
+
+impl Clip {
+    pub fn of(path: &Path) -> Result<Clip, Error> {
         if !path.is_file() {
             return Err(Error::new("E_IO", format!("no file {}", path.display()), ""));
         }
-        let entries = "stream=width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation:stream_tags=rotate";
+        let entries = "format=duration:stream=width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation:stream_tags=rotate";
         let args = ["-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "json"];
         let o = Command::new("ffprobe").args(args).arg(path).output().map_err(|e| run("ffprobe", e))?;
         let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
@@ -52,6 +61,15 @@ impl Video {
             0 => [w as usize, h as usize],
             _ => [h as usize, w as usize],
         };
+        let long = v["format"]["duration"].as_str().and_then(|t| t.parse().ok()).unwrap_or(0.0);
+        Ok(Clip { full, fps, long })
+    }
+}
+
+impl Video {
+    /// Open the frames `frames` (counted at the clip's rate; `None`: all).
+    pub fn open(path: &Path, frames: Option<[usize; 2]>) -> Result<Video, Error> {
+        let Clip { full, fps, .. } = Clip::of(path)?;
         let k = (SIDE as f64 / full[0].max(full[1]) as f64).min(1.0);
         let even = |n: usize| ((n as f64 * k / 2.0).round() as usize * 2).max(2);
         let (w, h) = (even(full[0]), even(full[1]));

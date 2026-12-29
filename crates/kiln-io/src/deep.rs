@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Hyperbond Studio Pte. Ltd.
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! How far away things stand in a real picture, from a depth picture that another program made (MoGe, Depth Pro, a phone, ..), and
-//! what a render does otherwise. Kiln brings no such program.
+//! How far away things stand in a real picture, from a depth picture that `kiln ref` or another program made (MoGe, Depth Pro, a phone,
+//! ..), and what a render does otherwise.
 //!
 //! Such depth has the right proportions and often the wrong size: a squirrel's view comes out several times too large. So
 //! [`Deep::text`] gives proportions, and a comparison first takes the one factor out that fits best.
@@ -16,18 +16,20 @@ pub struct Deep {
     pub z: Vec<f32>,
     /// Degrees the picture is wide, if the file says it.
     pub fov: Option<f32>,
+    /// Up in the camera's right, up and ahead, if the file says it (`kiln ref` writes it).
+    pub up: Option<[f64; 3]>,
 }
 
 /// A distance over this is sky: the renderer writes 1e10 where nothing is.
 const SKY: f32 = 1e9;
 
 impl Deep {
-    fn new(w: usize, h: usize, z: Vec<f32>, fov: Option<f32>) -> Result<Deep, String> {
+    pub fn new(w: usize, h: usize, z: Vec<f32>, fov: Option<f32>) -> Result<Deep, String> {
         if w < 16 || h < 9 || z.len() != w * h {
             return Err(format!("{w}x{h} is no depth picture"));
         }
         let z = z.into_iter().map(|x| if x.is_finite() && x > 0.0 && x < SKY { x } else { f32::NAN }).collect();
-        Ok(Deep { w, h, z, fov })
+        Ok(Deep { w, h, z, fov, up: None })
     }
 
     /// Reads `.npz` or `.npy` (an array `depth`, and `fovx` in degrees), a `Depth` layer of an `.exr`, or a grey PNG of 16 bits whose black
@@ -40,8 +42,10 @@ impl Deep {
             "npz" => {
                 let z = unzip(&b, "depth.npy").and_then(|b| npy(&b)).map_err(said)?;
                 let fov = unzip(&b, "fovx.npy").and_then(|b| npy(&b)).ok().and_then(|f| f.1.first().copied()).filter(|f| (1.0..179.0).contains(f));
+                let up = unzip(&b, "up.npy").and_then(|b| npy(&b)).ok().and_then(|u| <[f32; 3]>::try_from(u.1).ok()).map(|u| u.map(f64::from));
+                let up = up.filter(|u| (u.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() < 0.01);
                 let (w, h) = size(&z.0).map_err(said)?;
-                Deep::new(w, h, z.1, fov).map_err(said)
+                Ok(Deep { up, ..Deep::new(w, h, z.1, fov).map_err(said)? })
             }
             "npy" => {
                 let z = npy(&b).map_err(said)?;
@@ -69,6 +73,73 @@ impl Deep {
                 Deep::new(w, h, i.into_raw().into_iter().map(of).collect(), None).map_err(said)
             }
         }
+    }
+
+    /// As an `.npz` that [`Deep::read`] takes, and numpy too: `depth`, `fovx` and `up`.
+    ///
+    /// ```
+    /// use kiln_io::deep::Deep;
+    /// let z = (0..160 * 90).map(|i| if i < 320 { f32::NAN } else { i as f32 }).collect();
+    /// let d = Deep { up: Some([0.0, 0.6, 0.8]), ..Deep::new(160, 90, z, Some(54.4)).unwrap() };
+    /// let f = std::env::temp_dir().join(format!("kiln-npz-{}.npz", std::process::id()));
+    /// std::fs::write(&f, d.npz()).unwrap();
+    /// let b = Deep::read(&f, None, false).unwrap();
+    /// std::fs::remove_file(&f).unwrap();
+    /// assert!(b.w == 160 && b.z[319].is_nan() && b.z[320..] == d.z[320..] && b.fov == d.fov);
+    /// assert!(b.up.unwrap().iter().zip([0.0, 0.6, 0.8]).all(|(a, b)| (a - b).abs() < 1e-6));
+    /// ```
+    pub fn npz(&self) -> Vec<u8> {
+        use std::io::Write;
+        let array = |shape: String, v: &[f32]| {
+            let mut head = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({shape}), }}");
+            // numpy lets the numbers begin at a multiple of 64
+            head += &" ".repeat(63 - (10 + head.len()) % 64);
+            head.push('\n');
+            let mut b = b"\x93NUMPY\x01\x00".to_vec();
+            b.extend((head.len() as u16).to_le_bytes());
+            b.extend(head.as_bytes());
+            b.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+            b
+        };
+        let mut files = vec![("depth.npy", array(format!("{}, {}", self.h, self.w), &self.z))];
+        if let Some(f) = self.fov {
+            files.push(("fovx.npy", array(String::new(), &[f])));
+        }
+        if let Some(u) = self.up {
+            files.push(("up.npy", array("3,".into(), &u.map(|x| x as f32))));
+        }
+        let (mut out, mut list) = (vec![], vec![]);
+        for (name, b) in &files {
+            let mut crc = flate2::Crc::new();
+            crc.update(b);
+            let mut z = flate2::write::DeflateEncoder::new(vec![], flate2::Compression::fast());
+            // writing to memory does not fail
+            let packed = z.write_all(b).and_then(|()| z.finish()).unwrap_or_default();
+            let at = out.len() as u32;
+            // what both lists of a zip say of a file: version, flags, deflated, 1 January 1980, sums and sizes
+            let mut same = vec![20, 0, 0, 0, 8, 0, 0, 0, 33, 0];
+            for n in [crc.sum(), packed.len() as u32, b.len() as u32] {
+                same.extend(n.to_le_bytes());
+            }
+            same.extend((name.len() as u16).to_le_bytes());
+            same.extend([0, 0]);
+            out.extend(b"PK\x03\x04");
+            out.extend(&same);
+            out.extend(name.as_bytes());
+            out.extend(&packed);
+            list.extend(b"PK\x01\x02\x14\x00");
+            list.extend(&same);
+            list.extend([0u8; 10]);
+            list.extend(at.to_le_bytes());
+            list.extend(name.as_bytes());
+        }
+        let (n, at, long) = (files.len() as u16, out.len() as u32, list.len() as u32);
+        out.extend(list);
+        out.extend(b"PK\x05\x06\x00\x00\x00\x00");
+        out.extend([n.to_le_bytes(), n.to_le_bytes()].concat());
+        out.extend([long.to_le_bytes(), at.to_le_bytes()].concat());
+        out.extend([0, 0]);
+        out
     }
 
     fn at(&self, x: f32, y: f32) -> f32 {

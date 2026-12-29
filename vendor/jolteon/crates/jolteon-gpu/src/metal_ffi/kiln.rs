@@ -18,15 +18,15 @@ use super::{
 };
 use crate::upload::{BlasMeshDesc, TlasInstanceDesc};
 use jolteon_ir::Mat4;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
+use std::sync::{Once, OnceLock};
 
 /// MSL source of Kiln's kernels (deform, FXAA, accumulation, bloom, DOF), ports of `vulkan/kiln/*.slang`.
 const KILN_MSL: &str = include_str!("kiln.metal");
 
-#[cfg(feature = "oidn")]
 extern "C" {
     fn object_getClass(object: Id) -> Id;
     fn class_getInstanceMethod(class: Id, name: Sel) -> *mut c_void;
@@ -40,7 +40,7 @@ extern "C" {
 #[cfg(feature = "oidn")]
 pub(crate) mod mps_buffers {
     use super::*;
-    use std::sync::{Mutex, Once, OnceLock};
+    use std::sync::Mutex;
 
     type Make = extern "C" fn(Id, Sel, usize, usize) -> Id;
 
@@ -103,6 +103,85 @@ pub(crate) mod mps_buffers {
         for (_, _, b) in POOL.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             // SAFETY: the count of the pool.
             unsafe { msg0_void(b as Id, sel("release")) };
+        }
+    }
+}
+
+/// kiln patch k217: what a library gave to the card, to ask how it ended. When another program crashes the card, or its memory runs
+/// out, macOS throws away work that was on it. Metal notes that on the command buffer, but OIDN and wgpu do not look there, and the
+/// buffers keep what was in them: a piece of a film's picture showed the piece that was cleaned before it.
+pub struct Sent(Vec<Id>);
+
+thread_local! {
+    /// What this thread commits while [`Sent::by`] runs, each with a count of ours.
+    static SENT: RefCell<Option<Vec<Id>>> = const { RefCell::new(None) };
+}
+
+/// `-[MTLCommandBuffer commit]` as it was.
+static COMMIT: OnceLock<extern "C" fn(Id, Sel)> = OnceLock::new();
+
+extern "C" fn commit(cmd: Id, name: Sel) {
+    // a thread that ends has no list any more
+    let _ = SENT.try_with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            // SAFETY: a live command buffer; `Sent` gives the count back
+            s.push(unsafe { msg0_id(cmd, sel("retain")) });
+        }
+    });
+    COMMIT.get().expect("set before this function is in use")(cmd, name)
+}
+
+impl Sent {
+    /// `f`, and what it gave to the card on this thread.
+    pub fn by<T>(f: impl FnOnce() -> T) -> (T, Sent) {
+        static HOOK: Once = Once::new();
+        HOOK.call_once(|| {
+            let _pool = AutoreleasePool::new();
+            // SAFETY: runtime calls on the class of the device's command buffers; `commit` has the types of the method it stands for.
+            // Without a device all of them are about nil, and nothing is changed.
+            unsafe {
+                let queue = msg0_id(super::MTLCreateSystemDefaultDevice(), sel("newCommandQueue"));
+                let m = class_getInstanceMethod(object_getClass(msg0_id(queue, sel("commandBuffer"))), sel("commit"));
+                if !m.is_null() {
+                    let _ = COMMIT.set(std::mem::transmute::<*const c_void, extern "C" fn(Id, Sel)>(method_getImplementation(m)));
+                    method_setImplementation(m, commit as *const c_void);
+                }
+                msg0_void(queue, sel("release"));
+            }
+        });
+        let outer = SENT.replace(Some(Vec::new()));
+        let r = f();
+        (r, Sent(SENT.replace(outer).unwrap_or_default()))
+    }
+
+    /// Wait for it. The first of it that came to nothing.
+    pub fn ended(self) -> Result<(), String> {
+        let _pool = AutoreleasePool::new();
+        for &cmd in &self.0 {
+            // SAFETY: a command buffer that was committed, alive by our count
+            unsafe {
+                msg0_void(cmd, sel("waitUntilCompleted"));
+                let e = msg0_id(cmd, sel("error"));
+                if !e.is_null() {
+                    return Err(format!("the graphics card threw work away: {}", nserror_to_string(e)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How many command buffers it is.
+    #[doc(hidden)]
+    pub fn runs(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        for &cmd in &self.0 {
+            // SAFETY: the count of `commit`
+            unsafe { msg0_void(cmd, sel("release")) };
         }
     }
 }
@@ -707,5 +786,45 @@ impl MetalCommandQueue {
         }
         r.dirty = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// kiln patch k217: the driver refuses work on a buffer that is gone (it never reaches the card), and only the command buffer says so.
+    #[test]
+    fn work_that_came_to_nothing_is_told() {
+        let Ok(d) = MetalDevice::system_default() else { return crate::tests::test_skipped("no Metal device") };
+        let q = d.new_command_queue().unwrap();
+        let fill = |gone: bool| {
+            let _pool = AutoreleasePool::new();
+            // SAFETY: Metal calls with their own types; the command buffer keeps no count of the buffer
+            unsafe {
+                let make: extern "C" fn(Id, Sel, usize, usize) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+                let fill: extern "C" fn(Id, Sel, Id, [usize; 2], u8) = std::mem::transmute(objc_msgSend as *const c_void);
+                let b = make(d.raw, sel("newBufferWithLength:options:"), 1 << 20, 0);
+                let cmd = msg0_id(q.raw, sel("commandBufferWithUnretainedReferences"));
+                let enc = msg0_id(cmd, sel("blitCommandEncoder"));
+                fill(enc, sel("fillBuffer:range:value:"), b, [0, 1 << 20], 7);
+                msg0_void(enc, sel("endEncoding"));
+                if gone {
+                    msg0_void(b, sel("release"));
+                }
+                let ((), sent) = Sent::by(|| msg0_void(cmd, sel("commit")));
+                let r = (sent.runs(), sent.ended());
+                if !gone {
+                    msg0_void(b, sel("release"));
+                }
+                r
+            }
+        };
+        assert_eq!(fill(false), (1, Ok(())));
+        let (runs, r) = fill(true);
+        eprintln!("{r:?}");
+        assert!(runs == 1 && r.unwrap_err().contains("threw work away"));
+        // what is committed at another time is not kept
+        assert!(SENT.with_borrow(|s| s.is_none()));
     }
 }

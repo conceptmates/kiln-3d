@@ -45,8 +45,13 @@ impl At {
 }
 
 /// The pictures of a file: one for a picture or a moment, up to 24 spread over a film or a stretch of it. At most [`WIDE`] wide,
-/// black bars cut off.
+/// the bars around a film cut off ([`window`]).
 pub fn load(path: &Path, at: At) -> Result<Vec<Shown>, String> {
+    Ok(load_in(path, at, None)?.0)
+}
+
+/// The same, and which part of the frame they are: `win`, or what [`window`] finds.
+pub fn load_in(path: &Path, at: At, win: Option<[f64; 4]>) -> Result<(Vec<Shown>, [f64; 4]), String> {
     let name = path.display();
     let film = path.to_str().is_some_and(crate::pano::film);
     let mut all = if film {
@@ -61,17 +66,98 @@ pub fn load(path: &Path, at: At) -> Result<Vec<Shown>, String> {
         let px = p.px.iter().map(|c| [0, 1, 2].map(|k| (u32::from(c[k]) * u32::from(c[3]) / 255) as u8)).collect();
         vec![Shown { w: p.w, h: p.h, px }.fit(WIDE)]
     };
-    let bars = all.iter().map(Shown::bars).min().unwrap_or(0);
-    if bars > 0 {
-        for s in &mut all {
-            s.px = s.px[bars * s.w..(s.h - bars) * s.w].to_vec();
-            s.h -= 2 * bars;
-        }
+    let win = win.unwrap_or_else(|| window(&all));
+    if win != WHOLE {
+        all.iter_mut().for_each(|s| *s = s.cut(win));
     }
     if all.iter().any(|s| s.w < 64 || s.h < 36) {
         return Err(format!("{name} is too small to measure (under 64x36)"));
     }
-    Ok(all)
+    Ok((all, win))
+}
+
+/// All of a frame, as [`window`] says it.
+pub const WHOLE: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// Which part of its frame a film fills: x and y of its corner, its width and its height, in parts of the frame's. A wide film in the
+/// tall frame of a telephone has bars above and below, a tall one in a wide frame has them beside it: of one colour, and often with
+/// words on them. `all`: pictures from all over the film, of one size. A few pictures of one moment say less: only two black bars of
+/// one height, with nothing on them, are cut off then.
+pub fn window(all: &[Shown]) -> [f64; 4] {
+    let (w, h) = all.first().map_or((1, 1), |s| (s.w, s.h));
+    let part = |[x0, x1]: [usize; 2], [y0, y1]: [usize; 2]| {
+        let (w, h) = (w as f64, h as f64);
+        [x0 as f64 / w, y0 as f64 / h, (x1 - x0) as f64 / w, (y1 - y0) as f64 / h]
+    };
+    if all.iter().any(|s| (s.w, s.h) != (w, h)) {
+        return WHOLE;
+    }
+    if all.len() < 8 {
+        let bar = all.iter().map(Shown::bars).min().unwrap_or(0);
+        return part([0, w], [bar, h - bar]);
+    }
+    let near = |a: [u8; 3], b: [u8; 3]| (0..3).all(|k| a[k].abs_diff(b[k]) <= 18);
+    // the colour of the bars: what one edge of the frame has all along, in nearly all pictures (the last may be a card that fills it)
+    let flat = |at: Vec<usize>| {
+        let c = [0, 1, 2].map(|k| {
+            let mut v: Vec<u8> = all.iter().flat_map(|s| at.iter().map(|i| s.px[*i][k])).collect();
+            let half = v.len() / 2;
+            *v.select_nth_unstable(half).1
+        });
+        let same = |s: &&Shown| at.iter().filter(|i| near(s.px[**i], c)).count() * 10 >= at.len() * 9;
+        (all.iter().filter(same).count() * 5 >= all.len() * 4).then_some(c)
+    };
+    let edges = [(0..w).collect(), ((h - 1) * w..h * w).collect(), (0..h).map(|y| y * w).collect(), (0..h).map(|y| y * w + w - 1).collect()];
+    let Some(bar) = edges.into_iter().find_map(flat) else { return WHOLE };
+    // what is something else in a fifth of the pictures: a film, dark as it may be, and the words
+    let least = all.len() / 5;
+    let other: Vec<bool> = (0..w * h).into_par_iter().map(|i| all.iter().filter(|s| !near(s.px[i], bar)).take(least).count() == least).collect();
+    let share = |n: usize, of: usize| n as f32 / of as f32;
+    let rows: Vec<f32> = other.chunks_exact(w).map(|r| share(r.iter().filter(|x| **x).count(), w)).collect();
+    let Some([y0, y1]) = filled(&rows) else { return WHOLE };
+    let cols: Vec<f32> = (0..w).map(|x| share((y0..y1).filter(|y| other[y * w + x]).count(), y1 - y0)).collect();
+    let Some(x) = filled(&cols) else { return WHOLE };
+    let win = part(x, [y0, y1]);
+    // bars lie at two sides: what has room all around is a thing in front of one colour
+    let (long, short) = (win[2].max(win[3]), win[2].min(win[3]));
+    if long < 0.85 || !(0.2..0.97).contains(&short) { WHOLE } else { win }
+}
+
+/// From which line to which a film goes, out of how much of each line is something else than the bars.
+fn filled(lines: &[f32]) -> Option<[usize; 2]> {
+    let n = lines.len();
+    // the largest block of lines with anything on them; words on a bar are blocks of their own
+    let (mut best, mut at) = ((0.0, 0, 0), (0.0, 0));
+    for (i, x) in lines.iter().chain([&0.0]).enumerate() {
+        if *x > 0.05 {
+            at.0 += x;
+            continue;
+        }
+        if at.0 > best.0 {
+            best = (at.0, at.1, i);
+        }
+        at = (0.0, i + 1);
+    }
+    let (_, a, b) = best;
+    // a film begins and ends with a full line, and has a bar on both sides. Things are ragged, and a flat sky lies on one side only
+    let full = |v: &[f32]| v.iter().any(|x| *x > 0.4);
+    if a > 0 && b < n && b - a > 8 && full(&lines[a..a + 3]) && full(&lines[b - 3..b]) {
+        return Some([a + 1, b - 1]);
+    }
+    // from edge to edge, maybe with dark corners
+    let some = |i: &usize| lines[*i] > 0.05;
+    let long = (0..n).rfind(some)? + 1 - (0..n).find(some)?;
+    (long as f32 > 0.85 * n as f32).then_some([0, n])
+}
+
+/// [`window`] of a film that is `long` seconds: 16 moments of it say it.
+pub fn window_in(path: &Path, long: f64) -> [f64; 4] {
+    let yuv = crate::pano::unsaid(path);
+    // sixteen at the same time, so each with one thread
+    let one = |i: i32| grab(path, yuv, long * (f64::from(i) + 0.5) / 16.0, 0.0, &["-threads", "1"]).ok()?.pop();
+    let mut all: Vec<Shown> = (0..16).into_par_iter().filter_map(one).collect();
+    lit(&mut all);
+    window(&all)
 }
 
 fn frames(path: &Path, at: At) -> Result<Vec<Shown>, String> {
@@ -79,18 +165,25 @@ fn frames(path: &Path, at: At) -> Result<Vec<Shown>, String> {
     if !path.exists() {
         return Err(format!("{name}: there is no such file"));
     }
-    let run = |c: &mut Command| c.output().map_err(|e| format!("ffmpeg reads a film, and it does not start: {e}"));
-    let o = run(Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"]).arg(path))?;
+    let o = Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"]).arg(path).output();
+    let o = o.map_err(|e| format!("ffmpeg reads a film, and it does not start: {e}"))?;
     let long: f64 = String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0.0);
     let (a, b) = at.0.unwrap_or((0.0, long));
     if long > 0.0 && a >= long {
         return Err(format!("at={a}: {name} is {long:.1} s long"));
     }
-    let span = b.min(if long > 0.0 { long } else { b }) - a;
-    let from = crate::pano::unsaid(path).map_or(String::new(), |m| format!("in_color_matrix={m}:"));
+    let mut all = grab(path, crate::pano::unsaid(path), a, b.min(if long > 0.0 { long } else { b }) - a, &[])?;
+    lit(&mut all);
+    Ok(all)
+}
+
+/// The picture at second `a`, or up to [`TAKES`] of the `span` seconds after it. `yuv`: [`crate::pano::unsaid`]; `how`: words for ffmpeg.
+fn grab(path: &Path, yuv: Option<&str>, a: f64, span: f64, how: &[&str]) -> Result<Vec<Shown>, String> {
+    let name = path.display();
+    let from = yuv.map_or(String::new(), |m| format!("in_color_matrix={m}:"));
     let size = format!("scale='min({WIDE},iw)':-2:flags=area:{from}out_range=full,format=rgb24");
     let mut c = Command::new("ffmpeg");
-    c.args(["-v", "error", "-nostdin", "-ss", &a.to_string(), "-i"]).arg(path).arg("-an");
+    c.args(["-v", "error", "-nostdin"]).args(how).args(["-ss", &a.to_string(), "-i"]).arg(path).arg("-an");
     let n = if span > 0.0 {
         let every = (span / TAKES as f64).max(1.0 / 24.0);
         c.args(["-t", &span.to_string(), "-vf", &format!("fps={:.6},{size}", 1.0 / every)]);
@@ -99,7 +192,8 @@ fn frames(path: &Path, at: At) -> Result<Vec<Shown>, String> {
         c.args(["-vf", &size]);
         1
     };
-    let o = run(c.args(["-frames:v", &n.to_string(), "-f", "image2pipe", "-c:v", "ppm", "-"]))?;
+    let o = c.args(["-frames:v", &n.to_string(), "-f", "image2pipe", "-c:v", "ppm", "-"]).output();
+    let o = o.map_err(|e| format!("ffmpeg reads a film, and it does not start: {e}"))?;
     let mut all = vec![];
     let mut b = &o.stdout[..];
     while let Some((s, rest)) = ppm(b) {
@@ -110,12 +204,15 @@ fn frames(path: &Path, at: At) -> Result<Vec<Shown>, String> {
         let e = String::from_utf8_lossy(&o.stderr);
         return Err(format!("{name}: {}", e.lines().last().unwrap_or("there is no picture at that second")));
     }
-    // a blink or a cut to black says nothing about the look
+    Ok(all)
+}
+
+/// Without the dark ones, if there are others: a blink or a cut to black says nothing about the look.
+fn lit(all: &mut Vec<Shown>) {
     let lit = |s: &Shown| s.px.iter().step_by(37).filter(|c| c.iter().any(|x| *x > 24)).count() * 37 * 20 > s.px.len();
     if all.iter().any(lit) {
         all.retain(lit);
     }
-    Ok(all)
 }
 
 fn ppm(b: &[u8]) -> Option<(Shown, &[u8])> {
@@ -153,6 +250,16 @@ impl Shown {
             sum.map(|s| (s / n.max(1e-6)).round() as u8)
         });
         Shown { w, h, px: px.collect() }
+    }
+
+    /// The part of it that [`window`] says.
+    pub fn cut(&self, [x, y, w, h]: [f64; 4]) -> Shown {
+        let at = |a: f64, long: f64, n: usize| {
+            let from = ((a * n as f64).round() as usize).min(n - 1);
+            (from, ((long * n as f64).round() as usize).clamp(1, n - from))
+        };
+        let ((x, w), (y, h)) = (at(x, w, self.w), at(y, h, self.h));
+        Shown { w, h, px: (y..y + h).flat_map(|r| &self.px[r * self.w + x..][..w]).copied().collect() }
     }
 
     /// Rows of a black bar at the top that has a twin at the bottom.
@@ -543,7 +650,7 @@ fn streak(s: &Shown) -> Option<Streak> {
 }
 
 /// Names a tint: how it leans, or `neutral`.
-pub(crate) fn lean(c: [f32; 3]) -> String {
+pub fn lean(c: [f32; 3]) -> String {
     let (a, b) = (c[1], c[2]);
     let strong = a.hypot(b);
     if strong < 3.0 {
@@ -611,12 +718,12 @@ pub fn against(real: &Look, mine: &Look, stops: Option<f32>, fstop: Option<f32>)
     let dark = (r[1] - r[2]) - (m[1] - m[2]);
     if dark.abs() > 5.0 {
         let what = if dark > 0.0 { "shadows too deep: weaker sun or more sky light, haze (`world fog=`)" } else { "shadows too pale: less sky or fill light, less haze" };
-        out.push(format!("dark parts {:.0}, real {:.0}: {what}", m[1], r[1]));
+        out.push(format!("dark parts {:.0} under the middle, real {:.0}: {what}", m[2] - m[1], r[2] - r[1]));
     }
     let light = (r[3] - r[2]) - (m[3] - m[2]);
     if light.abs() > 5.0 {
         let what = if light > 0.0 { "lights too weak: stronger or harder key light" } else { "lights too strong: softer or weaker key light" };
-        out.push(format!("light parts {:.0}, real {:.0}: {what}", m[3], r[3]));
+        out.push(format!("light parts {:.0} over the middle, real {:.0}: {what}", m[3] - m[2], r[3] - r[2]));
     }
     let moves = ["the sky's or the fill's colour", "material colours, or the grade", "the sun's or the key's colour (`temp=`, `color=`)"];
     for i in [2, 0, 1] {
@@ -698,6 +805,53 @@ mod tests {
 
     fn grey(w: usize, h: usize, g: &[f32]) -> Shown {
         Shown { w, h, px: g.iter().map(|x| [x.round().clamp(0.0, 255.0) as u8; 3]).collect() }
+    }
+
+    /// 16 pictures, 90 x 160, of a film that shows something else each time; `f(picture, x, y)` is what stands around and on it.
+    fn reel(f: impl Fn(usize, usize, usize) -> Option<[u8; 3]>) -> Vec<Shown> {
+        let film = |k: usize, x: usize, y: usize| [60 + (k * 37 + x) % 160, 40 + (k * 91 + y) % 170, 50 + (k * 53 + x * y) % 150].map(|c| c as u8);
+        (0..16).map(|k| Shown { w: 90, h: 160, px: (0..90 * 160).map(|i| f(k, i % 90, i / 90).unwrap_or(film(k, i % 90, i / 90))).collect() }).collect()
+    }
+
+    #[test]
+    fn a_film_is_found_between_its_bars_whatever_is_written_on_them() {
+        // letters: 40 of 90 pixels of a line, the same words all the time
+        let words = |x: usize, y: usize| (8..80).contains(&x) && [(30, 36), (39, 45)].iter().any(|l| (l.0..l.1).contains(&y)) && (x * 7 + y) % 9 < 5;
+        // a line less on each side
+        let close = |win: [f64; 4], want: [f64; 4]| win.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.025);
+        for bar in [[0; 3], [255; 3], [30, 60, 140]] {
+            let text = if bar[0] > 128 { [0; 3] } else { [255; 3] };
+            let around = |x: usize, y: usize| (!(55..105).contains(&y)).then(|| if words(x, y) { text } else { bar });
+            let win = window(&reel(|_, x, y| around(x, y)));
+            assert!(close(win, [0.0, 55.0 / 160.0, 1.0, 50.0 / 160.0]), "{bar:?}: {win:?}");
+            // two of its pictures fill the frame, and most of it is dark
+            let win = window(&reel(|k, x, y| if k > 13 { None } else { around(x, y).or((k > 4).then_some(bar)) }));
+            assert!(close(win, [0.0, 55.0 / 160.0, 1.0, 50.0 / 160.0]), "{bar:?}: {win:?}");
+        }
+        // not in the middle, and with a little room beside it
+        let win = window(&reel(|_, x, y| (!(80..140).contains(&y) || !(4..86).contains(&x)).then_some([240; 3])));
+        assert!(close(win, [4.0 / 90.0, 0.5, 82.0 / 90.0, 60.0 / 160.0]), "{win:?}");
+        // a tall one with bars beside it
+        let win = window(&reel(|_, x, _| (!(30..60).contains(&x)).then_some([0; 3])));
+        assert!(close(win, [1.0 / 3.0, 0.0, 1.0 / 3.0, 1.0]), "{win:?}");
+        let s = &reel(|_, _, _| None)[0];
+        let cut = s.cut([1.0 / 3.0, 0.5, 1.0 / 3.0, 0.25]);
+        assert!((cut.w, cut.h) == (30, 40) && cut.px[0] == s.px[80 * 90 + 30] && cut.px[39 * 30 + 29] == s.px[119 * 90 + 59]);
+    }
+
+    #[test]
+    fn what_only_looks_like_bars_stays() {
+        let sky = [210, 214, 220];
+        // the sea under a flat sky, a telephone in front of white, a round thing as wide as the frame, stars, words alone
+        assert_eq!(window(&reel(|_, _, y| (y < 70).then_some(sky))), WHOLE);
+        assert_eq!(window(&reel(|_, x, y| (!(20..140).contains(&y) || !(25..65).contains(&x)).then_some([255; 3]))), WHOLE);
+        assert_eq!(window(&reel(|_, x, y| ((x as f64 - 45.0).hypot(y as f64 - 80.0) > 45.0).then_some([0; 3]))), WHOLE);
+        assert_eq!(window(&reel(|_, x, y| Some(if (x * 31 + y * 17) % 97 == 0 { [220; 3] } else { [4; 3] }))), WHOLE);
+        assert_eq!(window(&reel(|_, x, y| (!(70..76).contains(&y) || x % 2 == 0).then_some([0; 3]))), WHOLE);
+        // one picture alone: two black bars of one height, and nothing less
+        let one = |f: &dyn Fn(usize, usize) -> Option<[u8; 3]>| window(&reel(|_, x, y| f(x, y))[..1]);
+        assert_eq!(one(&|_, y| (!(40..120).contains(&y)).then_some([2; 3])), [0.0, 0.25, 1.0, 0.5]);
+        assert_eq!(one(&|x, y| (!(40..120).contains(&y)).then_some(if (x, y) == (3, 9) { [200; 3] } else { [2; 3] })), WHOLE);
     }
 
     #[test]

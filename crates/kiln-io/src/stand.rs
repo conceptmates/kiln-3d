@@ -22,11 +22,13 @@ pub struct Floor {
     /// Its part of the picture.
     pub share: f32,
     /// Up, in the camera's right, up and ahead.
-    up: D3,
+    pub up: D3,
 }
 
 /// Depth within this part of what the ground has there is ground.
 const FLAT: f64 = 0.03;
+/// Cosine of the angle the ground may have to a known level, 8 degrees.
+const LEVEL: f64 = 0.99;
 /// What is this part of the camera's height over the ground stands on it.
 const STANDS: f64 = 0.05;
 /// Two neighbours with distances further apart than this are not one surface.
@@ -58,53 +60,121 @@ fn fit(v: impl Iterator<Item = D3>) -> Option<D3> {
     solve(m, b)
 }
 
+/// Some 120 points in each row, and how many there would be without sky.
+fn points(d: &Deep, half: [f64; 2]) -> (Vec<D3>, usize) {
+    let step = (d.w / 120).max(1);
+    let mut all = 0;
+    let mut pts = vec![];
+    for y in (step / 2..d.h).step_by(step) {
+        for x in (step / 2..d.w).step_by(step) {
+            all += 1;
+            let z = f64::from(d.z[y * d.w + x]);
+            if z.is_finite() {
+                pts.push(at(d, half, x, y).map(|c| c * z));
+            }
+        }
+    }
+    (pts, all)
+}
+
 impl Floor {
-    /// The largest flat ground in `d`, for a photo that shows `half` of its width and height a metre ahead.
-    pub fn find(d: &Deep, half: [f64; 2]) -> Option<Floor> {
-        let step = (d.w / 120).max(1);
-        let mut all = 0;
-        let mut pts: Vec<D3> = vec![];
-        for y in (step / 2..d.h).step_by(step) {
-            for x in (step / 2..d.w).step_by(step) {
-                all += 1;
-                let z = f64::from(d.z[y * d.w + x]);
-                if z.is_finite() {
-                    pts.push(at(d, half, x, y).map(|c| c * z));
-                }
-            }
-        }
-        if pts.len() < 50 {
-            return None;
-        }
-        // it points down in the photo, by 60 degrees at most from its lower edge: no wall, no ceiling
-        let level = |n: &D3| -n[1] > 0.5 * dot(*n, *n).sqrt();
-        let on = |n: D3| move |p: &&D3| (dot(n, **p) - 1.0).abs() < FLAT;
-        let mut seed = 1_u64;
-        let mut any = || {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            pts[(seed >> 33) as usize % pts.len()]
-        };
-        let mut best: Option<(usize, D3)> = None;
-        for _ in 0..600 {
-            let Some(n) = fit([any(), any(), any()].into_iter()).filter(level) else { continue };
-            let k = pts.iter().filter(on(n)).count();
-            if best.is_none_or(|b| k > b.0) {
-                best = Some((k, n));
-            }
-        }
-        let mut n = best?.1;
-        for _ in 0..4 {
-            n = fit(pts.iter().filter(on(n)).copied()).filter(level)?;
-        }
-        let k = pts.iter().filter(on(n)).count();
-        let share = k as f32 / all as f32;
+    /// The plane `n.p = 1` as ground on this part of a photo.
+    fn of(n: D3, half: [f64; 2], share: f32) -> Floor {
         let high = 1.0 / dot(n, n).sqrt();
         let up = n.map(|x| -x * high);
         // a direction in which up is level: eye level, in the middle column
         let y = -up[2] / up[1];
         let horizon = (0.5 - y / (2.0 * half[1])) as f32;
-        (share >= 0.04).then(|| Floor { high, horizon, roll: (up[0] / up[1]).atan().to_degrees() as f32, share, up })
+        Floor { high, horizon, roll: (up[0] / up[1]).atan().to_degrees() as f32, share, up }
     }
+
+    /// The same ground when up is `up`: as far under the camera as the middle of all that lies on it.
+    pub fn along(&self, d: &Deep, half: [f64; 2], up: D3) -> Floor {
+        let n = self.up.map(|x| -x / self.high);
+        let mut low: Vec<f64> = points(d, half).0.iter().filter(|p| (dot(n, **p) - 1.0).abs() < FLAT).map(|p| -dot(up, *p)).collect();
+        low.sort_by(f64::total_cmp);
+        let high = low.get(low.len() / 2).copied().filter(|h| *h > 0.0).unwrap_or(self.high);
+        Floor::of(up.map(|x| -x / high), half, self.share)
+    }
+
+    /// The largest flat ground in `d`, for a photo that shows `half` of its width and height a metre ahead. When `d` says which way is
+    /// up, it is the lowest level surface instead: a table is level too.
+    pub fn find(d: &Deep, half: [f64; 2]) -> Option<Floor> {
+        let (pts, all) = points(d, half);
+        if pts.len() < 50 {
+            return None;
+        }
+        // it points down in the photo, by 60 degrees at most from its lower edge: no wall, no ceiling
+        let level = |n: &D3| match d.up {
+            Some(up) => -dot(*n, up) > LEVEL * dot(*n, *n).sqrt(),
+            None => -n[1] > 0.5 * dot(*n, *n).sqrt(),
+        };
+        let on = |n: D3| move |p: &&D3| (dot(n, **p) - 1.0).abs() < FLAT;
+        let n = if let Some(up) = d.up {
+            let first = lowest(&pts, up)?;
+            let mut n = first;
+            for _ in 0..4 {
+                match fit(pts.iter().filter(on(n)).copied()).filter(level) {
+                    Some(m) => n = m,
+                    // too little of it to say how it lies: as level as the photo
+                    None => {
+                        n = first;
+                        break;
+                    }
+                }
+            }
+            n
+        } else {
+            let mut seed = 1_u64;
+            let mut any = || {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                pts[(seed >> 33) as usize % pts.len()]
+            };
+            let mut best: Option<(usize, D3)> = None;
+            for _ in 0..600 {
+                let Some(n) = fit([any(), any(), any()].into_iter()).filter(level) else { continue };
+                let k = pts.iter().filter(on(n)).count();
+                if best.is_none_or(|b| k > b.0) {
+                    best = Some((k, n));
+                }
+            }
+            let mut n = best?.1;
+            for _ in 0..4 {
+                n = fit(pts.iter().filter(on(n)).copied()).filter(level)?;
+            }
+            n
+        };
+        let k = pts.iter().filter(on(n)).count();
+        let share = k as f32 / all as f32;
+        (share >= 0.04).then(|| Floor::of(n, half, share))
+    }
+}
+
+/// The level surface with the most of the photo on it and the least under it, as the `n` of [`fit`]: the floor goes on under a table,
+/// nothing does under the floor.
+fn lowest(pts: &[D3], up: D3) -> Option<D3> {
+    // the further away, the more a small error of the tilt and of the depth lifts and sinks it
+    let all: Vec<[f64; 2]> = pts.iter().map(|p| [-dot(up, *p), dot(*p, *p).sqrt()]).collect();
+    let score = |high: f64| {
+        let (mut on, mut under) = (0_i64, 0_i64);
+        for [low, far] in &all {
+            let off = low - high;
+            on += i64::from(off.abs() < 0.04 * high + 0.02 * far);
+            under += i64::from(off > 0.15 * high + 0.06 * far);
+        }
+        on - 4 * under
+    };
+    let step = (all.len() / 400).max(1);
+    let highs = all.iter().step_by(step).map(|p| p[0]).filter(|h| *h > 1e-6);
+    let best = highs.map(|h| (score(h), h)).max_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)))?;
+    // a height at the edge of what lies on it counts as much as one in the middle, and with the foot of a wall more: to the middle
+    let mut high = best.1;
+    for _ in 0..4 {
+        let mut near: Vec<f64> = all.iter().filter(|p| (p[0] - high).abs() < 0.04 * high + 0.02 * p[1]).map(|p| p[0]).collect();
+        near.sort_by(f64::total_cmp);
+        high = *near.get(near.len() / 2)?;
+    }
+    (best.0 > 0).then(|| up.map(|x| -x / high))
 }
 
 /// The direction of a pixel, for a metre ahead: right, up, ahead. The outermost ones reach to the edge of the photo.
@@ -202,7 +272,7 @@ mod tests {
     /// A wall of 2 m, 5 m away and 1 m wide on flat ground under a sky, 1.6 m under a camera; its numbers `k` times too large.
     fn place(lens: &Lens, k: f64) -> Deep {
         let (w, h) = (400, 300);
-        let mut d = Deep { w, h, z: vec![f32::NAN; w * h], fov: None };
+        let mut d = Deep { w, h, z: vec![f32::NAN; w * h], fov: None, up: None };
         for i in 0..w * h {
             let r = lens.ray(at(&d, lens.half(), i % w, i / w));
             let wall = 5.0 / r[1];
@@ -229,7 +299,71 @@ mod tests {
         assert!((f.horizon - 0.4).abs() < 0.005 && (f.roll - 2.0).abs() < 0.3 && f.share > 0.3, "{f:?}");
         // a wall alone is no ground
         let z = vec![5.0; 400 * 300];
-        assert_eq!(Floor::find(&Deep { w: 400, h: 300, z, fov: None }, lens.half()), None);
+        assert_eq!(Floor::find(&Deep { w: 400, h: 300, z, fov: None, up: None }, lens.half()), None);
+    }
+
+    /// A table takes most of the photo, the floor is under it: with the way up known the floor is found, without it the table.
+    #[test]
+    fn a_table_is_no_floor_when_up_is_known() {
+        let lens = Lens::new([400, 300], 28.0, 0.2, 0.0);
+        let half = lens.half();
+        let (w, h) = (400, 300);
+        let up = [0.0, lens.pitch.cos(), lens.pitch.sin()];
+        let mut d = Deep { w, h, z: vec![f32::NAN; w * h], fov: None, up: None };
+        for y in 0..h {
+            for x in 0..w {
+                let c = at(&d, half, x, y);
+                let down = -dot(up, c);
+                if down > 0.02 {
+                    // the table is 0.5 under the camera and ends 1.4 ahead, the floor is 1.4 under it
+                    let table = 0.5 / down;
+                    d.z[y * w + x] = if table < 1.4 { table } else { 1.4 / down } as f32;
+                }
+            }
+        }
+        assert!((Floor::find(&d, half).unwrap().high - 0.5).abs() < 0.02);
+        d.up = Some(up);
+        let f = Floor::find(&d, half).unwrap();
+        assert!((f.high - 1.4).abs() < 0.02 && (f.horizon - 0.2).abs() < 0.01, "{f:?}");
+        // the way up two degrees wrong
+        let off = lens.pitch + 2f64.to_radians();
+        d.up = Some([0.0, off.cos(), off.sin()]);
+        let f = Floor::find(&d, half).unwrap();
+        assert!((f.high - 1.4).abs() < 0.03, "{f:?}");
+    }
+
+    /// Ground up to a wall as wide as the photo: the foot of the wall draws the height that has the most on it up, and with some
+    /// lenses nothing was found there.
+    #[test]
+    fn ground_before_a_wall_is_found_with_any_lens() {
+        let true_ = Lens::new([504, 284], 28.0, 0.33, 0.0);
+        let (w, h) = (504, 284);
+        let mut d = Deep { w, h, z: vec![f32::NAN; w * h], fov: None, up: None };
+        for i in 0..w * h {
+            let r = true_.ray(at(&d, true_.half(), i % w, i / w));
+            d.z[i] = if r[2] < -1e-3 { (1.2 / -r[2]).min(7.4 / r[1]) } else { 7.4 / r[1] } as f32;
+        }
+        for mm in 24..=36 {
+            let lens = Lens::new([w, h], mm as f32, 0.33, 0.0);
+            d.up = Some([0.0, lens.pitch.cos(), lens.pitch.sin()]);
+            let f = Floor::find(&d, lens.half()).unwrap_or_else(|| panic!("none with {mm} mm"));
+            // a longer lens makes all of the picture narrower, and the ground nearer
+            assert!(f.share > 0.3 && (f.high * f64::from(mm) / 28.0 / 1.2 - 1.0).abs() < 0.08, "{mm} mm: {f:?}");
+        }
+    }
+
+    #[test]
+    fn the_same_ground_lies_elsewhere_when_up_does() {
+        let lens = Lens::new([4000, 3000], 28.0, 0.4, 0.0);
+        let d = place(&lens, 1.0);
+        let f = Floor::find(&d, lens.half()).unwrap();
+        let same = f.along(&d, lens.half(), f.up);
+        assert!((same.high / f.high - 1.0).abs() < 0.005 && same.share == f.share && (same.horizon - f.horizon).abs() < 1e-5, "{f:?} {same:?}");
+        // a camera that looks two degrees further down has eye level higher in its picture, and what lies ahead is deeper under it
+        let (s, c) = 2f64.to_radians().sin_cos();
+        let up = [f.up[0], f.up[1] * c + f.up[2] * s, f.up[2] * c - f.up[1] * s];
+        let low = f.along(&d, lens.half(), up);
+        assert!((1.05..1.2).contains(&(low.high / f.high)) && low.horizon < f.horizon - 0.02, "{f:?} {low:?}");
     }
 
     #[test]

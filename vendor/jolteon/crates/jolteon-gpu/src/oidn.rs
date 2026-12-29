@@ -21,6 +21,7 @@
 //! run out of memory.
 //! kiln patch k184: a picture drawn in parts ([`crate::GpuContext::set_parts`]) is cleaned piece by piece, which takes the memory of
 //! one piece: [`Oidn::denoise_parts`].
+//! kiln patch k217: on Metal OIDN does not notice that the card threw its work away; [`crate::Sent`] does. It is made again.
 
 use jolteon_ir::Vec3;
 use std::cell::RefCell;
@@ -210,6 +211,8 @@ fn kind_str(kind: c_int) -> &'static str {
 enum Fail {
     /// The card (or the machine) is out of memory: a smaller scratch cap may do.
     Memory(String),
+    /// kiln patch k217: the card threw the work away, mostly because another program crashed it: the same again may do.
+    Dropped(String),
     Other(String),
 }
 
@@ -342,6 +345,11 @@ pub(crate) struct Oidn {
     pub(crate) last: std::cell::Cell<[f64; 4]>,
     /// kiln patch k184: the picture before the last call of [`Oidn::denoise_parts`]: its memory is the next result's.
     spare: std::cell::Cell<Vec<Vec3>>,
+    /// kiln patch k217, tests: so many of the next tries come to nothing, and the command buffers of the last filter.
+    #[cfg(test)]
+    lose: std::cell::Cell<u32>,
+    #[cfg(test)]
+    sent: std::cell::Cell<usize>,
 }
 
 impl Oidn {
@@ -373,7 +381,21 @@ impl Oidn {
                 (api.release_device)(dev);
                 return Err(format!("{lib}: device error: {text}"));
             }
-            Ok(Self { api, dev, kind, version, lib, frame: RefCell::new(None), known: Default::default(), last: Default::default(), spare: Default::default() })
+            Ok(Self {
+                api,
+                dev,
+                kind,
+                version,
+                lib,
+                frame: RefCell::new(None),
+                known: Default::default(),
+                last: Default::default(),
+                spare: Default::default(),
+                #[cfg(test)]
+                lose: Default::default(),
+                #[cfg(test)]
+                sent: Default::default(),
+            })
         }
     }
 
@@ -600,14 +622,23 @@ impl Oidn {
         };
         let mut why = String::new();
         for (i, &max_mb) in caps.iter().enumerate() {
-            match self.denoise_once(&mut slot, (w, h, quality, aux, cap, max_mb), scale, beauty, albedo, normal) {
+            let mut once = || self.denoise_once(&mut slot, (w, h, quality, aux, cap, max_mb), scale, beauty, albedo, normal);
+            let mut r = once();
+            // kiln patch k217: with the same filters, so that the picture is the one it would have been
+            for wait in [100, 400, 1600] {
+                let Err(Fail::Dropped(e)) = &r else { break };
+                eprintln!("jolteon: {e}; the denoiser runs once more");
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                r = once();
+            }
+            match r {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     if let Some(f) = slot.take() {
                         self.release_frame(f);
                     }
                     match e {
-                        Fail::Other(e) => return Err(e),
+                        Fail::Other(e) | Fail::Dropped(e) => return Err(e),
                         Fail::Memory(e) => why = e,
                     }
                     if let Some(next) = caps.get(i + 1) {
@@ -650,13 +681,24 @@ impl Oidn {
         let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
         let mut last = [0.0; 4];
         let t = std::time::Instant::now();
-        let run = |f: Handle| {
+        // kiln patch k217: the first thing that came to nothing
+        let mut lost = None;
+        #[cfg(test)]
+        let lose = self.lose.replace(self.lose.get().saturating_sub(1)) > 0;
+        let mut run = |f: Handle| {
+            #[cfg(test)]
+            if lose {
+                lost = Some("lost by a test".into());
+                return;
+            }
             // SAFETY: a filter of our device with all its images set
             let go = || unsafe { (self.api.execute_filter)(f) };
             #[cfg(target_os = "macos")]
-            crate::metal_ffi::mps_buffers::again(go); // kiln patch k184
-            #[cfg(not(target_os = "macos"))]
-            go();
+            let go = || crate::metal_ffi::mps_buffers::again(go); // kiln patch k184
+            let ((), sent) = crate::Sent::by(go);
+            #[cfg(test)]
+            self.sent.set(sent.runs());
+            lost = lost.take().or(sent.ended().err());
         };
         // SAFETY: Vec3 is repr(C) [f32; 3]; every slice holds exactly `bytes` bytes (checked by the caller). Filters run
         // in order (synchronous execute), the prefilters first.
@@ -676,6 +718,10 @@ impl Oidn {
             last[2] = ms(t);
         }
         self.check()?;
+        // kiln patch k217: what lies in the output is not of this picture
+        if let Some(e) = lost {
+            return Err(if e.contains("OutOfMemory") { Fail::Memory(format!("out of memory: {e}")) } else { Fail::Dropped(e) });
+        }
         let t = std::time::Instant::now();
         // SAFETY: as above; the filter finished (synchronous execute).
         unsafe { (self.api.read_buffer)(f.bufs[3], 0, bytes, beauty.as_mut_ptr().cast()) };
@@ -835,6 +881,17 @@ mod tests {
         let grain = off(&whole, &raw).0;
         eprintln!("pieces against the whole: mean {mean:.5}, one pixel of 1000 over {most:.5}; the grain was {grain:.5}");
         assert!(mean < 0.01 && most < 0.1 && mean < grain * 0.05, "pieces differ from the whole: {mean} {most}, grain {grain}");
+        // kiln patch k217: work that the card threw away is done again, and the picture is the same: what lies in the buffers now is another
+        // piece. In the end the denoiser says so and leaves the picture as it was
+        for (lose, sent) in [(1, true), (3, true), (4, false)] {
+            let mut px = raw.clone();
+            o.lose.set(lose);
+            let r = o.denoise_parts((w, h), &mut px, &a, &n, true, ([3, 2], 96), &|| None);
+            assert_eq!((r.is_ok(), o.lose.get()), (sent, 0), "{lose}: {r:?}");
+            assert!(px == if sent { parts.clone() } else { raw.clone() }, "{lose}: {:?}", off(&parts, &px));
+        }
+        // and on Metal there is something to ask
+        assert!(o.kind_name() != "metal" || o.sent.get() > 0, "OIDN's work is not seen");
         // a whole picture afterwards has OIDN's own scale again
         let mut again = raw.clone();
         o.denoise(w, h, &mut again, &a, &n, true, &|| None).unwrap();

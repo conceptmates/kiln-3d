@@ -1,7 +1,7 @@
 # A camera from a real clip: `kiln track`
 
 `kiln track` watches a clip and finds how the camera moved and which lens it had. The result is a normal scene with a normal camera, so
-your 3D objects can move with the clip.
+your 3D objects can move with the clip. To build a whole film again from a real one, with depth, colours and a camera for every shot: [`kiln ref`](REF.md).
 
 ```
 kiln track walk.mp4 --floor 0,0.7,1,1 --size 0.42,0.81,0.57,0.81,0.6 --look look.png

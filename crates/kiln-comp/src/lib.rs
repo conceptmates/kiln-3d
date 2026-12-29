@@ -41,10 +41,31 @@ pub use gpu::{
 };
 #[cfg(feature = "jolteon")]
 pub use card::CardComp;
+/// Work given to the card, to ask how it ended. On Metal wgpu takes work that the card threw away for finished.
+#[cfg(feature = "jolteon")]
+pub use jolteon_gpu::Sent;
+#[cfg(not(feature = "jolteon"))]
+pub use alone::Sent;
 pub use look::{FlareLight, Shot};
 pub use ir::{
     Glare, GlareKind, Graph, Kind, MapInterp, MapRange, MathOp, Node, Op, Quality, Src, VecOp,
 };
+
+/// Without the renderer nobody asks.
+#[cfg(not(feature = "jolteon"))]
+mod alone {
+    pub struct Sent;
+
+    impl Sent {
+        pub fn by<T>(f: impl FnOnce() -> T) -> (T, Sent) {
+            (f(), Sent)
+        }
+
+        pub fn ended(self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+}
 
 /// An error with a stable code and a fix hint.
 #[derive(Clone, Debug, PartialEq)]

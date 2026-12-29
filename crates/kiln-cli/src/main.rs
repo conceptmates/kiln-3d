@@ -43,6 +43,7 @@ const USAGE: &str = "usage:
   kiln tune <scene.kiln> [--frames a..b]   how few samples a pt film of it needs before people see it; draws no film
   kiln sim <scene.kiln> [--json]        bake rigid bodies and cloth, report contacts, rest and overlap
   kiln cam <scene.kiln> [Cam] [check|places|sheet|use N]   what a camera shows, what goes wrong, better places
+  kiln ref <real.mp4|jpg> [vs=mine.mp4]   a reference to follow: depth, camera and colours of every shot; then every frame of yours against it
   kiln look <real.jpg|mp4> [at=s] [vs=mine.png] [depth=f]   what a real picture shows, what yours does otherwise (kiln look --help)
   kiln track <clip.mp4> [-o clip.kiln]   the camera and the lens of a real clip (kiln track --help)
   kiln seq render <edit.kiln> <out.mp4>  video sequencer + audio mix (kiln seq help)
@@ -83,6 +84,7 @@ fn delegate(cmd: &str, rest: &[String]) -> Option<ExitCode> {
         "sim" => sim::run(&rest),
         "cam" => cam::run(&rest),
         "look" => look(&rest),
+        "ref" => reference(&rest),
         "track" => kiln_track::cli::run(&rest),
         "mcp" => kiln_mcp::cli::run(rest),
         "guide" => guide(&rest),
@@ -133,13 +135,40 @@ fn look(words: &[String]) -> ExitCode {
         println!("{USAGE}");
         return if words.is_empty() { ExitCode::from(2) } else { ExitCode::SUCCESS };
     }
-    match Ask::parse(words).and_then(|a| run(&a, Path::new("."), None)) {
+    match Ask::parse(words).and_then(|a| Ok(a.more(true).into_iter().fold(run(&a, Path::new("."), None)?, |t, m| format!("{t}\n{m}")))) {
         Ok(t) => {
             println!("{t}");
             ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("kiln look: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `kiln ref real.mp4 [vs=mine.mp4]`: a real film taken apart, and a render held against it.
+fn reference(words: &[String]) -> ExitCode {
+    if words.is_empty() || words.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", kiln_ref::USAGE);
+        return if words.is_empty() { ExitCode::from(2) } else { ExitCode::SUCCESS };
+    }
+    // what takes long says now and then how far it is
+    let last = std::sync::Mutex::new(std::time::Instant::now());
+    let say = |t: &str| {
+        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.elapsed().as_secs() >= 10 || t.starts_with("first use") || t.starts_with("done") {
+            *last = std::time::Instant::now();
+            eprintln!("{t}");
+        }
+    };
+    match kiln_ref::Ask::parse(words).and_then(|a| kiln_ref::run(&a, Path::new("."), &say)) {
+        Ok(a) => {
+            println!("{}", a.text);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("kiln ref: {e}");
             ExitCode::FAILURE
         }
     }

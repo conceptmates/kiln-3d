@@ -38,7 +38,7 @@ background, the ground that takes shadows, the light, and it brings the camera t
 | `lens=` | mm as on a 35 mm camera. Not given: what the camera wrote into the photo, else 28, as most phones have about |
 | `ground=` | how high the camera was held, 1.6 m without it. It gives the scale: people at 1.6, a table top about 0.3 to 0.5 above it. Things at z = 0 stand on the ground of the photo |
 | `roll=` | degrees, when the photo was held askew. The reply says how much a straight skyline falls |
-| `depth=` | a file from a depth program that says how far away each pixel is (`.npz` or `.npy` with an array `depth`, `.exr`, or a grey `.png` of 16 bits with `depth_ends=0.5,40`, the metres of black and white). Things can then go behind what stands in the photo. See below |
+| `depth=` | how far away each pixel is: the `.npz` that [`kiln ref photo.jpg`](REF.md) writes, or a file of another depth program (`.npz` or `.npy` with an array `depth`, `.exr`, or a grey `.png` of 16 bits with `depth_ends=0.5,40`, the metres of black and white). Things can then go behind what stands in the photo. See below |
 | `rot=0,0,90` | turns the photo and its light |
 | `dome=` | metres to where trees or walls rise |
 
@@ -65,8 +65,9 @@ light Lamp sun strength=6 angle=20 color=1,0.5,0.22 rot=65,0,-70
 A grey ball in it had 171,138,112 on top, in the real light of that street 187,147,116, and without these numbers 181,171,161. A darker
 photo needs less of both: 0.1 and 2 in the same street taken two stops darker, 0.2 and no lamp in a field with lights far away.
 
-**Behind things in the photo.** A photo does not say how far away a tree or a table in it is, and Kiln does not guess it. Programs
-such as MoGe and Depth Pro do, and `depth=` reads their file. Its size may be wrong: Kiln looks for the flat ground in it, and `ground=`
+**Behind things in the photo.** For that Kiln has to know how far away a tree or a table in it is. [`kiln ref photo.jpg`](REF.md) finds it with a
+network on your machine, and the last line of its `ref.md` is the finished `world photo= depth=` line; `depth=` reads the files of other
+programs too. The size may be wrong: Kiln looks for the flat ground in it, and `ground=`
 then gives the metres. That ground also says where eye level is when neither you nor the sky does, and a `.npz` with `fovx` gives
 the lens. What stands on the ground becomes a surface with the photo's own pixels, for the camera and mirrors only: it hides
 things behind it, but takes and throws no shadow. Its edges are as good as those in the file, about two pixels.

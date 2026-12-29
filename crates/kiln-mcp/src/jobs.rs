@@ -161,6 +161,8 @@ pub struct Job {
     pub film: Option<Film>,
     /// Told to stop (`wait stop=true`).
     pub stop: bool,
+    /// How far work that draws no frames is ([`Jobs::note`]).
+    pub note: String,
 }
 
 impl Job {
@@ -168,7 +170,7 @@ impl Job {
     ///
     /// ```
     /// use kiln_mcp::jobs::*;
-    /// let j = Job { id: 2, what: "pt x 2f".into(), total: 2, done: 1, state: JobState::Running, t0: std::time::Instant::now(), secs: 0.0, film: None, stop: false };
+    /// let j = Job { id: 2, what: "pt x 2f".into(), total: 2, done: 1, state: JobState::Running, t0: std::time::Instant::now(), secs: 0.0, film: None, stop: false, note: String::new() };
     /// assert!(j.line().starts_with("job 2 running 1/2f "));
     /// ```
     pub fn line(&self) -> String {
@@ -179,6 +181,7 @@ impl Job {
     pub(crate) fn line_with(&self, wait: Option<&str>) -> String {
         match &self.state {
             JobState::Queued => format!("job {} queued {}", self.id, self.what),
+            JobState::Running if !self.note.is_empty() => format!("job {} running {:.1}s {}: {}", self.id, self.t0.elapsed().as_secs_f64(), self.what, self.note),
             JobState::Running => {
                 let left = self
                     .film
@@ -291,8 +294,23 @@ impl Jobs {
             secs: 0.0,
             film: None,
             stop: false,
+            note: String::new(),
         });
         id
+    }
+
+    /// How far job `id` is, in words.
+    ///
+    /// ```
+    /// let j = kiln_mcp::jobs::Jobs::default();
+    /// let id = j.add("ref real.mp4".into(), 1);
+    /// j.start(id);
+    /// j.note(id, "read 24 frames");
+    /// let t = j.get(&[id])[0].line();
+    /// assert!(t.starts_with("job 1 running ") && t.ends_with("s ref real.mp4: read 24 frames"), "{t}");
+    /// ```
+    pub fn note(&self, id: u32, t: &str) {
+        self.with(id, |j| j.note = t.into());
     }
 
     fn with(&self, id: u32, f: impl FnOnce(&mut Job)) {

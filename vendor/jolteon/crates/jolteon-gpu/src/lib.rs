@@ -4007,6 +4007,30 @@ pub use imp::kiln_warm;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use vulkan::KilnVulkan;
 
+// kiln patch k217
+#[cfg(target_os = "macos")]
+pub use metal_ffi::Sent;
+/// kiln patch k217: what a library gave to the card, to ask how it ended. Only Metal has something to say that OIDN and wgpu keep to
+/// themselves; on Vulkan and CUDA they tell.
+#[cfg(not(target_os = "macos"))]
+pub struct Sent;
+
+#[cfg(not(target_os = "macos"))]
+impl Sent {
+    pub fn by<T>(f: impl FnOnce() -> T) -> (T, Sent) {
+        (f(), Sent)
+    }
+
+    pub fn ended(self) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn runs(&self) -> usize {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

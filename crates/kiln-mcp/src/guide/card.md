@@ -3,8 +3,8 @@ One line = one thing; naming it again changes only the keys given. Metres, Z up,
 Without MCP: kiln edit a.kiln '<lines>'; kiln inspect a.kiln what=<..>; kiln render a.kiln --frames 1 -o a.png. In the file itself: first lines "kiln 1", "scene a"; no ";", add, import, key, aim=.
 
 STEPS
-1 Length, format, text, music as asked. New scenes are fast; best: render mode=pt.
-2 Look at 3 photos. scene open=a.kiln. Grey shapes, real size, camera. 3 One main light. 4 Edge light, fill, surfaces. 5 Motion.
+1 Length, format, text, music as asked. Best quality: render mode=pt.
+2 Look at 3 photos. Reference film: kiln ref real.mp4 (depth, camera). scene open=a.kiln. Grey shapes, real size, camera. 3 One main light. 4 Edge light, fill, surfaces. 5 Motion.
 6 Each step: edit check=image, look; moving: 3 frames.
 
 TEN SETTINGS THAT HELP
@@ -33,7 +33,7 @@ sky: world hdri=polyhaven:residential_garden, or pano=<360° photo>
 far mountain, coast, city: add photo=<photo> far=4000 (backdrop)
 three lamps: add lights=main,soft,edge of=Hero
 day room: add lights=interior window=Win
-beams: world fog=0.1 fog_min=-3,-3,0 fog_max=3,3,3 and a spot from behind
+beams: world fog=0.1 fog_min=-3,-3,0 fog_max=3,3,3, a spot behind
 glow: bloom threshold=1 strength=0.2
 film look: render look=cinematic; comp Edge vignette amount=0.2
 camera move: move Cam push of=Hero by=0.25
@@ -43,18 +43,17 @@ figure: add part=biped_rig; fit, bind, pose, ik, bone, skin
 look at: con Head track_to target=Hero track=-y
 fall: body Ball active bounce=0.5; body Floor passive; physics
 hinge: joint Door hinge at=0,0,1 axis=0,0,1 (world)
-fur, hair: strands Hero count=2000 length=0.03
+fur: strands Hero count=2000 length=0.03
 cloth, wind: cloth Flag silk pin=left; physics wind=5,0,0
 rain, smoke, fire: add preset=campfire; particles, force, rule
-water, milk, honey: liquid Water pos=0,0,0.2 pour=0.2
+water, milk: liquid Water pos=0,0,0.2 pour=0.2
 title, sound, join (own file): strip t text="THE END" frames=1..48 ch=2; seq, sound, time, finish
 length: timeline fps=24 frames=1..96
 also: extra, try, save, paint, graph, shader, tune
 
-USUAL MISTAKES
-Light at the camera. Equal lights. World too bright. Hero small.
+MISTAKES: light at the camera, equal lights, world too bright, hero small
 
 CHECK
 inspect what=frame,contacts sel=Hero frame=48; what=light. Fix every "!" line.
 [realism] Looks fake: what=realism, edit fix=1
-MORE: inspect what=help sel=light, or kiln guide light
+MORE: inspect what=help sel=light; kiln guide light

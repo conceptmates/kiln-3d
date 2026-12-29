@@ -3,8 +3,9 @@
 
 use nalgebra::{Matrix6, Vector6};
 
-/// Half the side of the window for the frame to frame step.
+/// Half the side of the window for the frame to frame step, and its side.
 const R: i32 = 7;
+const W: usize = (2 * R + 1) as usize;
 /// Half the side of the remembered patch.
 const P: i32 = 10;
 const SIDE: usize = (2 * P + 1) as usize;
@@ -36,6 +37,20 @@ impl Img {
             + (self.at(i, j + 1) * (1.0 - a) + self.at(i + 1, j + 1) * a) * b
     }
 
+    /// `N` x `N` places one pixel apart, from `x`, `y` on, each as [`Img::get`] has it: they all lie between their pixels alike, so
+    /// whole rows go at once.
+    fn patch<const N: usize>(&self, x: f64, y: f64) -> [[f32; N]; N] {
+        let (i, j) = (x.floor(), y.floor());
+        let part = [(x - i) as f32, (y - j) as f32];
+        let (i, j) = (i as i32, j as i32);
+        if i >= 0 && j >= 0 && i as usize + N < self.w && j as usize + N < self.h {
+            return blend(|k| &self.px[(j as usize + k) * self.w + i as usize..], part);
+        }
+        // beyond the border lies the border again
+        let near: [[f32; W + 3]; W + 3] = std::array::from_fn(|k| std::array::from_fn(|l| self.at(i + l as i32, j + k as i32)));
+        blend(|k| &near[k], part)
+    }
+
     fn inside(&self, p: [f64; 2], edge: f64) -> bool {
         p[0] >= edge && p[1] >= edge && p[0] < self.w as f64 - 1.0 - edge && p[1] < self.h as f64 - 1.0 - edge
     }
@@ -44,21 +59,53 @@ impl Img {
     fn half(&self) -> Img {
         let (w, h) = (self.w.div_ceil(2), self.h.div_ceil(2));
         let k = [1.0, 4.0, 6.0, 4.0, 1.0].map(|x: f32| x / 16.0);
+        let mix = |v: [f32; 5]| v[0] * k[0] + v[1] * k[1] + v[2] * k[2] + v[3] * k[3] + v[4] * k[4];
         let mut row = vec![0f32; w * self.h];
-        for y in 0..self.h {
-            for x in 0..w {
-                row[y * w + x] = (0..5).map(|i| k[i] * self.at(2 * x as i32 + i as i32 - 2, y as i32)).sum();
+        for (y, to) in row.chunks_exact_mut(w).enumerate() {
+            let from = &self.px[y * self.w..(y + 1) * self.w];
+            for (x, to) in to.iter_mut().enumerate() {
+                *to = match from.get((2 * x).wrapping_sub(2)..2 * x + 3) {
+                    Some(v) => mix([v[0], v[1], v[2], v[3], v[4]]),
+                    None => mix(std::array::from_fn(|i| self.at(2 * x as i32 + i as i32 - 2, y as i32))),
+                };
             }
         }
-        let t = Img { w, h: self.h, px: row };
         let mut px = vec![0f32; w * h];
-        for y in 0..h {
+        for (y, to) in px.chunks_exact_mut(w).enumerate() {
+            let [a, b, c, d, e]: [&[f32]; 5] = std::array::from_fn(|i| {
+                let y = (2 * y as i32 + i as i32 - 2).clamp(0, self.h as i32 - 1) as usize;
+                &row[y * w..(y + 1) * w]
+            });
             for x in 0..w {
-                px[y * w + x] = (0..5).map(|i| k[i] * t.at(x as i32, 2 * y as i32 + i as i32 - 2)).sum();
+                to[x] = mix([a[x], b[x], c[x], d[x], e[x]]);
             }
         }
         Img { w, h, px }
     }
+}
+
+/// Between the four pixels around each place: `part` of the way to the next one, right and down.
+fn blend<'a, const N: usize>(row: impl Fn(usize) -> &'a [f32], part: [f32; 2]) -> [[f32; N]; N] {
+    let [a, b] = part;
+    let mut out = [[0.0; N]; N];
+    for (k, out) in out.iter_mut().enumerate() {
+        let (p, q) = (&row(k)[..=N], &row(k + 1)[..=N]);
+        for x in 0..N {
+            out[x] = (p[x] * (1.0 - a) + p[x + 1] * a) * (1.0 - b) + (q[x] * (1.0 - a) + q[x + 1] * a) * b;
+        }
+    }
+    out
+}
+
+/// The sum of all products of two windows.
+fn dot(a: &[[f32; W]; W], b: &[[f32; W]; W]) -> f64 {
+    let mut sum = [0f32; W];
+    for (a, b) in a.iter().zip(b) {
+        for x in 0..W {
+            sum[x] += a[x] * b[x];
+        }
+    }
+    sum.iter().map(|x| f64::from(*x)).sum()
 }
 
 /// A picture and its halves.
@@ -73,44 +120,35 @@ pub fn pyramid(i: Img) -> Vec<Img> {
 /// Where the window around `p` of `a` is in `b`, starting at `q`.
 fn step(a: &[Img], b: &[Img], p: [f64; 2], q: [f64; 2]) -> Option<[f64; 2]> {
     let mut d = [q[0] - p[0], q[1] - p[1]];
-    let top = a.len() - 1;
-    for l in (0..=top).rev() {
+    for l in (0..a.len()).rev() {
         let s = 1.0 / (1 << l) as f64;
-        let c = [p[0] * s, p[1] * s];
+        // the corner of the window
+        let c = p.map(|x| x * s - f64::from(R));
         let mut v = [d[0] * s, d[1] * s];
-        let n = ((2 * R + 1) * (2 * R + 1)) as usize;
-        let (mut t, mut g) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        let (mut xx, mut xy, mut yy) = (0f64, 0f64, 0f64);
-        for j in -R..=R {
-            for i in -R..=R {
-                let (x, y) = (c[0] + f64::from(i), c[1] + f64::from(j));
-                let gx = 0.5 * (a[l].get(x + 1.0, y) - a[l].get(x - 1.0, y));
-                let gy = 0.5 * (a[l].get(x, y + 1.0) - a[l].get(x, y - 1.0));
-                t.push(a[l].get(x, y));
-                g.push([gx, gy]);
-                xx += f64::from(gx * gx);
-                xy += f64::from(gx * gy);
-                yy += f64::from(gy * gy);
+        let t = a[l].patch::<{ W + 2 }>(c[0] - 1.0, c[1] - 1.0);
+        let (mut gx, mut gy) = ([[0f32; W]; W], [[0f32; W]; W]);
+        for j in 0..W {
+            for i in 0..W {
+                gx[j][i] = 0.5 * (t[j + 1][i + 2] - t[j + 1][i]);
+                gy[j][i] = 0.5 * (t[j + 2][i + 1] - t[j][i + 1]);
             }
         }
+        let (xx, xy, yy) = (dot(&gx, &gx), dot(&gx, &gy), dot(&gy, &gy));
         let det = xx * yy - xy * xy;
-        if det < 1e-3 * n as f64 {
+        if det < 1e-3 * (W * W) as f64 {
             if l == 0 {
                 return None;
             }
             continue;
         }
         for _ in 0..25 {
-            let (mut ex, mut ey) = (0f64, 0f64);
-            let mut k = 0;
-            for j in -R..=R {
-                for i in -R..=R {
-                    let e = t[k] - b[l].get(c[0] + v[0] + f64::from(i), c[1] + v[1] + f64::from(j));
-                    ex += f64::from(e * g[k][0]);
-                    ey += f64::from(e * g[k][1]);
-                    k += 1;
+            let mut e = b[l].patch::<W>(c[0] + v[0], c[1] + v[1]);
+            for j in 0..W {
+                for i in 0..W {
+                    e[j][i] = t[j + 1][i + 1] - e[j][i];
                 }
             }
+            let (ex, ey) = (dot(&e, &gx), dot(&e, &gy));
             let (dx, dy) = ((yy * ex - xy * ey) / det, (xx * ey - xy * ex) / det);
             v = [v[0] + dx, v[1] + dy];
             if dx.hypot(dy) < 0.01 {
@@ -256,33 +294,81 @@ pub struct Follow {
 /// The smallest eigenvalue of the gradients around each pixel, mean over a 7 x 7 window.
 fn corners(im: &Img) -> Vec<f32> {
     let (w, h) = (im.w, im.h);
-    let mut sum = vec![[0f64; 3]; (w + 1) * (h + 1)];
-    for y in 0..h {
-        let mut row = [0f64; 3];
-        for x in 0..w {
-            let (i, j) = (x as i32, y as i32);
-            let gx = f64::from(0.5 * (im.at(i + 1, j) - im.at(i - 1, j)));
-            let gy = f64::from(0.5 * (im.at(i, j + 1) - im.at(i, j - 1)));
-            for (r, v) in row.iter_mut().zip([gx * gx, gx * gy, gy * gy]) {
-                *r += v;
-            }
-            for k in 0..3 {
-                sum[(y + 1) * (w + 1) + x + 1][k] = sum[y * (w + 1) + x + 1][k] + row[k];
-            }
-        }
-    }
     let mut out = vec![0f32; w * h];
-    for y in 3..h.saturating_sub(4) {
-        for x in 3..w.saturating_sub(4) {
-            let s = |k: usize| {
-                let at = |x: usize, y: usize| sum[y * (w + 1) + x][k];
-                (at(x + 4, y + 4) - at(x - 3, y + 4) - at(x + 4, y - 3) + at(x - 3, y - 3)) / 49.0
-            };
-            let (a, b, c) = (s(0), s(1), s(2));
-            out[y * w + x] = (0.5 * (a + c - ((a - c) * (a - c) + 4.0 * b * b).sqrt())) as f32;
+    if w < 8 || h < 8 {
+        return out;
+    }
+    let n = w - 7;
+    let three = |n: usize| -> [Vec<f32>; 3] { std::array::from_fn(|_| vec![0f32; n]) };
+    // the three products of the gradients: of one row, the sums of seven beside each other in the last seven rows, and of these
+    let (mut own, mut last, mut all) = (three(w), std::array::from_fn::<_, 7, _>(|_| three(n)), three(n));
+    let mut gx = vec![0f32; w];
+    for y in 0..h - 1 {
+        let row = |y: usize| &im.px[y * w..(y + 1) * w];
+        let (up, at, low) = (row(y.saturating_sub(1)), row(y), row(y + 1));
+        gx[1..w - 1].iter_mut().zip(at.windows(3)).for_each(|(g, v)| *g = 0.5 * (v[2] - v[0]));
+        (gx[0], gx[w - 1]) = (0.5 * (at[1] - at[0]), 0.5 * (at[w - 1] - at[w - 2]));
+        let [xx, xy, yy] = own.each_mut().map(|v| &mut v[..w]);
+        for x in 0..w {
+            let (gx, gy) = (gx[x], 0.5 * (low[x] - up[x]));
+            (xx[x], xy[x], yy[x]) = (gx * gx, gx * gy, gy * gy);
+        }
+        for (to, from) in last[y % 7].iter_mut().zip(&own) {
+            seven(to, std::array::from_fn(|k| &from[k..k + n]));
+        }
+        if y < 6 {
+            continue;
+        }
+        for (k, to) in all.iter_mut().enumerate() {
+            seven(to, std::array::from_fn(|r| &last[r][k][..n]));
+        }
+        let [xx, xy, yy] = all.each_ref().map(|v| &v[..n]);
+        for (x, to) in out[(y - 3) * w + 3..][..n].iter_mut().enumerate() {
+            let (a, b, c) = (xx[x] / 49.0, xy[x] / 49.0, yy[x] / 49.0);
+            *to = 0.5 * (a + c - ((a - c) * (a - c) + 4.0 * b * b).sqrt());
         }
     }
     out
+}
+
+/// The sum of seven rows.
+fn seven(to: &mut [f32], rows: [&[f32]; 7]) {
+    let n = to.len();
+    let [a, b, c, d, e, f, g] = rows.map(|r| &r[..n]);
+    for x in 0..n {
+        to[x] = a[x] + b[x] + c[x] + d[x] + e[x] + f[x] + g[x];
+    }
+}
+
+/// Corners of `a`, one in each of `cells` fields across its longer side, and where they are in `b`, both in pixels from the top left
+/// corner: only those that come back to their place when they are followed the other way. Both are pictures as [`pyramid`]s.
+pub fn moved(a: &[Img], b: &[Img], cells: usize) -> Vec<([f64; 2], [f64; 2])> {
+    let im = &a[0];
+    let cell = im.w.max(im.h).div_ceil(cells.max(1));
+    let edge = R as usize + 2;
+    let c = corners(im);
+    let mut at = vec![];
+    for y0 in (0..im.h).step_by(cell) {
+        for x0 in (0..im.w).step_by(cell) {
+            let mut best = (CORNER, 0, 0);
+            for y in y0.max(edge)..(y0 + cell).min(im.h.saturating_sub(edge)) {
+                for x in x0.max(edge)..(x0 + cell).min(im.w.saturating_sub(edge)) {
+                    if c[y * im.w + x] > best.0 {
+                        best = (c[y * im.w + x], x, y);
+                    }
+                }
+            }
+            if best.0 > CORNER {
+                at.push([best.1 as f64, best.2 as f64]);
+            }
+        }
+    }
+    let go = |p: &[f64; 2]| {
+        let q = step(a, b, *p, *p)?;
+        let r = step(b, a, q, q)?;
+        ((r[0] - p[0]).hypot(r[1] - p[1]) < 0.5).then_some(([p[0] + 0.5, p[1] + 0.5], [q[0] + 0.5, q[1] + 0.5]))
+    };
+    at.iter().filter_map(go).collect()
 }
 
 impl Follow {
@@ -421,6 +507,37 @@ mod tests {
         }
         err.sort_by(f64::total_cmp);
         assert!(err[err.len() / 2] < 0.05 && err[err.len() * 9 / 10] < 0.15, "{} {}", err[err.len() / 2], err[err.len() * 9 / 10]);
+    }
+
+    #[test]
+    fn a_window_is_what_its_places_are() {
+        let im = Img { w: 50, h: 40, px: (0..50 * 40).map(|i| wave((i % 50) as f64, (i / 50) as f64)).collect() };
+        // in the middle, over each border and far beyond it
+        for (x, y) in [(10.25, 7.5), (-3.3, 30.9), (41.6, -5.2), (30.0, 33.7), (-40.0, 90.5)] {
+            let v = im.patch::<17>(x, y);
+            for (k, v) in v.iter().flatten().enumerate() {
+                let one = im.get(x + (k % 17) as f64, y + (k / 17) as f64);
+                assert!((v - one).abs() < 1e-3, "{x},{y} {k}: {v} {one}");
+            }
+        }
+        // the corners of a square, and nothing on its sides
+        let px = (0..50 * 40).map(|i| if (12..30).contains(&(i % 50)) && (10..26).contains(&(i / 50)) { 200.0 } else { 40.0 }).collect();
+        let c = corners(&Img { w: 50, h: 40, px });
+        let at = |x: usize, y: usize| c[y * 50 + x];
+        assert!([(12, 10), (29, 10), (12, 25), (29, 25)].iter().all(|p| at(p.0, p.1) > 100.0), "{} {}", at(12, 10), at(29, 25));
+        assert!(at(20, 10).abs() < 0.01 && at(12, 18).abs() < 0.01 && at(20, 18) == 0.0 && at(2, 2) == 0.0);
+    }
+
+    #[test]
+    fn two_frames_are_enough_to_say_how_far_it_went() {
+        let of = |dx: f64, dy: f64| {
+            let px = (0..320 * 200).map(|i| wave((i % 320) as f64 - dx, (i / 320) as f64 - dy)).collect();
+            pyramid(Img { w: 320, h: 200, px })
+        };
+        let v = moved(&of(0.0, 0.0), &of(6.4, -2.2), 16);
+        assert!(v.len() > 80, "{}", v.len());
+        let right = v.iter().filter(|(p, q)| (q[0] - p[0] - 6.4).hypot(q[1] - p[1] + 2.2) < 0.1).count();
+        assert!(right * 10 > v.len() * 9, "{right} of {}", v.len());
     }
 
     #[test]

@@ -479,14 +479,11 @@ impl Comp {
         );
         let mut enc = self.encode()?;
         enc.copy_buffer_to_buffer(&img.buf, 0, &rb, 0, size);
-        let idx = self.queue.submit([enc.finish()]);
+        self.submit(enc)?;
         let slice = rb.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(idx),
-                timeout: None,
-            })
+            .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| gpu_err(format!("poll: {e}")))?;
         let data = slice
             .get_mapped_range()
@@ -646,14 +643,14 @@ impl Comp {
     }
 
     fn submit(&self, enc: wgpu::CommandEncoder) -> Result<()> {
-        let idx = self.queue.submit([enc.finish()]);
+        let (idx, sent) = crate::Sent::by(|| self.queue.submit([enc.finish()]));
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(idx),
                 timeout: None,
             })
             .map_err(|e| gpu_err(format!("poll: {e}")))?;
-        Ok(())
+        sent.ended().map_err(gpu_err)
     }
 
     fn copy_of(&mut self, src: &Image) -> Image {

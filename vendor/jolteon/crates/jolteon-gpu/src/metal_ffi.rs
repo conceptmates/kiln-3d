@@ -257,6 +257,7 @@ impl Drop for AutoreleasePool {
 mod kiln; // src/metal_ffi/kiln.rs
 #[cfg(feature = "oidn")]
 pub(crate) use kiln::mps_buffers; // kiln patch k184
+pub use kiln::Sent; // kiln patch k217
 
 pub struct MetalDevice {
     raw: Id,

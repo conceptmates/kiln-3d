@@ -1,7 +1,7 @@
 //! `kiln doctor [--json]`: what this machine can run, one line per check (`ok`, `warn`, `fail`)
 //! with a fix hint. Checks: the kiln build, GPU backend (Vulkan / Metal device), Blender, standalone
-//! Cycles, ffmpeg + its hardware encoder (a real 0.2 s encode), the Python for plugins, a
-//! writable `KILN_HOME`, and a display for `kiln view`. Exit 1 when any check fails.
+//! Cycles, ffmpeg + its hardware encoder (a real 0.2 s encode), the Python for plugins, the networks
+//! of `kiln ref`, a writable `KILN_HOME`, and a display for `kiln view`. Exit 1 when any check fails.
 //!
 //! Read-only apart from a probe file in an existing `KILN_HOME` (a missing one is not created).
 use serde_json::{json, Value};
@@ -133,6 +133,7 @@ pub fn all() -> Vec<Check> {
         cycles(),
         ffmpeg(),
         python(),
+        reference(),
         home(),
         display(),
     ]
@@ -472,6 +473,14 @@ pub fn kiln_home() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".kiln")
+}
+
+/// What `kiln ref` sees depth and the camera with.
+fn reference() -> Check {
+    match kiln_ref::eye::ready() {
+        Ok(t) => Check::ok("ref", t),
+        Err(e) => Check::warn("ref", e, "without them: kiln ref <film> depth=off"),
+    }
 }
 
 fn home() -> Check {

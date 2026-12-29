@@ -37,6 +37,7 @@ pub const INDEX: &[(&str, &str)] = &[
         "physics body cloth joint wind particles force rule smoke liquid",
     ),
     ("film", "timeline seq strip sound time tune"),
+    ("a real film or photo to follow", "ref"),
     ("file", "scene extra rm undo try use save game"),
 ];
 
@@ -146,7 +147,7 @@ pub const TOPICS: &[Topic] = &[
          obj Ball mesh=ball mat=Cel outline=0.005 ink=Ink",
     ),
     t(
-        &["effects", "grade", "vignette", "grain", "flare", "halation", "lens_effects", "post", "match", "reference", "palette"],
+        &["effects", "grade", "vignette", "grain", "flare", "halation", "lens_effects", "post", "match", "palette"],
         "`comp` lines work on the picture in order: exposure hsv color_balance curves blur vignette grain flare halation \
          glare. sel=comp: every one with its keys. `comp Match grade like=real.jpg` (a film: at=<second>) fits the tones of a \
          real picture; what=look sel=\"real.jpg vs=renders/mine.png\" measures it and says what yours does otherwise; sel=film.mp4: every shot.",

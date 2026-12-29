@@ -45,6 +45,8 @@ kiln-plugin = { path = "../kiln-plugin", optional = true }
 kiln-parts = { path = "../kiln-parts" }
 # inspect what=realism / what=looks, edit fix= ignore= add look= (docs/CHECK.md)
 kiln-check = { path = "../kiln-check" }
+# inspect what=ref: a real film taken apart, a render held against it (docs/REF.md)
+kiln-ref = { path = "../kiln-ref" }
 kiln-render = { path = "../kiln-render", optional = true }
 kiln-seq = { path = "../kiln-seq", optional = true }
 kiln-bridge = { path = "../kiln-bridge", optional = true }

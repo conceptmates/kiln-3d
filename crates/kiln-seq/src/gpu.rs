@@ -267,6 +267,7 @@ pub enum Op<'a> {
 pub struct Pending {
     slot: usize,
     idx: wgpu::SubmissionIndex,
+    sent: kiln_comp::Sent,
     rx: mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
 }
 
@@ -809,11 +810,13 @@ impl Gpu {
             self.device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None }),
         );
-        self.queue.submit([done.finish()]);
+        let (_, sent) = kiln_comp::Sent::by(|| self.queue.submit([done.finish()]));
         let out = p
             .comp
             .run_image(&p.graph, &p.input)
             .map_err(|e| Error::new("E_COMP", e.msg, e.hint))?;
+        // the graph read what this made, so it is done
+        sent.ended().map_err(gpu_err)?;
         let bg_out = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post out"),
             layout: &p.bgl_out,
@@ -1151,7 +1154,7 @@ impl Gpu {
         }
         let n = self.frame_bytes() as u64;
         enc.copy_buffer_to_buffer(&self.yuv_buf, 0, &self.staging[slot], 0, n);
-        let idx = self.queue.submit([enc.finish()]);
+        let (idx, sent) = kiln_comp::Sent::by(|| self.queue.submit([enc.finish()]));
         told(&self.refused)?;
         let (tx, rx) = mpsc::channel();
         self.staging[slot]
@@ -1159,7 +1162,7 @@ impl Gpu {
             .map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
-        Ok(Pending { slot, idx, rx })
+        Ok(Pending { slot, idx, sent, rx })
     }
 
     /// Wait for a composed frame and copy its `yuv420p` bytes into `out`.
@@ -1170,6 +1173,7 @@ impl Gpu {
                 timeout: None,
             })
             .map_err(|e| gpu_err(format!("poll: {e}")))?;
+        p.sent.ended().map_err(gpu_err)?;
         p.rx.recv()
             .map_err(|_| gpu_err("map callback dropped"))?
             .map_err(|e| gpu_err(format!("map: {e}")))?;

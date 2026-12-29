@@ -34,6 +34,7 @@ kiln-parts = { path = "../kiln-parts" }
 kiln-phys = { path = "../kiln-phys" }
 kiln-oracle = { path = "../kiln-oracle" }
 kiln-track = { path = "../kiln-track" }
+kiln-ref = { path = "../kiln-ref" }
 kiln-mcp = { path = "../kiln-mcp", default-features = false }
 kiln-render = { path = "../kiln-render", optional = true }
 kiln-bridge = { path = "../kiln-bridge", optional = true }

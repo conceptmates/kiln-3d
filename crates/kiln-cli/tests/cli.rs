@@ -222,9 +222,9 @@ fn doctor_text_and_json() {
     let h = home.to_str().unwrap();
     let (code, out, err) = kiln_env(&["doctor"], &[("KILN_HOME", h)]);
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 9, "{out}{err}");
+    assert_eq!(lines.len(), 10, "{out}{err}");
     let names = [
-        "kiln", "gpu", "oidn", "blender", "cycles", "ffmpeg", "python", "home", "display",
+        "kiln", "gpu", "oidn", "blender", "cycles", "ffmpeg", "python", "ref", "home", "display",
     ];
     for (l, n) in lines.iter().zip(names) {
         let mut w = l.split_whitespace();
@@ -249,7 +249,7 @@ fn doctor_text_and_json() {
     let (jcode, j, _) = kiln_env(&["doctor", "--json"], &[("KILN_HOME", h)]);
     let v: serde_json::Value = serde_json::from_str(&j).expect("doctor --json is JSON");
     let checks = v["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 9);
+    assert_eq!(checks.len(), 10);
     assert_eq!(checks[1]["name"], "gpu");
     assert_eq!(v["ok"].as_bool().unwrap(), jcode == 0);
     assert_eq!(kiln(&["doctor", "--bogus"]).0, 2);

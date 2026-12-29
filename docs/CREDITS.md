@@ -10,6 +10,14 @@
 - [Rapier](https://github.com/dimforge/rapier) (Apache-2.0) moves the solid bodies.
 - [Open Image Denoise](https://github.com/RenderKit/oidn) (Intel, Apache-2.0) is loaded when you install it; it is not
   included.
+- [`kiln ref`](REF.md#the-networks) fetches three things on its first use; they are not included either:
+  [Depth Anything 3](https://github.com/ByteDance-Seed/Depth-Anything-3), its base model (ByteDance Seed, Apache-2.0, as
+  [ONNX file](https://huggingface.co/onnx-community/depth-anything-v3-base) by onnx-community),
+  [GeoCalib](https://github.com/cvg/GeoCalib) (Alexander Veicht, Paul-Edouard Sarlin, Philipp Lindenberger and Marc Pollefeys, ETH Zurich,
+  [*GeoCalib: Learning Single-image Calibration with Geometric Optimization*](https://arxiv.org/abs/2409.06704), ECCV 2024; weights
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), as [ONNX file](https://huggingface.co/ivamic/geocalib-pinhole-onnx) by ivamic) and
+  [ONNX Runtime](https://github.com/microsoft/onnxruntime) (Microsoft, MIT). The weights are used as they are; the search that turns GeoCalib's
+  fields into lens and tilt is written again in Rust.
 
 **Films.** The mole film is our remake of [a short film by Kaveh R (@rezaistudio)](https://x.com/rezaistudio/status/2123758967109362147) that was made with
 Seedance 2.5: 52 shots, 114 s at 24 frames a second, around 6.5 s a picture and 5 hours of drawing on two machines together, a Mac mini (M6) and

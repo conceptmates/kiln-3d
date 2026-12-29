@@ -1,6 +1,6 @@
 ---
 name: kiln
-description: Make 3D pictures and films with Kiln, from a short text file and a few shell commands. Use when the user wants a 3D scene, a render, a product shot, an animation, a physics or particle shot, a title, or a 3D video, and the `kiln` command is installed.
+description: Make 3D pictures and films with Kiln, from a short text file and a few shell commands. Use when the user wants a 3D scene, a render, a product shot, an animation, a physics or particle shot, a title, or a 3D video, or gives a video or photo to recreate in 3D, and the `kiln` command is installed.
 ---
 
 # Kiln
@@ -18,6 +18,10 @@ real photos.
 3. If `kiln --help` lists `guide`, run `kiln guide`: one page, "you want this, use that". Otherwise read the files in
    `docs/` named below.
 
+4. Did the user give a video or a photo to follow or copy? Run `kiln ref real.mp4` before the first line of the scene. It
+   finds every shot, how far things stand, the camera with its lens and its way, and the colours. Look at `shots_1.jpg` in
+   the folder it makes, and start from its `cams.kiln`: the cameras are in it.
+
 If the `kiln` MCP tools are connected, use those instead of the shell: they stay open between calls and show pictures in the
 reply. `kiln edit` and `kiln inspect` are the same two tools for the shell.
 
@@ -32,6 +36,7 @@ kiln check shot.kiln                              # errors with line, column and
 kiln render shot.kiln --mode fast --frames 0,24,47   # quick look at three frames, PNGs in renders/
 kiln render shot.kiln -o final.png                # final still, in the scene's own mode
 kiln render shot.kiln --frames 0..47 -o final.mp4 # final film
+kiln ref real.mp4 vs=final.mp4                    # with a reference: every frame of yours against it, worst shot first
 ```
 
 Write the file yourself, starting from lines like these (metres, Z is up, degrees, colours linear or `#hex`):
@@ -52,10 +57,12 @@ cam Cam pos=0,-3.4,1.5 rot=77,0,0 lens=40
   Check: is the subject in view, does it stand on something, is it too dark or too bright?
 - Change one thing, `kiln check`, look again. Read the whole error: the hint usually holds the fix.
 - Use real sizes: a mug is 0.1 m, a table 0.75 m high.
+- With a reference: compare after every render (`vs=`), mend the worst shot first, and stop only when the numbers no longer
+  get better.
 - Preview small and fast; render the final once. Say the path of the final file at the end.
 
 ## Where to read more (`docs/`)
 
 shapes and motion by code `CODE.md` · parts `PARTS.md` · materials and light `LOOKS.md` · camera `CAMERAS.md` · falling
-things and cloth `PHYSICS.md` · rain, smoke, sparks `PARTICLES.md` · bones `RIG.md` · every command, and
+things and cloth `PHYSICS.md` · rain, smoke, sparks `PARTICLES.md` · bones `RIG.md` · a video to follow `REF.md` · every command, and
 one light file for a game engine or a web page (`kiln export --game`), `CLI.md`

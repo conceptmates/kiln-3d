@@ -176,6 +176,15 @@ fn parted(s: &Small, rate: f64) -> (Vec<(usize, From)>, Vec<usize>) {
     (at, moments)
 }
 
+/// Size and rate a second of the small pictures [`shots`] wants.
+pub const SMALL: ([usize; 2], f64) = ([W, H], RATE);
+
+/// Where shots begin in small pictures of a film, and where a long one is parted: the number of the first picture, and how.
+pub fn shots(px: Vec<Shown>, rate: f64) -> Vec<(usize, From)> {
+    // under half a second there is one
+    if px.len() < 6 { vec![(0, From::Start)] } else { parted(&Small::of(px), rate).0 }
+}
+
 /// The way of the camera in a part, when most of it goes one way: how the four quarters of the picture move.
 fn goes(px: &[&Shown]) -> &'static str {
     const FAR: isize = 9;

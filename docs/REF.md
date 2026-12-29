@@ -1,0 +1,144 @@
+# A real film or photo to follow: `kiln ref`
+
+You have a real film and want the same in 3D. `kiln ref` takes it apart first, shot by shot: how far everything stands, the camera with
+its lens and its way, the colours as a graph, and every frame in numbers. After your first render it holds yours against the real
+one, every frame and every pixel, and says which shot is worst and why.
+
+```
+kiln ref real.mp4                          # once, before the first line of the scene
+kiln render mine.kiln -o mine.mp4
+kiln ref real.mp4 vs=mine.mp4              # after every render
+```
+In MCP it is `inspect what=ref sel="real.mp4"` with the same words behind the file; `image=true` shows the first sheet at once. A film
+that takes longer than 45 s goes on by itself, and `wait` brings the answer. A photo works like a film with one shot.
+
+## What it writes
+
+A folder beside you, `real_ref/`. With `at=3..8` it is `real_ref_3-8/`, with `out=<folder>` any other. It never writes into a folder that is not its own.
+
+| file | |
+|---|---|
+| `shots_1.jpg`, `shots_2.jpg` .. | look at these first. A line for every shot: the picture, its depth in metres, its colour graph |
+| `cams.kiln` | a scene with a camera for every shot: lens, height, tilt, its way with keys, cut as the film is cut. Build in it |
+| `ref.md` | every number: camera, eye level, metres and place (x,y,z) of 12 fields of the picture, light, tints, main colours |
+| `frames.csv` | a line for every frame: light, tint, strength of the colours, change, sharpness, how the picture moved |
+| `shot_01.jpg`, `shot_01.npz` | the picture a shot was measured in, and its depth map: metres along the view for every pixel, `nan` in the sky |
+| `vs.jpg`, `vs.csv` | the last comparison: the five worst shots, and a line for every frame |
+| `ref.json` | what the folder is about, what you told it, the results of the last comparison |
+
+A shot that is long or changes much is seen at more than one moment; those parts are called 3, 3b, 3c.
+
+**The colour graph.** Left: how much of the picture is dark, middle or light (grey), and the same for red, green and blue alone. Right: which tints it
+has, grey in the middle, stronger colours further out. Below: its main colours with their share. In a comparison the grey is the real one and
+the white line and the white dots are yours, and a curve between them shows how yours would have to be bent to be like it
+(`comp Match grade like=real.mp4 at=<second>` puts such a grade into the scene: [CLI.md](CLI.md#match-a-real-picture)).
+
+## What you know better
+
+A picture alone does not say how long a metre is. Tell it one thing and everything follows; nothing is read again and no network is asked.
+
+| | |
+|---|---|
+| `height=1.7`, `height=2:0.4` | how high the camera was, in every shot or in shot 2 alone |
+| `size=2:0.41,0.30,0.41,0.88,1.8` | in `shot_02.jpg` these two places are 1.8 m apart (a person, a door). Places are 0..1 from the top left |
+| `lens=35`, `lens=2:85` | the lens, as for 36 mm wide film |
+| `at=12`, `at=3..8` | only this moment or stretch, in a folder of its own |
+| `crop=0,0.34,1,0.66`, `crop=off` | where the film lies in its frame (two corners, 0..1 from the top left), or that all of the frame counts |
+| `depth=off` | colours, light and movement only, without the networks |
+
+What you said once stays in `ref.json`; the next run takes it again. A film is read up to 180 s and 40 shots at a time, the answer names the `at=` that goes on.
+
+`kiln ref real.mp4 shot=2` says everything about that one shot, with its picture large: the look before you build it.
+
+Build in `real_ref/cams.kiln`, or anywhere else. From inside that folder the film still is `real.mp4`, and what was read is used again. Once you have built in
+`cams.kiln` it is yours: a later run leaves it alone and puts its cameras into `cams_new.kiln`.
+
+**Bars.** A wide film in an upright frame, or the other way round, has bars on both sides, often with a title on them. They are found, black or of another
+colour, and only the film between them is measured; the answer then says `crop=` with the place. Not found: a blurred copy of the film instead of bars, and a bar
+on one side only. Look at `shots_1.jpg`: if there is something in it that is not the film, say `crop=`.
+
+## Hold yours against it
+
+```
+kiln ref real.mp4 vs=mine.mp4              # the whole film
+kiln ref real.mp4 vs=two.mp4 shot=2        # a render of shot 2 alone
+kiln ref real.mp4 vs=f.png at=3.5          # one picture against one moment
+```
+Frame n is held against frame n; if yours has another rate, against the frame of the same time. Bars around the real film do not count, and of another shape only
+the middle is compared. A line of the answer:
+```
+1: pixels 14.4 off, 20% the same, 32% plainly other, form 0.24 (better, was 17.3, form 0.22); most in the upper far right: ours 3 lighter; worst at 1.50 s (14.6)
+```
+- **pixels .. off**: how far two colours are apart, the mean of all pixels (distance in Lab). Under 5 the eye sees the same colour, over 15 plainly another.
+- **form**: 1 is the same drawing, whatever its colours (SSIM of the light). Low form with good colours: things stand in the wrong place.
+- **better, was ..**: against the last comparison of this shot.
+- **moves**: the way of the picture over the shot. If it is not the same, repair the camera before anything else.
+- **ours begins 3 frames late**: the cut before this shot is at another frame. Repair that first: until then frames are held against those of another shot.
+
+Even a good rebuild stays far from 0, because leaves, fur and waves never stand the same: three of ours that follow a real film shot by shot are 9, 18 and 22 off
+on average. Use the numbers to see what gets better, and your eyes on `vs.jpg` to decide.
+
+## How it finds this, and how sure it is
+
+| what | from | how good |
+|---|---|---|
+| cuts, light, tints, movement | every frame, by counting pixels | exact |
+| the camera's turn and way | points that are followed from frame to frame, and the depth map: what moves alike is a turn, what is near and moves more is a step aside or up | a turn of 25 degrees came out as 25.0, a step of 1.5 m ahead as 1.53 m, one of 1 m aside as 0.64 m |
+| depth | Depth Anything 3, one picture for every shot | 76, 87, 95 and 98% of four pictures within 25% of the true distance, after one factor for all of it |
+| lens | GeoCalib and Depth Anything 3, two networks that work in different ways | half of the pictures within 11%, nine of ten within 34% |
+| tilt and roll | GeoCalib, and the ground in the depth map | half within 0.8 degrees, nine of ten within 4; roll half of that |
+| metres | nothing in a picture says it: the camera is taken to be 1.5 m high | as good as what you tell it |
+
+The numbers for lens and tilt are from 54 pictures cut out of real CC0 panoramas, so the true lens and tilt were known. The answer says `+-`
+behind each lens; the true one lay within it in 43 of the 54. Way and depth are from a film of our own, made of CC0 things, with a known camera.
+
+A tilt that is wrong by 3 or 4 degrees makes far things a third nearer and steps shorter, most of all with a low camera and a long lens: that is what
+happened to the step of 1 m. `ref.md` says where eye level is in the picture. If you see that it is elsewhere, tell a length with `size=`; `height=` does not help
+then.
+
+When it cannot tell, it says so in a line that begins with `!`:
+- **no ground seen** (a close-up, a wall): the metres come from the part of the shot before or after it, if that has ground. If none has, they get a `?`, and the
+  middle is taken to be 3 m away until you give `size=`.
+- **the camera passes near things or much moves in it**: its way is not told. `kiln track` ([TRACK.md](TRACK.md)) can often solve such a shot, and the answer has the command with frames and lens.
+
+What it gets wrong without a word:
+- A **zoom** cannot be told from a step forward; it is written as a step.
+- A cut hidden in dust, smoke or a flash is put where the picture is clear again.
+- A black night sky, a dusk sky, and a white one in a picture without ground keep a distance. A lamp-lit thing out of focus at the upper edge can pass for sky.
+- Glass, mirrors and water have the depth of what is seen in them. Thin things (wires, leaves) melt into what is near them.
+- Two shots of one place do not know of each other. Each has its own empty `Place1`, `Place2` .. in `cams.kiln`: move and turn it until they fit.
+
+It says where things stand. It does not make the things: that is the work after it, and `library` and `effects` have much of it ready.
+
+## The networks
+
+They run on your own machine, on the processor. No picture leaves it. Nothing of them is in the Kiln program: the first use fetches them once, 550 MB, checks every file
+against a fixed sum and keeps them in `~/.cache/kiln/nets`.
+
+| | by | licence | size |
+|---|---|---|---|
+| [Depth Anything 3, base](https://github.com/ByteDance-Seed/Depth-Anything-3) | ByteDance Seed | Apache-2.0 | 413 MB |
+| [GeoCalib, pinhole](https://github.com/cvg/GeoCalib) | A. Veicht, P.-E. Sarlin, P. Lindenberger, M. Pollefeys, ETH Zurich, ECCV 2024 | code Apache-2.0, weights CC BY 4.0 | 116 MB |
+| [ONNX Runtime 1.32.0](https://onnxruntime.ai) | Microsoft | MIT | 39 MB on a Mac, 13 MB on Linux |
+
+Only the base model of Depth Anything 3 is used. The larger ones may not be used in paid work, so Kiln does not fetch them.
+
+| environment | |
+|---|---|
+| `KILN_NETS_DIR` | another folder for them. Copy it to a machine without internet and it works there |
+| `KILN_ORT` | your own ONNX Runtime library, for machines it is not built for (Macs with an Intel processor) |
+| `KILN_ASSETS_NET=off` | never fetch anything |
+
+`kiln doctor` says whether they are there. On Windows depth and cameras are not there yet; `depth=off` works.
+
+## How long it takes
+
+| | Mac mini (M6) | a busy PC with 6 cores |
+|---|---|---|
+| a film of 10 s with 4 shots | 4 s | 43 s |
+| a film of 88 s with 39 shots | 31 s | 4 minutes |
+| the same again with another height or lens | 4 s | 20 s |
+| `vs=`, every pixel of a film of 30 s in 1080p | 13 s | |
+
+It takes about 2 GB of memory. The film is read once, in small pictures, and a network sees each shot once. What it found is kept in
+`real_ref/.kiln-cache`, so another height or lens and every comparison ask no network again.

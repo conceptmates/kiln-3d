@@ -1,0 +1,12 @@
+[package]
+name = "kiln-depth"
+description = "How far things stand in a real picture, and its lens and tilt: two free networks on the processor, fetched once when first asked for"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# is a fetched file the one that is meant (MIT OR Apache-2.0)
+sha2 = "0.10"
+rayon = "1"

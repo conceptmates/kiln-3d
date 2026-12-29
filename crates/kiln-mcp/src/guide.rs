@@ -25,6 +25,7 @@ pub const SAME: &[(&str, &str)] = &[
         "model modelling extrude lathe tube building house tree procedural",
     ),
     ("cut", "boolean subtract difference bevel"),
+    ("reference", "recreate remake copy match map graph"),
     ("ready", "chair sofa lamp stairs door phone plant model"),
     (
         "character figure",
@@ -39,7 +40,8 @@ pub const SAME: &[(&str, &str)] = &[
     ("sky", "day sunset outdoor clouds"),
     ("mist beams", "smoke air"),
     ("weather rain", "storm shower blizzard"),
-    ("water liquid", "sea ocean lake river wave waves pool"),
+    ("water liquid", "sea ocean lake river wave waves pool honey"),
+    ("fur", "hair beard mane"),
     ("fall", "drop crash break domino throw"),
     ("cloth", "dress towel sail"),
     ("keys key", "motion rotate spin tween path"),

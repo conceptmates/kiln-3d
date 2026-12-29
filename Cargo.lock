@@ -1456,6 +1456,7 @@ dependencies = [
  "kiln-parts",
  "kiln-phys",
  "kiln-plugin",
+ "kiln-ref",
  "kiln-render",
  "kiln-seq",
  "kiln-skip",
@@ -1519,6 +1520,14 @@ dependencies = [
  "png 0.18.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "kiln-depth"
+version = "0.0.1"
+dependencies = [
+ "rayon",
+ "sha2",
 ]
 
 [[package]]
@@ -1629,6 +1638,7 @@ dependencies = [
  "kiln-parts",
  "kiln-phys",
  "kiln-plugin",
+ "kiln-ref",
  "kiln-render",
  "kiln-rig",
  "kiln-seq",
@@ -1694,6 +1704,22 @@ dependencies = [
  "toml",
  "wasmtime",
  "zip",
+]
+
+[[package]]
+name = "kiln-ref"
+version = "0.0.1"
+dependencies = [
+ "jpeg-encoder",
+ "kiln-check",
+ "kiln-depth",
+ "kiln-io",
+ "kiln-ir",
+ "kiln-lang",
+ "kiln-track",
+ "nalgebra 0.35.0",
+ "rayon",
+ "serde_json",
 ]
 
 [[package]]

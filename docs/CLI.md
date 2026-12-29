@@ -20,6 +20,7 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 | `kiln cam <scene.kiln> [Cam] [check\|places\|sheet\|use N]` | kiln-io | what a camera shows and one fix; problems over time; other places for a shot ([CAMERAS.md](CAMERAS.md)) |
 | `kiln sim <scene.kiln> [--json] [--fresh] [--all]` | kiln-phys | bakes rigid bodies and cloth; contacts, rest, overlap, stretch, time ([PHYSICS.md](PHYSICS.md)) |
 | `kiln track <clip.mp4> [-o clip.kiln] [--floor ..] [--size ..\|--height m] [--lens mm] [--frames a..b] [--look look.png]` | kiln-track | the camera and the lens of a real clip as a scene with keys, or `cannot solve, because ...` ([TRACK.md](TRACK.md)) |
+| `kiln ref <real.mp4\|jpg\|png> [vs=mine.mp4] [at=s\|a..b] [height=m] [lens=mm]` | kiln-ref | a real film to follow, shot by shot: depth map, camera, colour graph; with `vs=` every frame and pixel of yours against it ([REF.md](REF.md)) |
 | `kiln look <real.jpg\|png\|webp\|mp4> [at=s\|a..b] [vs=render.png] [scene=shot.kiln] [depth=file]` | kiln-io, kiln-mcp | what a real picture or film shows, and what a render does otherwise ([below](#match-a-real-picture)) |
 | `kiln seq render <edit.kiln\|frames/\|f_####.png> <out.mp4> [--fps N] [--finish shot.kiln] [--codec h264_nvenc\|hevc_nvenc\|h264_videotoolbox] [--audio aac\|opus] [--frames a..b] [--res WxH] [--mode fast\|pt] [--spp N] [--denoise oidn\|kiln\|off] [--comp graph.kiln]` | kiln-seq | the video sequencer: strips and sounds in the `.kiln` file to an MP4 (GPU composite + GPU encode); `--comp`: a kiln-comp graph (`comp` lines, `render` = the edit) run on every frame before encoding; `--finish`: the same in linear light, with the shot's scene for flares ([COMP.md](COMP.md#on-finished-frames)); `kiln seq check\|print <edit.kiln>` |
 | `kiln view <scene.kiln> [...]` | kiln-viewer | live window, or headless `--once --out f.png` / `--script steps.txt --out DIR` ([VIEWER.md](VIEWER.md)) |
@@ -424,6 +425,7 @@ ok   blender  Blender 5.3.1 /home/u/sdk/blender-5.3.1-linux-x64/blender
 warn cycles   standalone Cycles not at ...; fix: set KILN_CYCLES=/path/to/cycles; only --engine kiln-cycles needs it (cycles is Blender Cycles)
 ok   ffmpeg   ffmpeg 6.1.1: h264_nvenc,hevc_nvenc; h264_nvenc encodes
 ok   python   Python 3.12.3 (python3)
+ok   ref      depth and camera networks in /home/u/.cache/kiln/nets
 ok   home     /home/u/.kiln (created on first use)
 warn display  no DISPLAY or WAYLAND_DISPLAY: kiln view runs headless only; fix: ...
 ```
@@ -437,6 +439,7 @@ warn display  no DISPLAY or WAYLAND_DISPLAY: kiln view runs headless only; fix: 
 | `cycles` | the standalone Cycles binary (`KILN_CYCLES`) and an OCIO config (`KILN_OCIO`) exist | warn: no `--engine kiln-cycles` (`--engine cycles` is Blender Cycles either way) |
 | `ffmpeg` | ffmpeg runs (from `PATH`, else `/opt/homebrew/bin` or `/usr/local/bin`: programs started from the Dock have a short `PATH`), lists the OS's hardware encoder (`h264_nvenc` on Linux, `h264_videotoolbox` on macOS) and a 0.2 s test encode with it works | fail: no MP4 output |
 | `python` | `KILN_PYTHON` (default `python3`) runs | warn: Python plugins off, WASM plugins work |
+| `ref` | the networks of [`kiln ref`](REF.md) are there, or can be fetched on first use | warn, with the reason: no depth and no cameras from a real film |
 | `home` | `KILN_HOME` (default `~/.kiln`) is writable, or can be created | fail |
 | `display` | macOS, or `DISPLAY` / `WAYLAND_DISPLAY` is set | warn: `kiln view` headless only |
 
@@ -476,7 +479,9 @@ Blender's Cycles, whether `KILN_CYCLES` is set or not.
 | `KILN_OIDN_DEVICE` | `auto` (a GPU when the library has one, else CPU) | `cuda`, `metal`, `hip`, `sycl` or `cpu` |
 | `KILN_OIDN_MAX_MB` | `1024` | most graphics memory Open Image Denoise may take per step; use `256` on a 4 GB card |
 | `KILN_PARTS` | `1` | `2` or more: a `pt` picture in so many parts along each side, as `--parts` does |
-| `KILN_ASSETS_DIR` | `~/.cache/kiln/assets` | where Poly Haven downloads are kept; `KILN_ASSETS_NET=off` stops downloads |
+| `KILN_ASSETS_DIR` | `~/.cache/kiln/assets` | where Poly Haven downloads are kept; `KILN_ASSETS_NET=off` stops downloads, those of the networks too |
+| `KILN_NETS_DIR` | `~/.cache/kiln/nets` | where the networks of [`kiln ref`](REF.md#the-networks) are kept, 550 MB; copy the folder to a machine without internet |
+| `KILN_ORT` | the one that the first `kiln ref` fetches | your own ONNX Runtime 1.x library, for a machine that none is built for |
 | `KILN_HOME` | `~/.kiln` | user plugins (`plugins/`), WASM cache |
 | `KILN_PYTHON` | `python3` | interpreter for Python plugins and scripts |
 | `KILN_MCP_LOCKS` | none | `a.lock:b.lock` held around each GPU job (shared GPU boxes) |
@@ -486,8 +491,8 @@ Test-only variables are in [DEV.md](DEV.md).
 
 ## Match a real picture
 
-`kiln look` measures a picture or a film, so that a scene is matched to it by numbers. No model runs, all of it is arithmetic on the
-processor.
+To build a real film again, begin with [`kiln ref`](REF.md): depth map, camera and colour graph of every shot. `kiln look` is the quick one:
+it measures a picture or a film, so that a scene is matched to it by numbers. No network runs, all of it is arithmetic on the processor.
 
 ```text
 kiln look real.mp4                                      the whole film, a line for every shot
@@ -521,7 +526,7 @@ picture: the brightness of all of it, the tint of its greyest tenth, since a gre
 not break; the reply says how near it comes, and what is left is a matter of light. It is fitted through AgX with its looks and
 through Standard, not under a `lut=`.
 
-**Depth.** Kiln brings no program that guesses depth. If you have a file from one, `depth=` takes `.npz` or `.npy` (arrays `depth` and, in
+**Depth.** [`kiln ref`](REF.md) writes the depth of a picture as `shot_01.npz`. `depth=` takes that or the file of another program: `.npz` or `.npy` (arrays `depth` and, in
 degrees, `fovx`), a `Depth` layer in an `.exr`, or a grey PNG of 16 bits with `near=` and `far=`, the metres of black and white
 (`inverse=true` if it holds one divided by the distance). Such depth has the right proportions and often the wrong size, so the reply
 speaks in multiples of the nearest thing until `size=x0,y0,x1,y1,<metres>` names one thing you know. With `vs=` the render's own depth is

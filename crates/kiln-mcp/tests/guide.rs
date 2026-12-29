@@ -144,7 +144,7 @@ fn every_setting_is_in_the_help() {
     let other = [
         "geo", "code", "import", "add", "presets", "fog", "pano", "comp", "effects", "finish", "track",
         "key", "wind", "rule", "scene", "extra", "rm", "undo", "ramp", "time", "graph", "shader",
-        "try", "use", "save", "layers", "game",
+        "try", "use", "save", "layers", "game", "ref",
     ];
     let mut lost = vec![];
     for w in guide::words() {

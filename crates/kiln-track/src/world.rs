@@ -240,7 +240,7 @@ pub fn level(s: &Solved, tracks: &[Track], w: usize, h: usize, ask: &Ask) -> Res
 }
 
 /// The same turn written with the angles nearest to `old`.
-fn near(e: [f64; 3], old: [f64; 3]) -> [f64; 3] {
+pub fn near(e: [f64; 3], old: [f64; 3]) -> [f64; 3] {
     use std::f64::consts::{PI, TAU};
     let wrap = |e: [f64; 3]| [0, 1, 2].map(|k| e[k] + ((old[k] - e[k]) / TAU).round() * TAU);
     let far = |e: &[f64; 3]| (0..3).map(|k| (e[k] - old[k]).powi(2)).sum::<f64>();

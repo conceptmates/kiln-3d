@@ -226,3 +226,14 @@ fn flare_follows_its_light_and_goes_with_it() {
     assert!((sum(&half) / sum(&out) - 0.5).abs() < 0.01, "half hidden, half the flare");
     assert_eq!(run([0.25, 0.75], 0.0), px, "a hidden light has no flare");
 }
+
+/// On Metal wgpu takes work that the card threw away for finished, so Kiln asks Metal: it has to see what wgpu gives to the card.
+#[cfg(all(target_os = "macos", feature = "jolteon"))]
+#[test]
+fn what_wgpu_gives_to_the_card_is_seen() {
+    let Some(c) = gpu() else { return };
+    let enc = c.device().create_command_encoder(&Default::default());
+    let (_, sent) = kiln_comp::Sent::by(|| c.queue().submit([enc.finish()]));
+    assert!(sent.runs() > 0);
+    sent.ended().unwrap();
+}

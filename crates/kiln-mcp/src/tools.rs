@@ -30,15 +30,15 @@ pub const TOOLS_JSON: &str = concat!(
     r#"{"tools":["#,
     r#"{"name":"scene","description":"Read the scene as .kiln lines, stamped @rev N. open=<file.kiln|.glb|.fbx|.blend> opens a project first (a new .kiln name starts a scene). since=N: only lines changed after rev N. sel: names, globs, type=/tag=/mat=.","inputSchema":{"type":"object","properties":{"open":{"type":"string"},"sel":{"type":"string"},"since":{"type":"integer"},"cursor":{"type":"integer"}}}},"#,
     r#"{"name":"edit","description":"Apply .kiln lines (newline or ; separated), all or none; after a mistake send only `fix N: <line>`. A name that exists changes only the keys given (`obj Bottle pos=0,0,1`). `pos+=dx,dy,dz` (also rot in degrees, scale). `rm Name`; `import \"x.glb|fbx|obj|bvh\" at=x,y,z`; `add part=<name> k=v at=x,y,z` (what=parts); `add asset=polyhaven:<id> at=x,y`, `mat M tex=polyhaven:<id>`, `world hdri=polyhaven:<id>`: CC0 models, textures, skies (what=assets); `fix=1,3` (what=realism); `add look=<name>` (what=looks); `undo [N]` alone; `key Obj frame=N pos= rot= scale= vis=off interp=cubic` sets keys (also lens, power, color). Replies `ok rev N`, `!` for new problems. check=fast: preview exposure, framing, support (frames=: which); image: plus its JPEG; blender: Blender render at 50% (frames=0,30,59: one sheet).","inputSchema":{"type":"object","properties":{"kiln":{"type":"string"},"check":{"type":"string","enum":["fast","image","blender"]},"frames":{"type":"string"}},"required":["kiln"]}},"#,
-    r#"{"name":"inspect","description":"One line per object. what, comma-separated: bbox, contacts (support, gaps, hits), frame (framing, cut edges, occluder), exposure, anim, color (rendered vs material), render (settings), all, realism (what looks fake + its fix), looks, parts, assets (catalogs; sel=words), help. Default bbox,contacts,frame. frames=0,30,59: world pos/rot per frame. image=true adds a small JPEG.","inputSchema":{"type":"object","properties":{"sel":{"type":"string"},"what":{"type":"string"},"frame":{"type":"integer"},"frames":{"type":"string"},"image":{"type":"boolean"},"cursor":{"type":"integer"}}}},"#,
+    r#"{"name":"inspect","description":"One line per object. what=a,b: bbox, contacts (support, gaps, hits), frame (framing, occluder), exposure, anim, color, render, all, realism (what looks fake + its fix), ref (a video or photo to follow: depth, camera, colours; sel=real.mp4), looks, parts, assets (catalogs; sel=words), help. Default bbox,contacts,frame. frames=0,30,59: world pos/rot per frame. image=true: JPEG.","inputSchema":{"type":"object","properties":{"sel":{"type":"string"},"what":{"type":"string"},"frame":{"type":"integer"},"frames":{"type":"string"},"image":{"type":"boolean"},"cursor":{"type":"integer"}}}},"#,
     r#"{"name":"render","description":"To renders/. mode: fast (EEVEE-like), pt (Cycles-like), blender. Default: the scene's, else fast/pt if they keep all. frames: `12`, `0..59` or `0,30` (default first). A range: MP4, else PNGs. res: WxH or N%. pt/blender: a job id for wait (wait=true: the result). inline=true: JPEG. stills=0,30: also PNGs. finish=a.kiln: its comp lines on an edit.","inputSchema":{"type":"object","properties":{"mode":{"enum":["fast","pt","blender"]},"engine":{"enum":["cycles","eevee"]},"denoise":{"enum":["oidn","kiln","off"]},"frames":{"type":"string"},"res":{"type":"string"},"out":{"type":"string"},"inline":{"type":"boolean"},"stills":{"type":"string"},"layers":{"type":"string"},"spp":{"type":"integer"},"finish":{"type":"string"},"wait":{"type":"boolean"}}}},"#,
     r#"{"name":"wait","description":"Wait for jobs `2,3` (default all), timeout s (600). stop=true ends them; the same render goes on.","inputSchema":{"type":"object","properties":{"jobs":{"type":"string"},"timeout":{"type":"integer"},"stop":{"type":"boolean"}}}},"#,
-    r#"{"name":"run","description":"code: a bpy snippet run in headless Blender with the scene loaded, print() what you need; changes last until the next render. Or code=`plugin:<name>[.<op>] {json args}`: a plugin from scene open's list (args.sel = selector).","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"check":{"type":"string","enum":["fast","image"]}},"required":["code"]}}"#,
+    r#"{"name":"run","description":"code: a bpy snippet run in headless Blender with the scene loaded; changes last until the next render. Or code=`plugin:<name>[.<op>] {json args}`: a plugin from scene open's list (args.sel = selector).","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"check":{"type":"string","enum":["fast","image"]}},"required":["code"]}}"#,
     r#"]}"#
 );
 
 /// Server instructions (sent once at `initialize`).
-pub const INSTRUCTIONS: &str = "Kiln builds 3D scenes and videos as text. New to it: inspect what=help sel=guide (one card: what you want, the line that does it). Loop: scene open=<file> (read once) -> edit, 20-60 .kiln lines at once, with check=image: a draft picture and what is wrong come in the same reply; look at it -> inspect for numbers, what=realism for what looks fake -> render for finals (no mode = the scene's; it runs on while you go on) -> wait. Real things before building by hand: search the web for a photo (mat M tex=<link>, 360 degrees: world pano=<link>), then parts and models (what=parts, assets). Say done only for what you saw in a picture. New scenes render fast: work and deliver so, no question about it; the user asks for best quality: render mode=pt (light bounces, slower). Z up, metres, degrees. Colour numbers are linear, #rrggbb is sRGB; view AgX (default) turns bright saturated colour pastel, render view=Standard keeps it vivid. After context compaction read PROJECT.kiln.md next to the scene, then scene since=<rev>. Video edits (shots, titles, images, music): strip/sound lines, inspect what=seq.";
+pub const INSTRUCTIONS: &str = "Kiln builds 3D scenes and videos as text. New to it: inspect what=help sel=guide (one card: what you want, the line that does it). Loop: scene open=<file> (read once) -> edit, 20-60 .kiln lines at once, with check=image: a draft picture and what is wrong come in the same reply; look at it -> inspect for numbers, what=realism for what looks fake -> render for finals (no mode = the scene's; it runs on while you go on) -> wait. A real video or photo to follow or copy: inspect what=ref sel=<file> before the first line, and with vs=<your render> after each render. Real things before building by hand: search the web for a photo (mat M tex=<link>, 360 degrees: world pano=<link>), then parts and models (what=parts, assets). Say done only for what you saw in a picture. New scenes render fast: work and deliver so, no question about it; the user asks for best quality: render mode=pt (light bounces, slower). Z up, metres, degrees. Colour numbers are linear, #rrggbb is sRGB; view AgX (default) turns bright saturated colour pastel, render view=Standard keeps it vivid. After context compaction read PROJECT.kiln.md next to the scene, then scene since=<rev>. Video edits (shots, titles, images, music): strip/sound lines, inspect what=seq.";
 
 /// Samples per pixel of a `render mode=fast` final (`RenderRequest::fast_final`). We
 /// measured fast vs EEVEE at 32: toon .985, motion .993, character .988 (1 sample: .954-.989).
@@ -91,6 +91,7 @@ pub fn help(sel: Option<&str>) -> String {
         ("move", MOVE_HELP.to_string()),
         ("import", crate::filein::HELP.to_string()),
         ("layers", crate::layerfile::HELP.to_string()),
+        ("ref", format!("{}\nOver MCP: inspect what=ref sel=\"real.mp4 vs=renders/mine.mp4\"; image=true shows the sheet with it.", kiln_ref::USAGE)),
         ("lib", crate::library::HELP.to_string()),
         ("smoke", kiln_lang::SMOKE_HELP.trim_end().to_string()),
         ("liquid", kiln_lang::LIQUID_HELP.trim_end().to_string()),
@@ -124,7 +125,11 @@ pub fn help(sel: Option<&str>) -> String {
                     continue;
                 }
                 // the word the line starts with, and what one calls it
-                let w = if matches!(w, "save" | "library") { "lib" } else { w };
+                let w = match w {
+                    "save" | "library" => "lib",
+                    "reference" | "references" | "recreate" | "remake" | "depth map" | "depthmap" | "depth_map" | "colour graph" | "color graph" => "ref",
+                    w => w,
+                };
                 if let Some(b) = blocks.iter().find(|b| b.0 == w) {
                     out.push(b.1.clone());
                     out.extend(crate::guide::artist(w));
@@ -240,6 +245,7 @@ tex: each material image (sel= materials): size, opaque %, the shape its alpha d
 all: bbox,contacts,frame,exposure,anim (color renders a frame, so ask for it by name).
 realism (frame=): what looks fake (light, camera, materials, shape, motion), biggest visible gain first, each with the line that fixes it. edit `fix=1,3` applies them, `fix=all` those that only change small numbers of materials and edges, `ignore=2` (or a rule id) keeps one as it is.
 looks: sel=<words>: three looks (studio, glass, neon, golden hour, mist, clay, paper, toon, halftone, blueprint, shadow, interior); sel=<name>: its card; edit `add look=<name>` puts its light and materials on your scene.
+ref: a real film or photo to follow, shot by shot: how far everything stands, the camera with its lens and way, the colours as a graph, each frame. sel=\"real.mp4\"; then sel=\"real.mp4 vs=renders/mine.mp4\": your render against it, every frame and pixel, worst shot first.
 parts: the parts catalog for edit `add part=`; sel=<part> gives its slots and params.
 render: engine, resolution, samples per engine (cycles uses 128 while samples is unset), view/look, bloom, world.
 toon: `mat X toon=3` (2..8 bands) makes ramp toon3 with band edges fitted to the scene's lights; rim=0.3 adds a lit silhouette band. Edits report each toon ramp's band coverage. Light temp=3200 (kelvin) tints its colour.
@@ -1000,7 +1006,12 @@ impl Server {
     }
 
     fn job_lines(&self) -> Vec<String> {
-        self.jobs.get(&[]).iter().map(|j| j.line()).collect()
+        let line = |j: &crate::jobs::Job| match j.line() {
+            // the page about a real film is in its folder, which the first line names
+            l if j.what.starts_with("ref ") => l.lines().take(2).collect::<Vec<_>>().join(" "),
+            l => l,
+        };
+        self.jobs.get(&[]).iter().map(line).collect()
     }
 
     fn t_scene(&mut self, a: &Value) -> R {
@@ -2143,11 +2154,24 @@ left out, send again what is still wanted:";
                     let pr = self.proj.as_mut().ok_or_else(no_project)?;
                     early.push(self.real.inspect(pr, f));
                 }
+                "ref" | "refs" | "reference" => {
+                    let q = s(m, "sel")?.unwrap_or_default();
+                    // its picture is the sheet of the real film, not one of the scene
+                    let image = boolean(m, "image")?;
+                    let t = self.reference(&q, image)?;
+                    if image {
+                        return Ok(t);
+                    }
+                    early.push(t);
+                }
                 "looks" | "look" if s(m, "sel")?.is_some_and(|q| crate::likeness::is_file(&q)) => {
                     let q = s(m, "sel")?.unwrap_or_default();
                     let words: Vec<String> = crate::text::tokens(&q).into_iter().map(|t| t.text).collect();
                     let pr = self.proj.as_ref().ok_or_else(no_project)?;
-                    let t = crate::likeness::Ask::parse(&words).and_then(|a| crate::likeness::run(&a, &pr.dir, Some(&pr.scene)));
+                    let t = crate::likeness::Ask::parse(&words).and_then(|a| {
+                        let t = crate::likeness::run(&a, &pr.dir, Some(&pr.scene))?;
+                        Ok(a.more(false).into_iter().fold(t, |t, m| format!("{t}\n{m}")))
+                    });
                     early.push(t.map_err(|e| e1("E_LOOK", e, "sel=\"real.jpg vs=renders/mine.png\", a film: at=<second>"))?);
                 }
                 "looks" | "look" | "style" | "styles" => {
@@ -2184,7 +2208,7 @@ left out, send again what is still wanted:";
                 x => return Err(e1(
                     "E_ARG",
                     format!("unknown check '{x}'"),
-                    "what: bbox, contacts, frame, exposure, anim, color, light, mat, tex, render, keys, rot, joints, mesh, planes, lineart, seq (the video edit), comp, realism, looks, tune (of a film), all, parts, help",
+                    "what: bbox, contacts, frame, exposure, anim, color, light, mat, tex, render, keys, rot, joints, mesh, planes, lineart, seq (the video edit), comp, realism, looks, ref (a real film to follow), tune (of a film), all, parts, help",
                 )),
             }
         }
@@ -3420,6 +3444,47 @@ left out, send again what is still wanted:";
         self.job_reply(&ids, timeout, stop) + tail
     }
 
+    /// `what=ref sel="real.mp4 [vs=mine.mp4]"`: a real film taken apart, or a render held against it. A long film goes on as a job.
+    fn reference(&mut self, q: &str, image: bool) -> R {
+        // two at a time would need the memory twice, and the second one finds what the first one kept
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let words: Vec<String> = crate::text::tokens(q).into_iter().map(|t| t.text).collect();
+        if words.is_empty() {
+            return Ok(help(Some("ref")));
+        }
+        let bad = |e: String| e1("E_REF", e, "sel=\"real.mp4\", later sel=\"real.mp4 vs=renders/mine.mp4\"; all of it: what=help sel=ref");
+        let a = kiln_ref::Ask::parse(&words).map_err(bad)?;
+        let what = format!("ref {}", q.trim());
+        // the same question while it is worked on: the same work
+        let on = self.jobs.get(&[]).into_iter().find(|j| j.what == what && !j.finished()).map(|j| j.id);
+        let id = on.unwrap_or_else(|| {
+            let id = self.jobs.add(what, 1);
+            let dir = self.proj.as_ref().map_or_else(|| self.cwd.clone(), |p| p.dir.clone());
+            let jobs = self.jobs.clone();
+            std::thread::spawn(move || {
+                let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.start(id);
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kiln_ref::run(&a, &dir, &|t| jobs.note(id, t))));
+                let done = done.unwrap_or_else(|_| Err("it broke off; depth=off does it without the networks".into()));
+                jobs.finish(id, done.map(|d| {
+                    if image {
+                        jobs.set_image(id, d.sheet);
+                    }
+                    format!("\n{}", d.text)
+                }).map_err(|e| ToolError::new("E_REF", e, "")));
+            });
+            id
+        });
+        // some clients give a call a minute; a program of one call ends with it
+        let wait = if self.shell { 3600 } else { 45 };
+        let t = self.job_reply(&[id], Duration::from_secs(wait), false);
+        match self.jobs.get(&[id]).first().map(|j| &j.state) {
+            Some(crate::jobs::JobState::Failed(e)) => Err(vec![e.clone()]),
+            Some(crate::jobs::JobState::Done(_)) => Ok(t),
+            _ => Ok(format!("{t}\nit goes on: wait jobs={id} has the answer")),
+        }
+    }
+
     /// One line per job, after waiting for them; the pictures of the finished ones go into the reply ([`PICTURES`]).
     fn job_reply(&mut self, ids: &[u32], timeout: Duration, stop: bool) -> String {
         let js = self.jobs.wait(ids, timeout);
@@ -3451,8 +3516,10 @@ left out, send again what is still wanted:";
         let mut lines: Vec<String> = js.iter().map(|j| j.line() + late(j)).collect();
         // a cut in the middle would lose whole jobs: the older ones keep their first line, the newest one what there is room for
         let long = |lines: &[String]| lines.iter().map(|l| l.len() + 1).sum::<usize>();
+        // a real film shot by shot is a page of its own
+        let cap = if js.last().is_some_and(|j| j.what.starts_with("ref ")) { SCENE_CAP } else { CAP };
         for k in 0..lines.len().saturating_sub(1) {
-            if long(&lines) <= CAP {
+            if long(&lines) <= cap {
                 break;
             }
             if let Some(end) = lines[k].find('\n') {
@@ -3461,7 +3528,7 @@ left out, send again what is still wanted:";
             }
         }
         if let Some(newest) = lines.pop() {
-            let room = CAP.saturating_sub(long(&lines)).max(CAP / 2);
+            let room = cap.saturating_sub(long(&lines)).max(cap / 2);
             lines.push(out::clip(&newest, room));
         }
         let mut t = lines.join("\n");

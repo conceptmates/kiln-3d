@@ -49,6 +49,7 @@ Then ask your agent for a picture or a film. Needs Rust 1.99+, ffmpeg, and Linux
 
 29 December 2026.
 
+- **A real film to follow:** [`kiln ref`](docs/REF.md) takes your reference video apart shot by shot: a depth map, the camera with its way and lens, a colour graph. Then it holds your render against it, every frame and every pixel, worst shot first.
 - **Files for games:** [`kiln export --game`](docs/CLI.md#a-file-for-a-game-engine) writes one light file for a game engine or a web page: few draw calls, lighter meshes for far away, shapes to bump into. Opened in Godot, three.js and Babylon.js so far.
 - **Your photo as a place:** [`world photo=`](docs/PICTURES.md#a-place-from-one-ordinary-photo) puts a scene into an ordinary photo, with light and ground from it and a camera that fits.
 - **Films that find their own samples:** Kiln [tests](docs/CLI.md#kiln-tune) how few look the same as 64 and draws with those. A frame of our product shots took 0.46 s, with 64 samples 2.6 s; other scenes gain less or nothing.

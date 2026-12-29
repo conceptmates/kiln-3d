@@ -16,7 +16,7 @@ pub const USAGE: &str = "usage: kiln look <real.jpg|png|webp|mp4> [at=<second>|a
                              a film without at=: one line for every shot
   vs=<render.png>            only what the render does otherwise, what moves it, and the grade that fits
   scene=<shot.kiln>          its view, exposure and camera (else AgX, exposure 0), for vs= and the f-stop
-  depth=<file>               how far things stand: .npz/.npy of a depth program, .exr, or a 16 bit PNG with near= far= (metres of black
+  depth=<file>               how far things stand: .npz of `kiln ref` or .npy, .exr, or a 16 bit PNG with near= far= (metres of black
                              and white; inverse=true: it holds 1/distance). With vs= the render's own depth: --layers depth in
                              `kiln render` writes it beside the PNG, or vsdepth=<file>
   size=x0,y0,x1,y1,<metres>  one size you know, places 0..1 from the top left: depth in metres (lens=<mm> when the file has none)
@@ -101,6 +101,33 @@ impl Ask {
         }
         a.ends = near.zip(far).map(|(a, b)| [a, b]);
         if a.file.is_empty() { Err("which picture or film?".into()) } else { Ok(a) }
+    }
+
+    /// The last line of the answer: where its depth, its camera and every frame are, as a call of the MCP tool or for a `shell`.
+    ///
+    /// ```
+    /// use kiln_mcp::likeness::Ask;
+    /// let more = |w: &[&str], shell| Ask::parse(&w.iter().map(|w| w.to_string()).collect::<Vec<_>>()).unwrap().more(shell);
+    /// assert!(more(&["real.mp4"], true).unwrap().ends_with("of every shot, a graph of its colours: kiln ref real.mp4"));
+    /// assert!(more(&["my real.mp4", "vs=mine.mp4"], true).unwrap().ends_with(": kiln ref 'my real.mp4' vs=mine.mp4"));
+    /// assert!(more(&["my real.mp4"], false).unwrap().ends_with(r#": what=ref sel="\"my real.mp4\"""#));
+    /// assert!(more(&["real.mp4", "vs=mine.png"], true).is_none() && more(&["a.jpg", "depth=a.npz"], true).is_none());
+    /// ```
+    pub fn more(&self, shell: bool) -> Option<String> {
+        let film = |f: &str| kiln_io::pano::film(f);
+        let name = |f: &str| match (f.contains(' '), shell) {
+            (false, _) => f.to_string(),
+            (true, true) => format!("'{f}'"),
+            (true, false) => format!("\\\"{f}\\\""),
+        };
+        let (what, words) = match &self.vs {
+            _ if self.depth.is_some() => return None,
+            None if film(&self.file) => ("depth in metres and camera of every shot, a graph of its colours", name(&self.file)),
+            None => ("its depth in metres, its camera, a graph of its colours", name(&self.file)),
+            Some(m) if film(&self.file) && film(m) => ("every frame of both, pixel by pixel", format!("{} vs={}", name(&self.file), name(m))),
+            Some(_) => return None,
+        };
+        Some(if shell { format!("{what}: kiln ref {words}") } else { format!("{what}: what=ref sel=\"{words}\"") })
     }
 }
 
