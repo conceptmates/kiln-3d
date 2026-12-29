@@ -24,6 +24,10 @@ say what is missing then, and the `clip=` that shows it.
 `lens`, `focus`, `fstop` and `shift` take keys: `track zoom Hero.lens linear 0:24 48:85`. Keys that can do nothing (focus without `fstop=`, lens on an
 orthographic camera) are reported by `kiln check` and `kiln render`.
 
+## Where a real camera stood: `like=`
+`cam Hero like=real.jpg` in an edit, or `like=real.mp4 shot=2`: once the large things of the scene stand about where they are in the picture, Kiln finds place, turn, lens and way of the
+camera that took it and writes them into the scene ([REF.md](REF.md#your-camera-where-the-real-one-stood)).
+
 ## Panoramas: `pano=`
 `equirect` (`lat=a..b lon=a..b` for a part), `fisheye` (`fov=`), `equisolid` (`lens= fov=`), `poly` (`k=` five numbers, k0 to k4), `mirror`, `face` (cube face),
 `cylinder` (`lon= tall= radius=`).

@@ -1008,7 +1008,8 @@ impl Project {
 
     /// A name that is missing here may be one that a `code` block makes: say so.
     fn made_by_code(&self, mut e: ToolError) -> ToolError {
-        let missing = e.msg.starts_with("unknown obj '") || e.msg.starts_with("nothing named '");
+        let key = e.msg.starts_with("key: no object '");
+        let missing = key || e.msg.starts_with("unknown obj '") || e.msg.starts_with("nothing named '");
         if !missing || self.scene.code.is_empty() {
             return e;
         }
@@ -1017,8 +1018,10 @@ impl Project {
         if low.objects.iter().any(|o| o.name == n) {
             let by = self.scene.code.iter().find(|c| c.makes(&n));
             let by = by.map_or("a code block".into(), |c| format!("code {}", c.name));
-            e.hint =
-                format!("{by} makes '{n}': change that block; lines outside it cannot name it");
+            e.hint = match key {
+                true => format!("{by} makes '{n}': in that block it is key({n}, 0, pos=[0, 0, 1], visible=1); or give it its values frame by frame: code Move frame on={n} {{ visible = frame > 12 }}"),
+                false => format!("{by} makes '{n}': change that block; lines outside it cannot name it"),
+            };
         }
         e
     }

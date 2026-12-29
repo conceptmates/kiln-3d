@@ -232,8 +232,9 @@ pub const TOPICS: &[Topic] = &[
     ),
     t(
         &["cam", "camera", "lens", "panorama", "stereo", "dof"],
-        "lens= mm or ultrawide wide normal portrait tele; sensor= super35, imax, phone..; fstop= with focus_obj= blurs. \
-         pano=equirect|fisheye, stereo=offaxis eyes=sbs, ortho=<metres>, ray=\"dir = ..\" a lens of your own. `shot` cuts.",
+        "lens= mm or ultrawide wide normal tele; sensor= super35 imax..; fstop= with focus_obj= blurs. \
+         pano=equirect|fisheye, stereo=offaxis eyes=sbs, ortho=<metres>, ray=\"dir = ..\". `shot` cuts. \
+         like=real.mp4: to where the real one stood.",
         "mesh ball sphere r=0.2\nobj Ball mesh=ball pos=0,0,1\ncam Close pos=0,-3,1 rot=90,0,0 lens=portrait fstop=2 focus_obj=Ball",
     ),
     t(

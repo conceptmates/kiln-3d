@@ -685,6 +685,16 @@ impl Graph {
         Ok(g)
     }
 
+    /// Whether it draws film grain, which an encoder keeps only at a fine setting.
+    ///
+    /// ```
+    /// let g = |t: &str| kiln_comp::Graph::parse(t).unwrap().grains();
+    /// assert!(g("comp Film grain amount=0.2") && !g("comp Corners vignette"));
+    /// ```
+    pub fn grains(&self) -> bool {
+        self.nodes.iter().any(|n| matches!(n.op, Op::Grain { .. }))
+    }
+
     /// The picture layers the nodes read, each once.
     ///
     /// ```

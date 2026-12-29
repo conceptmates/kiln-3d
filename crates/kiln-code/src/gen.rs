@@ -131,6 +131,43 @@ impl Strs {
         self.at.insert(s.into(), a);
         a
     }
+    /// The numbers of a list.
+    fn table(&mut self, b: &[u8]) -> u32 {
+        while !self.data.len().is_multiple_of(8) {
+            self.data.push(0);
+        }
+        let a = self.base + self.data.len() as u32;
+        self.data.extend(b);
+        a
+    }
+}
+
+/// The bytes of a list that is written out in plain numbers, or in vectors of them. Few of them are as good as code.
+fn table(v: &[N], s: &Shape) -> Option<Vec<u8>> {
+    if v.len() < 16 {
+        return None;
+    }
+    let num = |n: &N| match &n.k {
+        K::Num(x) => Some(*x),
+        K::M1(M1::Neg, a) => match a.k {
+            K::Num(x) => Some(-x),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(v.len() * size(s) as usize);
+    for n in v {
+        match (s, &n.k) {
+            (Shape::Num, _) => out.extend(num(n)?.to_le_bytes()),
+            (Shape::Vec, K::Vec(c)) if c.len() == 3 => {
+                for c in c {
+                    out.extend(num(c)?.to_le_bytes());
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 fn mem(o: u32, align: u32) -> MemArg {
@@ -721,9 +758,26 @@ impl G<'_> {
                     self.n(bytes as i32);
                     self.call(helper(ALLOC));
                     self.set(d);
-                    for (k, x) in v.iter().enumerate() {
-                        let xs = self.tmp(x);
-                        self.store(d, size(&e) * k as u32, &xs, &e);
+                    if let Some(b) = table(v, &e) {
+                        // a copy, as the list may be changed later
+                        let from = self.strs.table(&b);
+                        self.get(d);
+                        self.n(from as i32);
+                        self.n(bytes as i32);
+                        self.i(I::MemoryCopy { src_mem: 0, dst_mem: 0 });
+                    } else {
+                        for (k, x) in v.iter().enumerate() {
+                            let o = size(&e) * k as u32;
+                            if *e == Shape::Vec {
+                                let xs = self.tmp(x);
+                                self.store(d, o, &xs, &e);
+                                continue;
+                            }
+                            // the address waits below the value: no local for each of them
+                            self.get(d);
+                            self.ex(x);
+                            self.i(if *e == Shape::Num { I::F64Store(mem(o, 3)) } else { I::I32Store(mem(o, 2)) });
+                        }
                     }
                 }
                 self.get(l);

@@ -66,7 +66,7 @@ fn main() -> Result<(), String> {
         if words.len() > 1 {
             let w = 480;
             let h = w * p.h / p.w;
-            rows.push((name.to_uppercase().replace('_', " "), vec![sheet::picture(&p, w, h), sheet::depth(&e.deep.z, e.deep.w, e.deep.h, w, h, &e.fields())]));
+            rows.push((name.to_uppercase().replace('_', " "), vec![sheet::picture(&p, w, h), sheet::depth(&e.deep.z, e.deep.w, e.deep.h, w, h, &e.fields(), sheet::reach(&e.deep.z))]));
         }
     }
     println!("\n{:.2} s a picture for both networks, {asked} asked now", time / f64::from(asked.max(1)));

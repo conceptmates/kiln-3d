@@ -87,6 +87,7 @@ pub mod riglower;
 pub mod roles;
 pub mod route;
 pub mod rpc;
+pub mod samecam;
 mod seethrough;
 pub mod seqcheck;
 pub mod seqedit;

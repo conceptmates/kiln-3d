@@ -27,6 +27,8 @@ pub enum Ty {
     Fn(usize),
     List(T),
     Rec(Vec<(String, T)>),
+    /// The elements of a `[]` that stays empty: nothing is one of them, and a loop over them never runs.
+    Never,
 }
 
 pub const NUM: T = 0;
@@ -34,6 +36,7 @@ pub const VEC: T = 1;
 pub const STR: T = 2;
 pub const THING: T = 3;
 pub const VOID: T = 4;
+const NEVER: T = 5;
 
 /// A type without links, for the host and for comparing.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -256,6 +259,8 @@ pub struct Ck<'a> {
     guess: &'a [(usize, T)],
     /// Place of the `[]` whose elements were used before anything says what they are.
     stuck: &'a std::cell::Cell<Option<usize>>,
+    /// Some list has numbers beside a vector, and so all of it are vectors.
+    mixed: bool,
 }
 
 fn say(s: &Shape) -> String {
@@ -345,7 +350,7 @@ impl<'a> Ck<'a> {
     ) -> Ck<'a> {
         Ck {
             env,
-            tys: vec![Ty::Num, Ty::Vec, Ty::Str, Ty::Thing, Ty::Void],
+            tys: vec![Ty::Num, Ty::Vec, Ty::Str, Ty::Thing, Ty::Void, Ty::Never],
             defs: vec![],
             funcs: vec![],
             insts: vec![],
@@ -360,6 +365,7 @@ impl<'a> Ck<'a> {
             empty: vec![],
             guess,
             stuck,
+            mixed: false,
         }
     }
     /// Remember which `[]` the unknown type `t` belongs to.
@@ -446,6 +452,8 @@ impl<'a> Ck<'a> {
         }
         let (a, b) = (self.say(from), self.say(to));
         let hint = match (&self.tys[from], &self.tys[to]) {
+            // [x, y, r, [1, 0, 0]], and later b[2] < 1
+            (Ty::Vec, Ty::Num) if self.mixed => "use .x or length(v). A list with a vector in it has only vectors; numbers beside a vector go in a record: {r=2, tone=[1, 0, 0]}".into(),
             (Ty::Vec, Ty::Num) => "use .x, length(v) or dot(a, b)".to_string(),
             (Ty::Void, _) => "the call gives nothing back; add return to the function".into(),
             (Ty::Vec, Ty::List(_)) => "[a, b, c] of numbers is a vector; use list(a, b, c)".into(),
@@ -746,6 +754,7 @@ impl<'a> Ck<'a> {
                     Ty::List(t) => n(K::Index(Box::new(a), Box::new(i)), t),
                     Ty::Vec => n(K::Comp(Box::new(a), Box::new(i)), NUM),
                     _ => {
+                        self.note_open(a.t);
                         let s = self.say(a.t);
                         err(
                             self.at(at),
@@ -806,6 +815,7 @@ impl<'a> Ck<'a> {
             }
         }
         let vecs = xs.iter().any(|x| is(self, x, Ty::Vec));
+        self.mixed |= vecs && xs.iter().any(|x| is(self, x, Ty::Num));
         let known = self.guess.iter().find(|g| xs.is_empty() && g.0 == at);
         let el = match known {
             Some(g) => g.1,
@@ -1822,7 +1832,8 @@ impl<'a> Ck<'a> {
                     if let Some(i) = i {
                         names.push((i.clone(), iv));
                     }
-                    C::Each(iv, v, l, self.with(names, b)?)
+                    let never = self.tys[self.find(el)] == Ty::Never;
+                    C::Each(iv, v, l, if never { vec![] } else { self.with(names, b)? })
                 }
             }
             S::Break | S::Continue => {
@@ -2085,7 +2096,7 @@ pub fn shape(tys: &[Ty], mut t: T) -> Shape {
         t = u;
     }
     match &tys[t] {
-        Ty::Open | Ty::Void | Ty::Link(_) => Shape::Void,
+        Ty::Open | Ty::Void | Ty::Never | Ty::Link(_) => Shape::Void,
         Ty::Num => Shape::Num,
         Ty::Vec => Shape::Vec,
         Ty::Str => Shape::Str,
@@ -2099,7 +2110,7 @@ pub fn shape(tys: &[Ty], mut t: T) -> Shape {
 /// Type `code` after the library `lib`, with `params` set as top-level variables.
 ///
 /// `xs = []` gets its type from the first `push`. Code that uses its elements above that line (`for x in xs { x - 1 }`
-/// in the loop that fills it) is typed again with numbers, then with vectors in that list.
+/// in the loop that fills it) is typed again with numbers, then with vectors in that list, and at last as a list that stays empty.
 pub fn check(env: &dyn Env, lib: &[St], code: &[St], params: &[(String, Ex)]) -> R<Prog> {
     let mut left = 32;
     let r = retry(env, (lib, code, params), &mut vec![], &mut left);
@@ -2133,6 +2144,16 @@ fn retry(env: &dyn Env, src: Src, guess: &mut Vec<(usize, T)>, left: &mut usize)
             // the attempt that came furthest tells most
             Err(x) if x.at > e.at => e = x,
             Err(_) => {}
+        }
+    }
+    // `rows([])`, and `row.width` or `row[1]` in there: whatever a row is, there is none
+    if *left > 0 {
+        *left -= 1;
+        guess.push((at, NEVER));
+        let r = retry(env, src, guess, left);
+        guess.pop();
+        if r.is_ok() {
+            return r;
         }
     }
     Err(e)

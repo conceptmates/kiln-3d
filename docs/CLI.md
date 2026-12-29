@@ -20,7 +20,7 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 | `kiln cam <scene.kiln> [Cam] [check\|places\|sheet\|use N]` | kiln-io | what a camera shows and one fix; problems over time; other places for a shot ([CAMERAS.md](CAMERAS.md)) |
 | `kiln sim <scene.kiln> [--json] [--fresh] [--all]` | kiln-phys | bakes rigid bodies and cloth; contacts, rest, overlap, stretch, time ([PHYSICS.md](PHYSICS.md)) |
 | `kiln track <clip.mp4> [-o clip.kiln] [--floor ..] [--size ..\|--height m] [--lens mm] [--frames a..b] [--look look.png]` | kiln-track | the camera and the lens of a real clip as a scene with keys, or `cannot solve, because ...` ([TRACK.md](TRACK.md)) |
-| `kiln ref <real.mp4\|jpg\|png> [vs=mine.mp4] [at=s\|a..b] [height=m] [lens=mm]` | kiln-ref | a real film to follow, shot by shot: depth map, camera, colour graph; with `vs=` every frame and pixel of yours against it ([REF.md](REF.md)) |
+| `kiln ref <real.mp4\|jpg\|png> [vs=mine.mp4] [at=s\|a..b\|s,s,s] [height=m] [lens=mm]` | kiln-ref | a real film to follow, shot by shot: depth map, camera, colour graph; with `vs=` every frame and pixel of yours against it ([REF.md](REF.md)) |
 | `kiln look <real.jpg\|png\|webp\|mp4> [at=s\|a..b] [vs=render.png] [scene=shot.kiln] [depth=file]` | kiln-io, kiln-mcp | what a real picture or film shows, and what a render does otherwise ([below](#match-a-real-picture)) |
 | `kiln seq render <edit.kiln\|frames/\|f_####.png> <out.mp4> [--fps N] [--finish shot.kiln] [--codec h264_nvenc\|hevc_nvenc\|h264_videotoolbox] [--audio aac\|opus] [--frames a..b] [--res WxH] [--mode fast\|pt] [--spp N] [--denoise oidn\|kiln\|off] [--comp graph.kiln]` | kiln-seq | the video sequencer: strips and sounds in the `.kiln` file to an MP4 (GPU composite + GPU encode); `--comp`: a kiln-comp graph (`comp` lines, `render` = the edit) run on every frame before encoding; `--finish`: the same in linear light, with the shot's scene for flares ([COMP.md](COMP.md#on-finished-frames)); `kiln seq check\|print <edit.kiln>` |
 | `kiln view <scene.kiln> [...]` | kiln-viewer | live window, or headless `--once --out f.png` / `--script steps.txt --out DIR` ([VIEWER.md](VIEWER.md)) |
@@ -102,7 +102,7 @@ in full size use `kiln render`.
 The same code as the MCP `render` tool: the scene is opened as a project (so `PROJECT.kiln.md` and `.kiln/` next
 to it hold the render log), the render runs on the resident backend, and the command waits for it (`wait` calls
 until the job is done). `-o` is relative to the current folder; without it, files go to `renders/` next to the
-scene as `r<rev>_<mode>_<frames>.png|mp4`. Without `--mode` a render uses the scene's `render mode=fast|pt`. Scenes
+scene as `r<rev>_<mode>_<frames>.png|mp4`. Without `--frames` a picture is the first frame and `-o film.mp4` the whole scene. Without `--mode` a render uses the scene's `render mode=fast|pt`. Scenes
 started with MCP `scene open=<new name>` say `mode=fast`; `mode=pt` is best quality. In a pt scene toon, ink and flat looks and
 stills at half size or less still render `fast`; `--mode pt` forces pt. A scene with neither goes native when that keeps the whole scene: `fast` for an EEVEE scene, `pt` for a
 Cycles one, and `blender` when the native renderer would drop something (the reply's `route:` line says which and
@@ -528,6 +528,8 @@ picture: the brightness of all of it, the tint of its greyest tenth, since a gre
 `a..b` says which frames of the scene are measured. The scene keeps only the numbers, the same ones for every frame. The grade may go only so far, so that skin, sky and white do
 not break; the reply says how near it comes, and what is left is a matter of light. It is fitted through AgX with its looks and
 through Standard, not under a `lut=`.
+
+**The camera.** `cam <name> like=<file>` in an edit puts a camera where the one of the real picture or film stood, with its lens and its way ([REF.md](REF.md#your-camera-where-the-real-one-stood)).
 
 **Depth.** [`kiln ref`](REF.md) writes the depth of a picture as `shot_01.npz`. `depth=` takes that or the file of another program: `.npz` or `.npy` (arrays `depth` and, in
 degrees, `fovx`), a `Depth` layer in an `.exr`, or a grey PNG of 16 bits with `near=` and `far=`, the metres of black and white

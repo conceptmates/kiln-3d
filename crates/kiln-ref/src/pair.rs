@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! A render held against the real film, every frame and every pixel of it: how far each colour is off, how alike the forms are, where
 //! it is worst, whether the picture moves the same way and is cut at the same frames.
-use crate::frames::{after, read, Film, Frame, Graph, Labs, Read, Want};
+use crate::frames::{after, beat, read, Film, Frame, Graph, Labs, Read, Want};
 use crate::scan::jumps;
 use crate::way::Step;
 use kiln_io::seen::{place, Shown};
@@ -55,6 +55,10 @@ pub struct Held {
     pub graphs: [Graph; 2],
     /// Frames that ours begins it later than the real film; under 0 earlier.
     pub late: isize,
+    /// The frames that were asked for, the real one and ours.
+    pub kept: Vec<(usize, [Shown; 2])>,
+    /// New pictures a second in the real film and in ours, where not every frame is one ([`beat`]).
+    pub beat: [Option<f64>; 2],
 }
 
 /// Likeness of two brightness pictures (SSIM, fields of 8 x 8, every 4), L from 0 to 100.
@@ -149,11 +153,12 @@ fn late(real: &[Frame], mine: &[Frame], starts: &[usize]) -> Vec<isize> {
 pub fn picture(real: &Shown, mine: &Shown, frame: usize) -> Held {
     let o = one(real, mine, &Labs::default());
     let worst = Worst { frame, off: o.row.off, real: real.clone(), mine: mine.clone(), far: o.far };
-    Held { rows: vec![o.row], first: frame, worst: Some(worst), graphs: o.graphs, late: 0 }
+    Held { rows: vec![o.row], worst: Some(worst), graphs: o.graphs, kept: vec![(frame, [real.clone(), mine.clone()])], ..Held::none(frame) }
 }
 
-/// All frames that both have. `shots`: first and end frame of each; `real` and `mine`: which frames of the two belong together.
-pub fn films(files: [&Path; 2], wants: [&Want; 2], shots: &[(usize, usize)], say: &(dyn Fn(usize) + Sync)) -> Result<Vec<Held>, String> {
+/// All frames that both have. `shots`: first and end frame of each; `wants`: which frames of the two belong together; `keep`: the frames
+/// that are kept as pictures.
+pub fn films(files: [&Path; 2], wants: [&Want; 2], shots: &[(usize, usize)], keep: &[usize], say: &(dyn Fn(usize) + Sync)) -> Result<Vec<Held>, String> {
     let mut films = [Film::open(files[0], wants[0])?, Film::open(files[1], wants[1])?];
     let labs = Labs::default();
     let batch = 2 * rayon::current_num_threads().clamp(2, 16);
@@ -201,6 +206,9 @@ pub fn films(files: [&Path; 2], wants: [&Want; 2], shots: &[(usize, usize)], say
             if beside >= NEAR && inner[k].as_ref().is_none_or(|w| o.row.off > w.off) {
                 inner[k] = this();
             }
+            if keep.contains(&f) {
+                held.kept.push((f, [real[i].clone(), mine[i].clone()]));
+            }
         }
         at += n;
         last = all.pop();
@@ -216,6 +224,9 @@ pub fn films(files: [&Path; 2], wants: [&Want; 2], shots: &[(usize, usize)], say
         if (out[k].late > 0 || out.get(k + 1).is_some_and(|h| h.late < 0)) && inner[k].is_some() {
             out[k].worst = inner[k].take();
         }
+        let a = starts[k].min(frames[0].len());
+        let b = (a + out[k].rows.len()).min(frames[0].len());
+        out[k].beat = [0, 1].map(|i| beat(&frames[i][a..b], wants[0].fps));
     }
     Ok(out)
 }
@@ -238,7 +249,7 @@ impl Sum {
 impl Held {
     /// Nothing compared yet, from this frame on.
     pub fn none(first: usize) -> Held {
-        Held { rows: vec![], first, worst: None, graphs: [Graph::default(), Graph::default()], late: 0 }
+        Held { rows: vec![], first, worst: None, graphs: [Graph::default(), Graph::default()], late: 0, kept: vec![], beat: [None; 2] }
     }
 
     pub fn sum(&self) -> Option<Sum> {

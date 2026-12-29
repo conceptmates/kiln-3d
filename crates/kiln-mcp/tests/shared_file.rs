@@ -231,7 +231,6 @@ fn a_picture_never_replaces_the_scene() {
         for (frames, out, code) in [
             ("1", "s.kiln", "E_ARG"),
             ("1", "a.txt", "E_ARG"),
-            ("1", "a", "E_ARG"),
             ("1", "a.mp4", "E_ARG"),
             ("1..3", "s.kiln", "E_ARG"),
             ("1", "link.png", "E_KEEP"),
@@ -267,6 +266,20 @@ fn a_picture_never_replaces_the_scene() {
         std::fs::read_to_string(dir.join("notes.png")).unwrap(),
         "my notes, badly named"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// No frames named: a picture is the first one, a film all of them.
+#[test]
+fn a_film_is_the_whole_scene() {
+    let dir = folder("whole");
+    std::fs::write(dir.join("s.kiln"), SCENE.replace("render   res", "timeline fps=24 frames=3..8\nrender   res")).unwrap();
+    let mut s = server(&dir);
+    let t = ask(&mut s, "render", json!({"mode": "fast", "out": "d.mp4", "wait": true}));
+    assert!(t.contains(" 6f ") && dir.join("d.mp4").exists(), "{t}");
+    // a name without an ending is a picture
+    let t = ask(&mut s, "render", json!({"mode": "fast", "out": "one", "frames": "4", "wait": true}));
+    assert!(dir.join("one.png").exists(), "{t}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

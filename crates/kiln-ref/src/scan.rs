@@ -4,11 +4,12 @@
 //! part. Another lens, another height or a comparison then reads nothing again.
 use crate::eye::Raw;
 use crate::frames::{fitted, measure, still, Film, Frame, Graph, Want, BINS, NUMBERS, SIDE, TINTS};
+use crate::glass::Glass;
 use crate::walk::Pairs;
 use kiln_depth::{Depth, Nets, Sight};
 use kiln_io::photo;
 use kiln_io::reel::{shots, From};
-use kiln_io::seen::{load_in, window_in, At, Shown, WIDE};
+use kiln_io::seen::{load_in, whole, window_in, At, Shown, WIDE};
 use kiln_track::video::Clip;
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -17,6 +18,8 @@ use std::path::Path;
 /// Most seconds and most parts that are read at once.
 const LONG: f64 = 180.0;
 const MOST: usize = 40;
+/// What a kept scan holds: another number is read anew.
+const KIND: u32 = 2;
 /// A piece of a shot that is shorter gets no picture of its own, seconds.
 const SHORT: f64 = 0.8;
 
@@ -33,6 +36,8 @@ pub struct Part {
     /// The colours of all its frames.
     pub graph: Graph,
     pub raw: Option<Raw>,
+    /// What lens and film add to its picture.
+    pub glass: Option<Glass>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -146,7 +151,7 @@ impl Scan {
             let (s, keep) = load_in(path, At(at.map(|[a, b]| (a, b))), crop)?;
             let p = std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| photo::open(&b))?;
             let (frame, graph) = still(&s[0]);
-            let part = Part { a: 0, b: 1, on: false, key: 0, graph, raw: None };
+            let part = Part { a: 0, b: 1, on: false, key: 0, graph, raw: None, glass: None };
             return Ok(Scan {
                 film: false,
                 fps: 25.0,
@@ -201,7 +206,7 @@ impl Scan {
         let part = |(&(a, on), &b): (&(usize, bool), &usize)| {
             let mut graph = Graph::default();
             m.graphs[a..b].iter().for_each(|g| graph.join(g));
-            Part { a: first + a, b: first + b, on, key: first + a + key(&frames[a..b]), graph, raw: None }
+            Part { a: first + a, b: first + b, on, key: first + a + key(&frames[a..b]), graph, raw: None, glass: None }
         };
         let parts = starts.iter().zip(&ends).map(part).collect();
         Ok(Scan { film: true, fps: clip.fps, full: clip.full, keep, first, frames, pairs, parts, more })
@@ -218,16 +223,27 @@ impl Scan {
 
     /// Frame `i` of the film, its longer side at most `side`.
     pub fn frame(&self, path: &Path, i: usize, side: usize) -> Result<Shown, String> {
-        if !self.film && side == WIDE {
-            return Ok(load_in(path, At(None), Some(self.keep))?.0.remove(0));
+        if !self.film {
+            return if side == WIDE { Ok(load_in(path, At(None), Some(self.keep))?.0.remove(0)) } else { Ok(whole(path)?.cut(self.keep).fit(self.size(side)[0])) };
         }
         let want = Want { fps: self.fps, first: i, count: 1, keep: self.keep, size: self.size(side) };
         Film::open(path, &want)?.next(1).pop().ok_or_else(|| format!("{}: there is no picture at frame {i}", path.display()))
     }
 
-    /// The pictures that stand for these parts.
-    pub fn keys(&self, path: &Path, parts: std::ops::Range<usize>) -> Result<Vec<Shown>, String> {
-        self.parts[parts].par_iter().map(|p| self.frame(path, p.key, WIDE)).collect()
+    /// The pictures that stand for these parts. What lens and film add is seen only in the film's own pixels, so it is measured here.
+    pub fn keys(&mut self, path: &Path, parts: std::ops::Range<usize>) -> Result<Vec<Shown>, String> {
+        let me = &*self;
+        let one = |p: &Part| -> Result<(Shown, Option<Glass>), String> {
+            let full = if p.glass.is_none() { me.frame(path, p.key, usize::MAX).ok() } else { None };
+            let glass = p.glass.or_else(|| full.as_ref().map(Glass::of));
+            let seen = match full {
+                Some(s) if me.film => s.fit(me.size(WIDE)[0]),
+                _ => me.frame(path, p.key, WIDE)?,
+            };
+            Ok((seen, glass))
+        };
+        let all: Vec<(Shown, Option<Glass>)> = self.parts[parts.clone()].par_iter().map(one).collect::<Result<_, _>>()?;
+        Ok(self.parts[parts].iter_mut().zip(all).map(|(p, (s, g))| { p.glass = g; s }).collect())
     }
 
     /// Asks the networks about every part they have not seen yet.
@@ -248,7 +264,7 @@ impl Scan {
     /// Keeps it in a file. `of`: what it is about; only the same opens it again.
     pub fn save(&self, to: &Path, of: &Value) -> Result<(), String> {
         let parts: Vec<Value> = self.parts.iter().map(|p| json!([p.a, p.b, p.on, p.key])).collect();
-        let head = json!({"of": of, "film": self.film, "fps": self.fps, "full": self.full, "keep": self.keep, "first": self.first, "more": self.more, "parts": parts});
+        let head = json!({"scan": KIND, "of": of, "film": self.film, "fps": self.fps, "full": self.full, "keep": self.keep, "first": self.first, "more": self.more, "parts": parts});
         let mut b = format!("{head}\n").into_bytes();
         let mut put = |v: &[f32]| {
             b.extend((v.len() as u32).to_le_bytes());
@@ -261,6 +277,7 @@ impl Scan {
             put(&p.graph.curves.as_flattened().iter().chain(&p.graph.tints).map(|n| *n as f32).collect::<Vec<_>>());
             put(&p.raw.as_ref().map_or(vec![], |r| r.depth.numbers()));
             put(&p.raw.as_ref().map_or(vec![], |r| r.sight.numbers()));
+            put(&p.glass.map_or(vec![], |g| g.numbers()));
         }
         // whole or not at all
         let part = to.with_extension(format!("part{}", std::process::id()));
@@ -271,7 +288,7 @@ impl Scan {
         let b = std::fs::read(from).ok()?;
         let end = b.iter().position(|c| *c == b'\n')?;
         let head: Value = serde_json::from_slice(&b[..end]).ok()?;
-        if head["of"] != *of {
+        if head["of"] != *of || head["scan"] != KIND {
             return None;
         }
         let mut rest = &b[end + 1..];
@@ -303,7 +320,8 @@ impl Scan {
             let count = |x: &f32| *x as u32;
             let graph = Graph { curves: std::array::from_fn(|k| std::array::from_fn(|i| count(&g[k * BINS + i]))), tints: g[4 * BINS..].iter().map(count).collect() };
             let raw = Depth::of(&next()?).zip(Sight::of(&next()?)).map(|(depth, sight)| Raw { depth, sight });
-            parts.push(Part { a: num(&p[0])?, b: num(&p[1])?, on: p[2].as_bool()?, key: num(&p[3])?, graph, raw });
+            let glass = Glass::from(&next()?);
+            parts.push(Part { a: num(&p[0])?, b: num(&p[1])?, on: p[2].as_bool()?, key: num(&p[3])?, graph, raw, glass });
         }
         let full = &head["full"];
         let keep: Vec<f64> = head["keep"].as_array()?.iter().filter_map(Value::as_f64).collect();
@@ -412,8 +430,8 @@ mod tests {
         graph.add([200, 30, 90], [44.0, 60.0, 5.0]);
         let depth = Depth { w: 2, h: 1, z: vec![1.5, 2.5], sure: vec![1.0, 1.2], fov: 60.0 };
         let sight = Sight::of(&[1.0, 1.0, 0.5, 0.0, -1.0, 0.9, 0.1, 0.8]).unwrap();
-        let one = Part { a: 10, b: 30, on: false, key: 21, graph: graph.clone(), raw: Some(Raw { depth, sight }) };
-        let parts = vec![one, Part { a: 30, b: 35, on: true, key: 32, graph, raw: None }];
+        let one = Part { a: 10, b: 30, on: false, key: 21, graph: graph.clone(), raw: Some(Raw { depth, sight }), glass: Some(Glass { corners: [0.5, 0.25, 0.0, 0.125], ..Glass::default() }) };
+        let parts = vec![one, Part { a: 30, b: 35, on: true, key: 32, graph, raw: None, glass: None }];
         let mut pairs = vec![vec![[1.5, 2.0, 3.25, 4.0]; 3]; 25];
         pairs[4].clear();
         let keep = [0.0, 0.125, 1.0, 0.75];

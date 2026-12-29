@@ -1196,8 +1196,9 @@ impl Server {
         }
         let real = &mut self.real;
         let expand = |real: &mut crate::realism::State, pr: &mut Project, st: Vec<crate::text::Stmt>| -> Result<_, Vec<ToolError>> {
-            // `comp Match grade like=real.jpg` is measured when all the rest is right
+            // `comp Match grade like=real.jpg` and `cam Cam1 like=real.mp4` are measured when all the rest is right
             let st = crate::likeness::take(&st).map_err(|e| vec![e])?.map_or(st, |g| g.1);
+            let st = crate::samecam::take(&st).map_err(|e| vec![e])?.map_or(st, |g| g.1);
             // a word that means something else in Kiln is a mistake, too
             let odd = crate::words::doubts(&st, &things);
             if !odd.is_empty() {
@@ -1214,9 +1215,16 @@ impl Server {
         };
         let mut left = std::collections::BTreeSet::new();
         let (done, kept) = loop {
-            let r = expand(real, pr, all.clone()).and_then(|((l, brought), said)| match crate::likeness::take(&all) {
-                Ok(Some((like, _))) => grade_like(real, &mut self.render, pr, &like, l).map(|(l, graded)| (l, brought, graded + &said, true)),
-                _ => Ok((l, brought, said, false)),
+            let r = expand(real, pr, all.clone()).and_then(|((l, brought), said)| {
+                let (l, stood) = match crate::samecam::take(&all) {
+                    Ok(Some((cams, _))) => cam_like(real, &mut self.render, pr, &cams, l).map(|(l, t)| (l, Some(t)))?,
+                    _ => (l, None),
+                };
+                let (measured, stood) = (stood.is_some(), stood.unwrap_or_default());
+                match crate::likeness::take(&all) {
+                    Ok(Some((like, _))) => grade_like(real, &mut self.render, pr, &like, l).map(|(l, graded)| (l, brought, stood + &graded + &said, true)),
+                    _ => Ok((l, brought, stood + &said, measured)),
+                }
             });
             let first = match r {
                 Ok((l, brought, said, graded)) => {
@@ -3053,6 +3061,8 @@ left out, send again what is still wanted:";
         let engine = engine.unwrap_or_else(|| crate::look::default_engine(&scene));
         let fr = match s(m, "frames")? {
             Some(f) => frames(&f).map_err(|e| vec![e])?,
+            // a film is the whole scene
+            None if s(m, "out")?.is_some_and(|o| o.to_lowercase().ends_with(".mp4")) => (scene.timeline.start..=scene.timeline.end).collect(),
             None => vec![scene.timeline.start],
         };
         let res = resolution(&scene, s(m, "res")?.as_deref()).map_err(|e| vec![e])?;
@@ -3148,6 +3158,8 @@ left out, send again what is still wanted:";
         };
         let named = out_arg.is_some();
         let out = match out_arg {
+            // out=t1 is t1.png
+            Some(o) if Path::new(&o).extension().is_none() && !pr.dir.join(&o).is_dir() => pr.dir.join(o).with_extension(if still { "png" } else { "mp4" }),
             Some(o) => pr.dir.join(o),
             None => pr.free(pr.dir.join("renders").join(format!(
                 "r{}_{mode}{eng_tag}_{tag}.{}",
@@ -3876,17 +3888,24 @@ fn too_long(now: Option<(Duration, String)>) -> Option<BackendError> {
     Some(BackendError::new("E_BUSY", w, "scene saved; the simulation goes on and is kept: ask again in a while"))
 }
 
-/// The render thread's answer to an inline call: bounded, so a render queued ahead that waits on
+/// How long an inline call of a server waits for its picture. None in a terminal: it waits as long as its own render takes, and a busy
+/// GPU has an end of its own ([`crate::jobs::GpuLocks::wait_from_env`]).
+fn patience() -> Option<Duration> {
+    SERVES.get().then(|| crate::jobs::GpuLocks::wait_from_env() + Duration::from_secs(600))
+}
+
+/// The render thread's answer to an inline call: bounded in a server, so a render queued ahead that waits on
 /// a busy GPU can't hang the tool call (`E_BUSY`).
 fn inline_reply<T>(
     rx: &std::sync::mpsc::Receiver<Result<T, BackendError>>,
 ) -> Result<T, BackendError> {
     use std::sync::mpsc::RecvTimeoutError;
-    let end = Instant::now() + crate::jobs::GpuLocks::wait_from_env() + Duration::from_secs(600);
+    const STEP: Duration = Duration::from_secs(1);
+    let end = patience().map(|p| Instant::now() + p);
     // a long simulation goes on without holding the server
     let got = loop {
-        let left = end.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left.min(Duration::from_secs(1))) {
+        let left = end.map_or(STEP, |e| e.saturating_duration_since(Instant::now()));
+        match rx.recv_timeout(left.min(STEP)) {
             Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
             r => break r,
         }
@@ -3921,6 +3940,62 @@ fn age(s: u64) -> String {
     }
 }
 
+/// The scene as the lines of an edit make it.
+fn made(pr: &mut Project, lines: &[crate::text::Stmt]) -> Result<Scene, Vec<ToolError>> {
+    match pr.tried(lines) {
+        Some(s) => Ok(s),
+        None => match pr.mistakes(lines.to_vec()) {
+            e if e.is_empty() => Ok(pr.scene.clone()),
+            e => Err(e),
+        },
+    }
+}
+
+/// A scene without an exposure gets one from the camera: `s` with that one, which is told.
+fn exposed(real: &mut crate::realism::State, render: &mut Lazy<NativeWork>, pr: &mut Project, s: &mut Arc<Scene>) -> Option<f32> {
+    let auto = real.probe(pr, s, None);
+    if let Some(p) = &auto {
+        let (tx, rx) = channel();
+        render.send(measure(s, &pr.dir, p.clone(), tx));
+        let _ = inline_reply(&rx);
+    }
+    let Some(crate::expose::Auto::Ev(ev)) = auto.and_then(|p| p.known()) else { return None };
+    Arc::make_mut(s).render.exposure = ev;
+    Some(ev)
+}
+
+/// A drawn picture as the measurements take it.
+fn shown(i: kiln_oracle::Image) -> kiln_io::seen::Shown {
+    kiln_io::seen::Shown { w: i.w as usize, h: i.h as usize, px: i.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2]]).collect() }
+}
+
+/// The lines of an edit (`rest`, without its `cam .. like=`) with those that bring each of these cameras to where the real one stood
+/// in the scene as they make it, and what to say.
+fn cam_like(
+    real: &mut crate::realism::State,
+    render: &mut Lazy<NativeWork>,
+    pr: &mut Project,
+    likes: &[crate::samecam::Like],
+    rest: Vec<crate::text::Stmt>,
+) -> Result<(Vec<crate::text::Stmt>, String), Vec<ToolError>> {
+    let (mut lines, mut said) = (rest, String::new());
+    for l in likes {
+        let mut s = Arc::new(made(pr, &lines)?);
+        exposed(real, render, pr, &mut s);
+        let dir = pr.dir.clone();
+        let mut draw = |s: &Arc<Scene>, f: i32, size: [u32; 2]| {
+            let d = native_inline(render, s, &dir, vec![f], FrameReq::new(NativeMode::Fast, size, 8, s.render.denoise), None).map_err(|e| e.msg)?;
+            d.image.map(shown).ok_or_else(|| "nothing was drawn".into())
+        };
+        let found = crate::samecam::find(l, pr, &s, &mut draw, &|_| {});
+        pr.forget_trial();
+        let (new, t) = found.map_err(|e| vec![e])?;
+        lines.extend(new);
+        said += &t;
+    }
+    Ok((lines, said))
+}
+
 /// The lines of an edit (`rest`, without its `comp .. grade like=`) with the grade that fits the scene as they make it, and what to
 /// say. Measured on small pictures in the scene's own mode, up to three of a film; one set of numbers for all of it.
 fn grade_like(
@@ -3931,28 +4006,13 @@ fn grade_like(
     rest: Vec<crate::text::Stmt>,
 ) -> Result<(Vec<crate::text::Stmt>, String), Vec<ToolError>> {
     let bad = |m: String| vec![ToolError::new("E_LIKE", m, "comp Match grade like=<picture or film>").at(like.no, 1)];
-    let was = match pr.tried(&rest) {
-        Some(mut s) => {
-            s.rev = pr.scene.rev + u64::from(!rest.is_empty());
-            s
-        }
-        None => match pr.mistakes(rest.clone()) {
-            e if e.is_empty() => pr.scene.clone(),
-            e => return Err(e),
-        },
-    };
+    let mut was = made(pr, &rest)?;
+    was.rev = pr.scene.rev + u64::from(!rest.is_empty());
     let mut lines = rest;
     let mut s = Arc::new(crate::likeness::without(&was, &like.name));
     let dir = pr.dir.clone();
-    // a scene without an exposure gets one from the camera: that one is kept, or the graded picture would get another
-    let auto = real.probe(pr, &s, None);
-    if let Some(p) = &auto {
-        let (tx, rx) = channel();
-        render.send(measure(&s, &dir, p.clone(), tx));
-        let _ = inline_reply(&rx);
-    }
-    if let Some(crate::expose::Auto::Ev(ev)) = auto.and_then(|p| p.known()) {
-        Arc::make_mut(&mut s).render.exposure = ev;
+    // the exposure is kept, or the graded picture would get another
+    if let Some(ev) = exposed(real, render, pr, &mut s) {
         lines.push((like.no, format!("render exposure={ev}")));
     }
     let mut at = if like.frames.is_empty() { crate::expose::moments(&s, !s.clips.is_empty()) } else { like.frames.clone() };
@@ -3968,10 +4028,7 @@ fn grade_like(
     for f in at {
         let req = FrameReq::new(mode, [small(w), small(h)], spp, s.render.denoise);
         let d = native_inline(render, &s, &dir, vec![f], req, None).map_err(|e| bad(format!("no picture of the scene to measure: {}", e.msg)))?;
-        if let Some(i) = d.image {
-            let px = i.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
-            mine.push(kiln_io::seen::Shown { w: i.w as usize, h: i.h as usize, px });
-        }
+        mine.extend(d.image.map(shown));
     }
     if mine.is_empty() {
         return Err(bad("no picture of the scene to measure".into()));
@@ -4233,15 +4290,17 @@ mod tests {
         assert!(s.call("wait", &serde_json::json!({"jobs": ","})).0.starts_with("no unfinished jobs\njob "));
     }
 
-    /// A server does not wait for a long simulation, a terminal does.
+    /// A server does not wait for a long simulation or a long render, a terminal does.
     #[test]
     fn a_long_simulation_holds_no_server() {
         let now = |s: u64| Some((std::time::Duration::from_secs(s), "simulating liquid W, frame 3 of 9".to_string()));
-        assert!(super::too_long(now(500)).is_none());
+        assert!(super::too_long(now(500)).is_none() && super::patience().is_none());
         super::SERVES.set(true);
         assert!(super::too_long(now(5)).is_none() && super::too_long(None).is_none());
         let e = super::too_long(now(500)).unwrap();
+        let waits = super::patience();
         super::SERVES.set(false);
+        assert!(waits.is_some_and(|w| w.as_secs() >= 600));
         assert!(e.code == "E_BUSY" && e.msg.contains("frame 3 of 9"), "{e:?}");
     }
 }

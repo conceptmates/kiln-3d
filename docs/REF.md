@@ -1,8 +1,9 @@
 # A real film or photo to follow: `kiln ref`
 
 You have a real film and want the same in 3D. `kiln ref` takes it apart first, shot by shot: how far everything stands, the camera with
-its lens and its way, the colours as a graph, and every frame in numbers. After your first render it holds yours against the real
-one, every frame and every pixel, and says which shot is worst and why.
+its lens and its way, the colours as a graph, what lens and film add, and every frame in numbers. After your first render it holds yours
+against the real one, every frame and every pixel, says which shot is worst and why, and what to turn or change there. And it puts your camera
+[where the real one stood](#your-camera-where-the-real-one-stood).
 
 ```
 kiln ref real.mp4                          # once, before the first line of the scene
@@ -23,7 +24,8 @@ A folder beside you, `real_ref/`. With `at=3..8` it is `real_ref_3-8/`, with `ou
 | `ref.md` | every number: camera, eye level, metres and place (x,y,z) of 12 fields of the picture, light, tints, main colours |
 | `frames.csv` | a line for every frame: light, tint, strength of the colours, change, sharpness, how the picture moved |
 | `shot_01.jpg`, `shot_01.npz` | the picture a shot was measured in, and its depth map: metres along the view for every pixel, `nan` in the sky |
-| `vs.jpg`, `vs.csv` | the last comparison: the five worst shots, and a line for every frame |
+| `vs.jpg`, `vs_2.jpg` .., `vs.csv` | the last comparison: the five worst shots, the worst of them also from near, and a line for every frame |
+| `zoom.jpg` | the piece or the moments that you asked for last |
 | `ref.json` | what the folder is about, what you told it, the results of the last comparison |
 
 A shot that is long or changes much is seen at more than one moment; those parts are called 3, 3b, 3c.
@@ -48,7 +50,8 @@ A picture alone does not say how long a metre is. Tell it one thing and everythi
 
 What you said once stays in `ref.json`; the next run takes it again. A film is read up to 180 s and 40 shots at a time, the answer names the `at=` that goes on.
 
-`kiln ref real.mp4 shot=2` says everything about that one shot, with its picture large: the look before you build it.
+`kiln ref real.mp4 shot=2` says everything about that one shot, with its picture large and ten of its moments: the look before you build it.
+With `zoom=0.4,0.1,0.6,0.4` you see only that piece (two corners, 0..1 from the top left), as large as the film has it: a face, a hand, a seam.
 
 Build in `real_ref/cams.kiln`, or anywhere else. From inside that folder the film still is `real.mp4`, and what was read is used again. Once you have built in
 `cams.kiln` it is yours: a later run leaves it alone and puts its cameras into `cams_new.kiln`.
@@ -63,6 +66,7 @@ on one side only. Look at `shots_1.jpg`: if there is something in it that is not
 kiln ref real.mp4 vs=mine.mp4              # the whole film
 kiln ref real.mp4 vs=two.mp4 shot=2        # a render of shot 2 alone
 kiln ref real.mp4 vs=f.png at=3.5          # one picture against one moment
+kiln ref real.mp4 vs=mine.mp4 at=0.5,1.2,3 # these moments of both on one sheet, up to eight, each with its numbers
 ```
 Frame n is held against frame n; if yours has another rate, against the frame of the same time. Bars around the real film do not count, and of another shape only
 the middle is compared. A line of the answer:
@@ -78,6 +82,65 @@ the middle is compared. A line of the answer:
 Even a good rebuild stays far from 0, because leaves, fur and waves never stand the same: three of ours that follow a real film shot by shot are 9, 18 and 22 off
 on average. Use the numbers to see what gets better, and your eyes on `vs.jpg` to decide.
 
+**Why it is off.** The three worst shots are also looked at from near, and what is found there stands under their lines:
+```
+  at 1.00 s 46% of the outlines meet; ours is 12% too large: lens times 0.89, or stand further back (then 94% meet); what lies elsewhere
+  than the rest: lower left 5.2% of the width further right, 1.5% of the height higher
+```
+- **outlines**: the edges of both pictures are laid on each other. It says how many meet, how yours lies on the real one, and what brings it
+  there. `vs.jpg` shows them: real cyan, yours red, white where they meet. Do this first; colours can only fit on things that stand right.
+- **lens, tilt, depth**: the two networks look at your render as they looked at the film. What they get wrong they get wrong in both, so the
+  difference is surer than the number itself. Where the outlines meet already, nothing is said of lens and tilt: another lens would have moved them.
+- **near its start, near its end**: it fits in the middle of the shot and not there, so the way of the camera or of a thing is another one.
+- **the worst piece** stands on the sheet in its own pixels, beside the same piece of the film. `vs=mine.mp4 zoom=x0,y0,x1,y1 shot=2` shows any other piece of
+  both, how its outlines lie, and what its colours need.
+
+A render of a single shot also gets eight moments of both, one under the other: how it moves.
+
+**What lens and film add.** Noise, dark corners, the glow round lights, colour fringes and drawn steps are measured in both, and what yours has not is said
+with the line that makes it. Dark corners are said only when two shots or more agree: in one alone they may be the place itself.
+```
+lens and film: noise 0.000 stops, real 0.027 (grey, grains of 2.1 px): `comp Film grain amount=0.13 size=2.1 color=0.0`;
+colour fringes: in the corners red is 0.4 px further in than blue, real 3.5 px further in: `comp Edge lens dispersion=0.0047`
+rhythm of shot 1: real: each picture stands for 2 frames, 12 new ones a second: `timeline fps=12`; ours: no steady steps
+```
+
+## Your camera where the real one stood
+
+The cameras in `cams.kiln` are read from the film alone. Once the large things of your scene stand about right, there is a much better way: Kiln draws your scene,
+looks for the pieces of the film in it, and works out the one camera that sees them all where the film has them. Then it draws again, until nothing moves any more.
+```
+kiln edit shot.kiln 'cam Cam1 pos=0.25,-2.8,1.6 rot=86,0,2 like=real.mp4'
+```
+```text
+cam Cam1 like real.mp4: 95 % of the film's outlines meet, the rest is 0.01 % of the width off (before: 35 %, 11.78 %)
+went 0.3 m, turned 2.81 degrees, lens 50 to 32.1 mm; sure to 0.038 m, 0.12 degrees, 0.14 mm
+5 moments looked at, its way in 3 keys
+what is still elsewhere at frame 24 (1 s) is the scene, not the camera:
+ Ball: 4.8 % too far right, 0.8 % too far up, 5 % too small or far; it belongs -0.28,0,-0.05 m from there
+```
+That film was made with a camera we know: the one found is 5 mm and 0.01 degrees beside it at every moment, 3 seconds after the line. The scene gets ordinary numbers and
+keys, the same as if you had written them, and `undo` takes them back. A thing that stands elsewhere does not pull the camera along; it is named, with the way to its
+place (`obj Ball pos+=..` where it has numbers of its own). What hangs on the camera (a flag at the edge, a cockpit) says nothing of where that is and is left out.
+
+| in the same line | |
+|---|---|
+| `shot=2`, `at=2.5`, `at=3..8` | the shot, moment or stretch of the film that this camera follows. Needed only when the film has several shots and your scene is not as long as the film. Of a stretch only its own frames change: the way before and after it stays |
+| `lens=32`, `lens=32 hold=lens` | a lens to begin with; a lens that you know, and that stays |
+| `pos=` `rot=` `look=` | another place to begin from, as in every `cam` line |
+
+- **Begin roughly right.** In twelve scenes of this repository the camera was put elsewhere three times, up to a fifth of the distance beside, 6 degrees turned and with a lens a
+  quarter too long. The picture came back all 36 times: 85 to 100% of the outlines met again, in 2 to 10 seconds. In 23 of them the old numbers came back too, the place within 2% of the
+  distance; with few edges it was up to 5% beside. Where the two pictures have too little in common, it says so and changes nothing.
+- **Round things and glass.** A flask on a round plate is the same picture from all sides, so it cannot tell where around it the camera stood. There, and with glass, the place found
+  was up to 16% of the distance beside, though the outlines met, and the reply does not know it. A small thing beside the flask may then be named as standing elsewhere.
+- **Lens or distance?** Is all that you see about equally far, a longer lens from further off shows nearly the same picture. The reply says how sure lens and place are. If you know one, hold it.
+  A camera that sees only what is far away stays where it stood and turns, unless the film surely shows another place.
+- **Zoom, step or turn?** It only turns until a moment asks for more; then it tells a zoom (keys of `lens`) from a step (keys of `pos`) by what is near and what is far.
+- `move` lines of this camera give way to the measured keys. A camera led by a constraint, `shot=` words or `code` has no numbers to write: the reply has the line for a second one.
+- **On a real film:** for five seconds of a wind turbine, filmed by hand, one such line took 18 seconds and brought 90% of all pixels to the same colour (150 frames). An agent
+  that set the camera by hand, moment by moment, had reached 91%.
+
 ## How it finds this, and how sure it is
 
 | what | from | how good |
@@ -88,6 +151,9 @@ on average. Use the numbers to see what gets better, and your eyes on `vs.jpg` t
 | lens | GeoCalib and Depth Anything 3, two networks that work in different ways | half of the pictures within 11%, nine of ten within 34% |
 | tilt and roll | GeoCalib, and the ground in the depth map | half within 0.8 degrees, nine of ten within 4; roll half of that |
 | metres | nothing in a picture says it: the camera is taken to be 1.5 m high | as good as what you tell it |
+| noise | the plainest parts of the picture, in its own pixels | in 26 renders with a known `grain`: strength within 5%, size within 0.3 px, colour within 0.1; under 0.012 stops nothing is said |
+| colour fringes | red and blue are moved along the way out until they lie on green | of 1.5, 3.7, 7.3 and 14.7 px in the corners it found 1.1, 3.2, 7.0 and 14.4 |
+| new pictures a second | how much each frame differs from the one before | right in nearly every shot longer than 0.7 s of a film with 10 and one with 24 new ones a second; no false one in four smooth films |
 
 The numbers for lens and tilt are from 54 pictures cut out of real CC0 panoramas, so the true lens and tilt were known. The answer says `+-`
 behind each lens; the true one lay within it in 43 of the 54. Way and depth are from a film of our own, made of CC0 things, with a known camera.
@@ -102,7 +168,7 @@ When it cannot tell, it says so in a line that begins with `!`:
 - **the camera passes near things or much moves in it**: its way is not told. `kiln track` ([TRACK.md](TRACK.md)) can often solve such a shot, and the answer has the command with frames and lens.
 
 What it gets wrong without a word:
-- A **zoom** cannot be told from a step forward; it is written as a step.
+- A **zoom** cannot be told from a step forward; it is written as a step. Once your scene stands, [`cam .. like=`](#your-camera-where-the-real-one-stood) tells them apart.
 - A cut hidden in dust, smoke or a flash is put where the picture is clear again.
 - A black night sky, a dusk sky, and a white one in a picture without ground keep a distance. A lamp-lit thing out of focus at the upper edge can pass for sky.
 - Glass, mirrors and water have the depth of what is seen in them. Thin things (wires, leaves) melt into what is near them.

@@ -498,12 +498,16 @@ fn drain(
     enc.push(buf)
 }
 
-/// Film grain is the first thing an encoder drops: at their defaults VideoToolbox keeps an eighth of it and NVENC 40 %,
-/// at these values both keep it (about 16 Mbit/s at 1080p).
-fn grain_cq(opts: &Options, codec: &str) -> Option<u32> {
-    let grain = |n: &kiln_comp::Node| matches!(n.op, kiln_comp::Op::Grain { .. });
-    let q = if codec.ends_with("_videotoolbox") { 90 } else { 10 };
-    opts.comp.as_ref()?.nodes.iter().any(grain).then_some(q)
+/// A finer setting for film grain, of the finish or of a scene in the edit.
+fn grain_cq(doc: &Doc, dir: &Path, opts: &Options, codec: &str) -> Option<u32> {
+    let has = |t: &str| kiln_comp::Graph::parse(t).is_ok_and(|g| g.grains());
+    let strip = |s: &kiln_ir::seq::Strip| match &s.kind {
+        kiln_ir::seq::StripKind::Scene { scene, .. } if scene.ends_with(".kiln") => std::fs::read_to_string(dir.join(scene)).is_ok_and(|t| has(&t)),
+        kiln_ir::seq::StripKind::Scene { .. } => doc.scene.as_ref().is_some_and(|s| has(&s.render.comp.join("\n"))),
+        _ => false,
+    };
+    let any = opts.comp.as_ref().is_some_and(|g| g.grains()) || doc.seq.strips.iter().any(strip);
+    any.then(|| kiln_render::VideoOptions::fine(codec))
 }
 
 /// A long render that keeps its finished frames ([`film`]) and may be stopped between two of them.
@@ -605,7 +609,7 @@ pub fn render_kept(
             h,
             fps,
             codec: codec.clone(),
-            cq: opts.cq.or_else(|| grain_cq(opts, &codec)),
+            cq: opts.cq.or_else(|| grain_cq(doc, dir, opts, &codec)),
             // a film in parts gets its sound when they are put together
             audio: wav.clone().filter(|_| keep.is_none()).map(|p| (p, opts.audio)),
         };
@@ -766,9 +770,19 @@ mod tests {
 
     #[test]
     fn grain_is_encoded_finer() {
-        let with = |t: &str| Options { comp: Some(kiln_comp::Graph::parse(t).unwrap()), ..Default::default() };
-        assert_eq!(grain_cq(&with("comp g grain"), "hevc_videotoolbox"), Some(90));
-        assert_eq!(grain_cq(&with("comp g grain"), "h264_nvenc"), Some(10));
-        assert_eq!(grain_cq(&with("comp v vignette"), "h264_nvenc"), None);
+        let dir = std::env::temp_dir().join(format!("kiln-seq-grain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("old.kiln"), "kiln 1\nscene old\ncomp Film grain amount=0.2\n").unwrap();
+        std::fs::write(dir.join("clean.kiln"), "kiln 1\nscene clean\ncomp Corners vignette\n").unwrap();
+        let of = |finish: &str, strip: &str, codec: &str| {
+            let mut doc = Doc::default();
+            doc.seq.strips = vec![kiln_ir::seq::Strip::new("A", kiln_ir::seq::StripKind::Scene { scene: strip.into(), cam: None }, [0, 9])];
+            grain_cq(&doc, &dir, &Options { comp: Some(kiln_comp::Graph::parse(finish).unwrap()), ..Default::default() }, codec)
+        };
+        assert_eq!(of("comp g grain", "clean.kiln", "hevc_videotoolbox"), Some(90));
+        assert_eq!(of("comp g grain", "clean.kiln", "h264_nvenc"), Some(10));
+        assert_eq!(of("comp v vignette", "clean.kiln", "h264_nvenc"), None);
+        assert_eq!(of("comp v vignette", "old.kiln", "h264_nvenc"), Some(10), "the grain of a scene in the edit");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

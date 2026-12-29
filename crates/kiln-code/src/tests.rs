@@ -1113,6 +1113,17 @@ fn a_list_is_read_above_its_first_push() {
 }
 
 #[test]
+fn a_list_that_stays_empty_can_be_of_anything() {
+    // what a row is only the other call says
+    ok("code A {\n  fn wide(rows) { n = 0; for r in rows { if r.w > 1 { n += r.w*r.at.x } }; return n }\n  log(\"n\", wide([]), wide([{w=2, at=[1, 0, 0]}, {w=1, at=[9, 0, 0]}]))\n}");
+    let (_, made) = low("code A {\n  fn sum(rows) { n = 0; for r in rows { n += r[0].x + r[1].y }; return n }\n  none = []\n  log(\"n\", sum(none), sum([[[1, 2, 3], [4, 5, 6]]]), none.count)\n}").unwrap();
+    assert!(made[0].log.join(" ").contains("0 6 0"), "{:?}", made[0].log);
+    // but something comes into this one, too late to know it above
+    let e = no("code A { xs = []; for x in xs { log(\"x\", x.w) }; xs.push({w=1}) }");
+    assert!(e.contains("still empty here"), "{e}");
+}
+
+#[test]
 fn hints_for_what_agents_wrote() {
     let e = no("obj A\ncode B frame on=A { self.pos = [1, 0, 0] }");
     assert!(e.contains("plain names"), "{e}");
@@ -1120,6 +1131,10 @@ fn hints_for_what_agents_wrote() {
     assert!(e.contains("belongs in the mesh"), "{e}");
     let e = no("code A { for h in [[\"a\", 0.5], [\"b\", 1]] { log(h[0], h[1]) } }");
     assert!(e.contains("record"), "{e}");
+    let e = no("code A { for b in [[1, 2, [1, 0, 0]], [3, 4, [0, 1, 0]]] { if b[0] < 2 { log(b[2]) } } }");
+    assert!(e.contains("a condition is a number, this is a vector") && e.contains("go in a record"), "{e}");
+    ok("code A { for b in [{r=1, tone=[1, 0, 0]}, {r=3, tone=[0, 1, 0]}] { if b.r < 2 { log(b.tone) } } }");
+    assert!(!no("code A { if [1, 2, 3] < 2 { log(1) } }").contains("record"));
 }
 
 #[test]
@@ -1150,6 +1165,34 @@ fn colours_nobody_sees_are_said() {
     assert_eq!(logs(", mat=A"), "");
     assert!(logs(", mat=B").contains("add vcol=true to mat B"));
     assert!(logs("").contains("give it a material with vcol=true"));
+    // code that moves the points leaves the still mesh on no object: nothing to say about that one
+    let moved = |mat: &str| {
+        let src = format!("timeline fps=10 frames=0..4\nmat A vcol=true\nmat B\ncode X {{ obj(P, mesh={{verts=[[0, 0, 0], [1, 0, 0], [0, 1, 0]], faces=[[0, 1, 2]], colors=[[1, 0, 0], [0, 1, 0], [0, 0, 1]]}}, mat={mat}) }}\ncode Y verts on=P {{ pos.z += time }}");
+        low(&src).unwrap().1.iter().flat_map(|s| s.log.clone()).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(moved("A"), "");
+    assert!(moved("B").contains("add vcol=true to mat B"));
+}
+
+#[test]
+fn long_tables_of_numbers_are_data() {
+    // more numbers than a function may have values, plain ones and vectors with signs
+    let n = 60_000;
+    let t = (0..n).map(|i| if i % 2 == 0 { format!("{i}") } else { format!("-{i}.5") }).collect::<Vec<_>>().join(", ");
+    let v = (0..20).map(|i| format!("[{i}, -{i}, 0.5]")).collect::<Vec<_>>().join(", ");
+    let src = format!(
+        "code A {{\n  a = [{t}]\n  s = 0\n  for x in a {{ s += x }}\n  log(a.count, s, a[1], a[-1])\n  \
+         for k in 0..2 {{ v = [{v}]; log(v[3], v.count); v[3] = [9, 9, 9]; v.push([1, 1, 1]) }}\n  \
+         b = 7; w = [{}]; log(w[0], w[19])\n}}",
+        (0..20).map(|i| if i == 19 { "b*2".into() } else { format!("{i}") }).collect::<Vec<_>>().join(", ")
+    );
+    let log = low(&src).unwrap().1.remove(0).log;
+    let sum: f64 = (0..n).map(|i| if i % 2 == 0 { f64::from(i) } else { -f64::from(i) - 0.5 }).sum();
+    assert_eq!(log[0], format!("60000 {sum} -1.5 -59999.5"));
+    // the list is a new one each time
+    assert_eq!(log[1], log[2]);
+    assert!(log[1].contains("20") && log[1].contains("-3"), "{}", log[1]);
+    assert_eq!(log[3], "0 14");
 }
 
 #[test]

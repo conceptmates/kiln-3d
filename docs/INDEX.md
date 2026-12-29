@@ -16,7 +16,7 @@
 - [GEO.md](GEO.md): Geometry Nodes as `geo` lines: recipes (scatter, array, grid, tube), the node catalog, `.blend` import, parity with Blender.
 - [PHYSICS.md](PHYSICS.md): rigid bodies and cloth (`physics`, `body`, `cloth`, `joint` lines), `kiln sim`, where the bake happens, checks and limits.
 - [CAMERAS.md](CAMERAS.md): lenses and sensors, panoramas, stereo pairs, your own rays, and camera moves (`move` lines).
-- [REF.md](REF.md): `kiln ref`: a real film or photo to follow: depth map, camera and colour graph of every shot, and your render against it frame by frame.
+- [REF.md](REF.md): `kiln ref`: a real film or photo to follow: depth map, camera and colour graph of every shot, and your render against it frame by frame: outlines, lens, depth, colours, film noise; your camera put where the real one stood.
 - [TRACK.md](TRACK.md): `kiln track`: the camera and the lens of a real clip, for 3D objects in it.
 - [PARTICLES.md](PARTICLES.md): particle systems (`particles`, `force`, `rule` lines), what they can look like, presets, and particles driven by your own code.
 - [SMOKE.md](SMOKE.md): smoke and fire (`smoke` lines), the camp fire, `.vdb` files.

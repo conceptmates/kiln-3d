@@ -51,11 +51,13 @@ impl Film {
         let from = kiln_io::pano::unsaid(path).map_or(String::new(), |m| format!("in_color_matrix={m}:"));
         let [x, y, wide, high] = want.keep;
         let cut = if wide.min(high) < 0.999 { format!("crop=iw*{wide:.5}:ih*{high:.5}:iw*{x:.5}:ih*{y:.5},") } else { String::new() };
-        let vf = format!("fps={},{cut}scale={w}:{h}:flags=area:{from}out_range=full,format=rgb24", want.fps);
+        // frame n is what is seen n / fps seconds after the start, wherever the reading begins: it jumps half a frame early, so that the
+        // frame itself is still there, and `fps` gets the time without that half
+        let back = if want.first > 0 { format!("setpts=PTS-0.5/({}*TB),", want.fps) } else { String::new() };
+        let vf = format!("{back}fps={}:start_time=0,{cut}scale={w}:{h}:flags=area:{from}out_range=full,format=rgb24", want.fps);
         let mut c = Command::new("ffmpeg");
         c.args(["-v", "error", "-nostdin"]);
         if want.first > 0 {
-            // half a frame early: the frame itself, not the one after it
             c.args(["-ss", &format!("{:.6}", (want.first as f64 - 0.5) / want.fps)]);
         }
         let child = c
@@ -338,6 +340,75 @@ pub fn measure(path: &Path, want: &Want, say: &(dyn Fn(usize) + Sync)) -> Result
     if out.frames.is_empty() { Err(format!("{}: there is no picture in it", path.display())) } else { Ok(out) }
 }
 
+/// New pictures a second that drawn or stepped movement has, and old films.
+const BEATS: [f64; 13] = [5.0, 6.0, 7.5, 8.0, 10.0, 12.0, 12.5, 15.0, 16.0, 18.0, 20.0, 24.0, 25.0];
+/// Frames where a new picture should come change more than those between them, by this part of what changes most there. In 60 shots of
+/// drawn films and of films made at another rate that was 0.38 to 0.95, in 90 smooth ones 0.29 at most.
+const STEADY: f32 = 0.35;
+
+/// How many new pictures a second a shot has, where not every frame is one: movement that is drawn or goes in steps (12 of 24 are "on
+/// twos"), or a film made at another rate. None: every frame is new, little moves, or there is no steady beat. The copies need not be
+/// still: dust and grain may go on over them.
+pub fn beat(v: &[Frame], fps: f64) -> Option<f64> {
+    let c: Vec<f32> = v.iter().skip(1).map(|f| f.change).collect();
+    let fps = fps.round();
+    let mut all: Vec<(f32, f64)> = BEATS
+        .into_iter()
+        .filter(|new| fps / new > 1.1)
+        .filter_map(|new| {
+            // frames that a picture stands for, whole or not
+            let g = fps / new;
+            let near = g.ceil() as usize;
+            let part: Vec<Option<f32>> = (0..c.len())
+                .map(|i| {
+                    let most = c[i.saturating_sub(near)..(i + near + 1).min(c.len())].iter().copied().fold(0.0, f32::max);
+                    (most > SAME).then(|| c[i] / most)
+                })
+                .collect();
+            // it may begin anywhere between two of its pictures
+            let best = (0..(g * 12.0) as usize).filter_map(|p| {
+                let at = |i: usize| ((i as f64 + p as f64 / 12.0) / g).floor();
+                let mut sum = [[0.0f32; 2]; 2];
+                for (i, x) in part.iter().enumerate().filter_map(|(i, x)| Some((i, (*x)?))) {
+                    let s = &mut sum[usize::from(at(i + 1) > at(i))];
+                    *s = [s[0] + x, s[1] + 1.0];
+                }
+                (sum[1][1] >= 6.0 && sum[0][1] >= 3.0).then(|| sum[1][0] / sum[1][1] - sum[0][0] / sum[0][1])
+            });
+            best.max_by(f32::total_cmp).map(|s| (if g.fract() == 0.0 { s + 0.03 } else { s }, new))
+        })
+        .collect();
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // two that fit as well as each other: too short to say
+    let (best, next) = (*all.first()?, all.get(1).map_or(0.0, |n| n.0));
+    (c.iter().copied().fold(0.0, f32::max) > 0.3 && best.0 > STEADY && best.0 > next + 0.05).then_some(best.1)
+}
+
+/// What [`beat`] says, in words.
+pub fn rhythm(new: Option<f64>, fps: f64) -> String {
+    let Some(new) = new else { return "no steady steps".into() };
+    let (g, rate) = (fps.round() / new, rate(Some(new), fps));
+    // of so many frames one is a copy
+    let copy = g / (g - 1.0);
+    if g.fract() == 0.0 {
+        format!("each picture stands for {g} frames, {rate} new ones a second")
+    } else if g < 2.0 && (copy - copy.round()).abs() < 0.01 {
+        format!("every {copy:.0}. frame is a copy of the one before it, so it was made at {rate} a second")
+    } else {
+        format!("{rate} new pictures a second, each stands for {} or {} frames", g.floor(), g.ceil())
+    }
+}
+
+/// The same for the real film, with the line that makes ours go like it.
+pub fn paced(new: Option<f64>, fps: f64) -> String {
+    format!("{}: `timeline fps={}`", rhythm(new, fps), rate(new, fps))
+}
+
+/// New pictures a second as the file counts them, 23.98 and not 24.
+fn rate(new: Option<f64>, fps: f64) -> f64 {
+    (new.map_or(fps, |n| n * fps / fps.round()) * 100.0).round() / 100.0
+}
+
 /// `frames.csv`: a line for every frame.
 pub fn table(all: &[Frame], first: usize, fps: f64, shot: &dyn Fn(usize) -> usize) -> String {
     let mut t = String::from("frame,second,shot,light10,light50,light90,tint_a,tint_b,colour,change,sharp,dx,dy,scale,turn_deg,share\n");
@@ -398,5 +469,50 @@ mod tests {
         assert_eq!(fitted(&c, [0.0, 0.125, 1.0, 0.75], 640), [640, 270]);
         assert_eq!(fitted(&Clip { full: [1080, 1920], ..c }, WHOLE, 480), [270, 480]);
         assert_eq!(fitted(&Clip { full: [320, 200], ..c }, WHOLE, 640), [320, 200]);
+    }
+
+    #[test]
+    fn a_frame_is_the_same_from_the_middle_of_a_film() {
+        let d = std::env::temp_dir().join(format!("kiln-ref-seek-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (name, rate, codec, fps) in [("a.mp4", "24", "mpeg4", 24.0), ("b.mkv", "24000/1001", "ffv1", 24000.0 / 1001.0), ("c.mp4", "50", "mpeg4", 24.0), ("d.mkv", "30", "ffv1", 24.0)] {
+            // every frame is lighter than the one before it
+            let from = format!("color=black:s=64x36:r={rate}:d=2.6,geq=lum='20+80*T':cb=128:cr=128");
+            let film = d.join(name);
+            let made = Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", &from, "-c:v", codec, "-q:v", "2", "-pix_fmt", "yuv420p"]).arg(&film).status().unwrap();
+            assert!(made.success(), "{name}");
+            let read = |first: usize, count: usize| -> Vec<f32> {
+                let mut f = Film::open(&film, &Want { fps, first, count, keep: WHOLE, size: [64, 36] }).unwrap();
+                f.next(count).iter().map(|s| s.px.iter().map(|c| f32::from(c[1])).sum::<f32>() / s.px.len() as f32).collect()
+            };
+            let all = read(0, 60);
+            assert!(all.len() == 60 && all.windows(2).all(|w| w[1] > w[0] + 1.5), "{name}: {all:?}");
+            for first in [1, 2, 7, 30, 31] {
+                let part = read(first, 5);
+                assert!(part.len() == 5 && part.iter().zip(&all[first..]).all(|(a, b)| (a - b).abs() < 1.0), "{name} from {first}: {part:?}, {:?}", &all[first..first + 5]);
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_steady_beat_is_found_and_told() {
+        let film = |n: usize, of: &dyn Fn(usize) -> f32| -> Vec<Frame> { (0..n).map(|i| Frame { change: of(i), ..Frame::of(&[0.0; NUMBERS]) }).collect() };
+        // faster and slower, as a hand draws it; over the copies dust goes on
+        let pose = |i: usize| 2.0 + 1.6 * (i as f32 * 0.7).sin();
+        let on = |g: f64| move |i: usize| if ((i as f64 + 0.4) / g).floor() > ((i as f64 - 0.6) / g).floor() { pose(i) } else { 0.25 + 0.1 * (i as f32 * 2.1).cos() };
+        for (g, fps, new, said) in [
+            (2.0, 24.0, 12.0, "each picture stands for 2 frames, 12 new ones a second"),
+            (3.0, 24000.0 / 1001.0, 8.0, "each picture stands for 3 frames, 7.99 new ones a second"),
+            (2.4, 24.0, 10.0, "10 new pictures a second, each stands for 2 or 3 frames"),
+            (1.25, 30.0, 24.0, "every 5. frame is a copy of the one before it, so it was made at 24 a second"),
+        ] {
+            assert_eq!(beat(&film(50, &on(g)), fps), Some(new));
+            assert_eq!(rhythm(Some(new), fps), said);
+        }
+        assert!(paced(Some(8.0), 24000.0 / 1001.0).ends_with("a second: `timeline fps=7.99`"));
+        assert_eq!(paced(None, 30000.0 / 1001.0), "no steady steps: `timeline fps=29.97`");
+        // smooth, still, too short
+        assert_eq!([beat(&film(60, &pose), 24.0), beat(&film(60, &|_| 0.02), 24.0), beat(&film(9, &on(2.4)), 24.0)], [None; 3]);
     }
 }

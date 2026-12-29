@@ -44,7 +44,8 @@
 
 **For agents**
 - [A real film to follow](REF.md): `kiln ref` finds how far everything stands, the camera, its way and its lens, and the colours of
-  every shot. After that it holds a render against the film, every frame and every pixel, and says which shot is worst.
+  every shot. After that it holds a render against the film, every frame and every pixel, and says which shot is worst and why: outlines, lens,
+  depth, colours, film noise, how many new pictures a second. `cam Cam1 like=real.mp4` puts your camera where the real one stood.
 - [What looks fake](CHECK.md) in a scene, with the line that fixes it, and 12 [looks](../looks) to start from.
 - Every reply names new problems with a `!` line, many with a ready edit that fixes them. Undo works. A long `pt` film
   says how long it will take after its first frames.

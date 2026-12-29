@@ -88,7 +88,7 @@ z is up in Kiln, y in three.js. Lengths are metres, angles degrees, light powers
 | MeshLambertMaterial, MeshPhongMaterial | `mat Dull base=0.5,0.5,0.5 rough=1` | native |
 | MeshMatcapMaterial, MeshNormalMaterial, MeshDepthMaterial | none | missing |
 | ShadowMaterial | none | missing |
-| Vertex colours | `mat Paint vcol=true`<br>`code V { g = grid(4, 40, 40); c = []; for v in g.verts { c.push(hsv(v.x/4 + 0.5, 0.7, 0.9)) }; obj(Sheet, mesh={verts=g.verts, faces=g.faces, colors=c}, mat=Paint) }` | code |
+| Vertex colours | `mat Paint base=1,1,1 vcol=true`<br>`code V { g = grid(4, 40, 40); c = []; for v in g.verts { c.push(hsv(v.x/4 + 0.5, 0.7, 0.9)) }; obj(Sheet, mesh={verts=g.verts, faces=g.faces, colors=c}, mat=Paint) }` | code |
 | Alpha map, alphaTest, transparent | `mat Leaf base=0.2,0.5,0.1 alpha=mask cutoff=0.5` | native |
 | Displacement map | `code D verts on=Ball { pos += normal*0.1*noise(pos*4) }` | code |
 | Wireframe | `lineart L source=Ball` | native |

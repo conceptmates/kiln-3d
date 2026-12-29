@@ -162,19 +162,23 @@ impl Movie {
         } else {
             &["-hwaccel", "cuda"]
         };
+        // it jumps half a frame early, so that frame `from` itself is still there whatever the rate of the film is, and `fps` gets the
+        // time without that half
+        let half = 0.5 / self.fps as f64;
+        let (at, rate) = if from > 0 {
+            (from as f64 / self.fps as f64 - half, format!("setpts=PTS-{half:.6}/TB,fps={}:start_time=0", self.fps))
+        } else {
+            (0.0, format!("fps={}", self.fps))
+        };
         let mut c = Command::new(&self.ffmpeg)
             .args(["-hide_banner", "-loglevel", "error"])
             .args(hw)
-            .args([
-                "-ss",
-                &format!("{:.6}", from as f64 / self.fps as f64),
-                "-i",
-            ])
+            .args(["-ss", &format!("{at:.6}"), "-i"])
             .arg(&self.file)
             .args([
                 "-an",
                 "-vf",
-                &format!("fps={}", self.fps),
+                &rate,
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -1033,6 +1037,34 @@ mod tests {
                 // the step in the middle may ring
                 let edge = x.abs_diff(w / 2) < 3;
                 assert!(edge || i32::from(*y).abs_diff(want) < 6, "{name} x={x}: {y} instead of {want}");
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Whatever its own rate is, a film shows the same picture to an edit that comes from its start and to one that jumps into its middle.
+    #[test]
+    fn a_film_is_the_same_from_its_middle() {
+        let d = std::env::temp_dir().join(format!("kiln_middle_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (i, rate) in ["24", "30", "60000/1001", "25"].iter().enumerate() {
+            let film = d.join(format!("{i}.mp4"));
+            // every frame is lighter than the one before it
+            let from = format!("color=black:s=64x64:r={rate}:d=2.2,format=yuv420p,geq=lum='20+80*T':cb=128:cr=128");
+            let made = Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", &from, "-c:v", "libx264", "-qp", "4"]).arg(&film).status().unwrap();
+            assert!(made.success(), "{rate}");
+            let open = || {
+                let mut m = Movie::open("ffmpeg".as_ref(), "ffprobe".as_ref(), &film, 24.0).unwrap();
+                m.card = false;
+                m
+            };
+            let light = |m: &mut Movie, k: i64| m.frame(k).unwrap()[..64 * 64].iter().map(|v| f32::from(*v)).sum::<f32>() / 4096.0;
+            let mut m = open();
+            let all: Vec<f32> = (0..48).map(|k| light(&mut m, k)).collect();
+            assert!(all.windows(2).all(|w| w[1] > w[0] + 1.0), "{rate}: {all:?}");
+            for k in [1, 2, 7, 30, 31] {
+                let one = light(&mut open(), k);
+                assert!((one - all[k as usize]).abs() < 0.8, "{rate}: frame {k} is {one}, from the start {}", all[k as usize]);
             }
         }
         std::fs::remove_dir_all(&d).unwrap();

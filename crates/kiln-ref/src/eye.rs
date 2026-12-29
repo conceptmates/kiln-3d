@@ -5,7 +5,7 @@ use crate::frames::Labs;
 use crate::way::V3;
 use kiln_depth::{get, Depth, Nets, Rgb, Sight};
 use kiln_io::deep::Deep;
-use kiln_io::seen::Shown;
+use kiln_io::seen::{place, Shown};
 use kiln_io::stand::Floor;
 
 /// How high a camera is held when nothing says it, metres.
@@ -166,6 +166,89 @@ impl Eye {
     }
 }
 
+/// How ours looks to the same eyes that saw the real picture: what they get wrong they get wrong twice.
+#[derive(Clone, Debug)]
+pub struct Beside {
+    /// How many times longer a lens ours seems to have.
+    pub long: f32,
+    /// Degrees that ours looks further up, and that its horizon falls further to the right.
+    pub tilt: f32,
+    pub roll: f32,
+    /// Eye level in the real picture and in ours, 0 the upper edge.
+    pub level: [f64; 2],
+    /// How many times farther each field is in ours, after one factor for all of it; none where one of them has sky.
+    pub far: [Option<f32>; 12],
+    /// Fields that are sky in only one of the two: true when it is ours.
+    pub sky: Vec<(usize, bool)>,
+    /// Metres of the real picture in one number of ours.
+    pub metres: f32,
+    /// Which part of the millimetres the networks may be off in these two pictures ([`Raw::lens`]).
+    pub unsure: f32,
+}
+
+impl Beside {
+    pub fn of(real: &Eye, mine: &Eye, unsure: f32) -> Beside {
+        let ahead = |e: &Eye| e.up[2].clamp(-1.0, 1.0).asin().to_degrees();
+        let [a, b] = [real, mine].map(Eye::horizon);
+        let (r, m) = (real.deep.fields(), mine.deep.fields());
+        let k: Vec<Option<f32>> = (0..12).map(|i| r[i].zip(m[i]).map(|(r, m)| m / r)).collect();
+        let one = middle(k.iter().flatten().copied().collect()).unwrap_or(1.0);
+        Beside {
+            long: (real.half[0] / mine.half[0]) as f32,
+            tilt: (ahead(mine) - ahead(real)) as f32,
+            roll: (b[1] - a[1]) as f32,
+            level: [a[0], b[0]],
+            far: std::array::from_fn(|i| k[i].map(|k| k / one)),
+            sky: (0..12).filter(|i| r[*i].is_some() != m[*i].is_some()).map(|i| (i, m[i].is_none())).collect(),
+            metres: real.metres / one,
+            unsure,
+        }
+    }
+
+    /// Sky that is known in only one of the two, where both have about the same colours, is the network's doubt and no fault of ours. `off`:
+    /// how far apart the colours of a field are, as Lab distance.
+    pub fn trust(&mut self, off: impl Fn(usize) -> f32) {
+        self.sky.retain(|(i, _)| off(*i) > 10.0);
+    }
+
+    /// Is the lens of ours so far off that it is told?
+    pub fn lens(&self) -> bool {
+        self.long.ln().abs() > self.unsure.max(0.14)
+    }
+
+    /// In words, empty when nothing shows. `large`: how many times too large the outlines of ours are, if that is known. `met`: they lie on
+    /// the real ones as it is. Another lens or a turned camera would move them, so then nothing is said of those.
+    pub fn text(&self, large: Option<f32>, met: bool) -> String {
+        let mut v = vec![];
+        if self.lens() && !met {
+            // as large in the picture as before from another distance
+            let far = large.map_or(1.0, |l| l / self.long);
+            let stand = if (far - 1.0).abs() < 0.04 { String::new() } else { format!(" and stand {far:.2} times as far away") };
+            v.push(format!("lens {:.2}x too {}: lens= times {:.2}{stand}", if self.long > 1.0 { self.long } else { 1.0 / self.long }, if self.long > 1.0 { "long" } else { "short" }, 1.0 / self.long));
+        }
+        if self.tilt.abs() > 1.5 && !met {
+            v.push(format!("looks {:.0} degrees further {} than the real one (eye level at {:.2} of the height, real {:.2})", self.tilt.abs(), if self.tilt > 0.0 { "up" } else { "down" }, self.level[1], self.level[0]));
+        }
+        if self.roll.abs() > 1.2 && !met {
+            v.push(format!("horizon falls {:.1} degrees further to the {}", self.roll.abs(), if self.roll > 0.0 { "right" } else { "left" }));
+        }
+        let much = if met { 1.5f32 } else { 1.3 }.ln();
+        let mut far: Vec<(usize, f32)> = self.far.iter().enumerate().filter_map(|(i, k)| Some((i, (*k)?))).filter(|(_, k)| k.ln().abs() > much).collect();
+        far.sort_by(|a, b| b.1.ln().abs().total_cmp(&a.1.ln().abs()));
+        if !far.is_empty() {
+            let v2: Vec<String> = far.iter().take(4).map(|(i, k)| format!("{} {:.1}x as far as it should", place(*i), k)).collect();
+            v.push(format!("depth against the middle: {}", v2.join(", ")));
+        }
+        for (ours, what) in [(false, "sky there, ours has something in it"), (true, "something there, ours has sky")] {
+            let f: Vec<String> = self.sky.iter().filter(|s| s.1 == ours).map(|s| place(s.0)).collect();
+            if !f.is_empty() {
+                v.push(format!("{}: the real one has {what}", f.join(", ")));
+            }
+        }
+        v.join("; ")
+    }
+}
+
 pub fn middle(mut v: Vec<f32>) -> Option<f32> {
     v.retain(|x| x.is_finite());
     let k = v.len().checked_sub(1)? / 2;
@@ -232,7 +315,7 @@ fn sky(d: &Deep, sure: &[f32], p: &Shown, half: [f64; 2], up: V3, high: Option<f
         }
         let mean = |f: &dyn Fn(usize) -> f32| all.iter().map(|i| f(*i)).sum::<f32>() / all.len() as f32;
         let own = std::array::from_fn(|k| mean(&|i| lab[i][k]));
-        let day = blue(own) || (high.is_some() && own[0] > (rest + 3.0).max(60.0));
+        let day = blue(own) || (high.is_some() && own[0] > (rest + 3.0).max(57.0));
         if day && all.len() * 300 > w * h && mean(&|i| sure.get(i).copied().unwrap_or(1.0)) < 1.02 {
             all.iter().for_each(|i| on[*i] = true);
             todo.extend(all);
@@ -330,10 +413,34 @@ mod tests {
         assert_eq!(both([120, 170, 230]), [true, true]);
         // clouds, or a white wall
         assert_eq!(both([200, 202, 205]), [true, false]);
+        // rain clouds that the lens darkens a little
+        assert_eq!(both([131, 145, 164]), [true, false]);
         // a wood, a brown wall, a window in the evening, black
         for c in [[34, 39, 30], [101, 62, 41], [66, 58, 150], [9, 10, 16]] {
             assert_eq!(both(c), [false, false], "{c:?}");
         }
+    }
+
+    #[test]
+    fn a_lens_is_told_only_where_the_outlines_say_so_too() {
+        let (d, p, up) = street();
+        let e = |mm: f32| Eye::with(&d, &p, mm, up).unwrap();
+        let mut b = Beside::of(&e(28.0), &e(42.0), 0.15);
+        assert!((b.long - 1.5).abs() < 1e-3 && b.text(None, false).contains("lens 1.50x too long: lens= times 0.67"), "{}", b.text(None, false));
+        // eye level sits elsewhere with another lens, and the ground ends nearer: nothing of that where the outlines meet
+        (b.tilt, b.roll) = (4.0, -2.0);
+        let t = b.text(None, false);
+        assert!(t.contains("looks 4 degrees further up") && t.contains("horizon falls 2.0 degrees further to the left"), "{t}");
+        b.far[5] = Some(1.4);
+        assert!(!["lens", "looks", "horizon", "depth"].iter().any(|w| b.text(None, true).contains(w)), "{}", b.text(None, true));
+        b.far[5] = Some(1.7);
+        assert!(b.text(None, true).contains("depth against the middle: ") && b.text(None, true).contains("1.7x as far as it should"));
+        // sky in one of them alone is told where the colours are others too
+        b.sky = vec![(0, true), (3, true)];
+        b.trust(|k| if k == 0 { 14.0 } else { 8.0 });
+        assert!(b.text(None, true).ends_with("; upper far left: the real one has something there, ours has sky"), "{}", b.text(None, true));
+        // two networks that do not agree on the lens
+        assert!(!Beside { unsure: 0.5, ..b }.lens());
     }
 
     #[test]

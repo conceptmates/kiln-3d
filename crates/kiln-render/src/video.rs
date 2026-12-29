@@ -39,6 +39,35 @@ impl Default for VideoOptions {
 }
 
 impl VideoOptions {
+    /// The `cq` that keeps film grain, the first thing an encoder drops: at the defaults VideoToolbox keeps an eighth of it at most and
+    /// NVENC 40 %, with these both keep it (about 16 Mbit/s at 1080p).
+    ///
+    /// ```
+    /// assert_eq!(kiln_render::VideoOptions::fine("hevc_videotoolbox"), 90);
+    /// assert_eq!(kiln_render::VideoOptions::fine("h264_nvenc"), 10);
+    /// ```
+    pub fn fine(codec: &str) -> u32 {
+        if codec.ends_with("_videotoolbox") { 90 } else { 10 }
+    }
+
+    /// The defaults at this rate, fine enough for a picture with film `grain`.
+    pub fn film(fps: f64, grain: bool) -> VideoOptions {
+        let o = VideoOptions { fps, ..Default::default() };
+        VideoOptions { cq: if grain { Self::fine(&o.codec) } else { o.cq }, ..o }
+    }
+
+    /// The same for a film of this scene.
+    ///
+    /// ```
+    /// let mut s = kiln_ir::Scene::new("s");
+    /// let plain = kiln_render::VideoOptions::of(&s, 24.0);
+    /// s.render.comp = vec!["comp Film grain amount=0.2".into()];
+    /// assert_ne!(kiln_render::VideoOptions::of(&s, 24.0).cq, plain.cq);
+    /// ```
+    pub fn of(scene: &kiln_ir::Scene, fps: f64) -> VideoOptions {
+        Self::film(fps, kiln_comp::Graph::parse(&scene.render.comp.join("\n")).is_ok_and(|g| g.grains()))
+    }
+
     /// ffmpeg arguments for a `width` x `height` RGBA stream on stdin into `out`.
     ///
     /// ```

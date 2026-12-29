@@ -57,8 +57,8 @@ cam Cam pos=0,-3.4,1.5 rot=77,0,0 lens=40
   Check: is the subject in view, does it stand on something, is it too dark or too bright?
 - Change one thing, `kiln check`, look again. Read the whole error: the hint usually holds the fix.
 - Use real sizes: a mug is 0.1 m, a table 0.75 m high.
-- With a reference: compare after every render (`vs=`), mend the worst shot first, and stop only when the numbers no longer
-  get better.
+- With a reference: compare after every render (`vs=`), mend the worst shot first: outlines, then colours, then what lens and film add
+  (noise, dark corners, rhythm). Look at `vs.jpg` each time, and stop only when the numbers no longer get better.
 - Preview small and fast; render the final once. Say the path of the final file at the end.
 
 ## Where to read more (`docs/`)

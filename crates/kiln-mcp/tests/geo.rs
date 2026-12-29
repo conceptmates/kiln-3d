@@ -201,10 +201,14 @@ fn code_objects_are_seen() {
         ("obj Hat parent=Ball", "code City makes 'Ball'"),
         ("rm City.2", "code City makes 'City.2'"),
         ("obj Ball pos=0,0,9", "code City: second object 'Ball'"),
+        ("key Ball frame=0 pos=0,0,1", "code City makes 'Ball': in that block it is key(Ball, 0, pos=[0, 0, 1], visible=1)"),
     ] {
         let (t, err) = s.call("edit", json!({ "kiln": e }));
         assert!(err && t.contains(by), "{e}: {t}");
     }
+    // both ways that the answer names do work
+    s.ok("edit", json!({"kiln": "code Blink frame on=City.1 { visible = frame > 5 }"}));
+    s.ok("edit", json!({"kiln": "code Two { sphere(Moon, r=0.2, pos=[3, 0, 4]); key(Moon, 0, pos=[3, 0, 4], visible=1); key(Moon, 6, visible=0) }"}));
 }
 
 /// How busy the machine is and what was kept does not show: the same edit has the same reply, letter for letter.

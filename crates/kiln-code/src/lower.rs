@@ -409,7 +409,8 @@ fn hidden_colors(s: &Scene) -> Vec<(&Mesh, Option<&str>)> {
         }
     }
     let mut v = vec![];
-    for m in s.meshes.iter().filter(colored) {
+    // a mesh on no object is seen by nobody, whatever its material: `frame` code that moves points leaves the still one behind
+    for m in s.meshes.iter().filter(colored).filter(|m| on.contains_key(&m.id)) {
         let ids = m.mats.iter().chain(on.get(&m.id).into_iter().flatten());
         let mats: Vec<_> = ids.filter_map(|i| s.material(*i)).collect();
         if !mats.iter().any(|m| m.vertex_color) {

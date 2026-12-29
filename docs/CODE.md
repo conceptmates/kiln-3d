@@ -280,7 +280,7 @@ code Fall sim on=Ball {
 x = 1                          a name keeps its first type: number, vector, text, list, record or thing
 v = [1, 2, 3]                  a vector: v.x, v.xy, v*2, v + w, length(v); [1, 2] is one with z = 0
 xs = []  xs.push(v)  xs[0]     a list; xs[-1] is the last, xs.count how many; list(1, 2) for two or three numbers
-r = {pos=v, n=3}  r.n += 1     a record
+r = {pos=v, n=3}  r.n += 1     a record: for a number beside a vector, because in [1, v] both are vectors
 c = #f80                       a colour
 "Leaf{i}"                      text with a value in it
 if a > 1 && b { } else if c { } else { }          a ? b : c
@@ -335,8 +335,9 @@ sandbox: it is turned into a fixed list of operations that works on 64 vertices 
 `rand`, `while`, growing lists or loops of unknown length runs as WebAssembly in `f64`. Which one is used depends only
 on the text, so the same file gives the same result every time.
 
-Colours per vertex show in every engine with `vcol=true` on the material (`mat Paint vcol=true`): the base colour, or
-its texture, times the colour. They are linear, 0 to 1, 10 bits per channel in fast and pt.
+Colours per vertex show in every engine with `vcol=true` on the material (`mat Paint base=1,1,1 vcol=true`): the base
+colour, or its texture, times the colour. Without `base=` that is a grey of 0.8, and all of them get a fifth darker.
+They are linear, 0 to 1, 10 bits per channel in fast and pt.
 
 `kiln render --frames 30..30` and the agent tools run `verts` code for the asked frames only. Code with memory (`sim`)
 runs from the first frame, and a scene with physics is worked out for its whole timeline.

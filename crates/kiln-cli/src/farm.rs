@@ -922,7 +922,8 @@ fn encode(
             }
             return std::fs::write(out, b"stub video\n").map_err(|e| e.to_string());
         }
-        let o = kiln_render::VideoOptions { fps: f64::from(fps), ..Default::default() };
+        let fps = f64::from(fps);
+        let o = doc.scene.as_ref().map_or_else(|| kiln_render::VideoOptions::film(fps, false), |s| kiln_render::VideoOptions::of(s, fps));
         let mut w = kiln_render::Mp4Writer::start(&part, look.res[0], look.res[1], &o)
             .map_err(|e| e.to_string())?;
         for f in all {

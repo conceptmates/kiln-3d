@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! What a scan says once lens and metres are set: the camera of each shot, as a scene file, as a page of numbers and as a line.
 use crate::eye::{fov, middle, Eye, HELD};
-use crate::frames::SIDE;
+use crate::frames::{self, SIDE};
+use crate::glass;
 use crate::scan::Scan;
 use crate::sheet::short;
 use crate::walk::{walk, Walk};
@@ -216,6 +217,12 @@ pub fn page(scan: &Scan, shots: &[Shot], looks: &[Look], film: &str) -> String {
     t
 }
 
+/// New pictures a second of a shot that is drawn or moves in steps ([`frames::beat`]).
+pub fn rhythm(scan: &Scan, parts: Range<usize>) -> Option<f64> {
+    let (a, b) = (scan.parts[parts.start].a - scan.first, scan.parts[parts.end - 1].b - scan.first);
+    frames::beat(scan.frames.get(a..b)?, scan.fps)
+}
+
 /// All that is known of part `k` of shot `i`.
 pub fn about(scan: &Scan, s: &Shot, look: &Look, i: usize, k: usize) -> String {
     let (p, e) = (&scan.parts[s.parts.start + k], &s.eyes[k]);
@@ -249,6 +256,13 @@ pub fn about(scan: &Scan, s: &Shot, look: &Look, i: usize, k: usize) -> String {
         let _ = writeln!(t, "- {}", (0..4).map(one).collect::<Vec<_>>().join("; "));
     }
     look.text().lines().for_each(|l| { let _ = writeln!(t, "- {l}"); });
+    let glass = p.glass.map_or(vec![], |g| glass::said(&[&g]));
+    if !glass.is_empty() {
+        let _ = writeln!(t, "- lens and film add {}", glass.join("; "));
+    }
+    if let Some(b) = rhythm(scan, s.parts.clone()).filter(|_| k == 0) {
+        let _ = writeln!(t, "- rhythm: {}", frames::paced(Some(b), scan.fps));
+    }
     let f = file(i, k);
     let high = e.floor.map_or(pos[2], |_| f64::from(e.high()));
     let _ = writeln!(t, "- the picture itself, standing in depth: `world photo={f}.jpg depth={f}.npz lens={:.1} horizon={level:.3} roll={roll:.1} ground={high:.2}`", s.lens);
@@ -318,7 +332,7 @@ mod tests {
         };
         let mut graph = Graph::default();
         (0..100).for_each(|i| graph.add([100, 120, 140], [i as f32, 0.0, 0.0]));
-        let part = |a, b, key| Part { a, b, on: false, key, graph: graph.clone(), raw: raw.clone() };
+        let part = |a, b, key| Part { a, b, on: false, key, graph: graph.clone(), raw: raw.clone(), glass: None };
         let scan = Scan {
             film: true,
             fps: 25.0,

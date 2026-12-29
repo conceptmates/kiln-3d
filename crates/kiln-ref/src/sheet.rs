@@ -158,13 +158,17 @@ const DEPTH: [Rgb; 6] = [[255, 240, 170], [255, 166, 64], [222, 64, 74], [132, 4
 /// The same, a little off, plainly another colour.
 const APART: [Rgb; 5] = [[18, 22, 60], [40, 110, 190], [240, 220, 90], [230, 80, 40], [255, 230, 240]];
 
-/// How far things stand, near bright and far dark, sky black; the number in the middle of each of the 3 x 4 fields is `metres` times
-/// the distance there.
-pub fn depth(z: &[f32], zw: usize, zh: usize, w: usize, h: usize, fields: &[Option<f32>; 12]) -> Page {
+/// The nearest and the farthest of these distances, without the few that stand out.
+pub fn reach(z: &[f32]) -> [f32; 2] {
     let mut v: Vec<f32> = z.iter().copied().filter(|x| x.is_finite()).collect();
     v.sort_unstable_by(f32::total_cmp);
-    let rank = |q: f32| v.get(((v.len().max(1) - 1) as f32 * q) as usize).copied().unwrap_or(1.0).max(1e-6);
-    let (a, b) = (rank(0.01).ln(), rank(0.99).ln());
+    [0.01, 0.99].map(|q| v.get(((v.len().max(1) - 1) as f32 * q) as usize).copied().unwrap_or(1.0).max(1e-6))
+}
+
+/// How far things stand: what is as near as `from[0]` is bright, what is as far as `from[1]` dark, sky black. The number in the middle of
+/// each of the 3 x 4 fields is the one in `fields`.
+pub fn depth(z: &[f32], zw: usize, zh: usize, w: usize, h: usize, fields: &[Option<f32>; 12], from: [f32; 2]) -> Page {
+    let [a, b] = from.map(f32::ln);
     let mut p = Page::new(w, h);
     for (i, c) in p.px.iter_mut().enumerate() {
         let x = z[(i / w * zh / h) * zw + i % w * zw / w];
@@ -343,7 +347,7 @@ mod tests {
         let z: Vec<f32> = (0..160 * 90).map(|i| if i / 160 < 30 { f32::NAN } else { 1.0 + (90 - i / 160) as f32 * 0.2 }).collect();
         let mut f = [Some(2.4); 12];
         f[..4].fill(None);
-        let p = depth(&z, 160, 90, 480, 270, &f);
+        let p = depth(&z, 160, 90, 480, 270, &f, reach(&z));
         let sum = |x: usize, y: usize| p.px[y * 480 + x].iter().map(|c| u32::from(*c)).sum::<u32>();
         assert!(sum(4, 4) == 0 && sum(4, 268) > sum(4, 120) && sum(4, 100) > 0, "{} {} {}", sum(4, 4), sum(4, 268), sum(4, 100));
         assert_eq!([short(0.42), short(2.41), short(14.4)], ["0.42", "2.4", "14"]);

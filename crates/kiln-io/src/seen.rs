@@ -50,6 +50,14 @@ pub fn load(path: &Path, at: At) -> Result<Vec<Shown>, String> {
     Ok(load_in(path, at, None)?.0)
 }
 
+/// A photo in its own pixels, upright. A cut-out stands on black, as the renderers write it.
+pub fn whole(path: &Path) -> Result<Shown, String> {
+    let bad = |e: String| format!("{}: {e}", path.display());
+    let p = photo::open(&std::fs::read(path).map_err(|e| bad(e.to_string()))?).map_err(bad)?;
+    let px = p.px.iter().map(|c| [0, 1, 2].map(|k| (u32::from(c[k]) * u32::from(c[3]) / 255) as u8)).collect();
+    Ok(Shown { w: p.w, h: p.h, px })
+}
+
 /// The same, and which part of the frame they are: `win`, or what [`window`] finds.
 pub fn load_in(path: &Path, at: At, win: Option<[f64; 4]>) -> Result<(Vec<Shown>, [f64; 4]), String> {
     let name = path.display();
@@ -60,11 +68,7 @@ pub fn load_in(path: &Path, at: At, win: Option<[f64; 4]>) -> Result<(Vec<Shown>
         if at.0.is_some() {
             return Err(format!("at= is a second of a film, and {name} is a picture"));
         }
-        let b = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
-        let p = photo::open(&b).map_err(|e| format!("{name}: {e}"))?;
-        // a cut-out stands on black, as the renderers write it
-        let px = p.px.iter().map(|c| [0, 1, 2].map(|k| (u32::from(c[k]) * u32::from(c[3]) / 255) as u8)).collect();
-        vec![Shown { w: p.w, h: p.h, px }.fit(WIDE)]
+        vec![whole(path)?.fit(WIDE)]
     };
     let win = win.unwrap_or_else(|| window(&all));
     if win != WHOLE {

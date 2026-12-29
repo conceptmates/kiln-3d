@@ -1206,6 +1206,11 @@ impl Session {
         self.passes.as_ref()
     }
 
+    /// Whether the loaded scenes draw film grain with their `comp` lines.
+    pub fn grains(&self) -> bool {
+        self.shots.iter().flatten().any(|s| s.source.comp().is_some_and(|g| g.grains()))
+    }
+
     /// ms the last render spent in its compositor graph (`None`: the scene has no `comp` lines).
     pub fn last_comp_ms(&self) -> Option<f64> {
         self.comp_ms
