@@ -415,8 +415,9 @@ pub fn said(all: &[&Glass]) -> Vec<String> {
     out
 }
 
-/// What lens and film add to the real pictures and not to ours, or the other way round: pairs of the same moments, real and ours.
-pub fn apart(all: &[(Glass, Glass)]) -> Vec<String> {
+/// What lens and film add to the real pictures and not to ours, or the other way round: pairs of the same moments, real and ours. `same`:
+/// their pixels look the same, so there is no other light in the corners or round what is bright.
+pub fn apart(all: &[(Glass, Glass)], same: bool) -> Vec<String> {
     let mut out = vec![];
     let both: Vec<(Grain, Grain)> = all.iter().filter_map(|(a, b)| a.grain.zip(b.grain)).collect();
     let real = mid(both.iter().map(|g| g.0.much));
@@ -432,7 +433,7 @@ pub fn apart(all: &[(Glass, Glass)]) -> Vec<String> {
         }
     }
     let d: Vec<f32> = all.iter().flat_map(|(a, b)| (0..4).map(move |k| a.corners[k] - b.corners[k])).collect();
-    if let Some(m) = mid(d.iter().copied()).filter(|m| m.abs() > 0.2) {
+    if let Some(m) = mid(d.iter().copied()).filter(|m| m.abs() > 0.2 && !same) {
         // a lens does it in all corners of all shots
         let same = d.iter().filter(|x| **x * m.signum() > 0.1).count();
         if all.len() >= 2 && same * 4 >= d.len() * 3 {
@@ -446,7 +447,7 @@ pub fn apart(all: &[(Glass, Glass)]) -> Vec<String> {
     let rings: Vec<_> = all.iter().filter_map(|(a, b)| a.glow.zip(b.glow)).collect();
     let ring = |k: usize, c: usize| [mid(rings.iter().map(|g| g.0[k][c])).unwrap_or(0.0), mid(rings.iter().map(|g| g.1[k][c])).unwrap_or(0.0)];
     let light: Vec<[f32; 2]> = (0..5).map(|k| { let [r, g, b] = [0, 1, 2].map(|c| ring(k, c)); [0, 1].map(|i| 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i]) }).collect();
-    if !rings.is_empty() {
+    if !rings.is_empty() && !same {
         let more = light[1..4].iter().filter(|l| l[0] > 1.5 * l[1] + 0.02).count();
         let less = light[1..4].iter().filter(|l| l[1] > 1.5 * l[0] + 0.02).count();
         let say = |i: usize| light[1..4].iter().map(|l| format!("{:.0}", l[i] * 100.0)).collect::<Vec<_>>().join("/");
@@ -551,13 +552,16 @@ mod tests {
             assert!((g.fringe.unwrap() - f).abs() < 0.1 * f.abs() + 0.15, "{f}: {:?}", g.fringe);
         }
         let film = Glass::of(&picture(-2.2, 0.5, 0.4));
-        let t = apart(&[(film, plain), (film, plain)]).join("\n");
+        let t = apart(&[(film, plain), (film, plain)], false).join("\n");
         assert!(t.contains("vignette amount=") && t.contains("lens dispersion=0.00") && t.contains("type=bloom"), "{t}");
-        let t = apart(&[(plain, film), (plain, film)]).join("\n");
+        let t = apart(&[(plain, film), (plain, film)], false).join("\n");
         assert!(t.contains("too dark") && t.contains("less `bloom`") && t.contains("less `lens dispersion`"), "{t}");
         // the other way round there is nothing of Kiln's to do
         assert!(said(&[&Glass { fringe: Some(2.0), ..plain }]).join(" ").contains("red 2.0 px further out than blue in the corners: Kiln's"));
-        assert!(apart(&[(film, film), (plain, plain)]).is_empty());
+        assert!(apart(&[(film, film), (plain, plain)], false).is_empty());
+        // pixels that look the same: there is no other light in them
+        let t = apart(&[(film, plain), (film, plain)], true).join("\n");
+        assert!(!t.contains("bright parts") && !t.contains("vignette") && t.contains("lens dispersion=0.00"), "{t}");
         assert!([film, plain].iter().all(|g| Glass::from(&g.numbers()) == Some(*g)) && Glass::from(&[]).is_none());
     }
 }

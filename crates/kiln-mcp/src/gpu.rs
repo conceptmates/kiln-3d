@@ -716,7 +716,7 @@ impl GpuRender {
         each: &mut dyn FnMut(i32, &Image) -> Result<(), BackendError>,
         between: &mut crate::backend::Between,
     ) -> Result<(), BackendError> {
-        let opts = VideoOptions::film(f64::from(fps), self.s.grains());
+        let opts = VideoOptions::film(f64::from(fps), self.s.is_fine());
         let size = req(frames.first().copied().unwrap_or(0));
         let mut w = Mp4Writer::start(out, size.w, size.h, &opts).map_err(conv)?;
         for f in frames {

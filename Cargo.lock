@@ -1714,6 +1714,7 @@ version = "0.0.1"
 dependencies = [
  "jpeg-encoder",
  "kiln-check",
+ "kiln-curves",
  "kiln-depth",
  "kiln-io",
  "kiln-ir",

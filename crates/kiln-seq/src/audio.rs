@@ -50,6 +50,9 @@ pub fn decode(ffmpeg: &Path, file: &Path) -> Result<Vec<f32>> {
         .map_err(|e| Error::new("E_AUDIO", format!("spawn ffmpeg: {e}"), "install ffmpeg"))?;
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr);
+        if msg.contains("does not contain any stream") {
+            return Err(Error::new("E_AUDIO", format!("{} has no sound in it", file.display()), ""));
+        }
         return Err(Error::new(
             "E_AUDIO",
             format!(
@@ -431,6 +434,16 @@ mod tests {
     fn at(m: &Mix, frame: f64, fps: f32) -> (f32, f32) {
         let i = (frame * RATE as f64 / fps as f64) as usize;
         (m.samples[2 * i], m.samples[2 * i + 1])
+    }
+
+    #[test]
+    fn a_film_without_sound_is_named() {
+        let to = std::env::temp_dir().join(format!("kiln-seq-mute-{}.mp4", std::process::id()));
+        let made = Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "color=red:s=16x16:r=5:d=1"]).arg(&to).status().unwrap();
+        assert!(made.success());
+        let e = decode(Path::new("ffmpeg"), &to).unwrap_err();
+        let _ = std::fs::remove_file(&to);
+        assert!(e.msg.ends_with(".mp4 has no sound in it"), "{}", e.msg);
     }
 
     #[test]

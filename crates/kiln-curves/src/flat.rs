@@ -90,6 +90,32 @@ pub fn fill(rings: &[Vec<P2>]) -> Vec<[(Option<usize>, P2); 3]> {
     out
 }
 
+/// Triangles between rings (even-odd) that also have those of these points as corners that lie inside, none of them longer than need be:
+/// all points, and three numbers each, left round.
+///
+/// ```
+/// use kiln_curves::flat::{area, mesh};
+/// let square = |a: f64, b: f64| vec![[a, a], [b, a], [b, b], [a, b]];
+/// // a frame; the middle of its hole and a point beside it are left out
+/// let (at, tri) = mesh(&[square(0.0, 9.0), square(3.0, 6.0)], &[[1.5, 1.5], [4.5, 4.5], [20.0, 4.0]]);
+/// assert_eq!((at.contains(&[1.5, 1.5]), at.contains(&[4.5, 4.5]), at.len()), (true, false, 9));
+/// let all: f64 = tri.iter().map(|t| area(&t.map(|i| at[i as usize]))).sum();
+/// assert!((all - 72.0).abs() < 1e-6);
+/// ```
+pub fn mesh(rings: &[Vec<P2>], inner: &[P2]) -> (Vec<P2>, Vec<[u32; 3]>) {
+    let r = clean(rings, true);
+    if r.is_empty() {
+        return Default::default();
+    }
+    // the triangulator knows no places outside the box of the rings
+    let b = r.iter().flatten().flatten().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+    let inner: Vec<P2> = inner.iter().copied().filter(|p| (0..2).all(|k| p[k] > b[k] && p[k] < b[k + 2])).collect();
+    let t = r.as_slice().triangulate_with_steiner_points(&inner).into_delaunay().to_triangulation::<u32>();
+    let left = |c: &[u32; 3]| if area(&c.map(|i| t.points[i as usize])) < 0.0 { [c[0], c[2], c[1]] } else { *c };
+    let all = t.indices.as_chunks::<3>().0.iter().map(left).collect();
+    (t.points, all)
+}
+
 /// Triangles inside one ring that does not cross itself, as numbers of its points, in the ring's own direction.
 pub fn fill_ring(o: &[P2]) -> Result<Vec<[usize; 3]>, String> {
     let n = o.len();

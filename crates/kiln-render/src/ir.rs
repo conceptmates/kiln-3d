@@ -914,11 +914,16 @@ impl IrSource {
             .collect()
     }
 
-    /// Record `scene` as the current state after an in-place apply.
     pub(crate) fn comp(&self) -> Option<std::rc::Rc<kiln_comp::Graph>> {
         self.comp.clone()
     }
 
+    /// [`Scene::is_drawn`] of the scene as it was given.
+    pub(crate) fn is_drawn(&self) -> bool {
+        self.prev.is_drawn()
+    }
+
+    /// Record `scene` as the current state after an in-place apply.
     pub(crate) fn set_ir(&mut self, scene: &Scene, plain: Option<Scene>) {
         self.prev = scene.clone();
         self.plain = plain;

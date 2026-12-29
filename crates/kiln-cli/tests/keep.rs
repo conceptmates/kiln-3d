@@ -242,7 +242,8 @@ fn the_picture_is_the_same() {
         assert_eq!((x.0, &x.1), (0, &y.1), "{to}: {}", y.2);
         let of = |h: &Home| std::fs::read(h.dir.join("x.png")).unwrap();
         assert!(of(&a) == of(&b), "{to}: another picture ({i})");
-        assert!(b.keep().contains("MB on the card"));
+        // the card is asked every two seconds
+        until("nothing about the card", || b.keep().contains("MB on the card"));
     }
     assert_eq!(b.run("render a.kiln --frames 1").0, 0);
     assert_eq!(b.keep(), "keeping nothing\n");

@@ -35,6 +35,8 @@ pub struct Clip {
     pub fps: f64,
     /// Seconds, 0 when it does not say.
     pub long: f64,
+    /// It has sound.
+    pub sound: bool,
 }
 
 impl Clip {
@@ -42,11 +44,12 @@ impl Clip {
         if !path.is_file() {
             return Err(Error::new("E_IO", format!("no file {}", path.display()), ""));
         }
-        let entries = "format=duration:stream=width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation:stream_tags=rotate";
-        let args = ["-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "json"];
+        let entries = "format=duration:stream=codec_type,width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation:stream_tags=rotate";
+        let args = ["-v", "error", "-show_entries", entries, "-of", "json"];
         let o = Command::new("ffprobe").args(args).arg(path).output().map_err(|e| run("ffprobe", e))?;
         let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
-        let s = &v["streams"][0];
+        let first = |kind: &str| v["streams"].as_array().into_iter().flatten().find(|s| s["codec_type"] == kind);
+        let s = first("video").unwrap_or(&serde_json::Value::Null);
         let (Some(w), Some(h)) = (s["width"].as_u64(), s["height"].as_u64()) else {
             return Err(Error::new("E_VIDEO", format!("{} has no video", path.display()), ""));
         };
@@ -62,7 +65,7 @@ impl Clip {
             _ => [h as usize, w as usize],
         };
         let long = v["format"]["duration"].as_str().and_then(|t| t.parse().ok()).unwrap_or(0.0);
-        Ok(Clip { full, fps, long })
+        Ok(Clip { full, fps, long, sound: first("audio").is_some() })
     }
 }
 

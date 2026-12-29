@@ -55,6 +55,8 @@ pub struct Scan {
     pub parts: Vec<Part>,
     /// From this second on it was not read.
     pub more: Option<f64>,
+    /// Whether the film has sound.
+    pub sound: Option<bool>,
 }
 
 /// The sharpest frame of the inner part that is no dark moment; the middle one if all are alike.
@@ -162,6 +164,7 @@ impl Scan {
                 pairs: vec![vec![]],
                 parts: vec![part],
                 more: None,
+                sound: None,
             });
         }
         let clip = Clip::of(path).map_err(|e| e.to_string())?;
@@ -209,11 +212,11 @@ impl Scan {
             Part { a: first + a, b: first + b, on, key: first + a + key(&frames[a..b]), graph, raw: None, glass: None }
         };
         let parts = starts.iter().zip(&ends).map(part).collect();
-        Ok(Scan { film: true, fps: clip.fps, full: clip.full, keep, first, frames, pairs, parts, more })
+        Ok(Scan { film: true, fps: clip.fps, full: clip.full, keep, first, frames, pairs, parts, more, sound: Some(clip.sound) })
     }
 
     fn clip(&self) -> Clip {
-        Clip { full: self.full, fps: self.fps, long: 0.0 }
+        Clip { full: self.full, fps: self.fps, long: 0.0, sound: false }
     }
 
     /// Size of the film without the bars around it, the longer side at most `side`.
@@ -264,7 +267,7 @@ impl Scan {
     /// Keeps it in a file. `of`: what it is about; only the same opens it again.
     pub fn save(&self, to: &Path, of: &Value) -> Result<(), String> {
         let parts: Vec<Value> = self.parts.iter().map(|p| json!([p.a, p.b, p.on, p.key])).collect();
-        let head = json!({"scan": KIND, "of": of, "film": self.film, "fps": self.fps, "full": self.full, "keep": self.keep, "first": self.first, "more": self.more, "parts": parts});
+        let head = json!({"scan": KIND, "of": of, "film": self.film, "fps": self.fps, "full": self.full, "keep": self.keep, "first": self.first, "more": self.more, "sound": self.sound, "parts": parts});
         let mut b = format!("{head}\n").into_bytes();
         let mut put = |v: &[f32]| {
             b.extend((v.len() as u32).to_le_bytes());
@@ -335,6 +338,7 @@ impl Scan {
             pairs,
             parts,
             more: head["more"].as_f64(),
+            sound: head["sound"].as_bool(),
         })
     }
 }
@@ -435,7 +439,7 @@ mod tests {
         let mut pairs = vec![vec![[1.5, 2.0, 3.25, 4.0]; 3]; 25];
         pairs[4].clear();
         let keep = [0.0, 0.125, 1.0, 0.75];
-        let s = Scan { film: true, fps: 24000.0 / 1001.0, full: [1920, 1080], keep, first: 10, frames: vec![frame(40.0, 5.0); 25], pairs, parts, more: Some(3.5) };
+        let s = Scan { film: true, fps: 24000.0 / 1001.0, full: [1920, 1080], keep, first: 10, frames: vec![frame(40.0, 5.0); 25], pairs, parts, more: Some(3.5), sound: Some(false) };
         let to = std::env::temp_dir().join(format!("kiln-ref-scan-{}", std::process::id()));
         let of = json!({"film": "a.mp4", "bytes": 12});
         s.save(&to, &of).unwrap();

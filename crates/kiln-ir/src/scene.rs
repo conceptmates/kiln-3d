@@ -2484,6 +2484,21 @@ impl Scene {
         !says && (self.has_glass() || self.has_clear_liquid() || self.has_sea())
     }
 
+    /// Whether it shows drawn pictures: a material without light whose colours stand at the corners of the mesh (`unlit=true vcol=true`),
+    /// as `kiln ref trace` writes them. Their faint lines need a finely packed film.
+    ///
+    /// ```
+    /// let mut s = kiln_ir::Scene::new("s");
+    /// s.materials.push(kiln_ir::Material::new(kiln_ir::Id(1), "Drawn"));
+    /// s.materials[0].unlit = true;
+    /// assert!(!s.is_drawn());
+    /// s.materials[0].vertex_color = true;
+    /// assert!(s.is_drawn());
+    /// ```
+    pub fn is_drawn(&self) -> bool {
+        self.materials.iter().any(|m| m.unlit && m.vertex_color)
+    }
+
     /// Whether there is a sea (a `water` line).
     pub fn has_sea(&self) -> bool {
         self.objects.iter().any(|o| o.phys.as_ref().is_some_and(|p| p.water.is_some()))

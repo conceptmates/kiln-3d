@@ -578,9 +578,10 @@ fn way(by: V2, high: f32, too: bool) -> String {
 }
 
 impl Lie {
-    /// How ours lies, a word for each way it is off; `high`: height over width. None if fewer outlines met without that.
+    /// How ours lies, a word for each way it is off; `high`: height over width. None if no more outlines met without that.
     pub fn off(&self, high: f32) -> Vec<String> {
-        if self.meet[1] < self.meet[0] {
+        let [now, then] = self.meet.map(|m| (m * 100.0).round());
+        if then <= now {
             return vec![];
         }
         let mut off = vec![way(self.by, high, true)];

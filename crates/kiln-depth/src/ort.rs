@@ -32,6 +32,27 @@ pub fn asked(version: &str) -> Option<u32> {
     }
 }
 
+/// Microsoft's builds of the library report their use to Microsoft from the first call on, before they can be asked not to. This
+/// keeps that off as long as the program runs. Best called at its start, while nothing else runs; [`Net::open`] does it too.
+pub fn no_reports() {
+    if std::env::var_os("ORT_DISABLE_TELEMETRY").is_none() {
+        std::env::set_var("ORT_DISABLE_TELEMETRY", "1");
+    }
+}
+
+/// Reads the numbers of a network once from end to end, and says how many bytes that were. The library maps this file and fetches it
+/// page by page, which takes longer from a cold or a busy disk. What is in memory already costs a blink.
+#[cfg(unix)]
+fn ahead(model: &Path) -> u64 {
+    use rayon::prelude::*;
+    use std::os::unix::fs::FileExt;
+    const BLOCK: u64 = 4 << 20;
+    let Ok(f) = std::fs::File::open(model.with_extension("onnx_data")) else { return 0 };
+    let blocks = f.metadata().map_or(0, |m| m.len().div_ceil(BLOCK));
+    let read = |buf: &mut Vec<u8>, i| f.read_at(buf, i * BLOCK).unwrap_or(0) as u64;
+    (0..blocks).into_par_iter().map_init(|| vec![0; BLOCK as usize], read).sum()
+}
+
 /// Threads a network gets: half of what there is, and never all of a large computer.
 fn threads() -> i32 {
     std::thread::available_parallelism().map_or(2, |n| n.get() as i32 / 2).clamp(1, 8)
@@ -148,6 +169,7 @@ mod unix {
         }
 
         fn load(lib: &Path) -> Result<Api, String> {
+            super::no_reports();
             let show = lib.display();
             let c = name(lib.as_os_str().as_bytes())?;
             // SAFETY: a valid C string; the library stays open as long as Kiln runs. OrtGetApiBase is its one documented entry.
@@ -215,6 +237,7 @@ mod unix {
         pub fn open(lib: &Path, model: &Path) -> Result<Net, String> {
             let api = api(lib)?;
             let path = name(model.as_os_str().as_bytes())?;
+            super::ahead(model);
             // SAFETY: all pointers live through the calls, and the types are those of the C header.
             unsafe {
                 let mut o: Ptr = null_mut();
@@ -282,5 +305,21 @@ mod unix {
         api.ok(call!(api, DATA, (Ptr, *mut *mut f32) -> Ptr, v, &mut p))?;
         let v = if count == 0 || p.is_null() { vec![] } else { std::slice::from_raw_parts(p, count).to_vec() };
         Ok(Tensor { shape: dims.into_iter().map(|d| d as usize).collect(), v })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn the_numbers_are_read_to_the_end_and_nothing_is_reported() {
+        let dir = std::env::temp_dir().join(format!("kiln-ahead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("model.onnx");
+        assert_eq!(super::ahead(&model), 0, "a network without such a file");
+        std::fs::write(dir.join("model.onnx_data"), vec![7u8; (9 << 20) + 5]).unwrap();
+        assert_eq!(super::ahead(&model), (9 << 20) + 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+        super::no_reports();
+        assert_eq!(std::env::var("ORT_DISABLE_TELEMETRY").as_deref(), Ok("1"));
     }
 }

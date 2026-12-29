@@ -127,7 +127,7 @@ pub fn help(sel: Option<&str>) -> String {
                 // the word the line starts with, and what one calls it
                 let w = match w {
                     "save" | "library" => "lib",
-                    "reference" | "references" | "recreate" | "remake" | "depth map" | "depthmap" | "depth_map" | "colour graph" | "color graph" => "ref",
+                    "reference" | "references" | "recreate" | "remake" | "trace" | "anime" | "cartoon" | "depth map" | "depthmap" | "depth_map" | "colour graph" | "color graph" => "ref",
                     w => w,
                 };
                 if let Some(b) = blocks.iter().find(|b| b.0 == w) {
@@ -247,7 +247,7 @@ tex: each material image (sel= materials): size, opaque %, the shape its alpha d
 all: bbox,contacts,frame,exposure,anim (color renders a frame, so ask for it by name).
 realism (frame=): what looks fake (light, camera, materials, shape, motion), biggest visible gain first, each with the line that fixes it. edit `fix=1,3` applies them, `fix=all` those that only change small numbers of materials and edges, `ignore=2` (or a rule id) keeps one as it is.
 looks: sel=<words>: three looks (studio, glass, neon, golden hour, mist, clay, paper, toon, halftone, blueprint, shadow, interior); sel=<name>: its card; edit `add look=<name>` puts its light and materials on your scene.
-ref: a real film or photo to follow, shot by shot: how far everything stands, the camera with its lens and way, the colours as a graph, each frame. sel=\"real.mp4\"; then sel=\"real.mp4 vs=renders/mine.mp4\": your render against it, every frame and pixel, worst shot first.
+ref: a real film or photo to follow, shot by shot: how far everything stands, the camera with its lens and way, the colours as a graph, each frame. sel=\"real.mp4\"; then sel=\"real.mp4 vs=renders/mine.mp4\": your render against it, every frame and pixel, worst shot first. A drawn one (anime, cartoon): sel=\"clip.mp4 trace\" makes a 3D scene of it with the same faces and colours.
 parts: the parts catalog for edit `add part=`; sel=<part> gives its slots and params.
 render: engine, resolution, samples per engine (cycles uses 128 while samples is unset), view/look, bloom, world.
 toon: `mat X toon=3` (2..8 bands) makes ramp toon3 with band edges fitted to the scene's lights; rim=0.3 adds a lit silhouette band. Edits report each toon ramp's band coverage. Light temp=3200 (kelvin) tints its colour.

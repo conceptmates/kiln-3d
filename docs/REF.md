@@ -24,6 +24,7 @@ A folder beside you, `real_ref/`. With `at=3..8` it is `real_ref_3-8/`, with `ou
 | `ref.md` | every number: camera, eye level, metres and place (x,y,z) of 12 fields of the picture, light, tints, main colours |
 | `frames.csv` | a line for every frame: light, tint, strength of the colours, change, sharpness, how the picture moved |
 | `shot_01.jpg`, `shot_01.npz` | the picture a shot was measured in, and its depth map: metres along the view for every pixel, `nan` in the sky |
+| `drawn.kiln`, `drawn.glb`, `drawn.jpg` | with `trace`: a [drawn film](#a-drawn-film-again-with-the-same-faces) as a scene, its shapes, and four of its pictures beside the real ones |
 | `vs.jpg`, `vs_2.jpg` .., `vs.csv` | the last comparison: the five worst shots, the worst of them also from near, and a line for every frame |
 | `zoom.jpg` | the piece or the moments that you asked for last |
 | `ref.json` | what the folder is about, what you told it, the results of the last comparison |
@@ -59,6 +60,30 @@ Build in `real_ref/cams.kiln`, or anywhere else. From inside that folder the fil
 **Bars.** A wide film in an upright frame, or the other way round, has bars on both sides, often with a title on them. They are found, black or of another
 colour, and only the film between them is measured; the answer then says `crop=` with the place. Not found: a blurred copy of the film instead of bars, and a bar
 on one side only. Look at `shots_1.jpg`: if there is something in it that is not the film, say `crop=`.
+
+## A drawn film again, with the same faces
+
+An anime, a cartoon or a drawing is not to be copied by eye: faces and colours come out as somebody else's. `trace` takes every picture apart and
+puts it together again as 3D shapes.
+```
+kiln ref anime.mp4 trace                   # all of it
+kiln ref anime.mp4 shot=2 trace            # one shot; also at=3.6 (one picture) and at=3..5
+kiln render anime_ref/drawn.kiln -o mine.mp4
+kiln ref anime.mp4 vs=mine.mp4
+```
+- Every new picture of the film becomes an object, `D1`, `D2` .. A picture that is held for three frames is one object; keys switch them on and off.
+- Its coloured areas keep their real outlines, as soft as they are drawn, with their colours at the corners of the triangles, so nothing has to be lit.
+- It is a relief, not a flat picture: the depth network is asked for every drawing. A nose stands before its cheeks, a person before the room, and what is
+  hidden behind them is carried on softly. A camera may go round it by about 10 degrees.
+- `drawn.kiln` has the cameras of the film, cut as it is cut. It is a normal scene: put lamps, titles, effects or things of your own into it. Once you have, a later
+  `trace` leaves it alone and writes `drawn2.kiln`.
+
+What it does not do: the figures move as in the film and in no other way, for they have no bones, and nobody can walk round them. The grain of the film is left out
+(`comp Film grain` puts some back). A filmed picture works too, but every frame of a real film is a new picture, so take a second or two.
+
+Measured on a clip of 5 s with two faces in close-up, 1080p, rebuilt by an agent that was only told "make this again in 3D": by eye 15.2 off and 29 % of the
+pixels the same, in 25 minutes; with `trace` 0.8 off and over 99 % the same, outlines 99 %, in 4 minutes. 48 drawings of about 640 areas each are 13 million triangles, a
+file of 240 MB and 4 GB of memory; `trace` takes 25 s, the film 45 s on a Mac mini (M6).
 
 ## Hold yours against it
 

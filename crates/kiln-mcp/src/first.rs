@@ -133,9 +133,10 @@ fn words(speeds: &str, [w, h]: [u32; 2], spp: u32) -> String {
 }
 
 /// Programs started from a desktop app get a short search path without Homebrew: its folders go to the end, so ffmpeg and
-/// ffprobe are found everywhere in this process and whatever the user has set up still comes first. Called once at the
-/// start of a program.
+/// ffprobe are found everywhere in this process and whatever the user has set up still comes first. And the library that runs
+/// the networks reports nothing to anybody. Called once at the start of a program.
 pub fn search_path() {
+    kiln_ref::no_reports();
     let old = std::env::var_os("PATH").unwrap_or_default();
     if let Some(p) = with_brew(&old) {
         std::env::set_var("PATH", p);

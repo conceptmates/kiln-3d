@@ -498,12 +498,13 @@ fn drain(
     enc.push(buf)
 }
 
-/// A finer setting for film grain, of the finish or of a scene in the edit.
-fn grain_cq(doc: &Doc, dir: &Path, opts: &Options, codec: &str) -> Option<u32> {
+/// A finer setting for film grain, of the finish or of a scene in the edit, and for a drawing ([`kiln_ir::Scene::is_drawn`]).
+fn fine_cq(doc: &Doc, dir: &Path, opts: &Options, codec: &str) -> Option<u32> {
     let has = |t: &str| kiln_comp::Graph::parse(t).is_ok_and(|g| g.grains());
+    let drawn = |t: &str| t.lines().any(|l| l.starts_with("mat ") && ["unlit=true", "vcol=true"].iter().all(|w| l.split_whitespace().any(|x| x == *w)));
     let strip = |s: &kiln_ir::seq::Strip| match &s.kind {
-        kiln_ir::seq::StripKind::Scene { scene, .. } if scene.ends_with(".kiln") => std::fs::read_to_string(dir.join(scene)).is_ok_and(|t| has(&t)),
-        kiln_ir::seq::StripKind::Scene { .. } => doc.scene.as_ref().is_some_and(|s| has(&s.render.comp.join("\n"))),
+        kiln_ir::seq::StripKind::Scene { scene, .. } if scene.ends_with(".kiln") => std::fs::read_to_string(dir.join(scene)).is_ok_and(|t| has(&t) || drawn(&t)),
+        kiln_ir::seq::StripKind::Scene { .. } => doc.scene.as_ref().is_some_and(|s| s.is_drawn() || has(&s.render.comp.join("\n"))),
         _ => false,
     };
     let any = opts.comp.as_ref().is_some_and(|g| g.grains()) || doc.seq.strips.iter().any(strip);
@@ -609,7 +610,7 @@ pub fn render_kept(
             h,
             fps,
             codec: codec.clone(),
-            cq: opts.cq.or_else(|| grain_cq(doc, dir, opts, &codec)),
+            cq: opts.cq.or_else(|| fine_cq(doc, dir, opts, &codec)),
             // a film in parts gets its sound when they are put together
             audio: wav.clone().filter(|_| keep.is_none()).map(|p| (p, opts.audio)),
         };
@@ -773,16 +774,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kiln-seq-grain-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("old.kiln"), "kiln 1\nscene old\ncomp Film grain amount=0.2\n").unwrap();
-        std::fs::write(dir.join("clean.kiln"), "kiln 1\nscene clean\ncomp Corners vignette\n").unwrap();
+        std::fs::write(dir.join("clean.kiln"), "kiln 1\nscene clean\nmat Lamp unlit=true\ncomp Corners vignette\n").unwrap();
+        std::fs::write(dir.join("drawn.kiln"), "kiln 1\nscene drawn\nmat Drawn base=1,1,1 vcol=true unlit=true\n").unwrap();
         let of = |finish: &str, strip: &str, codec: &str| {
             let mut doc = Doc::default();
             doc.seq.strips = vec![kiln_ir::seq::Strip::new("A", kiln_ir::seq::StripKind::Scene { scene: strip.into(), cam: None }, [0, 9])];
-            grain_cq(&doc, &dir, &Options { comp: Some(kiln_comp::Graph::parse(finish).unwrap()), ..Default::default() }, codec)
+            fine_cq(&doc, &dir, &Options { comp: Some(kiln_comp::Graph::parse(finish).unwrap()), ..Default::default() }, codec)
         };
         assert_eq!(of("comp g grain", "clean.kiln", "hevc_videotoolbox"), Some(90));
         assert_eq!(of("comp g grain", "clean.kiln", "h264_nvenc"), Some(10));
         assert_eq!(of("comp v vignette", "clean.kiln", "h264_nvenc"), None);
         assert_eq!(of("comp v vignette", "old.kiln", "h264_nvenc"), Some(10), "the grain of a scene in the edit");
+        assert_eq!(of("comp v vignette", "drawn.kiln", "hevc_videotoolbox"), Some(90), "the faint lines of a drawing in the edit");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

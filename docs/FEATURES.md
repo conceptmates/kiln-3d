@@ -46,6 +46,8 @@
 - [A real film to follow](REF.md): `kiln ref` finds how far everything stands, the camera, its way and its lens, and the colours of
   every shot. After that it holds a render against the film, every frame and every pixel, and says which shot is worst and why: outlines, lens,
   depth, colours, film noise, how many new pictures a second. `cam Cam1 like=real.mp4` puts your camera where the real one stood.
+- [Anime and cartoons again in 3D](REF.md#a-drawn-film-again-with-the-same-faces): `kiln ref clip.mp4 trace` makes a scene of a drawn film with the same
+  faces, lines and colours, as a relief.
 - [What looks fake](CHECK.md) in a scene, with the line that fixes it, and 12 [looks](../looks) to start from.
 - Every reply names new problems with a `!` line, many with a ready edit that fixes them. Undo works. A long `pt` film
   says how long it will take after its first frames.
@@ -62,8 +64,9 @@
 - Without [Open Image Denoise](START.md#1-install) `pt` pictures keep some grain in soft shadows.
 - `pt` takes seconds to a minute per 1080p frame. The first frame of a new kind of scene also waits for the
   graphics driver to compile, which can take minutes.
-- Depth, lens and tilt that `kiln ref` reads from a film are estimates; a lens is often 10 to 20 % off. It finds where things stand and does not
-  build them. It has not been tried on Windows, where it has colours and movement only, and a Mac with an Intel processor needs its own ONNX Runtime.
+- Depth, lens and tilt that `kiln ref` reads from a film are estimates; a lens is often 10 to 20 % off. It finds where things stand and builds only drawn
+  films, as a relief whose figures cannot be posed. It has not been tried on Windows, where it has colours and movement only, and a Mac with an Intel processor
+  needs its own ONNX Runtime.
 - A render writes over the output file you name.
 - Toon looks and flat 2D-card films are still behind EEVEE ([numbers](SHORTS.md)).
 - Windows is not tested, and speed on Macs has not been measured carefully.

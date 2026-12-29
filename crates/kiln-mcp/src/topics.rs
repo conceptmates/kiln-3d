@@ -37,7 +37,7 @@ pub const INDEX: &[(&str, &str)] = &[
         "physics body cloth joint wind particles force rule smoke liquid water wave float",
     ),
     ("film", "timeline seq strip sound time tune"),
-    ("a real film or photo to follow", "ref"),
+    ("a real film, photo or anime to follow", "ref"),
     ("file", "scene extra rm undo try use save game"),
 ];
 

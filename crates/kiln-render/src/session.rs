@@ -275,6 +275,9 @@ impl Src {
             Src::Ir(s) => s.comp(),
         }
     }
+    fn is_drawn(&self) -> bool {
+        matches!(self, Src::Ir(s) if s.is_drawn())
+    }
     fn get_mut(&mut self) -> &mut dyn SceneSource {
         match self {
             Src::Dyn(s) => s.as_mut(),
@@ -1206,9 +1209,9 @@ impl Session {
         self.passes.as_ref()
     }
 
-    /// Whether the loaded scenes draw film grain with their `comp` lines.
-    pub fn grains(&self) -> bool {
-        self.shots.iter().flatten().any(|s| s.source.comp().is_some_and(|g| g.grains()))
+    /// Whether the loaded scenes need a finely packed film: film grain in their `comp` lines, or a drawing.
+    pub fn is_fine(&self) -> bool {
+        self.shots.iter().flatten().any(|s| s.source.is_drawn() || s.source.comp().is_some_and(|g| g.grains()))
     }
 
     /// ms the last render spent in its compositor graph (`None`: the scene has no `comp` lines).

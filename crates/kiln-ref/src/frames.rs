@@ -115,7 +115,23 @@ impl Default for Labs {
 
 impl Labs {
     pub fn of(&self, c: [u8; 3]) -> [f32; 3] {
-        let l = c.map(|x| self.lin[usize::from(x)]);
+        self.lab(c.map(|x| self.lin[usize::from(x)]))
+    }
+
+    /// The same of a colour between the steps, 0 to 255.
+    pub fn at(&self, c: [f32; 3]) -> [f32; 3] {
+        self.lab(self.light(c))
+    }
+
+    /// How much light a shown colour is, 0 to 1.
+    pub fn light(&self, c: [f32; 3]) -> [f32; 3] {
+        c.map(|x| {
+            let i = (x.max(0.0) as usize).min(254);
+            self.lin[i] + (self.lin[i + 1] - self.lin[i]) * (x - i as f32).clamp(0.0, 1.0)
+        })
+    }
+
+    fn lab(&self, l: [f32; 3]) -> [f32; 3] {
         let f = |x: f32| {
             let x = x * ROOTS as f32;
             let i = (x as usize).min(ROOTS);
@@ -464,7 +480,7 @@ mod tests {
 
     #[test]
     fn frames_fit_without_their_bars() {
-        let c = Clip { full: [1920, 1080], fps: 25.0, long: 4.0 };
+        let c = Clip { full: [1920, 1080], fps: 25.0, long: 4.0, sound: false };
         assert_eq!(fitted(&c, WHOLE, 640), [640, 360]);
         assert_eq!(fitted(&c, [0.0, 0.125, 1.0, 0.75], 640), [640, 270]);
         assert_eq!(fitted(&Clip { full: [1080, 1920], ..c }, WHOLE, 480), [270, 480]);

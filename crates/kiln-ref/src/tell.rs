@@ -343,6 +343,7 @@ mod tests {
             pairs: vec![vec![]; 80],
             parts: vec![part(0, 50, 25), part(50, 80, 65)],
             more: None,
+            sound: None,
         };
         let px = (0..w * h).map(|i| if i / w < 140 { [90, 120, 200] } else if i % 2 == 0 { [90, 80, 60] } else { [70, 90, 50] }).collect();
         (scan, vec![Shown { w, h, px }; 2])

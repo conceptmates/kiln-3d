@@ -16,8 +16,10 @@ pub mod pair;
 pub mod scan;
 pub mod sheet;
 pub mod tell;
+mod trace;
 pub mod walk;
 pub mod way;
+pub use kiln_depth::ort::no_reports;
 
 use close::Ours;
 use frames::{Film, Want};
@@ -41,6 +43,9 @@ pub const USAGE: &str = "usage: kiln ref <real.mp4|mov|jpg|png> [out=<folder>]
   crop=x0,y0,x1,y1 or off    where the film lies in its frame. Bars above and below or beside it are found and cut off, words on them too
   shot=<n>                   everything about that one shot, its picture large and ten of its moments
   zoom=x0,y0,x1,y1           with shot=<n> or at=<second>: that piece of the picture alone, large, in its own pixels; places 0..1
+  trace                      a drawn film or picture (anime, cartoon) again in 3D: every new picture an object, its areas with their real
+                             outlines and colours, every point as far away as it is, faces too; drawn.kiln opens and renders at once.
+                             shot=<n> or at=<second>|a..b: that part alone. Of a filmed one only a second or two: every frame is a new picture
 then, with a render of yours:
   vs=<mine.mp4|png>          ours against the real one: every frame, every pixel, worst shot first, better or worse than last time. Of the
                              worst also how its outlines lie on the real ones and what turns the camera there, its lens, tilt and depth, its
@@ -146,6 +151,8 @@ pub struct Ask {
     pub crop: Option<[f64; 4]>,
     /// Only this piece of one picture, large.
     pub zoom: Option<[f64; 4]>,
+    /// Make a scene of its drawings.
+    pub trace: bool,
     /// Do not ask the networks.
     pub flat: bool,
     facts: Vec<(String, Fact)>,
@@ -171,6 +178,10 @@ impl Ask {
             let w = w.trim_start_matches("--");
             if w == "-o" {
                 a.out = Some(words.next().ok_or("-o: which folder?")?.clone());
+                continue;
+            }
+            if w == "trace" {
+                a.trace = true;
                 continue;
             }
             let Some((k, v)) = w.split_once('=').filter(|(k, _)| k.chars().all(|c| c.is_ascii_alphabetic())) else {
@@ -212,6 +223,9 @@ impl Ask {
         if a.file.is_empty() {
             return Err("which film or picture? kiln ref real.mp4".into());
         }
+        if a.trace && (a.vs.is_some() || a.zoom.is_some() || !a.moments.is_empty()) {
+            return Err(format!("trace goes with shot=<n> or at=<second>|a..b alone; first kiln ref {} trace, then vs= or zoom=", a.file));
+        }
         Ok(a)
     }
 }
@@ -252,14 +266,21 @@ impl State {
         self.write("ref.json", t.as_bytes())
     }
 
-    /// Is `cams.kiln` another one than we wrote? Then somebody builds in it, and it is theirs.
-    fn built(&self) -> bool {
-        std::fs::read(self.out.join("cams.kiln")).is_ok_and(|t| std::fs::read(self.out.join(OURS)).ok() != Some(t))
+    /// Is this scene another one than we wrote? Then somebody builds in it, and it is theirs.
+    fn built(&self, scene: &str) -> bool {
+        std::fs::read(self.out.join(scene)).is_ok_and(|t| std::fs::read(self.out.join(CACHE).join(scene)).ok() != Some(t))
+    }
+
+    /// Writes a scene, and a copy that shows later whether somebody builds in it.
+    fn scene(&self, name: &str, b: &[u8]) -> Result<(), String> {
+        std::fs::create_dir_all(self.out.join(CACHE)).map_err(|e| format!("{}: {e}", self.out.display()))?;
+        self.write(name, b)?;
+        self.write(&format!("{CACHE}/{name}"), b)
     }
 }
 
-/// `cams.kiln` as we wrote it.
-const OURS: &str = ".kiln-cache/cams.kiln";
+/// Where the scenes lie as we wrote them.
+const CACHE: &str = ".kiln-cache";
 
 /// Seconds as short as they are said: `3`, `3.5`.
 fn sec(t: f64) -> String {
@@ -365,7 +386,7 @@ pub fn run(a: &Ask, dir: &Path, say: &(dyn Fn(&str) + Sync)) -> Result<Answer, S
     let (film, here) = (p.film.clone(), p.here.clone());
     let own = p.folder(a.at);
     // these are about what was read already
-    let after = a.vs.is_some() || a.zoom.is_some() || !a.moments.is_empty();
+    let after = a.vs.is_some() || a.zoom.is_some() || !a.moments.is_empty() || a.trace;
     let out = match (&a.out, &p.inside) {
         (Some(o), _) => dir.join(o),
         (_, Some(at)) if *at == json!(a.at) => here.clone(),
@@ -416,6 +437,14 @@ pub fn run(a: &Ask, dir: &Path, say: &(dyn Fn(&str) + Sync)) -> Result<Answer, S
     }
     state.all.insert("of".into(), of);
     let name = if out == here { ".".into() } else { out.strip_prefix(dir).unwrap_or(&out).display().to_string() };
+    if a.trace {
+        let (t, asked) = trace::run(a, &film, &mut scan, &state, &name, say)?;
+        if asked {
+            scan.save(&cache.join("scan"), &state.all["of"])?;
+        }
+        state.save()?;
+        return Ok(t);
+    }
     let mut t = match (a.zoom.or((!a.moments.is_empty()).then_some(WHOLE)), &a.vs) {
         (Some(z), _) => piece(a, z, dir, &film, &scan, &state, &name)?,
         (_, Some(vs)) => against((a, vs), dir, &film, &scan, &mut state, &name, say)?,
@@ -463,6 +492,11 @@ fn strip(all: &[(usize, &Shown)], per: usize, wide: usize, fps: f64, title: &str
     all.chunks(per).enumerate().map(|(i, v)| (if i == 0 { title.into() } else { String::new() }, v.iter().map(one).collect())).collect()
 }
 
+/// How a drawn film becomes a scene.
+fn again(a: &Ask, what: &str) -> String {
+    format!("kiln ref {}{what} trace makes a 3D scene of it with the same faces, lines and colours", a.file)
+}
+
 /// Everything about shot `n` of a film that was taken apart: its part of `ref.md`, its picture large, its depth, its colours and how it
 /// goes on.
 fn alone(a: &Ask, n: usize, film: &Path, scan: &mut Scan, state: &State, folder: &str, note: Option<String>) -> Result<Answer, String> {
@@ -482,7 +516,10 @@ fn alone(a: &Ask, n: usize, film: &Path, scan: &mut Scan, state: &State, folder:
     if scan.film {
         t += ", frames.csv every frame";
     }
-    let foot = note.unwrap_or_else(|| format!("next: a render of this shot against it: kiln ref {} vs=<mine.mp4|png> shot={}", a.file, n + 1));
+    let mut foot = note.unwrap_or_else(|| format!("next: a render of this shot against it: kiln ref {} vs=<mine.mp4|png> shot={}", a.file, n + 1));
+    if tell::rhythm(scan, r.clone()).is_some_and(|b| b < 0.75 * scan.fps) {
+        foot = format!("if it is drawn, do not copy it by eye: {}\n{foot}", again(a, &format!(" shot={}", n + 1)));
+    }
     let part = |k: usize| shot.as_ref().map_or_else(|| format!("\n## Shot {}\n{}\n", tell::name(n, k), looks[k].text()), |s| tell::about(scan, s, &looks[k], n, k));
     // as many of its parts as an answer holds
     for i in k..r.len() {
@@ -579,19 +616,19 @@ fn apart(a: &Ask, scan: &Scan, keys: &[Shown], state: &mut State, folder: &str, 
     let stem: String = state.out.file_name().map_or("ref".into(), |f| f.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect());
     let scene = if stem.starts_with(|c: char| c.is_ascii_alphabetic()) { stem } else { format!("s_{stem}") };
     // somebody's scene is never written over
-    let built = state.built();
+    let built = state.built("cams.kiln");
     let cams = if built { "cams_new.kiln" } else { "cams.kiln" };
     if !shots.is_empty() {
         let t = tell::cams(scan, &shots, &a.file, &scene).into_bytes();
         // the same cameras as the last time: nothing new to say
-        if !built || std::fs::read(state.out.join(OURS)).ok().as_ref() != Some(&t) {
+        if !built || std::fs::read(state.out.join(CACHE).join("cams.kiln")).ok().as_ref() != Some(&t) {
             files.push((cams.into(), t));
         }
         files.push(("ref.md".into(), tell::page(scan, &shots, &looks, &a.file).into_bytes()));
     }
     files.par_iter().try_for_each(|(n, b)| state.write(n, b))?;
     if let Some((_, t)) = files.iter().find(|f| f.0 == "cams.kiln") {
-        state.write(OURS, t)?;
+        state.scene("cams.kiln", t)?;
     }
     let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
     // what an earlier run wrote and this one did not
@@ -608,7 +645,8 @@ fn apart(a: &Ask, scan: &Scan, keys: &[Shown], state: &mut State, folder: &str, 
     let mut head = format!("{} {w}x{h}", a.file);
     if scan.film {
         let end = scan.parts.last().map_or(0, |p| p.b);
-        head += &format!(", {:.2} s at {} a second, {} shot{}", (end - scan.first) as f64 / scan.fps, (scan.fps * 100.0).round() / 100.0, ranges.len(), if ranges.len() == 1 { "" } else { "s" });
+        let sound = scan.sound.map_or("", |s| if s { ", with sound" } else { ", no sound" });
+        head += &format!(", {:.2} s at {} a second, {} shot{}{sound}", (end - scan.first) as f64 / scan.fps, (scan.fps * 100.0).round() / 100.0, ranges.len(), if ranges.len() == 1 { "" } else { "s" });
     }
     let [x, y, wide, high] = scan.keep;
     if scan.keep != WHOLE {
@@ -666,6 +704,7 @@ fn apart(a: &Ask, scan: &Scan, keys: &[Shown], state: &mut State, folder: &str, 
     if let Some(t) = scan.more {
         foot.push(format!("! read up to {} s; the next: at={}..{}", sec(t), sec(t), sec(t + 180.0)));
     }
+    foot.push(format!("drawn (anime, cartoon)? Do not copy it by eye: {}", again(a, "")));
     foot.push(format!("next: render, then kiln ref {} vs=<mine.mp4|png>: every frame and pixel against it, worst first", a.file));
     let title = format!("shot{}{} | light at 10/50/90%, tint | colours", if scan.film { " seconds" } else { "" }, if shots.is_empty() { "" } else { " | camera; how it moves | metres nearest middle farthest" });
     // fewer colours first, then fewer lines
@@ -905,7 +944,7 @@ fn against((a, vs): (&Ask, &str), dir: &Path, film: &Path, scan: &Scan, state: &
     // pages of the comparison before
     (sheets.len()..12).for_each(|i| { let _ = std::fs::remove_file(state.out.join(page(i))); });
     state.write("vs.csv", pair::table(&held, scan.fps).as_bytes())?;
-    let adds = glass::apart(&pairs);
+    let adds = glass::apart(&pairs, sum.off < 2.0);
     if !adds.is_empty() {
         out.push(format!("lens and film: {}", adds.join("; ")));
     }
@@ -1031,14 +1070,13 @@ mod tests {
         s.save().unwrap();
         assert!(State::open(&d).is_ok());
         // a scene is ours until somebody builds in it
-        assert!(!s.built());
-        std::fs::create_dir_all(d.join(".kiln-cache")).unwrap();
+        assert!(!s.built("cams.kiln"));
         s.write("cams.kiln", b"kiln 1\n").unwrap();
-        assert!(s.built(), "not known as ours");
-        s.write(OURS, b"kiln 1\n").unwrap();
-        assert!(!s.built());
+        assert!(s.built("cams.kiln"), "not known as ours");
+        s.scene("cams.kiln", b"kiln 1\n").unwrap();
+        assert!(!s.built("cams.kiln"));
         s.write("cams.kiln", b"kiln 1\nobj Tree\n").unwrap();
-        assert!(s.built());
+        assert!(s.built("cams.kiln"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
