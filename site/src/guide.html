@@ -1,0 +1,96 @@
+<main id="main" class="doc on-paper">
+<h1>Make a video with an AI agent</h1>
+<p class="lead">Install Kiln, connect it to Claude Code, Codex or Cursor with one line, and say what the film should show. The agent writes the scenes as text files, and your own computer renders them to an MP4. Kiln is free and open source.</p>
+<p class="date">Updated {{DATE_LONG}}. We ran all Kiln commands on this page on a Mac mini (M6).</p>
+<div class="doc-body">
+<h2>Install and connect</h2>
+<div class="cmd"><pre><code>cargo install --locked --git https://github.com/conceptmates/kiln-3d kiln-cli
+claude plugin install kiln --marketplace {{SITE}}/marketplace.json
+kiln doctor</code></pre></div>
+<p>The first line builds Kiln and takes about ten minutes. The second connects it to Claude Code and brings a skill that knows the whole way from an idea to a finished film. The third says what works on your computer and how to fix the rest. <a href="/mcp/">Codex, Cursor and other agents</a> have their own line.</p>
+<p>You need a Mac with Apple silicon or Linux with an NVIDIA RTX card, Rust 1.99 or newer, and ffmpeg. For clean pictures in best quality also install Open Image Denoise, on a Mac with <code>brew install open-image-denoise</code>.</p>
+
+<h2>Say what you want</h2>
+<p>Name the shots, the mood, the words on the screen and the length. Ask for small pictures first. They take less than a second each, and a change is cheap at that point.</p>
+<div class="cmd"><pre class="wrap"><code>Use Kiln to make a six second video.
+Shot 1: a table at a window with a bottle, a mug and a plant, morning sun, the camera goes slowly round it.
+Shot 2: close to the mug, soft background, the camera moves in.
+Put the words "Breakfast is ready" over shot 2. Use music.wav from this folder.
+First show me one small picture of each shot. Render the film in best quality when I say so.</code></pre></div>
+<figure class="wide"><video muted loop playsinline preload="none" poster="/m/breakfast.webp" src="/m/breakfast.mp4" aria-label="A bottle, a mug and a plant on a table at a sunny window, then the mug close up with the words Breakfast is ready"></video><figcaption>This is the film that the commands below make. It lasts 5.5 seconds, because the end of shot 1 lies under the start of shot 2. Kiln rendered its 132 pictures in best quality in 4 minutes and 34 seconds on a Mac mini (M6).</figcaption></figure>
+
+<h2>What the agent does</h2>
+<h3>It writes a scene</h3>
+<p>A scene is a text file. Sizes are in metres and Z points up. This one is saved as <code>shot1.kiln</code>. It builds a closed room and cuts a window into it, so that the light comes from one side like in a real room.</p>
+<div class="cmd"><pre><code>{{SHOT1}}</code></pre></div>
+<p>Ready parts such as tables, bottles, trees and lamps come with Kiln, and there are 44 of them.</p>
+<div class="cmd"><pre><code>{{PARTS}}</code></pre></div>
+<p>The second shot is a copy with another camera. You name the kind of shot and the object, and Kiln finds the place for the camera.</p>
+<div class="cmd"><pre><code>{{SHOT2}}</code></pre></div>
+<h3>It checks the scene</h3>
+<p>Kiln answers in text. It finds things that float, things that are cut off by the picture and light that is too dark, and it often names the line that fixes them.</p>
+<div class="cmd"><pre><code>kiln check shot1.kiln
+kiln inspect shot1.kiln what=contacts,frame sel=Mug</code></pre></div>
+<h3>It looks at small pictures</h3>
+<div class="cmd"><pre><code>kiln render shot1.kiln --mode fast --frames 0,24,47 --res 640x360</code></pre></div>
+<h3>It renders the shot</h3>
+<p><code>pt</code> is the best quality and traces light like Blender Cycles. <code>fast</code> is for previews and long films.</p>
+<div class="cmd"><pre><code>kiln render shot1.kiln -o shot1.png
+kiln render shot1.kiln --frames 0..71 -o shot1.mp4</code></pre></div>
+
+<h2>Join shots, titles and music</h2>
+<p>The cut is a text file too, saved as <code>edit.kiln</code>. Each line is one strip. Strips on a higher channel lie on top, and <code>fade_in</code> makes a soft change from one shot to the next.</p>
+<div class="cmd"><pre><code>{{EDIT}}</code></pre></div>
+<div class="cmd"><pre><code>kiln seq render edit.kiln draft.mp4 --mode fast --spp 1
+kiln seq render edit.kiln film.mp4</code></pre></div>
+<p>The first line makes a draft. For this example it took 4 seconds on a Mac mini. The second renders every shot as its file says. Kiln also has speed ramps, freeze frames, wipes, sound that follows a moving object, and knocks made from physics hits.</p>
+
+<h2>Follow a real video</h2>
+<p>Give the agent a clip that has the camera or the light you like. Kiln takes it apart shot by shot and writes down the depth, the camera with its lens and its way, and the colours.</p>
+<div class="cmd"><pre><code>kiln ref real.mp4
+kiln ref real.mp4 vs=film.mp4</code></pre></div>
+<p>The first use downloads 550 MB, the models that measure depth and lens. They run on your computer. The second line compares your film with the clip, frame by frame, and names the worst shot first. Kiln measures the clip. It does not copy pictures from it and does not build the objects for you.</p>
+<figure class="wide"><video muted loop playsinline preload="none" poster="/m/tokyo.webp" src="/m/tokyo-s.mp4" aria-label="The Tokyo film, rendered by Kiln"></video><figcaption>This film follows shots of <a href="https://www.youtube.com/watch?v=AcTym3OESBI">Tokyo, Japan</a> by Around The World 4K. Agents wrote the scripts that build the models. Every picture was rendered by Kiln in 2 to 18 seconds.</figcaption></figure>
+
+<h2>Give your agent the whole workflow</h2>
+<p>The skill <code>kiln-video</code> is one text file. It takes an agent from your idea to the finished film with a shot list, scenes, checks, previews, cut, sound and a last look. The Claude Code plugin has it already. For every other agent there is this line.</p>
+<div class="cmd"><pre><code>npx skills add {{SITE}}</code></pre></div>
+<p>You can <a href="/skill/kiln-video/SKILL.md">read the skill</a> first.</p>
+
+<h2>Time and cost</h2>
+<table>
+<thead><tr><th scope="col">What</th><th scope="col">Measured</th></tr></thead>
+<tbody>
+<tr><th scope="row">One 1080p picture of a furnished room, best quality</th><td>10.45 seconds on a laptop with an RTX 3050 (4 GB)</td></tr>
+<tr><th scope="row">One picture of the Tokyo film, 1920 by 1012</th><td>2 to 18 seconds on a Mac mini (M6)</td></tr>
+<tr><th scope="row">A 30 second film of a squirrel in a forest</th><td>around 3 hours on a Mac mini (M6)</td></tr>
+<tr><th scope="row">Four short videos made by Claude</th><td>267,000 tokens, $0.33 (median of 8 runs)</td></tr>
+</tbody>
+</table>
+<p>The very first render takes some minutes and prints nothing, because the graphics driver compiles the renderer once. <a href="https://github.com/conceptmates/kiln-3d/blob/main/docs/RESULTS.md">How we measured</a></p>
+
+<h2>Which tool for which video</h2>
+<table>
+<thead><tr><th scope="col">You want</th><th scope="col">Use</th></tr></thead>
+<tbody>
+<tr><th scope="row">3D shots, products, rooms, cartoons, physics, made by an agent on your own computer</th><td>Kiln</td></tr>
+<tr><th scope="row">Real-looking people who talk</th><td>A video generator such as Veo, Kling or Runway</td></tr>
+<tr><th scope="row">Charts, captions and app screens in 2D</th><td>Remotion, which makes video from React</td></tr>
+<tr><th scope="row">Maths animations</th><td>Manim</td></tr>
+<tr><th scope="row">3D by hand, with every tool there is</th><td>Blender</td></tr>
+<tr><th scope="row">3D that runs live in a web page</th><td>three.js. Kiln can make the models with <code>kiln export --game</code></td></tr>
+</tbody>
+</table>
+
+<h2>When something looks wrong</h2>
+<table>
+<thead><tr><th scope="col">You see</th><th scope="col">Do this</th></tr></thead>
+<tbody>
+<tr><th scope="row">Grain in soft shadows</th><td>Install Open Image Denoise, then run <code>kiln doctor</code></td></tr>
+<tr><th scope="row">It looks like a computer picture</th><td><code>kiln inspect shot1.kiln what=realism</code> names what looks fake and the line that fixes it</td></tr>
+<tr><th scope="row">Something floats</th><td><code>kiln inspect shot1.kiln what=contacts</code> gives the gap in metres</td></tr>
+<tr><th scope="row">The last change made it worse</th><td><code>kiln edit shot1.kiln undo</code></td></tr>
+</tbody>
+</table>
+</div>
+</main>

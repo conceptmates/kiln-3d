@@ -1,0 +1,61 @@
+<main id="main" class="doc on-paper">
+<h1>A 3D tool your agent can drive</h1>
+<p class="lead">Kiln has an MCP server with six tools and comes with two skills. One explains the tool, the other knows the whole way from an idea to a finished film. One line connects Kiln to Claude Code, Codex, Cursor or any other MCP client. Everything renders on your computer.</p>
+<p class="date">Updated {{DATE_LONG}}</p>
+<div class="doc-body">
+<h2>Connect it</h2>
+<p>Install Kiln once. It needs Rust 1.99 or newer, ffmpeg, and a Mac with Apple silicon or Linux with an NVIDIA RTX card.</p>
+<div class="cmd"><pre><code>cargo install --locked --git https://github.com/conceptmates/kiln-3d kiln-cli</code></pre></div>
+<h3>Claude Code</h3>
+<div class="cmd"><pre><code>claude plugin install kiln --marketplace {{SITE}}/marketplace.json</code></pre></div>
+<p>The plugin connects the six tools and adds two skills, one for the tool and one for whole films. You only want the tools? Use <code>claude mcp add -s user kiln -- kiln mcp</code>.</p>
+<h3>Codex</h3>
+<div class="cmd"><pre><code>codex mcp add kiln -- kiln mcp</code></pre></div>
+<h3>Cursor, Claude Desktop and other MCP clients</h3>
+<p>Add this to the client’s MCP settings.</p>
+<div class="cmd"><pre><code>{"mcpServers": {"kiln": {"command": "kiln", "args": ["mcp"]}}}</code></pre></div>
+<h3>The skills for every agent</h3>
+<p>Every tool is also a shell command, and the skills explain them. This line puts them where your agent looks for skills.</p>
+<div class="cmd"><pre><code>npx skills add {{SITE}}</code></pre></div>
+
+<h2>The six tools</h2>
+<table class="tools wide">
+<thead><tr><th scope="col">Tool</th><th scope="col">What it does</th><th scope="col">In the shell</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>scene</code></th><td>Opens a scene and reads it as text, or only the lines that changed</td><td>read the file</td></tr>
+<tr><th scope="row"><code>edit</code></th><td>Adds, changes and removes things with lines of text. All lines are applied or none. Undo works</td><td><code>kiln edit</code></td></tr>
+<tr><th scope="row"><code>inspect</code></th><td>Measures the scene: sizes, contacts, framing, exposure, and what looks fake</td><td><code>kiln inspect</code></td></tr>
+<tr><th scope="row"><code>render</code></th><td>Draws PNG pictures and MP4 films, fast or in best quality</td><td><code>kiln render</code></td></tr>
+<tr><th scope="row"><code>wait</code></th><td>Waits for a long render, says how far it is, or stops it</td><td>not needed</td></tr>
+<tr><th scope="row"><code>run</code></th><td>Runs a plugin, or a Python snippet in Blender with the scene loaded</td><td><code>kiln-plugin run</code></td></tr>
+</tbody>
+</table>
+
+<h2>What an answer looks like</h2>
+<p>The agent asks how the mug stands and how it sits in the picture.</p>
+<div class="cmd"><pre class="wrap"><code>$ kiln inspect shot1.kiln what=contacts,frame sel=Mug
+@rev 1 f0 cam Cam 42mm 1280x720 right=0.93,-0.36,0 fwd=0.36,0.93,-0.1
+subject Mug: c=60,71 off=+10,+21% fill=0% cut=- pitch=-6° horizon=28%
+! subject off-centre by +10,+21% of the frame: aim the camera at it
+! subject small: fills 0% of the frame; move the camera closer or raise lens
+Mug on Table | frame=0.4% c=59,71 vis=100% dist=2.5</code></pre></div>
+<p>The mug stands on the table and all of it is visible, but it is small and not in the middle of the picture. Lines with <code>!</code> name a problem. The agent knows this without looking at a picture, which saves tokens.</p>
+
+<h2>Your files stay yours</h2>
+<ul>
+<li>A scene is a text file in your folder. An edit changes only the lines it is about and keeps your comments.</li>
+<li>You can change the file while the agent works. It sees your change at its next call.</li>
+<li>A file with a mistake in it is refused with the line number, and never overwritten.</li>
+<li>Kiln renders on your own graphics card and uploads nothing. Your agent may send the pictures it looks at to its own service.</li>
+</ul>
+
+<h2>Things to ask for</h2>
+<ul>
+<li>“Open demo.kiln, put a plant next to the table, check that it stands on the floor, and render it.”</li>
+<li>“Turn model.glb slowly on a dark stand for five seconds and make an MP4.”</li>
+<li>“Make this scene look like early morning and show me three versions.”</li>
+<li>“Here is real.mp4. Move our camera the same way.”</li>
+</ul>
+<p>The <a href="/make-a-video-with-ai/">guide</a> goes from the first line to a film with titles and music.</p>
+</div>
+</main>

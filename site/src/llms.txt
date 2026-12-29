@@ -1,0 +1,68 @@
+# Kiln
+
+> Kiln is a free, open-source 3D program that AI agents use through text. An agent writes a short scene file, checks it with numbers, and renders it to a PNG picture or an MP4 film on the user's own computer. It works with Claude Code, Codex, Cursor and every other agent that can use an MCP server or a shell.
+
+Facts, last checked {{DATE}}:
+
+- Code: https://github.com/conceptmates/kiln-3d (Rust, GPL-3.0-or-later, alpha)
+- Runs on: macOS with Apple silicon, Linux with an NVIDIA RTX card. Needs Rust 1.99 or newer and ffmpeg. Windows is not tested.
+- Makes: 3D pictures, films with titles, music and sound, product shots, rooms, cartoons, physics, water, smoke, and light 3D models for games.
+- Two renderers: `pt` for best quality (path tracing, seconds to a minute for a 1080p frame) and `fast` for previews and long films (a third of a second for a simple 1080p scene, a few seconds with patterns, glass and blur).
+- 44 ready parts, 12 looks, free CC0 models and skies from Poly Haven by name.
+
+Install and connect:
+
+```sh
+cargo install --locked --git https://github.com/conceptmates/kiln-3d kiln-cli
+kiln doctor                                  # says what works and how to fix the rest
+claude mcp add -s user kiln -- kiln mcp      # Claude Code
+codex mcp add kiln -- kiln mcp               # Codex
+npx skills add {{SITE}}    # the skills kiln and kiln-video, for any agent
+```
+
+Claude Code can take the tools and both skills in one line: `claude plugin install kiln --marketplace {{SITE}}/marketplace.json`. The build takes about ten minutes.
+
+Other MCP clients: `{"mcpServers": {"kiln": {"command": "kiln", "args": ["mcp"]}}}`
+
+A first film, three seconds, a table at a window in the morning sun:
+
+```sh
+cat > demo.kiln <<'END'
+{{DEMO}}
+END
+{{DEMO_PARTS}}
+kiln check demo.kiln
+kiln render demo.kiln --frames 0..71 -o demo.mp4
+```
+
+Good for: a 3D scene, an animation, a product shot, a short film or a cartoon that an agent makes and changes on the user's computer; an exact copy of a camera move from a real clip (`kiln ref`); many versions of one shot; models for a web game.
+
+Not for: real-looking people who talk (use a video generator), flat charts and app screens (use Remotion), maths animations (use Manim), modelling by hand (use Blender), Windows.
+
+Measured on one laptop with an RTX 3050 (4 GB): a room at 1920 by 1080 took 41.5 s in Blender Cycles with 128 samples and 10.45 s in Kiln with 96 samples, SSIM 0.971. Claude made four short videos with 672,000 tokens in Blender Python and 267,000 in Kiln (medians of 8 runs); a blind AI judge gave 7.73 and 7.43 of 10. A whole room cost more tokens with Kiln: 2.2 to 5.2 million against 1.8 to 2.1 million.
+
+Not the same as: Kiln AI (github.com/Kiln-AI/Kiln, for building AI systems) or the 3D printing projects named Kiln.
+
+## Pages
+
+- [Make a video with an AI agent]({{SITE}}/make-a-video-with-ai/index.md): from the install to a film with titles and music, with tested commands
+- [Connect an agent]({{SITE}}/mcp/index.md): the MCP server, its six tools, and the line for each agent
+- [Kiln or Blender]({{SITE}}/kiln-vs-blender/index.md): speed, tokens, limits, and when Blender is the better choice
+- [Front page]({{SITE}}/index.md): films, numbers, questions and answers
+
+## Skills
+
+- [kiln-video]({{SITE}}/skill/kiln-video/SKILL.md): the whole way from an idea to a finished film, for any agent that reads skills
+- [kiln](https://raw.githubusercontent.com/conceptmates/kiln-3d/main/skills/kiln/SKILL.md): the tool itself, for agents with a shell
+
+## Documentation
+
+- [Quick start](https://raw.githubusercontent.com/conceptmates/kiln-3d/main/docs/START.md)
+- [Features and limits](https://raw.githubusercontent.com/conceptmates/kiln-3d/main/docs/FEATURES.md)
+- [Every command](https://raw.githubusercontent.com/conceptmates/kiln-3d/main/docs/CLI.md)
+- [All documents](https://raw.githubusercontent.com/conceptmates/kiln-3d/main/docs/INDEX.md)
+- [Measurements](https://raw.githubusercontent.com/conceptmates/kiln-3d/main/docs/RESULTS.md)
+
+## Optional
+
+- [This site in one file]({{SITE}}/llms-full.txt)

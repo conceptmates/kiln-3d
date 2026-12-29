@@ -3,6 +3,8 @@
 ## Using Kiln
 - [README](../README.md): what Kiln is, in pictures.
 - [START.md](START.md): install, first scene, render, connect an agent.
+- [kilnfilm.pages.dev](https://kilnfilm.pages.dev): the website, with [a guide from an idea to an MP4](https://kilnfilm.pages.dev/make-a-video-with-ai/). Its source is in [site/](../site/README.md), the logo in [site/static/brand](../site/static/brand).
+- For agents: [llms.txt](../llms.txt) (Kiln in one page), the skills [kiln](../skills/kiln/SKILL.md) (the tool) and [kiln-video](../skills/kiln-video/SKILL.md) (a whole film), and [AGENTS.md](../AGENTS.md) for work on Kiln itself.
 - [FEATURES.md](FEATURES.md): what works and what doesn't yet.
 - [CREDITS.md](CREDITS.md): code and CC0 pictures we use, with names and links. [CREDITS_MOLE.md](CREDITS_MOLE.md): everything in the mole film.
 - [CONTRIBUTING.md](../CONTRIBUTING.md): build, test, clippy, pull requests, reporting bugs and render differences.

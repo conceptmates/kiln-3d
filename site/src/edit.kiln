@@ -1,0 +1,6 @@
+kiln 1
+seq fps=24 res=1280x720 loudness=-14
+strip s1 scene=shot1.kiln frames=1..72 ch=1
+strip s2 scene=shot2.kiln frames=61..132 ch=2 fade_in=12
+strip t1 text="Breakfast is ready" size=64 color=#ffffff pos=0.64,0.09 frames=80..126 ch=3 fade=8
+sound m1 file=music.wav frames=1..132 vol=0.7 fade_out=24

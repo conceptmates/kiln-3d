@@ -1,0 +1,33 @@
+{
+  "name": "kilnfilm",
+  "description": "Kiln, an open-source 3D and video studio for AI agents",
+  "owner": {
+    "name": "Conceptmates",
+    "url": "https://github.com/conceptmates"
+  },
+  "plugins": [
+    {
+      "name": "kiln",
+      "source": {
+        "source": "archive",
+        "url": "https://kilnfilm.pages.dev/plugin/kiln.zip"
+      },
+      "description": "Make 3D pictures and films from text on your own computer. Connects the Kiln MCP server and adds the whole way from an idea to a finished video.",
+      "version": "0.1.0",
+      "homepage": "https://kilnfilm.pages.dev/",
+      "repository": "https://github.com/conceptmates/kiln-3d",
+      "license": "GPL-3.0-or-later",
+      "keywords": [
+        "video",
+        "3d",
+        "animation",
+        "rendering",
+        "film",
+        "blender",
+        "motion-graphics",
+        "mcp"
+      ],
+      "category": "media"
+    }
+  ]
+}

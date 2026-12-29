@@ -1,0 +1,48 @@
+kiln 1
+scene vase
+timeline fps=24 frames=0..71
+render mode=pt res=1000x1125 spp=40 view=AgX look=contrast
+world color=0,0,0
+cam Cam pos=0,-1.62,0.33 rot=84,0,0 lens=118
+
+code Pot {
+  p = curve([[0.001, 0], [0.052, 0], [0.06, 0.006], [0.098, 0.066], [0.121, 0.136], [0.107, 0.2], [0.062, 0.244], [0.033, 0.272], [0.03, 0.3], [0.039, 0.328], [0.05, 0.339], [0.047, 0.344], [0.034, 0.331], [0.024, 0.3]], 14)
+  obj(Vase, mesh=lathe(p, 200), mat=Clay)
+  fn glaze(u, v) {
+    a = tau*u; k = v*(p.count - 1); j = min(floor(k), p.count - 2); q = mix(p[j], p[j+1], k - j)
+    edge = 0.094 + 0.007*sin(3*a + 1) + 0.005*sin(5*a + 2.2)
+    for d in [[0.35, 0.034], [0.95, 0.014], [1.6, 0.041], [2.15, 0.02], [2.75, 0.03], [3.5, 0.012], [4.05, 0.044], [4.6, 0.022], [5.2, 0.034], [5.85, 0.016]] { e = a - d[0]; e = e - tau*round(e/tau); edge -= d[1]*exp(-(e/0.15)**2) }
+    h = q.y - edge; r = q.x + (h < 0 ? -0.004 : 0.0016*smoothstep(0, 0.004, h) + 0.0024*exp(-((h - 0.007)/0.007)**2))
+    return [r*cos(a), r*sin(a), q.y]
+  }
+  s = surface(glaze, 480, 280); c = []
+  for v in s.verts {
+    a = atan2(v.y, v.x); run = fbm([5*cos(a), 5*sin(a), v.z*5], 5); f = fbm(v*60, 3)
+    blue = mix([0.008, 0.05, 0.16], [0.05, 0.3, 0.42], smoothstep(-0.25, 0.35, run + 0.2*f))
+    c.push(mix(blue, [0.32, 0.12, 0.035], smoothstep(0.316, 0.340, v.z + 0.012*run)))
+  }
+  obj(Glaze, mesh={verts=s.verts, faces=s.faces, colors=c}, mat=Glaze)
+  plane(Table, size=30, pos=[0, 0, 0], mat=Table)
+}
+
+mat Clay {
+  t = frame/71; heat = smoothstep(0.22, 0.46, t)*(1 - smoothstep(0.52, 0.74, t)); n = noise(obj, 30, detail=5)
+  base = mix(#c4bcb0, mix(#a98a66, #7d5c3d, n), smoothstep(0.5, 0.7, t)); rough = 0.92; bump = n*0.0006
+  emit = ramp(heat, #000, 0.3:#5a0600, 0.7:#ff3a04, 1:#ff5a0c); emit_strength = heat*heat*(1.75 - 4.3*obj.z)
+}
+mat Glaze {
+  t = frame/71; heat = smoothstep(0.22, 0.46, t)*(1 - smoothstep(0.52, 0.74, t)); done = smoothstep(0.5, 0.66, t)
+  base = mix(mix(#dedbd4, #c9c4ba, noise(obj, 24, detail=5)), base, done); rough = mix(0.95, 0.1, done); bump = noise(obj, 90, detail=4)*mix(0.0007, 0.0001, done)
+  clearcoat = done; clearcoat_rough = 0.04
+  emit = ramp(heat, #000, 0.3:#5a0600, 0.7:#ff3a04, 1:#ff5a0c); emit_strength = heat*heat*(1.75 - 4.3*obj.z)
+} vcol=true base=1,1,1
+mat Table base=0.012,0.012,0.013 rough=0.28
+
+light Key area power=11 size=0.7,1.5 pos=-1.15,-0.95,1.0 rot=62,0,-50
+light Rim area power=9 size=0.25,1.6 pos=0.95,0.6,0.6 rot=-84,0,-58 color=0.86,0.93,1
+light Edge area power=5 size=0.2,1.4 pos=-0.9,0.8,0.7 rot=-82,0,48 color=1,0.96,0.9
+code Turn frame {
+  Vase.rot.z = frame*1.8; Glaze.rot.z = frame*1.8
+  dim = 1 - 0.88*smoothstep(0.18, 0.4, frame/71) + 0.88*smoothstep(0.56, 0.82, frame/71)
+  Key.power = 11*dim; Rim.power = 9*dim; Edge.power = 5*dim
+}

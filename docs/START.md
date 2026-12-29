@@ -63,9 +63,13 @@ kiln view demo.kiln
 
 ## 4. Let an agent do it
 
+Claude Code gets the six tools and both skills in one line (version 2.1.275 or newer):
+
 ```sh
-claude mcp add -s user kiln -- kiln mcp
+claude plugin install kiln --marketplace https://kilnfilm.pages.dev/marketplace.json
 ```
+
+Only the tools: `claude mcp add -s user kiln -- kiln mcp`. In Codex: `codex mcp add kiln -- kiln mcp`.
 
 Then ask: "Open demo.kiln, put a plant next to the table, check that it stands on the floor, and render it."
 
@@ -75,7 +79,8 @@ agent's next call, and its reply says so. A file that does not parse is refused 
 and a write-protected one is never written.
 
 For other agents, add `{"mcpServers": {"kiln": {"command": "kiln", "args": ["mcp"]}}}` to their MCP settings.
-Agents that only have a shell can use the [Kiln skill](../skills/kiln/SKILL.md): copy `skills/kiln` to `~/.claude/skills/`, or
-where your agent keeps its skills.
+`npx skills add conceptmates/kiln-3d` gives any agent the two skills: [kiln](../skills/kiln/SKILL.md) for the tool and
+[kiln-video](../skills/kiln-video/SKILL.md) for the whole way from an idea to a finished film. They work with a shell alone, too.
+[The same way for people](https://kilnfilm.pages.dev/make-a-video-with-ai/), with every command.
 
 More: [every command](CLI.md), [settings and optional tools](CLI.md#environment), [all docs](INDEX.md).

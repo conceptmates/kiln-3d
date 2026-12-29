@@ -1,6 +1,6 @@
 ---
 name: kiln
-description: Make 3D pictures and films with Kiln, from a short text file and a few shell commands. Use when the user wants a 3D scene, a render, a product shot, an animation, a physics or particle shot, a title, or a 3D video, or gives a video or photo to recreate in 3D, and the `kiln` command is installed.
+description: Make 3D pictures, animations and videos with Kiln, a free and open-source 3D program that agents drive with a short text file and a few shell commands. Use when the user wants a 3D scene, a render, a product shot, an animation, a physics or particle shot, a title, or a 3D video, or gives a video or photo to recreate in 3D. For a whole film with several shots, titles and music use the skill kiln-video.
 ---
 
 # Kiln
@@ -12,7 +12,9 @@ real photos.
 
 ## Before you start
 
-1. `kiln doctor` says what works on this machine and how to fix the rest. No `kiln`? See the README to install it.
+1. `kiln doctor` says what works on this machine and how to fix the rest. No `kiln`? Ask the user, then run
+   `cargo install --locked --git https://github.com/conceptmates/kiln-3d kiln-cli`. It takes about ten minutes and needs
+   Rust 1.99 or newer, ffmpeg, and a Mac with Apple silicon or Linux with an NVIDIA RTX card.
 2. Ask the user once: **best quality or fast?** Best = `render mode=pt` (seconds to a minute a frame). Fast =
    `render mode=fast` (well under a second). No answer: stills in `pt`, long films in `fast`, and say so.
 3. If `kiln --help` lists `guide`, run `kiln guide`: one page, "you want this, use that". Otherwise read the files in
@@ -61,7 +63,9 @@ cam Cam pos=0,-3.4,1.5 rot=77,0,0 lens=40
   (noise, dark corners, rhythm). Look at `vs.jpg` each time, and stop only when the numbers no longer get better.
 - Preview small and fast; render the final once. Say the path of the final file at the end.
 
-## Where to read more (`docs/`)
+## Where to read more
+
+In `docs/` of the repository, or `https://raw.githubusercontent.com/conceptmates/kiln-3d/main/docs/<NAME>.md`:
 
 shapes and motion by code `CODE.md` · parts `PARTS.md` · materials and light `LOOKS.md` · camera `CAMERAS.md` · falling
 things and cloth `PHYSICS.md` · rain, smoke, sparks `PARTICLES.md` · bones `RIG.md` · a video to follow `REF.md` · every command, and

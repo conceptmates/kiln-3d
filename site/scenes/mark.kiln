@@ -1,0 +1,23 @@
+kiln 1
+scene mark
+timeline fps=24 frames=0..0
+render mode=pt res=1024x1024 spp=96 view=AgX look=contrast
+world color=0,0,0
+mat Clay {
+  n = noise(obj, 9, detail=6)
+  sp = smoothstep(0.69, 0.75, noise(obj, 170, detail=2))
+  base = mix(mix(#f6f4ef, #e6e1d8, smoothstep(0.35, 0.7, n)), #4a3a2c, sp*0.8)
+  rough = mix(0.34, 0.55, n); bump = noise(obj, 50, detail=5)*0.0009
+} specular=0.45 clearcoat=0.35 clearcoat_rough=0.16
+mat Fire base=0,0,0 emit=1,0.28,0.04 emit_strength=5
+mat Floor base=0.012,0.012,0.013 rough=0.32 specular=0.5
+geo Mark svg file="../logo/kiln-mark-fine.svg" size=1 depth=0.34 bevel=0.016
+obj Mark pos=0,0,0 rot=0,0,0 mat=Clay
+code Rest {
+  plane(Ground, size=30, pos=[0, 0, 0], mat=Floor)
+  sphere(Ember, r=0.105, pos=[0.0, -0.19, 0.107], mat=Fire)
+}
+light Key area power=170 size=1.6,1.6 pos=-1.3,-3,2.5 rot=55,0,-23 color=1,0.98,0.95
+light Rim area power=30 size=0.5,2.2 pos=1.9,1.3,1.5 rot=-78,0,-56 color=0.86,0.93,1
+cam Cam pos=0.86,-3.3,0.72 rot=85.8,0,15.5 lens=74
+light Glow point power=26 radius=0.112 pos=0,-0.19,0.112 color=1,0.45,0.13

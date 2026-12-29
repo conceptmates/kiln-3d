@@ -1,13 +1,19 @@
 <p align="center">
-  <img src="docs/img/wordmark.svg" alt="Kiln" width="300">
+  <a href="https://kilnfilm.pages.dev"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/wordmark-dark.svg">
+    <img src="docs/img/wordmark.svg" alt="Kiln" width="260">
+  </picture></a>
 </p>
 
 <p align="center">
   <b>An open-source 3D tool that lets AI agents make pictures and films.</b><br>
-  A scene is a text file. The agent writes it, checks it and renders it.
+  A scene is a text file. The agent writes it, checks it and renders it.<br>
+  Works with Claude Code, Codex, Cursor and every other agent that has MCP or a shell.
 </p>
 
 <p align="center">
+  <a href="https://kilnfilm.pages.dev">Website</a> ·
+  <a href="https://kilnfilm.pages.dev/make-a-video-with-ai/">Make a video</a> ·
   <a href="#new-in-this-version">New</a> ·
   <a href="#gallery">Gallery</a> ·
   <a href="#try-it">Try it</a> ·
@@ -42,10 +48,11 @@
 
 ```sh
 cargo install --locked --git https://github.com/conceptmates/kiln-3d kiln-cli
-claude mcp add -s user kiln -- kiln mcp
+claude plugin install kiln --marketplace https://kilnfilm.pages.dev/marketplace.json   # Claude Code
+npx skills add conceptmates/kiln-3d                                                    # Codex, Cursor and others
 ```
 
-Then ask your agent for a picture or a film. Needs Rust 1.99+, ffmpeg, and Linux with an NVIDIA RTX card or a Mac with Apple silicon. **Kiln is alpha.**
+Then ask your agent for a picture or a film: [from an idea to an MP4, step by step](https://kilnfilm.pages.dev/make-a-video-with-ai/). Only the MCP server: `claude mcp add -s user kiln -- kiln mcp`, [other agents](docs/START.md#4-let-an-agent-do-it). Needs Rust 1.99+, ffmpeg, and Linux with an NVIDIA RTX card or a Mac with Apple silicon. **Kiln is alpha.**
 
 ## Blender Cycles | Kiln
 

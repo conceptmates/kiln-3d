@@ -1,12 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="420" height="100" viewBox="0 0 420 100" role="img" aria-label="Kiln">
-  <style>
-    .w { fill: #e8590c; font: 800 92px "Inter", "Segoe UI", "Helvetica Neue", Arial, sans-serif; letter-spacing: -2px; }
-  </style>
-  <defs>
-    <linearGradient id="g" x1="0" x2="1" y1="0" y2="0">
-      <stop offset="0" stop-color="#ff7a18"/><stop offset="1" stop-color="#ffb347"/>
-    </linearGradient>
-  </defs>
-  <text class="w" x="210" y="80" text-anchor="middle">kiln</text>
-  <rect x="150" y="92" width="120" height="5" rx="2.5" fill="url(#g)"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2182 1000"><title>Kiln</title><path fill="#070707" d="M0 1000V400A400 400 0 0 1 230 37.92V412L533.87 23.07A400 400 0 0 1 762.6 231.12L606.02 377.13A400 400 0 0 1 800 720V1000H570V720A170 170 0 0 0 230 720V1000ZM874 300H1104V1000H874ZM1178 0H1408V1000H1178ZM1482 1000V650a350 350 0 0 1 700 0V1000H1952V650a120 120 0 0 0 -240 0V1000Z"/><circle fill="#ff8a2b" cx="989" cy="120" r="120"/></svg>

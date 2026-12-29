@@ -1,0 +1,69 @@
+<main id="main" class="doc on-paper">
+<h1>Kiln or Blender?</h1>
+<p class="lead">Use Blender when a person models by hand or when you need its full editor. Use Kiln when an AI agent makes the picture or the film. In our tests Kiln rendered the same room in a quarter of the time, and Claude needed 60% fewer tokens for four short videos. A whole room cost more tokens with Kiln.</p>
+<p class="date">Updated {{DATE_LONG}}. We make Kiln. All numbers are our own, and the method is <a href="https://github.com/conceptmates/kiln-3d/blob/main/docs/RESULTS.md">written down on GitHub</a>.</p>
+<div class="doc-body">
+<h2>Speed and tokens</h2>
+<table class="wide">
+<thead><tr><th scope="col">Test</th><th scope="col">Blender 5.3.1</th><th scope="col">Kiln</th></tr></thead>
+<tbody>
+<tr><th scope="row">A furnished room, 1920 by 1080, best quality</th><td>41.5 s (Cycles, 128 samples)</td><td>10.45 s (96 samples)</td></tr>
+<tr><th scope="row">A microscope, 1024 by 1024, best quality</th><td>7.4 s (Cycles, 128 samples)</td><td>1.9 s (96 samples)</td></tr>
+<tr><th scope="row">The same microscope, fast renderer</th><td>0.75 s (EEVEE)</td><td>0.19 s (48 samples)</td></tr>
+<tr><th scope="row">Claude makes four short videos, tokens (median of 8 runs)</th><td>672,000</td><td>267,000</td></tr>
+<tr><th scope="row">Price of those tokens</th><td>$1.23</td><td>$0.33</td></tr>
+<tr><th scope="row">Failed runs</th><td>1 of 8</td><td>0 of 8</td></tr>
+<tr><th scope="row">Mark from a blind AI judge</th><td>7.73 of 10</td><td>7.43 of 10</td></tr>
+<tr><th scope="row">Claude builds a whole room, tokens</th><td>1.8 to 2.1 million (2 runs)</td><td>2.2 to 5.2 million (5 runs)</td></tr>
+</tbody>
+</table>
+<p>The pictures come from one laptop with an NVIDIA RTX 3050 (4 GB) and Linux. Both were denoised. The sample counts differ, so the first three rows are not equal work. The likeness of the pictures is 0.971, 0.990 and 0.981 on the SSIM scale, where 1 means identical.</p>
+<figure class="wide"><img src="/m/room.webp" alt="A living room. Blender Cycles drew the left half, Kiln drew the right half." width="1920" height="900" loading="lazy"><figcaption>Blender Cycles drew the left half, Kiln the right half.</figcaption></figure>
+
+<h2>What each one is</h2>
+<table class="wide">
+<thead><tr><th scope="col"></th><th scope="col">Blender</th><th scope="col">Kiln</th></tr></thead>
+<tbody>
+<tr><th scope="row">Made for</th><td>People, with mouse and keyboard</td><td>AI agents, with text</td></tr>
+<tr><th scope="row">A scene is</th><td>A .blend file, which only Blender reads fully</td><td>A text file you can read, compare and keep in Git</td></tr>
+<tr><th scope="row">How an agent works with it</th><td>Python scripts, or an MCP add-on</td><td>Lines of text, through six MCP tools or the shell</td></tr>
+<tr><th scope="row">What the agent gets back</th><td>What the script prints, and pictures</td><td>Numbers for contact, framing and light, often with the line that fixes a problem, and pictures</td></tr>
+<tr><th scope="row">Editor</th><td>Complete</td><td>A live viewer with sliders, keys and undo</td></tr>
+<tr><th scope="row">Sculpting with the mouse</th><td>Yes</td><td>No</td></tr>
+<tr><th scope="row">Physics, cloth, liquid, smoke, particles, bones</th><td>Yes, with far more settings</td><td>Yes</td></tr>
+<tr><th scope="row">Flat cartoon looks</th><td>Strong, with Freestyle and Grease Pencil</td><td>Behind EEVEE, outlines in the fast renderer only</td></tr>
+<tr><th scope="row">Runs on</th><td>Windows, macOS, Linux</td><td>macOS on Apple silicon, Linux with an NVIDIA RTX card</td></tr>
+<tr><th scope="row">Age</th><td>First release in 1994</td><td>Alpha, 2026</td></tr>
+<tr><th scope="row">Price and licence</th><td>Free, GPL</td><td>Free, GPL-3.0-or-later</td></tr>
+</tbody>
+</table>
+
+<h2>When Blender is the better choice</h2>
+<ul>
+<li>You want to model, sculpt or paint with your own hand.</li>
+<li>You work on Windows or on a computer without a supported graphics card.</li>
+<li>Your film has flat cartoon characters or drawn outlines.</li>
+<li>You need an add-on, or a team already works in .blend files.</li>
+<li>You want a program that has been stable for years. Kiln is alpha.</li>
+</ul>
+
+<h2>When Kiln is the better choice</h2>
+<ul>
+<li>An agent does the work and you look at the results.</li>
+<li>You want many versions, or one small change without touching the rest.</li>
+<li>You want to see in Git what changed in a scene.</li>
+<li>You make product shots, rooms, short films or models for a web game.</li>
+</ul>
+
+<h2>You can use both</h2>
+<p>Kiln reads .blend files through Blender, and it can send a scene back to Blender’s own renderers, EEVEE and Cycles.</p>
+<div class="cmd"><pre><code>kiln blender import room.blend -o room.kiln
+kiln render room.kiln --mode blender --engine eevee -o room.png</code></pre></div>
+<p>Kiln also reads glTF, FBX, OBJ, STL, PLY and BVH files without Blender, with <code>kiln import model.glb</code>.</p>
+
+<h2>Try it on one picture</h2>
+<div class="cmd"><pre><code>cargo install --locked --git https://github.com/conceptmates/kiln-3d kiln-cli
+claude mcp add -s user kiln -- kiln mcp</code></pre></div>
+<p>Then ask your agent for a picture you once made in Blender. The <a href="/make-a-video-with-ai/">guide</a> shows the way from there to a film, and <a href="/mcp/">this page</a> has the lines for other agents.</p>
+</div>
+</main>
