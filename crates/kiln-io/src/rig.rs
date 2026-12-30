@@ -295,15 +295,16 @@ impl RigCache {
             .unwrap_or_default();
         let v = match &m.src {
             MeshSrc::Ref(r) => crate::load::mesh_data(a, r).ok().map(|mut d| {
+                let joints = |sk: gltf::Skin| -> Vec<String> { sk.joints().map(|j| j.name().unwrap_or("").to_string()).collect() };
+                // the joints of a mesh that is named by itself, not by its node: those of the node that shows it
+                let mut shown = vec![];
                 let (mut names, bind) = match a.get(&r.file) {
                     Ok(asset) => match crate::glb::resolve(&asset.doc, &r.frag) {
-                        Ok(crate::glb::Frag::Node(i)) => {
-                            let names = asset.doc.nodes().nth(i).and_then(|n| n.skin()).map(|sk| {
-                                sk.joints()
-                                    .map(|j| j.name().unwrap_or("").to_string())
-                                    .collect()
-                            });
-                            (names.unwrap_or_default(), bind_to_world(asset, i))
+                        Ok(crate::glb::Frag::Node(i)) => (asset.doc.nodes().nth(i).and_then(|n| n.skin()).map(joints).unwrap_or_default(), bind_to_world(asset, i)),
+                        Ok(crate::glb::Frag::Mesh(i)) => {
+                            let node = asset.doc.nodes().find(|n| n.skin().is_some() && n.mesh().is_some_and(|m| m.index() == i));
+                            shown = node.and_then(|n| n.skin()).map(joints).unwrap_or_default();
+                            (vec![], None)
                         }
                         _ => (vec![], None),
                     },
@@ -321,6 +322,9 @@ impl RigCache {
                             .map(|o| o.name.clone())
                             .collect();
                     }
+                }
+                if names.is_empty() {
+                    names = shown;
                 }
                 if let Some(b) = bind {
                     let to_local = to_rig(&math::mat4_mul(

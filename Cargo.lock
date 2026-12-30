@@ -1413,7 +1413,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kiln-bridge"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "gltf",
  "kiln-comp",
@@ -1430,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-check"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "jolteon-cpu",
  "jolteon-ir",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "kiln-bridge",
  "kiln-code",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-code"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "kiln-ir",
  "kiln-lang",
@@ -1483,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-comp"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "jolteon-gpu",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-curves"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "i_overlay",
  "i_triangle",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-cycles"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "exr",
  "gltf",
@@ -1524,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-depth"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "rayon",
  "sha2",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-files"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "exr",
  "flate2",
@@ -1544,14 +1544,14 @@ dependencies = [
 
 [[package]]
 name = "kiln-fluid"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "kiln-geo"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "kiln-curves",
  "kiln-ir",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-io"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "flate2",
  "gltf",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-ir"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-lang"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "kiln-comp",
  "kiln-geo",
@@ -1615,14 +1615,14 @@ dependencies = [
 
 [[package]]
 name = "kiln-mat"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "kiln-ir",
 ]
 
 [[package]]
 name = "kiln-mcp"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "image",
  "jpeg-encoder",
@@ -1638,6 +1638,7 @@ dependencies = [
  "kiln-mat",
  "kiln-oracle",
  "kiln-parts",
+ "kiln-people",
  "kiln-phys",
  "kiln-plugin",
  "kiln-ref",
@@ -1653,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-oracle"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "kiln-io",
  "kiln-ir",
@@ -1663,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-parts"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "kiln-geo",
  "kiln-io",
@@ -1678,8 +1679,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-people"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "jpeg-encoder",
+ "kiln-depth",
+ "kiln-io",
+ "kiln-ir",
+ "png 0.18.1",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "kiln-phys"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "half",
  "kiln-io",
@@ -1693,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-plugin"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "kiln-io",
  "kiln-ir",
@@ -1710,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-ref"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "jpeg-encoder",
  "kiln-check",
@@ -1727,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-render"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "gltf",
  "image",
@@ -1750,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-rig"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "kiln-skip",
  "serde_json",
@@ -1758,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-seq"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -1779,11 +1794,11 @@ dependencies = [
 
 [[package]]
 name = "kiln-skip"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "kiln-track"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "kiln-ir",
  "kiln-lang",
@@ -1793,14 +1808,14 @@ dependencies = [
 
 [[package]]
 name = "kiln-tune"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "png 0.18.1",
 ]
 
 [[package]]
 name = "kiln-viewer"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "font8x8",
  "jolteon-ir",
@@ -1819,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-water"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "rayon",
 ]

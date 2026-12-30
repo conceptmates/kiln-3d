@@ -9,6 +9,8 @@ shells that overlap (cushions on a base, leaves on stems), so they are not water
 They need no Blender and no hand-written geometry. Geometry comes from the vendored Sculta kernel
 (`vendor/sculta`, see its `KILN_PATCHES.md`).
 
+People are a part of their own, `add part=person`: [PEOPLE.md](PEOPLE.md).
+
 ## Conventions
 - **Space:** metres, Z-up, front faces **-Y**. The origin is the bottom centre, so a part sits on z=0 and
   `--at x,y,z` puts it on a surface at height z.

@@ -9,6 +9,8 @@ files keep their GPL-2.0-or-later notice. The skin layout follows Blender's bund
 (Apache-2.0).
 No dependencies (serde_json for tests only, MIT OR Apache-2.0).
 
+A person with bones, skin and clothes is one line: `add part=person` ([PEOPLE.md](PEOPLE.md)).
+
 ## What scenes use (survey, 2026-12-21)
 
 Blender 5.3 headless over 49 .blend files (baseline, agent-test starts and runs, 10 third-party

@@ -20,7 +20,7 @@ pub struct File {
     pub bytes: u64,
     pub sha: &'static str,
     /// The one file of an archive that is kept.
-    inside: Option<&'static str>,
+    pub inside: Option<&'static str>,
 }
 
 /// What is asked of a picture.
@@ -185,7 +185,8 @@ pub fn fetch(f: &File, say: &mut dyn FnMut(u64)) -> Result<(), String> {
     fetch_to(f, &folder()?, say)
 }
 
-fn fetch_to(f: &File, dir: &Path, say: &mut dyn FnMut(u64)) -> Result<(), String> {
+/// [`fetch`] into a folder of your own.
+pub fn fetch_to(f: &File, dir: &Path, say: &mut dyn FnMut(u64)) -> Result<(), String> {
     let to = dir.join(f.name);
     if to.is_file() {
         return Ok(());

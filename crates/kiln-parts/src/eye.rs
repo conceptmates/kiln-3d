@@ -120,12 +120,13 @@ fn sheet(
     }
 }
 
-/// Colours of an iris: outer part, inner ring, fibres.
+/// Colours of an iris: outer part, inner ring, fibres. Blue, green and brown are those of people as measured (Edwards and
+/// others 2016): much greyer than the word says, beside skin they look strong enough.
 fn look(name: &str) -> [P3; 3] {
     match name {
         "hazel" => [[0.13, 0.12, 0.04], [0.24, 0.11, 0.03], [0.30, 0.24, 0.09]],
-        "green" => [[0.08, 0.15, 0.07], [0.20, 0.17, 0.05], [0.24, 0.34, 0.16]],
-        "blue" => [[0.09, 0.18, 0.34], [0.22, 0.24, 0.22], [0.36, 0.50, 0.66]],
+        "green" => [[0.115, 0.135, 0.085], [0.20, 0.16, 0.075], [0.29, 0.32, 0.21]],
+        "blue" => [[0.135, 0.17, 0.205], [0.24, 0.225, 0.185], [0.37, 0.43, 0.48]],
         "grey" => [[0.17, 0.20, 0.23], [0.25, 0.24, 0.21], [0.44, 0.49, 0.53]],
         "amber" => [[0.46, 0.20, 0.02], [0.60, 0.34, 0.04], [0.80, 0.50, 0.08]],
         "black" => [
@@ -134,9 +135,9 @@ fn look(name: &str) -> [P3; 3] {
             [0.05, 0.032, 0.022],
         ],
         _ => [
-            [0.17, 0.072, 0.026],
-            [0.25, 0.115, 0.04],
-            [0.38, 0.20, 0.085],
+            [0.115, 0.055, 0.029],
+            [0.18, 0.092, 0.045],
+            [0.28, 0.16, 0.085],
         ],
     }
 }
@@ -211,14 +212,16 @@ pub(crate) fn eye(p: &Params, b: &mut B) -> Result<(), String> {
         // v: 0 rim to 1 hole
         let s = 1.0 - v;
         let r = edge * mix(r0, 1.0, s);
-        let warp = u + 0.004 * (s * 11.0 + 6.0 * ring(u, 9, seed)).sin();
-        let f = 0.6 * ring(warp, 96, seed ^ 5) + 0.4 * ring(warp, 210, seed ^ 6);
+        // hundreds of fibres, each wanders a little on its way out, and fine ones lie between the strong
+        let way = |k: f64, n: usize| u + 0.0022 * (s * k + 6.0 * ring(u, n, seed)).sin();
+        let (warp, thin) = (way(7.0, 9), way(9.0, 13));
+        let f = 0.55 * ring(warp, 128, seed ^ 5) + 0.45 * ring(thin, 250, seed ^ 6);
         let z =
             flat - sunk + 0.035 * edge * (1.0 - s) + 0.012 * edge * f * ss(0.0, 0.2, v) * (1.0 - v);
         // a brighter ring around the pupil with a ragged edge
         let near = 1.0 - ss(0.22, 0.42 + 0.10 * ring(u, 40, seed ^ 7), s);
         let mut c = mix3(outer, inner, near);
-        c = mix3(c, fibre, ss(0.05, 0.75, f) * 0.8);
+        c = mix3(c, fibre, ss(-0.25, 0.7, f) * (0.65 + 0.25 * ring(u, 23, seed ^ 9)));
         let crypt =
             ss(0.45, 0.85, ring(warp, 17, seed ^ 8)) * ss(0.25, 0.4, s) * (1.0 - ss(0.5, 0.75, s));
         c = mix3(c, outer.map(|x| x * 0.45), crypt * 0.7);
@@ -230,7 +233,7 @@ pub(crate) fn eye(p: &Params, b: &mut B) -> Result<(), String> {
     };
     sheet(
         &mut m,
-        [[256, 72, 28][lod], [18, 7, 3][lod]],
+        [[512, 72, 28][lod], [24, 7, 3][lod]],
         slot,
         true,
         &iris,
@@ -425,6 +428,6 @@ mod tests {
             let m = make("eye", &kv(&format!("detail={d}"))).expect(d).mesh;
             m.faces.iter().map(|f| f.verts.len() - 2).sum::<usize>()
         });
-        assert!(n[0] < 42_000 && n[1] * 4 < n[0] && n[2] * 3 < n[1], "{n:?}");
+        assert!(n[0] < 50_000 && n[1] * 4 < n[0] && n[2] * 3 < n[1], "{n:?}");
     }
 }

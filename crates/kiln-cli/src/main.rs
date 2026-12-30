@@ -425,8 +425,8 @@ fn cmd_check(a: &Args) -> Result<ExitCode, String> {
             }
         }
         for o in &s.objects {
-            for (i, r) in o.strands.iter().enumerate().filter_map(|(i, x)| Some((i, x.map.as_ref()?))) {
-                if let Err(e) = kiln_io::mask::Mask::load(&mut assets, r) {
+            for (i, x) in o.strands.iter().enumerate() {
+                if let Err(e) = kiln_io::hair::ready(&mut assets, x) {
                     errs.push(("strands", &o.name, i, e));
                 }
             }
@@ -582,7 +582,7 @@ fn cmd_info(a: &Args) -> Result<ExitCode, String> {
                 .iter()
                 .flat_map(|m| m.tex.iter().map(|t| t.src.file.clone())),
         )
-        .chain(s.objects.iter().flat_map(|o| &o.strands).filter_map(|x| Some(x.map.as_ref()?.file.clone())))
+        .chain(s.objects.iter().flat_map(|o| &o.strands).flat_map(|x| [&x.map, &x.guides].into_iter().flatten().map(|r| r.file.clone())))
         .collect();
     files.sort();
     files.dedup();

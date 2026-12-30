@@ -64,8 +64,9 @@ Then ask your agent for a picture or a film: [from an idea to an MP4, step by st
 
 ## New in this version
 
-29 December 2026.
+**Version 0.1.0**, 30 December 2026.
 
+- **People:** [one line](docs/PEOPLE.md) makes a grown person with skin, hair, clothes and bones, one more line lets them walk. The bodies come from Google's open model [GNM](docs/CREDITS.md).
 - **The sea:** [one line](docs/WATER.md) makes an ocean to the horizon, one more line a big breaking wave with foam and spray. Boats and boards float on it and leave a wake.
 - **A real film to follow:** [`kiln ref`](docs/REF.md) takes your reference video apart shot by shot: a depth map, the camera with its way and lens, a colour graph. Then it holds your render against it, every frame and every pixel, worst shot first: outlines, lens, depth, colours, film noise, and what to change. One line, `cam Cam1 like=real.mp4`, puts your camera where the real one stood. A drawn film (anime, cartoon) it makes again in 3D by itself, with the same faces and colours: [`kiln ref clip.mp4 trace`](docs/REF.md#a-drawn-film-again-with-the-same-faces).
 - **Files for games:** [`kiln export --game`](docs/CLI.md#a-file-for-a-game-engine) writes one light file for a game engine or a web page: few draw calls, lighter meshes for far away, shapes to bump into, all light painted on if you like. Opened in Godot, three.js and Babylon.js so far.
@@ -93,6 +94,12 @@ Best quality (`pt` with [Open Image Denoise](docs/START.md#1-install)) unless it
 <a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/mole_4k.jpg"><img src="docs/img/mole.jpg" alt="A young mole with round glasses and a green woollen pullover laughs, rendered by Kiln" width="100%"></a>
 
 *One frame from the work on the mole film ([HD](https://github.com/conceptmates/kiln-3d/releases/download/videos-1/mole.mp4), [4K](https://github.com/conceptmates/kiln-3d/releases/download/videos-1/mole_4k.mp4)), our remake of [a short film by @rezaistudio](https://x.com/rezaistudio/status/2123758967109362147). Path traced in 4K, 42 s on a Mac mini (M6). Head, fur, pullover and glasses are made by our own scripts. [Credits of the film](docs/CREDITS_MOLE.md)*
+
+### People
+
+<a href="https://github.com/conceptmates/kiln-3d/releases/download/videos-1/people.mp4"><img src="docs/img/people_loop.webp" alt="Six people walk past a sunlit wall, one of them runs" width="100%"></a>
+
+*Six people, one line each: `add part=person name=Eva age=45 hair=long,red top=sweater,green`. Nobody here exists: the bodies come from Google's open model [GNM](docs/CREDITS.md), clothes, shoes and hair are made by Kiln. [How it works](docs/PEOPLE.md)*
 
 ### Water
 

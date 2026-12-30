@@ -30,6 +30,7 @@ pub(super) fn line(st: &St, names: &Names, acc: &mut Acc, errs: &mut Vec<Error>)
     extra_pos(st, 1, errs, "strands <obj> count=20000 length=0.05 width=0.0005 ...");
     let mut c = C::new(st, names, errs);
     let d = Strands::default();
+    let idle = ["length", "up", "lean", "droop"].into_iter().find(|k| c.has("guides") && c.has(k));
     let mut num = |k: &str, lo: f32, hi: f32, d: f32| phys::within(&mut c, k, lo, hi).unwrap_or(d);
     let mut x = Strands {
         length: num("length", 1e-5, 1e4, d.length),
@@ -67,6 +68,11 @@ pub(super) fn line(st: &St, names: &Names, acc: &mut Acc, errs: &mut Vec<Error>)
         true => AssetRef::parse(&format!("tex/{n}.png")),
         false => AssetRef::parse(&n),
     });
+    x.guides = c.text("guides").map(|n| AssetRef::parse(&n));
+    if let Some(k) = idle {
+        let hint = "with guides= leave out length= up= lean= droop=; random= cuts strands shorter, spread= tilts them";
+        c.errs.push(Error::new(st.no, st.kw_col, format!("{k}= does nothing here: the guides bring length and direction"), hint));
+    }
     x.lean = c.v3("lean").unwrap_or(d.lean);
     x.seed = c.int("seed").map_or(0, |v| v as u32);
     if let Some(v) = c.nums("near") {
@@ -128,6 +134,9 @@ pub(crate) fn print(s: &Scene) -> String {
             }
             if let Some(m) = &x.map {
                 t += &format!(" map={}", quote(&m.to_string()));
+            }
+            if let Some(m) = &x.guides {
+                t += &format!(" guides={}", quote(&m.to_string()));
             }
             if x.lean != d.lean {
                 t += &format!(" lean={}", x.lean.map(fmt_f32).join(","));

@@ -7,7 +7,7 @@ members = ["crates/*"]
 exclude = ["vendor/jolteon", "vendor/sculta"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.99"
@@ -18,6 +18,7 @@ kiln-parts = { opt-level = 3 }
 kiln-phys = { opt-level = 3 }
 kiln-fluid = { opt-level = 3 }
 kiln-water = { opt-level = 3 }
+kiln-people = { opt-level = 3 }
 kiln-ir = { opt-level = 3 }
 rapier3d-f64 = { opt-level = 3 }
 parry3d-f64 = { opt-level = 3 }

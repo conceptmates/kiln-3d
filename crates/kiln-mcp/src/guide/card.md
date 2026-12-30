@@ -39,6 +39,7 @@ film look: render look=cinematic; comp Edge vignette amount=0.2
 camera move: move Cam push of=Hero by=0.25
 cuts: shot a frames=1..48 cam=Wide
 move a thing: key Box frame=24 pos=2,0,0; clip, track
+person: add part=person name=Mia body=woman hair=bob ..; move Mia walk by=4
 figure: add part=biped_rig; fit, bind, pose, ik, bone, skin
 look at: con Head track_to target=Hero track=-y
 fall: body Ball active bounce=0.5; body Floor passive; physics

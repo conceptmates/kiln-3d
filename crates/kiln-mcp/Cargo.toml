@@ -43,6 +43,7 @@ kiln-comp = { path = "../kiln-comp", default-features = false }
 kiln-plugin = { path = "../kiln-plugin", optional = true }
 # parts catalog: `edit add part=<name> k=v at=x,y,z` (docs/PARTS.md)
 kiln-parts = { path = "../kiln-parts" }
+kiln-people = { path = "../kiln-people" }
 # inspect what=realism / what=looks, edit fix= ignore= add look= (docs/CHECK.md)
 kiln-check = { path = "../kiln-check" }
 # inspect what=ref: a real film taken apart, a render held against it (docs/REF.md)

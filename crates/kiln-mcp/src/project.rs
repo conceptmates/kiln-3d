@@ -1694,6 +1694,7 @@ impl Project {
                             }
                             vec![e.at(*no, 1)]
                         })?;
+                        notes.extend(crate::people::note(&s, &name));
                         added.push(name);
                     }
                     // lines about a model that waits itself come after it
@@ -2838,11 +2839,15 @@ impl Project {
             let afloat = crate::view::sea_below(&after, &ga, ia, &sa).is_some();
             // a card, a glowing panel: nobody sees that it hangs in the air
             let helper = after.object(ga.insts[ia].id).is_some_and(|o| !o.camera);
+            // hair, skin and clothes of one person lie on each other as they were made
+            let one = |j: usize| crate::people::one(&after, ga.insts[ia].id, ga.insts[j].id);
+            let worn = matches!(sa, Support::Floats(j, _) | Support::Sunk(j, _) if one(j));
             if !matches!(sa, Support::On(_) | Support::Hangs(..))
                 && !assembly
                 && !ground
                 && !afloat
                 && !helper
+                && !worn
                 && !same_support(&ga, &sa, &gb, sb.as_ref())
             {
                 let kind = match sa {
@@ -2867,7 +2872,7 @@ impl Project {
             let new: Vec<(usize, f32)> = oracle::intersections(&ga, ia)
                 .into_iter()
                 .filter(|(j, _)| {
-                    !old.contains(&ga.insts[*j].name) && Some(*j) != sunk_in && !own(*j)
+                    !old.contains(&ga.insts[*j].name) && Some(*j) != sunk_in && !own(*j) && !one(*j)
                 })
                 .collect();
             if !new.is_empty() {
@@ -4189,29 +4194,41 @@ fn after_adds(s: Scene, late: &[(usize, String)], stmts: &[(usize, String)]) -> 
     kiln_lang::parse(&kiln_lang::code::unfold(&txt.join("\n"))).map_err(|es| es.iter().map(|e| map_err(e, &lines, stmts)).collect())
 }
 
-/// `s` with statement lines merged in (known names change only the keys given), re-parsed.
-fn upsert(s: &Scene, new: &[String]) -> Result<Scene, ToolError> {
-    let txt = kiln_lang::print(s);
-    let mut lines: Vec<String> = kiln_lang::code::fold(&txt)
-        .lines()
-        .map(str::to_string)
-        .collect();
-    for l in new {
-        let k = text::key(&text::tokens(l));
-        match lines
-            .iter()
-            .position(|x| k.is_some() && text::key(&text::tokens(x)) == k)
-        {
-            Some(i) => {
-                lines[i] = text::merge(&lines[i], l).map_err(|m| ToolError::new("E_EDIT", m, ""))?
-            }
-            None => lines.push(l.clone()),
-        }
-    }
+/// What a line is about, to find it again. A coat of hair has no key of its own, as a thing can have several: it goes by
+/// the thing and its place on it.
+pub(crate) fn about(l: &str) -> Option<String> {
+    let key = text::key(&text::tokens(l)).map(|k| format!("{k:?}"));
+    key.or_else(|| kiln_lang::keys::part(l).filter(|p| p.0 == "strands").map(|p| format!("{p:?}")))
+}
+
+/// `s` with its lines changed by `f`, re-parsed.
+pub(crate) fn rewrite(s: &Scene, f: impl FnOnce(&mut Vec<String>) -> Result<(), ToolError>) -> Result<Scene, ToolError> {
+    let mut lines: Vec<String> = kiln_lang::code::fold(&kiln_lang::print(s)).lines().map(str::to_string).collect();
+    f(&mut lines)?;
     kiln_lang::parse(&kiln_lang::code::unfold(&lines.join("\n"))).map_err(|es| {
         let e = &es[0];
         ToolError::new("E_PARSE", e.msg.clone(), e.hint.clone())
     })
+}
+
+/// Statement lines merged into `lines`: known names change only the keys given.
+pub(crate) fn merge_in(lines: &mut Vec<String>, new: &[String]) -> Result<(), ToolError> {
+    let mut at: HashMap<String, usize> = lines.iter().enumerate().rev().filter_map(|(i, l)| Some((about(l)?, i))).collect();
+    for l in new {
+        let a = about(l);
+        if let Some(i) = a.as_ref().and_then(|a| at.get(a)) {
+            lines[*i] = text::merge(&lines[*i], l).map_err(|m| ToolError::new("E_EDIT", m, ""))?;
+        } else {
+            at.extend(a.map(|a| (a, lines.len())));
+            lines.push(l.clone());
+        }
+    }
+    Ok(())
+}
+
+/// `s` with statement lines merged in (known names change only the keys given), re-parsed.
+pub(crate) fn upsert(s: &Scene, new: &[String]) -> Result<Scene, ToolError> {
+    rewrite(s, |lines| merge_in(lines, new))
 }
 
 /// What the lines of `o` say for the property group `g`; empty when keys of it have nothing to override.

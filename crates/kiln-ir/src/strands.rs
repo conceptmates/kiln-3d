@@ -21,6 +21,39 @@ use crate::{AssetRef, Id};
 
 type V3 = [f32; 3];
 
+/// Curves that strands follow (`guides=bob.hair`), in the object's space, root first: a hairstyle.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Guides {
+    /// The points of all curves, one curve after the other.
+    pub points: Vec<V3>,
+    /// Where each curve ends in `points`.
+    pub ends: Vec<u32>,
+}
+
+impl Guides {
+    /// One more curve.
+    pub fn push(&mut self, curve: &[V3]) {
+        self.points.extend(curve);
+        self.ends.push(self.points.len() as u32);
+    }
+
+    /// The curves one by one.
+    ///
+    /// ```
+    /// let mut g = kiln_ir::strands::Guides::default();
+    /// g.push(&[[0.0; 3], [0.0, 0.0, 1.0]]);
+    /// g.push(&[[1.0, 0.0, 0.0]]);
+    /// assert_eq!(g.curves().map(|c| c.len()).collect::<Vec<_>>(), [2, 1]);
+    /// ```
+    pub fn curves(&self) -> impl Iterator<Item = &[V3]> + '_ {
+        let mut from = 0;
+        self.ends.iter().map(move |&e| {
+            let to = (e as usize).clamp(from, self.points.len());
+            &self.points[std::mem::replace(&mut from, to)..to]
+        })
+    }
+}
+
 /// How strands grow on an object's surface (lengths in metres in the scene, whatever the object's scale).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,6 +70,12 @@ pub struct Strands {
     pub blade: bool,
     /// Grey image over the object's UVs that thins the strands out: white = all of them, black = none.
     pub map: Option<AssetRef>,
+    /// A file of curves the strands follow: their length and way come from there, not from `length`, `up`, `lean` and
+    /// `droop`.
+    pub guides: Option<AssetRef>,
+    /// What stands in that file, set by whoever grows the strands (`kiln_io::hair::ready`); never written to a scene.
+    #[serde(skip)]
+    pub comb: Option<Arc<Guides>>,
     /// Straight pieces per strand, 2..=15.
     pub segs: u32,
     /// Share of the length that varies from strand to strand, 0..1.
@@ -91,6 +130,8 @@ impl Default for Strands {
             mat: None,
             blade: false,
             map: None,
+            guides: None,
+            comb: None,
             segs: 5,
             length_random: 0.3,
             up: 0.0,
@@ -357,7 +398,12 @@ pub fn grow_scaled(s: &Strands, skin: &Skin, scale: V3, density: &(dyn Fn([f32; 
             n.map(|v| v / l)
         })
         .collect();
-    let mut g = grow(s, &Skin { positions: &positions, normals: &normals, ..*skin }, density);
+    let sized = s.comb.as_ref().map(|c| {
+        let points = c.points.iter().map(|p| std::array::from_fn(|a| p[a] * k[a])).collect();
+        Strands { comb: Some(Arc::new(Guides { points, ends: c.ends.clone() })), ..s.clone() }
+    });
+    let mut g = grow(sized.as_ref().unwrap_or(s), &Skin { positions: &positions, normals: &normals, ..*skin }, density);
+
     on_cores(g.points.chunks_mut(16 * PART), |_, c| c.iter_mut().for_each(|p| (0..3).for_each(|a| p[a] /= k[a])));
     g.roots.iter_mut().for_each(|r| r.width /= mean(k));
     g.scale = k;
@@ -480,6 +526,9 @@ pub fn grow(s: &Strands, skin: &Skin, density: &(dyn Fn([f32; 2]) -> f32 + Sync)
     // Every strand on its own first.
     out.points = vec![[0.0; 3]; n * (segs + 1)];
     let mut len = vec![0.0f32; n];
+    let comb = s.comb.as_ref().and_then(|g| Comb::new(g, segs + 1));
+    // where along a strand its points stand
+    let knots = comb.as_ref().map_or_else(|| (0..=segs).map(|k| k as f32 / segs as f32).collect(), |c| c.knots.clone());
     let step = |c: &mut [V3], i: usize, len: &mut f32, r: &mut Root| {
         let i = i as u32;
         let (p, nrm) = at_root[i as usize];
@@ -491,22 +540,39 @@ pub fn grow(s: &Strands, skin: &Skin, density: &(dyn Fn([f32; 2]) -> f32 + Sync)
             r.shade *= 1.25;
             r.width *= 0.6;
         }
+        // On guides: the share of their length this strand has, and what they make of it.
+        let cut = if guard { 1.0 } else { 1.0 - s.length_random.clamp(0.0, 1.0) * rnd(i, seed ^ 6) };
+        let teeth = comb.as_ref().map(|c| (c, c.near(p)));
+        if let Some((c, t)) = &teeth {
+            l = cut * c.length(t);
+        }
         *len = l;
+
         let (u, v) = across(nrm);
         let a = std::f32::consts::TAU * rnd(i, seed ^ 8);
         let tilt = s.spread * rnd(i, seed ^ 9).sqrt();
         let mut d = add(add([0.0; 3], nrm, 1.0 - s.up), [0.0, 0.0, 1.0], s.up);
-        d = add(add(add(d, s.lean, 1.0), u, tilt * a.cos()), v, tilt * a.sin());
+        let lay = add(add([0.0; 3], u, tilt * a.cos()), v, tilt * a.sin());
+        d = add(add(d, s.lean, 1.0), lay, 1.0);
         d = unit(d, nrm);
         let phase = std::f32::consts::TAU * rnd(i, seed ^ 10);
         let wave = [1.0, 2.3].map(|f| (f, std::f32::consts::TAU * rnd(i, seed ^ (11 + f as u32)), std::f32::consts::TAU * rnd(i, seed ^ (15 + f as u32))));
         let mut q = p;
+        let mut from = [0.0; 3];
         c[0] = p;
         #[allow(clippy::needless_range_loop)] // k is the place along the strand too
         for k in 1..=segs {
-            let t = k as f32 / segs as f32;
-            let bend = unit(add(d, [0.0, 0.0, -1.0], s.droop * t * t), d);
-            q = add(q, bend, l / segs as f32);
+            let t = knots[k];
+            let bend = if let Some((c, w)) = &teeth {
+                let to = c.at(w, t * cut);
+                let way = unit(sub(to, from), nrm);
+                (from, q) = (to, add(add(p, to, 1.0), lay, l * t));
+                way
+            } else {
+                let way = unit(add(d, [0.0, 0.0, -1.0], s.droop * t * t), d);
+                q = add(q, way, l / segs as f32);
+                way
+            };
             let (u, v) = across(bend);
             let mut o = q;
             if s.frizz > 0.0 {
@@ -529,11 +595,197 @@ pub fn grow(s: &Strands, skin: &Skin, density: &(dyn Fn([f32; 2]) -> f32 + Sync)
         }
     });
     if s.clump > 0.0 && n > 2 {
-        let size = if s.clump_size > 0.0 { s.clump_size } else { s.length * 5.0 / 12.0 };
-        clump(&mut out, &at_root, &len, size, s.clump.min(1.0), s.vary * 0.5, seed ^ 21);
-        clump(&mut out, &at_root, &len, size / 2.6, 0.5 * s.clump.min(1.0), 0.0, seed ^ 22);
+        let size = match s.clump_size {
+            c if c > 0.0 => c,
+            _ if comb.is_some() => 0.01, // the locks of a head
+            _ => s.length * 5.0 / 12.0,
+        };
+
+        clump(&mut out, &at_root, &len, &knots, size, s.clump.min(1.0), s.vary * 0.5, seed ^ 21, comb.is_some());
+        clump(&mut out, &at_root, &len, &knots, size / 2.6, 0.5 * s.clump.min(1.0), 0.0, seed ^ 22, comb.is_some());
     }
     out
+}
+
+/// Guide curves ready for use: as many points each as a strand has, from the root on, found by where they stand.
+/// The points stand closer where the guides bend, so a few straight pieces lie well on a head.
+struct Comb {
+    w: usize,
+    /// Where along a strand its points stand, 0..1.
+    knots: Vec<f32>,
+    /// From the root of each curve.
+    points: Vec<V3>,
+    len: Vec<f32>,
+    roots: Vec<V3>,
+    size: f32,
+    cells: std::collections::HashMap<(i32, i32, i32), Vec<u32>, std::hash::BuildHasherDefault<Mix>>,
+}
+
+/// So many guides shape one strand at most: which, and how much each.
+type Teeth = [(u32, f32); 5];
+
+impl Comb {
+    fn new(g: &Guides, w: usize) -> Option<Comb> {
+        let mut c = Comb { w, knots: knots(g, w - 1), points: vec![], len: vec![], roots: vec![], size: 0.0, cells: Default::default() };
+        for curve in g.curves().filter(|c| c.len() > 1 && c.iter().flatten().all(|v| v.is_finite())) {
+            let mut way = vec![0.0f32];
+            for k in 1..curve.len() {
+                let d = sub(curve[k], curve[k - 1]);
+                way.push(way[k - 1] + dot(d, d).sqrt());
+            }
+            let l = way[curve.len() - 1];
+            if l <= 0.0 {
+                continue;
+            }
+            let mut k = 0;
+            for x in &c.knots {
+                let x = l * x;
+                while k + 2 < curve.len() && way[k + 1] < x {
+                    k += 1;
+                }
+                let part = ((x - way[k]) / (way[k + 1] - way[k]).max(1e-20)).clamp(0.0, 1.0);
+                c.points.push(sub(add(curve[k], sub(curve[k + 1], curve[k]), part), curve[0]));
+            }
+            c.len.push(l);
+            c.roots.push(curve[0]);
+        }
+        let first = *c.roots.first()?;
+        let end = |f: fn(f32, f32) -> f32| c.roots.iter().fold(first, |a, r| std::array::from_fn(|k| f(a[k], r[k])));
+        let box_ = sub(end(f32::max), end(f32::min));
+        c.size = (dot(box_, box_).sqrt() / (c.roots.len() as f32).sqrt()).max(1e-6);
+        for (i, r) in c.roots.iter().enumerate() {
+            c.cells.entry(cell(*r, c.size)).or_default().push(i as u32);
+        }
+        Some(c)
+    }
+
+    /// The guides around `p`, the nearest first. One that runs quite another way than the nearest has no say: hair falls
+    /// to one side of a parting or to the other.
+    fn near(&self, p: V3) -> Teeth {
+        const N: usize = 5;
+        let mut best = [(f32::MAX, u32::MAX); N];
+        let take = |i: u32, best: &mut [(f32, u32); N]| {
+            let d = sub(self.roots[i as usize], p);
+            let d = dot(d, d);
+            if d < best[N - 1].0 {
+                let at = best.partition_point(|b| b.0 <= d);
+                best[at..].rotate_right(1);
+                best[at] = (d, i);
+            }
+        };
+        let (x, y, z) = cell(p, self.size);
+        for r in 0..=8i32 {
+            for a in -r..=r {
+                for b in -r..=r {
+                    let rim = a.abs() == r || b.abs() == r;
+                    for c in (-r..=r).step_by(if rim { 1 } else { (2 * r).max(1) as usize }) {
+                        self.cells.get(&(x + a, y + b, z + c)).into_iter().flatten().for_each(|i| take(*i, &mut best));
+                    }
+                }
+            }
+            if best[N - 1].0.sqrt() <= r as f32 * self.size || (r > 2 && best[0].0 < f32::MAX) {
+                break;
+            }
+        }
+        if best[0].1 == u32::MAX {
+            (0..self.roots.len() as u32).for_each(|i| take(i, &mut best));
+        }
+        let n = best.partition_point(|b| b.1 != u32::MAX);
+        let mut t = [(0, 0.0); N];
+        let far = if n > 1 { best[n - 1].0.sqrt() * if n < N { 1.5 } else { 1.0 } } else { 1.0 };
+        // from the second point on: long hair hangs down from both sides of a parting, but gets there another way
+        let way = |i: u32| &self.points[i as usize * self.w + 2.min(self.w - 1)..(i as usize + 1) * self.w];
+        let alike = |a: u32, b: u32| way(a).iter().zip(way(b)).map(|(p, q)| dot(unit(*p, [0.0; 3]), unit(*q, [0.0; 3]))).fold(1.0, f32::min);
+        let mut all = 0.0;
+        for (k, (d, i)) in best[..n].iter().enumerate() {
+            let d = d.sqrt().max(1e-3 * self.size);
+            let mut w = ((far - d).max(0.0) / (far * d)).powi(2);
+            if k == 0 {
+                w = w.max(1e-12);
+            } else {
+                w *= smooth(0.0, 0.7, alike(*i, best[0].1));
+            }
+            t[k] = (*i, w);
+            all += w;
+        }
+        t.map(|(i, w)| (i, w / all))
+    }
+
+    fn length(&self, t: &Teeth) -> f32 {
+        t.iter().map(|(i, w)| w * self.len[*i as usize]).sum()
+    }
+
+    /// How far from its root a strand is after the share `x` of the guides.
+    fn at(&self, t: &Teeth, x: f32) -> V3 {
+        let k = self.knots.partition_point(|k| *k <= x).clamp(1, self.w - 1) - 1;
+        let part = ((x - self.knots[k]) / (self.knots[k + 1] - self.knots[k])).clamp(0.0, 1.0);
+        t.iter().filter(|t| t.1 > 0.0).fold([0.0; 3], |q, (i, w)| {
+            let g = &self.points[*i as usize * self.w + k..][..2];
+            add(q, add(g[0], sub(g[1], g[0]), part), *w)
+        })
+    }
+}
+
+/// Where `segs` straight pieces should meet to follow curves like these. Of all the ways to choose, the one that strays
+/// least from them, a miss near the root counting more: there hair lies close to the skin and would run under it.
+fn knots(g: &Guides, segs: usize) -> Vec<f32> {
+    const N: usize = 64;
+    let at: [f32; N + 1] = std::array::from_fn(|i| (i as f32 / N as f32).powf(1.5));
+    let all: Vec<&[V3]> = g.curves().filter(|c| c.len() > 1 && c.iter().flatten().all(|v| v.is_finite())).collect();
+    // some of the curves, each as points at these shares of its length, as if it were 1 long
+    let some: Vec<[V3; N + 1]> = all
+        .iter()
+        .step_by(all.len().div_ceil(96).max(1))
+        .filter_map(|c| {
+            let mut way = vec![0.0f32];
+            for p in c.windows(2) {
+                let d = sub(p[1], p[0]);
+                way.push(way[way.len() - 1] + dot(d, d).sqrt());
+            }
+            let l = way[c.len() - 1];
+            (l > 0.0).then(|| {
+                at.map(|x| {
+                    let k = way.partition_point(|w| *w <= x * l).clamp(1, c.len() - 1) - 1;
+                    let p = add(c[k], sub(c[k + 1], c[k]), ((x * l - way[k]) / (way[k + 1] - way[k]).max(1e-20)).clamp(0.0, 1.0));
+                    sub(p, c[0]).map(|v| v / l)
+                })
+            })
+        })
+        .collect();
+    // How far one straight piece from i to j strays from them; of equally good ways the even one.
+    let miss = |i: usize, j: usize| {
+        let long = at[j] - at[i];
+        let mut sum = 1e-6 * long * long;
+        for c in &some {
+            let d = sub(c[j], c[i]);
+            for k in i + 1..j {
+                let e = sub(c[k], add(c[i], d, (at[k] - at[i]) / long));
+                sum += dot(e, e) / (0.001 + 0.01 * at[k].sqrt()).powi(2);
+            }
+        }
+        sum
+    };
+    // best[j]: the least from the root to j in so many pieces, and where each of them began
+    let mut best: Vec<(f32, Vec<usize>)> = (0..=N).map(|j| (if j == 0 { 0.0 } else { f32::MAX }, vec![])).collect();
+    let cost: Vec<Vec<f32>> = (0..=N).map(|j| (0..j).map(|i| miss(i, j)).collect()).collect();
+    for _ in 0..segs {
+        best = (0..=N)
+            .map(|j| {
+                let Some(i) = (0..j).filter(|i| best[*i].0 < f32::MAX).min_by(|a, b| (best[*a].0 + cost[j][*a]).total_cmp(&(best[*b].0 + cost[j][*b]))) else {
+                    return (f32::MAX, vec![]);
+                };
+                let mut from = best[i].1.clone();
+                from.push(i);
+                (best[i].0 + cost[j][i], from)
+            })
+            .collect();
+    }
+    best[N].1.iter().map(|i| at[*i]).chain([1.0]).collect()
+}
+
+fn cell(p: V3, size: f32) -> (i32, i32, i32) {
+    let [x, y, z] = p.map(|v| (v / size).floor() as i32);
+    (x, y, z)
 }
 
 /// Strands a core takes at a time.
@@ -573,11 +825,11 @@ impl std::hash::Hasher for Mix {
 }
 
 /// Pull every strand towards the nearest guide strand, more so near the tip; guides lie about `size` apart.
-fn clump(g: &mut Grown, at_root: &[(V3, V3)], len: &[f32], size: f32, pull: f32, vary: f32, seed: u32) {
-    let cell = |p: V3| {
-        let [x, y, z] = p.map(|v| (v / size).floor() as i32);
-        (x, y, z)
-    };
+/// `knots`: where along a strand its points stand. `combed`: hair lies to one side of a parting or to the other, so a
+/// guide strand counts as further away the more it runs another way, and not at all across the parting.
+#[allow(clippy::too_many_arguments)]
+fn clump(g: &mut Grown, at_root: &[(V3, V3)], len: &[f32], knots: &[f32], size: f32, pull: f32, vary: f32, seed: u32, combed: bool) {
+    let cell = |p: V3| cell(p, size);
     // One guide per occupied cell: the strand that comes first in a shuffled order.
     let first = |cells: &mut Cells, c: (i32, i32, i32), i: u32| {
         let e = cells.entry(c).or_insert(i);
@@ -594,7 +846,7 @@ fn clump(g: &mut Grown, at_root: &[(V3, V3)], len: &[f32], size: f32, pull: f32,
         first(&mut guide, c, i);
     }
     // What the strands need of the guides, before any of them moves: from here on a cell holds the place in these lists.
-    let (w, segs) = (g.segs + 1, g.segs as f32);
+    let w = g.segs + 1;
     let mut ids = Vec::with_capacity(guide.len());
     let mut old: Vec<V3> = Vec::with_capacity(guide.len() * w);
     for i in guide.values_mut() {
@@ -603,6 +855,9 @@ fn clump(g: &mut Grown, at_root: &[(V3, V3)], len: &[f32], size: f32, pull: f32,
         *i = ids.len() as u32;
         ids.push(j);
     }
+    // half way and at the tip, seen from the root
+    let way = |c: &[V3]| [w / 2, w - 1].map(|k| unit(sub(c[k], c[0]), [0.0; 3]));
+    let ways: Vec<[V3; 2]> = if combed { old.chunks_exact(w).map(way).collect() } else { vec![] };
     let last = g.segs - 1;
     on_cores(g.points.chunks_mut(PART * w).zip(g.roots.chunks_mut(PART)), |part, (points, roots)| {
         // Strands next to each other in the list mostly stand in the same cell, with the same guides around them.
@@ -618,23 +873,25 @@ fn clump(g: &mut Grown, at_root: &[(V3, V3)], len: &[f32], size: f32, pull: f32,
                     }
                 }
             }
+            let own = if combed { way(c) } else { [[0.0; 3]; 2] };
             let mut best = (f32::MAX, None);
             for &j in &around {
                 let d = sub(at_root[ids[j]].0, p);
-                if dot(d, d) < best.0 {
-                    best = (dot(d, d), Some(j));
+                let alike = if combed { smooth(0.2, 0.9, dot(own[0], ways[j][0]).min(dot(own[1], ways[j][1]))) } else { 1.0 };
+                let d = dot(d, d) / (alike * alike);
+                if d < best.0 {
+                    best = (d, Some(j));
                 }
             }
             let id = best.1.map_or(i, |j| ids[j]);
             r.shade *= 1.0 + vary * (2.0 * rnd(id as u32, seed ^ 1) - 1.0);
             let Some(j) = best.1.filter(|_| id != i) else { continue };
             let gd = &old[j * w..j * w + w];
-            for (k, q) in c.iter_mut().enumerate().skip(1) {
-                let t = k as f32 / segs;
+            for (&t, q) in knots.iter().zip(c.iter_mut()).skip(1) {
                 // The guide's point at the same distance from the root (past its tip: straight on).
-                let x = (t * len[i] / len[id].max(1e-9)) * segs;
-                let a = (x.floor() as usize).min(last);
-                let on = add(gd[a], sub(gd[a + 1], gd[a]), x - a as f32);
+                let x = t * len[i] / len[id].max(1e-9);
+                let a = (knots.partition_point(|k| *k <= x).max(1) - 1).min(last);
+                let on = add(gd[a], sub(gd[a + 1], gd[a]), (x - knots[a]) / (knots[a + 1] - knots[a]));
                 *q = add(*q, sub(on, *q), pull * smooth(0.02, 0.81, t));
             }
         }
@@ -692,7 +949,8 @@ mod tests {
         let len: Vec<f32> = (0..at_root.len() as u32).map(|i| 0.1 + 0.1 * rnd(i, 5)).collect();
         let (size, pull, vary, seed, w) = (0.07f32, 0.8, 0.3, 9, before.segs + 1);
         let mut quick = before.clone();
-        clump(&mut quick, &at_root, &len, size, pull, vary, seed);
+        let knots: Vec<f32> = (0..w).map(|k| k as f32 / before.segs as f32).collect();
+        clump(&mut quick, &at_root, &len, &knots, size, pull, vary, seed, false);
         let cell = |i: usize| at_root[i].0.map(|v| (v / size).floor() as i32);
         let mut guides: Vec<usize> = vec![];
         for i in 0..at_root.len() {
@@ -711,16 +969,71 @@ mod tests {
             plain.roots[i].shade *= 1.0 + vary * (2.0 * rnd(j as u32, seed ^ 1) - 1.0);
             for k in (1..w).filter(|_| i != j) {
                 let t = k as f32 / before.segs as f32;
-                let x = (t * len[i] / len[j].max(1e-9)) * before.segs as f32;
-                let a = (x.floor() as usize).min(before.segs - 1);
+                let x = t * len[i] / len[j].max(1e-9);
+                let a = (0..before.segs).rev().find(|a| knots[*a] <= x).unwrap();
                 let gd = &before.points[j * w..j * w + w];
-                let on = add(gd[a], sub(gd[a + 1], gd[a]), x - a as f32);
+                let on = add(gd[a], sub(gd[a + 1], gd[a]), (x - knots[a]) / (knots[a + 1] - knots[a]));
                 let q = before.points[i * w + k];
                 plain.points[i * w + k] = add(q, sub(on, q), pull * smooth(0.02, 0.81, t));
             }
         }
         assert!(guides.len() > 500 && plain != before);
         assert!(quick == plain);
+    }
+
+    /// Guides to the left on the left half and to the right on the right one: a parting.
+    fn parted() -> Guides {
+        let mut g = Guides::default();
+        for i in 0..400 {
+            let (x, y) = ((i % 20) as f32 / 10.0 - 0.95, (i / 20) as f32 / 10.0 - 0.95);
+            let side = if x < 0.0 { -1.0 } else { 1.0 };
+            g.push(&[[x, y, 0.0], [x + 0.1 * side, y, 0.1], [x + 0.4 * side, y, -0.3 - 0.1 * y]]);
+        }
+        g
+    }
+
+    #[test]
+    fn strands_follow_their_guides() {
+        let comb = Some(Arc::new(parted()));
+        let s = Strands { count: 4000, comb, segs: 8, spread: 0.0, frizz: 0.0, length_random: 0.0, ..Strands::default() };
+        let g = plane(&s);
+        for c in g.points.as_chunks::<9>().0 {
+            let side = if c[0][0] < 0.0 { -1.0 } else { 1.0 };
+            let d = sub(c[8], c[0]);
+            // Near the middle line the guides of the other side are as close: they have no say.
+            assert!((d[0] * side - 0.4).abs() < 1e-3 && d[1].abs() < 1e-3, "{c:?}");
+            assert!((d[2] + 0.3 + 0.1 * c[0][1]).abs() < 0.012, "{c:?}");
+            // as long as the guide, with short pieces over the bend
+            let len = 0.02f32.sqrt() + 0.3f32.hypot(0.4 + 0.1 * c[0][1]);
+            let long: Vec<f32> = c.windows(2).map(|p| { let d = sub(p[1], p[0]); dot(d, d).sqrt() }).collect();
+            assert!(long.iter().sum::<f32>() > 0.985 * len, "{c:?}");
+            assert!(long.iter().copied().fold(1.0, f32::min) < 0.6 * long.iter().copied().fold(0.0, f32::max), "{long:?}");
+        }
+        // Cut shorter they lie on the same curves; `spread` tilts them.
+        let short = plane(&Strands { length_random: 1.0, ..s.clone() });
+        let top = |g: &Grown| g.points.as_chunks::<9>().0.iter().map(|c| c[8][2] - c[0][2]).sum::<f32>() / 4000.0;
+        assert!(top(&g) < -0.28 && top(&short) > -0.14, "{} {}", top(&g), top(&short));
+        assert!(plane(&Strands { spread: 0.3, ..s.clone() }) != g);
+        // Locks gather hair of one side only: with the other side's its tip would be 0.4 beyond the parting. (The middle of a
+        // lock is the nearest of scattered points, so it can be farther off than the size of a lock.)
+        let locks = plane(&Strands { clump: 0.9, clump_size: 0.12, ..s.clone() });
+        assert!(locks != g);
+        for c in locks.points.as_chunks::<9>().0 {
+            assert!((c[8][0] - c[0][0]) * c[0][0].signum() > 0.1, "{c:?}");
+        }
+        // A stretched object stretches its guides.
+        let p = [[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
+        let big = grow_scaled(&s, &Skin { positions: &p, normals: &[], uvs: &[], tris: &[[0, 1, 2], [0, 2, 3]] }, [2.0; 3], &|_| 1.0);
+        assert!(big.points.iter().zip(&g.points).all(|(a, b)| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-3)));
+        // Guides far away, one alone, or none that is a curve.
+        let one = |f: &dyn Fn(&mut Guides)| {
+            let mut g = Guides::default();
+            f(&mut g);
+            plane(&Strands { comb: Some(Arc::new(g)), ..s.clone() })
+        };
+        let far = one(&|g| g.push(&[[50.0, 0.0, 0.0], [50.0, 0.0, 2.0]]));
+        assert!(far.points.as_chunks::<9>().0.iter().all(|c| (c[8][2] - 2.0).abs() < 1e-4));
+        assert_eq!(one(&|g| g.push(&[[0.0; 3]])), plane(&Strands { comb: None, ..s.clone() }));
     }
 
     /// Length and width are metres in the scene: a mesh of half the size at twice the scale gets the same fur.

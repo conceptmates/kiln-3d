@@ -14,6 +14,7 @@ its source. The texts:
 | [BSD-2-Clause](BSD-2-Clause-pbrt-v3.txt) | pbrt-v3 (1998-2015 Matt Pharr, Greg Humphreys and Wenzel Jakob), on which Cycles' hair (k87) is based |
 | [MIT](MIT-three.js.txt) | the Hilbert table in `examples/three/lines_colors.kiln` (2010-2026 three.js authors) |
 | [MIT](MIT-sky.txt) | the clear air of `world sky=true` in `crates/kiln-io/src/air.rs` (2022 Fernando García Liñán, 2011-2025 Blender Authors): a port of Blender's `intern/sky/source/sky_multiple_scattering.cpp` |
+| [MIT](MIT-nobody.txt) | the colour of skin, the regions of a face and its lines in `crates/kiln-people/src/{tone,zones,creases}.rs` (2026 Ediz Ege Mercan) |
 
 The BSD-3-Clause text of the OpenEXR ports (`vendor/jolteon/crates/jolteon-cpu/src/exr_dwa.rs`, `exr_piz.rs`) stands in
 those files. Ports of Blender itself are GPL-2.0-or-later, named in each file.

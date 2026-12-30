@@ -42,16 +42,14 @@ pub(super) fn calls(cx: &mut Cx, o: &Object, out: &mut String) -> Result<(), Bri
         .collect();
     let rest: Vec<f32> = md.prims.iter().flat_map(|p| p.positions.iter().flatten().copied()).collect();
     for (i, s) in o.strands.iter().enumerate() {
-        let map = match &s.map {
-            None => None,
-            Some(r) => {
-                let mut r = r.clone();
-                r.file = abs_file(&cx.plan.base, &r.file);
-                Some(kiln_io::mask::Mask::load(&mut cx.assets, &r).map_err(bad)?)
-            }
-        };
+        let mut s = s.clone();
+        for r in [&mut s.map, &mut s.guides].into_iter().flatten() {
+            r.file = abs_file(&cx.plan.base, &r.file);
+        }
+        let (s, map) = kiln_io::hair::ready(&mut cx.assets, &s).map_err(bad)?;
         // Every part of the body wears its own material: one object in Blender for each.
         let mut worn: Vec<(Option<Id>, usize, Bin)> = vec![];
+        let s = &s;
         let (mut first, segs) = (0u32, s.segs.clamp(2, 15) as usize);
         for (part, (count, skin)) in share(s.count, &skins).into_iter().zip(&skins).enumerate() {
             let g = grow_scaled(&Strands { count, ..s.clone() }, skin, scale, &|uv| map.as_ref().map_or(1.0, |m| m.at(uv)));

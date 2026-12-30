@@ -59,6 +59,7 @@ paint Mud dirt on=B
 paint Sign stamp on=A at=0,-1,1 tex=a.png size=0.4 turn=5
 strands A count=20 length=0.1 # coat
 strands A count=9 length=0.2 near=0,0,1,0.3
+strands A count=9 near=0,0,2,0.3
 light Key area power=300 pos=0,0,4
 light Sun sun strength=3
 light Spot spot power=30

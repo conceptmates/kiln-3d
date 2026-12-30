@@ -700,7 +700,10 @@ fn feet(x: &Ask<'_>, b: &Body, r: &Run) -> Feet {
         // `mid`: the sample in the middle of its time on the ground
         let stand = |on: usize, mid: usize| {
             let pace = r.v[mid] / natural;
-            let side = l.ankle[0] * (1.0 - 0.35 * run[mid] * (pace / 0.45).min(1.0));
+            // who stands with the feet apart sets them below the hips to walk
+            let wide = l.ankle[0].abs();
+            let wide = wide + (wide.min(b.bones[l.thigh].h[0].abs()) - wide) * (pace / 0.2).min(1.0);
+            let side = wide.copysign(l.ankle[0]) * (1.0 - 0.35 * run[mid] * (pace / 0.45).min(1.0));
             let o = [side, l.ankle[1] + 0.03 * h * (pace / 0.45).min(1.0), 0.0];
             let mut p = add(r.p[mid], turn(rz(r.yaw[mid]), o));
             let (z, slope) = under(x, h, p, turn(rz(r.yaw[mid]), l.toe));

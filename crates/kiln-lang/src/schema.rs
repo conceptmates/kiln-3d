@@ -682,6 +682,7 @@ pub(crate) static SCHEMAS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
                 ("mat", T::Name),
                 ("blade", T::Bool),
                 ("map", T::Str),
+                ("guides", T::Str),
                 ("lean", T::V3),
                 ("segs", T::Int),
                 ("random", T::Num),

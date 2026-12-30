@@ -67,6 +67,7 @@ pub mod odd;
 pub mod out;
 pub mod held;
 pub mod parts;
+pub mod people;
 pub mod meter;
 pub mod pattern;
 pub mod place;

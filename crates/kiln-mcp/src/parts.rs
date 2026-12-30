@@ -41,6 +41,9 @@ pub fn tool_error(e: PartError) -> ToolError {
 /// assert!(kiln_mcp::parts::named("oak bark").is_none());
 /// ```
 pub fn named(q: &str) -> Option<String> {
+    if q.split_whitespace().any(|w| crate::people::means(&w.to_lowercase())) {
+        return Some("Kiln makes people itself (what=parts sel=person): add part=person name=Mia body=woman age=31 at=x,y,z".into());
+    }
     let v: Vec<String> = q
         .split_whitespace()
         .filter_map(|w| kiln_parts::find(&w.to_lowercase()).ok())
@@ -135,6 +138,10 @@ pub fn split(kv: &[(String, String)]) -> Result<(String, Kv, AddOpts), ToolError
             "inspect what=parts lists the catalog",
         )
     })?;
+    if part == "person" {
+        o.mats.extend(all_mat.map(|m| ("".into(), m)));
+        return Ok((part, params, o));
+    }
     // `mat.0` / `mat.default` (agent test v3 product: two E_PART): a slot index, or the only slot
     if !o.mats.is_empty() {
         let def = kiln_parts::find(&part).map_err(tool_error)?;
@@ -169,6 +176,9 @@ pub fn split(kv: &[(String, String)]) -> Result<(String, Kv, AddOpts), ToolError
 /// Add one part to `scene` (GLB under `dir/assets/parts/`); returns the object name.
 pub fn add(scene: &mut Scene, dir: &Path, kv: &[(String, String)]) -> Result<String, ToolError> {
     let (part, params, o) = split(kv)?;
+    if part == "person" {
+        return crate::people::add(scene, dir, &params, &o);
+    }
     // `cover=Ground`: many of it, over that surface
     if params.iter().any(|(k, _)| k == "cover") {
         return kiln_parts::cover(scene, dir, &part, &params, &o).map_err(tool_error);
@@ -189,6 +199,9 @@ pub fn add(scene: &mut Scene, dir: &Path, kv: &[(String, String)]) -> Result<Str
 /// assert!(!s.lines().nth(1).unwrap().contains("open shells"), "{s}");
 /// ```
 fn compact(q: &str) -> String {
+    if q == "person" {
+        return crate::people::LINE.into();
+    }
     if kiln_parts::rigs::find_rig(q).is_some() {
         return format!("{q}: rig (sel={q} for landmarks and bones)");
     }
@@ -250,7 +263,8 @@ pub fn lookup(q: &str) -> String {
     if q.is_empty() {
         return kiln_parts::list_text()
             .replace(" (describe <name>)", " (inspect what=parts sel=<name>,<name>)")
-            + "add: edit `add part=<name> k=v at=x,y,z rot=rx,ry,rz name=N mat.<slot>=M`; \
+            + crate::people::LINE
+            + "\nadd: edit `add part=<name> k=v at=x,y,z rot=rx,ry,rz name=N mat.<slot>=M`; \
                on=Obj drops it onto Obj's surface under at=x,y (z given: the first surface below z, \
                e.g. a shelf board); many parts in one edit, one per line; cover=Ground spreads many over a surface\n\
                photoreal: scanned CC0 models, PBR textures and skies instead of these simple shapes: inspect what=assets sel=sofa,armchair,plant,rug\n\
@@ -270,6 +284,9 @@ pub fn lookup(q: &str) -> String {
             return v.join("\n");
         }
         return names.into_iter().map(lookup).collect::<Vec<_>>().join("\n");
+    }
+    if q == "person" {
+        return crate::people::describe();
     }
     if let Some(t) = kiln_parts::rigs::find_rig(q) {
         let lm: Vec<&str> = t.landmarks.iter().map(|l| l.0).collect();

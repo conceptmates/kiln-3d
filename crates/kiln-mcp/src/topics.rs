@@ -85,7 +85,7 @@ pub const TOPICS: &[Topic] = &[
     ),
     t(
         &["add", "part", "asset", "assets", "furniture"],
-        "brings something ready-made in: part= (what=parts), asset=polyhaven:<id> (what=assets), \
+        "brings something ready-made in: part= (what=parts; part=person: people), asset=polyhaven:<id> (what=assets), \
          preset=<particle effect> (sel=presets), lib=<own thing> (sel=save). cover=Ground spreads many parts over it.",
         "add part=mug at=0,0,0\nadd preset=embers",
     ),

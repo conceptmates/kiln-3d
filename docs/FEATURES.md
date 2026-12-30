@@ -27,6 +27,8 @@
   on a jar, stretches a skin around things and makes gears that fit.
 
 **Building a scene**
+- [People](PEOPLE.md) in one line: `add part=person name=Mia body=woman age=31 hair=bob top=tee pants=jeans`. Grown-ups of any size, age
+  and skin colour, with real strands of hair, sewn clothes and bones. `move Mia walk by=4` lets her walk.
 - 44 ready [parts](PARTS.md) (table, sofa, bottle, tree, fern, stone, ...) with sizes you set, [land](GEO.md#land-terrain), and
   [fur, hair and grass](LOOKS.md).
 - Free CC0 models, textures and skies from Poly Haven, found and placed by name.

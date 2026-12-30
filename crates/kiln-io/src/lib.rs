@@ -67,6 +67,7 @@ pub mod sky;
 pub mod smoke;
 pub mod tex2d;
 pub mod mask;
+pub mod hair;
 pub mod water;
 pub mod webp;
 pub mod photo;

@@ -72,16 +72,52 @@ pub(crate) mod mps_buffers {
         }
     }
 
+    type Encode = extern "C" fn(Id, Sel, Id, Id, Id, Id, Id);
+
+    /// `-[MPSGraph encodeToCommandBuffer:feeds:targetOperations:resultsDictionary:executionDescriptor:]` as it was.
+    static ENCODE: OnceLock<Encode> = OnceLock::new();
+
+    /// kiln patch k230: OIDN does not say where its network runs, and then the system also takes the Neural Engine, when that has room.
+    /// It rounds in another way than the card: with other programs beside it, a picture came out one step of brightness off. So: on the card.
+    extern "C" fn encode(graph: Id, name: Sel, cmd: Id, feeds: Id, ops: Id, results: Id, how: Id) {
+        /// An `MPSGraphExecutionDescriptor`, kept for good.
+        static CARD: OnceLock<usize> = OnceLock::new();
+        let how = if how.is_null() && ON.get() {
+            // SAFETY: two new objects of the framework whose method this is; the second is copied into the first.
+            *CARD.get_or_init(|| unsafe {
+                let how = msg0_id(objc_getClass(c"MPSGraphExecutionDescriptor".as_ptr()), sel("new"));
+                let made = msg0_id(objc_getClass(c"MPSGraphCompilationDescriptor".as_ptr()), sel("new"));
+                let level: extern "C" fn(Id, Sel, u64) = std::mem::transmute(objc_msgSend as *const c_void);
+                level(made, sel("setOptimizationLevel:"), 0); // 1, the default, also takes "HW blocks like the NeuralEngine and CPU"
+                msg1_void(how, sel("setCompilationDescriptor:"), made);
+                msg0_void(made, sel("release"));
+                how as usize
+            }) as Id
+        } else {
+            how
+        };
+        ENCODE.get().expect("set before this function is in use")(graph, name, cmd, feeds, ops, results, how)
+    }
+
     /// `f` runs the network; the buffers it asks for on this thread come from the pool.
     pub(crate) fn again<T>(f: impl FnOnce() -> T) -> T {
         static HOOK: Once = Once::new();
         HOOK.call_once(|| {
-            // SAFETY: runtime calls on the class of the one Metal device; `make` has the types of the method it stands for.
+            // SAFETY: runtime calls on the class of the one Metal device and on MPSGraph; `make` and `encode` have the types of the methods they
+            // stand for.
             unsafe {
                 let m = class_getInstanceMethod(object_getClass(super::super::MTLCreateSystemDefaultDevice()), sel("newBufferWithLength:options:"));
                 if !m.is_null() {
                     let _ = MAKE.set(std::mem::transmute::<*const c_void, Make>(method_getImplementation(m)));
                     method_setImplementation(m, make as *const c_void);
+                }
+                // not there when OIDN runs on the processor
+                let graph = objc_getClass(c"MPSGraph".as_ptr());
+                let name = sel("encodeToCommandBuffer:feeds:targetOperations:resultsDictionary:executionDescriptor:");
+                let m = if graph.is_null() || std::env::var_os("KILN_OIDN_ANE").is_some() { ptr::null_mut() } else { class_getInstanceMethod(graph, name) };
+                if !m.is_null() {
+                    let _ = ENCODE.set(std::mem::transmute::<*const c_void, Encode>(method_getImplementation(m)));
+                    method_setImplementation(m, encode as *const c_void);
                 }
             }
         });

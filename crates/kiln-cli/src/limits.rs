@@ -141,7 +141,7 @@ pub fn bald(s: &Scene, assets: &mut Assets) -> Vec<Limit> {
                 _ if x.map.is_some() => "map",
                 _ => continue,
             };
-            let map = x.map.as_ref().and_then(|r| kiln_io::mask::Mask::load(assets, r).ok());
+            let Ok((x, map)) = kiln_io::hair::ready(assets, x) else { continue };
             let grows = share(x.count, &skins).into_iter().zip(&skins).any(|(count, skin)| {
                 let part = Strands { count, ..x.clone() };
                 let g = grow_scaled(&part, skin, scale, &|uv| map.as_ref().map_or(1.0, |m| m.at(uv)));

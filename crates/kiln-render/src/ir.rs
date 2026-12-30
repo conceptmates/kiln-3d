@@ -400,7 +400,7 @@ impl IrSource {
         for o in &scene.objects {
             for s in &o.strands {
                 let of = objects_of.get(&o.id).cloned().unwrap_or_default();
-                let map = s.map.as_ref().map(|r| kiln_io::mask::Mask::load(assets, r)).transpose().map_err(|e| load_err(format!("strands on {}: {e}", o.name)))?;
+                let (s, map) = &kiln_io::hair::ready(assets, s).map_err(|e| load_err(format!("strands on {}: {e}", o.name)))?;
                 let snap = gltf.snapshot();
                 let areas: Vec<f64> = of.iter().enumerate().map(|(k, &oi)| crate::strands::area(snap, oi as usize, k, s)).collect();
                 let all: f64 = areas.iter().sum::<f64>().max(1e-30);

@@ -932,6 +932,10 @@ fn keys_that_would_do_nothing_are_errors() {
     one("strands Body count=9000000", "count=9000000 is out of range");
     one("strands Body segs=16", "segs=16 is out of range (segs is 2..15)");
     one("strands Body near=0,0,0", "metres from the object's origin");
+    one("strands Body guides=bob.hair droop=0.3", "droop= does nothing here: the guides bring length and direction");
+    let bob = "\nstrands Body count=9 map=\"scalp.png\" guides=\"hair/bob.hair\" segs=12 random=0.1\n";
+    let s = parse(&format!("kiln 1\nscene s\nmesh b sphere\nobj Body mesh=b{bob}")).unwrap();
+    assert!(print(&s).contains(bob) && parse(&print(&s)).unwrap() == s, "{}", print(&s));
     let smoke = parse("kiln 1\nscene s\nmat v volume=6\nparticles P from=point rate=20 life=2 draw=fog mat=v\n").unwrap();
     assert!(print(&smoke).contains(" draw=fog") && parse(&print(&smoke)).unwrap() == smoke);
     // fog=0 turns the fog off and may leave its other keys on the line (`edit world fog=0`)

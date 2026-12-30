@@ -11,6 +11,7 @@
 - [DEV.md](DEV.md): building and testing Kiln, test-only environment variables, GPU suites.
 - [CLI.md](CLI.md): every `kiln` command, the video editor, a light file for a game engine, `kiln doctor`, Blender (optional), environment variables.
 - [PARTS.md](PARTS.md): the standard parts catalog (`kiln parts`, MCP `edit add part=`): parameters, slots, conventions.
+- [PEOPLE.md](PEOPLE.md): people in one line (`add part=person`): body, age, skin, hair, clothes, faces, walking.
 - [PLUGINS.md](PLUGINS.md): writing WASM and Python plugins and scripts (`kiln plugin`, MCP `run code=plugin:`).
 - [COMP.md](COMP.md): the native GPU compositor (`comp` lines): nodes, keys, API, Blender parity.
 - [LAYERS.md](LAYERS.md): picture layers (`render layers=`): depth, normals, colour, light and masks by name as EXR, and in `comp` lines.

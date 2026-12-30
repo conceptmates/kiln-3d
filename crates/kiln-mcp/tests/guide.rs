@@ -441,7 +441,7 @@ fn first_guesses_get_the_right_word() {
         ("render shutter=180", "shutter=0.5 is 180 degrees"),
         ("render look=moody", "cinematic"),
         ("add sphere at=0,0,1", "add part=sphere"),
-        ("add part=person at=0,0,1", "what=assets"),
+        ("add part=horse at=0,0,1", "what=assets"),
     ] {
         let t = ask(&mut s, "edit", json!({"kiln": l})).unwrap_err();
         assert!(t.contains(hint), "{l}: {t}");

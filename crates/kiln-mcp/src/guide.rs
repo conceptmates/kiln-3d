@@ -27,10 +27,8 @@ pub const SAME: &[(&str, &str)] = &[
     ("cut", "boolean subtract difference bevel"),
     ("reference", "recreate remake copy match map graph"),
     ("ready", "chair sofa lamp stairs door phone plant model"),
-    (
-        "character figure",
-        "person people human man woman animal creature robot",
-    ),
+    ("person", "people human man woman someone"),
+    ("character figure", "animal creature robot"),
     ("walk figure", "run running walking mocap"),
     (
         "clones crowd",

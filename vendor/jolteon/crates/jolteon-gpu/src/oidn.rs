@@ -11,10 +11,12 @@
 //!
 //! Device: `KILN_OIDN_DEVICE` = `auto` (default: OIDN's pick, a GPU when the library supports one, else the CPU),
 //! `cuda`, `metal`, `hip`, `sycl` or `cpu`. Aux images (first-hit albedo and normal, averaged over the samples):
-//! `KILN_OIDN_AUX` = `prefilter` (default, except on Metal: denoised first by their own RT filters, OIDN's
-//! "prefiltering", then flagged clean), `raw` (passed as they are; Metal's default) or `clean` (flagged clean as they
-//! are). Prefiltering raised SSIM vs a converged frame by 0.0005-0.0034 (most on glossy / glass products) for
-//! 170-330 ms on an RTX 3050, but took 2.5-3.6 GB more unified memory on Apple silicon, so Metal skips it.
+//! `KILN_OIDN_AUX` = `prefilter` (default: denoised first by their own RT filters, OIDN's "prefiltering", then flagged
+//! clean), `raw` (passed as they are) or `clean` (flagged clean as they are). Prefiltering raised SSIM vs a converged
+//! frame by 0.0005-0.0034 (most on glossy / glass products) for 170-330 ms on an RTX 3050.
+//! kiln patch k228: on Metal too. Metal got raw ones to save memory, and hair, wool and skin kept a grain that no number
+//! of samples took away: what is finer than a pixel is noise in the guides, and the filter believes them. On an M6 it
+//! takes 0.5 GB and 0.15 s more at 1120x630, 1.3 GB and 0.4 s at 1920x1080; `raw` is the way out where memory is short.
 //! Each filter's scratch memory is capped (OIDN works in overlapping tiles above the cap) at 1024 MB. kiln patch k96:
 //! when memory runs out the filters are made again with 512, 256 and 128 MB, then the render fails. `KILN_OIDN_MAX_MB`
 //! sets the first cap, `KILN_OIDN_FIT=1` (off by default) picks it from the card's free memory; `KILN_OIDN_FAIL_MB=<n>` (tests) makes every cap above `n` MB
@@ -245,12 +247,11 @@ enum Aux {
     Clean,
 }
 
-fn aux_mode(kind: c_int) -> Aux {
+fn aux_mode() -> Aux {
     match env("KILN_OIDN_AUX").as_deref() {
         Some("prefilter") => Aux::Prefilter,
         Some("clean") => Aux::Clean,
         Some("raw") => Aux::Raw,
-        _ if kind == 5 => Aux::Raw,
         _ => Aux::Prefilter,
     }
 }
@@ -594,7 +595,7 @@ impl Oidn {
             return Err("OIDN: image size mismatch".into());
         }
         let quality = if high { QUALITY_HIGH } else { QUALITY_BALANCED };
-        let aux = aux_mode(self.kind);
+        let aux = aux_mode();
         let cap = env("KILN_OIDN_MAX_MB").and_then(|v| v.parse::<c_int>().ok());
         for p in beauty.iter_mut() {
             if !finite(*p) {

@@ -18,6 +18,10 @@
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), as [ONNX file](https://huggingface.co/ivamic/geocalib-pinhole-onnx) by ivamic) and
   [ONNX Runtime](https://github.com/microsoft/onnxruntime) (Microsoft, MIT). The weights are used as they are; the search that turns GeoCalib's
   fields into lens and tilt is written again in Rust.
+- [`add part=person`](PEOPLE.md) fetches [GNM v4](https://huggingface.co/google/gnm-v4) on its first use: Google's statistical model of the human
+  head and body (Apache-2.0). It is not included. The colour of skin from pigment and blood, the regions of a face and the way its lines run are
+  ported from [nobody](https://github.com/EddizEge/nobody) (Ediz Ege Mercan, MIT); absorption of blood: Scott Prahl, of melanin: Steven Jacques
+  ([omlc.org](https://omlc.org)).
 
 **Films.** The mole film is our remake of [a short film by Kaveh R (@rezaistudio)](https://x.com/rezaistudio/status/2123758967109362147) that was made with
 Seedance 2.5: 52 shots, 114 s at 24 frames a second, around 6.5 s a picture and 5 hours of drawing on two machines together, a Mac mini (M6) and

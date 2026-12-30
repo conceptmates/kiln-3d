@@ -7,7 +7,7 @@ the same. `kiln --help` prints the summary; `kiln <cmd> --help` the details wher
 | Command | Crate | What |
 |---|---|---|
 | `kiln import <file.glb\|gltf\|obj\|stl\|ply\|fbx\|bvh\|spz\|sequence.json> [--scale N] [--up y\|z] [--extras x.json] [-o scene.kiln]` | kiln-io, kiln-files | a model, a motion or a shot sequence to `.kiln` ([below](#files-from-other-programs)); materials without any gloss in the file get a likely `rough=` / `metal=` by their name, and the reply says which |
-| `kiln check <scene.kiln> [--deep]` | kiln-lang | errors as `file:line:col: msg (hint)`; exit 1 on error; `--deep` also opens every file the scene names (meshes, clips, textures, `strands map=`). What the renderer leaves out or takes differently comes as `note:` with its place (more than 8 bodies of fog, fog on other shapes than cube, sphere and cylinder, samples outside 1..1024, `light only=` on fog, `shadow=clear` without transmission, `--deep`: strands that grow nowhere), and what a near limit takes out of the picture: a written `clip=`, or Blender's own 0.1 m in `mode=blender` |
+| `kiln check <scene.kiln> [--deep]` | kiln-lang | errors as `file:line:col: msg (hint)`; exit 1 on error; `--deep` also opens every file the scene names (meshes, clips, textures, `strands map=` and `guides=`). What the renderer leaves out or takes differently comes as `note:` with its place (more than 8 bodies of fog, fog on other shapes than cube, sphere and cylinder, samples outside 1..1024, `light only=` on fog, `shadow=clear` without transmission, `--deep`: strands that grow nowhere), and what a near limit takes out of the picture: a written `clip=`, or Blender's own 0.1 m in `mode=blender` |
 | `kiln print <scene.kiln> [--all] [-o out.kiln]` | kiln-lang | canonical text |
 | `kiln info <scene.kiln>` | kiln-ir | counts, timeline, render settings |
 | `kiln export <scene.kiln> -o <out.glb\|obj\|stl\|ply\|sequence.json>` | kiln-io, kiln-files | glTF + `extras.json`, or the meshes of the first frame |
@@ -421,7 +421,7 @@ sound v1 file=vo.flac frames=20..80 vol=20:0,30:1 pan=-0.3
 ## `kiln doctor`
 
 ```text
-ok   kiln     kiln 0.0.1 (linux-x86_64), features: render oidn bridge viewer plugins seq
+ok   kiln     kiln 0.1.0 (linux-x86_64), features: render oidn bridge viewer plugins seq
 ok   gpu      vulkan NVIDIA GeForce RTX 3050 Laptop GPU (jolteon-vulkan)
 ok   oidn     Open Image Denoise cuda 2.5.1 /home/u/oidn-2.5.1.x86_64.linux/lib/libOpenImageDenoise.so.2
 ok   blender  Blender 5.3.1 /home/u/sdk/blender-5.3.1-linux-x64/blender

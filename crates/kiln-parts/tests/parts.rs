@@ -353,7 +353,7 @@ fn deterministic_bytes_and_hashes() {
     }
     // Golden: the content hash of a default cube must never drift without a GEN_VERSION bump.
     let cube = make("cube", &[]).unwrap();
-    assert_eq!(cube.hash(), "3073e61d1f074600");
+    assert_eq!(cube.hash(), "4a833f8fbed91edf");
     assert_eq!(cube.key(), "cube?bevel=0&bseg=3&d=1&h=1&w=1");
     // Equal values name the same instance; key order and number spelling do not matter.
     let a = make("table", &kv(&["w=1.20", "d=0.6"])).unwrap();
