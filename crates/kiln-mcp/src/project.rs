@@ -1808,6 +1808,15 @@ impl Project {
                     if !stmts.iter().any(|(_, st)| names_lamp(st)) {
                         notes.extend(crate::odd::start_lamp(&self.scene, &mut s, role_adds.is_empty()));
                     }
+                    if let Some(w) = crate::odd::waits_for_cam(&self.scene, &s) {
+                        let (_, _, geo, view) = self.first(&s);
+                        let far = view.and_then(|v| crate::odd::whole(&self.scene, &s, &w, &geo, &v));
+                        if let Some((far, names, mid)) = far {
+                            if let (_, _, _, Some(v)) = self.first(&far) {
+                                notes.extend(crate::odd::stand(&mut s, w.0, &v, &names, mid));
+                            }
+                        }
+                    }
                     // what the lamps left open, and what is wrong with them
                     if crate::lamp::busy(&lamps) {
                         let (mut low, anim, mut geo, cam) = self.first(&s);
@@ -3574,7 +3583,7 @@ pub fn new_scene(name: &str) -> String {
         })
         .collect();
     format!(
-        "kiln 1\nscene {name}\nrender mode=fast res=1280x720\ncam Cam lens=50 pos=0,-4,1.2 rot=80,0,0\n{}\n", crate::odd::START
+        "kiln 1\nscene {name}\nrender mode=fast res=1280x720\n{}\n{}\n", crate::odd::START_CAM, crate::odd::START
     )
 }
 
@@ -3728,7 +3737,7 @@ fn in_picture(cam: &CamView, b: &oracle::Aabb) -> Option<bool> {
     }
 }
 
-fn newly_cut(a: &oracle::Framing, b: Option<&oracle::Framing>) -> bool {
+pub(crate) fn newly_cut(a: &oracle::Framing, b: Option<&oracle::Framing>) -> bool {
     // a floor or wall that the camera stands on or in is not cut, it fills the picture
     let set = |f: &oracle::Framing| f.behind && f.frame_pct >= 20.0;
     let bad = |f: &oracle::Framing| f.hidden || f.cut > 0.5 && !set(f);

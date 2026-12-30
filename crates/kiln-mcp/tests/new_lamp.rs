@@ -75,15 +75,16 @@ fn aim_goes_to_the_middle_also_of_what_code_makes() {
 fn the_start_light_leaves_with_the_first_own_light() {
     let mut s = scene("start", None);
     s.edit(HERO);
-    assert!(s.file().contains("\nlight Key area power=125"));
+    // it went with the start camera, that shows all of Hero
+    let key = s.line("light Key");
     let t = s.edit("light Lamp spot power=200 pos=2,-3,3");
     assert!(t.contains("Lamp lights the scene, so the start lamp Key is gone") && !s.file().contains("light Key"), "{t}");
     // undo brings it back
     let (t, e) = s.s.call("edit", &json!({"kiln": "undo"}));
-    assert!(!e && s.file().contains("\nlight Key area power=125") && !s.file().contains("light Lamp"), "{t}");
+    assert!(!e && s.line("light Key") == key && !s.file().contains("light Lamp"), "{t}");
     // an edge light goes by the lamp that is there
     s.edit("add lights=edge of=Hero");
-    assert!(s.file().contains("\nlight Key area power=125"));
+    assert_eq!(s.line("light Key"), key);
     // a lamp that was changed is somebody's
     let mut s = scene("changed", None);
     s.edit("light Key power=200");

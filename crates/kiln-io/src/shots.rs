@@ -790,14 +790,19 @@ pub(crate) fn want(w: &World<'_>, shot: &Shot) -> Option<Want> {
         .map(|m| unit([-m[0][1], -m[1][1], 0.0], [0.0, -1.0, 0.0]))
         .collect();
     let mut front = unit(faces.iter().fold([0.0; 3], |a, b| add(a, *b)), faces.first().copied().unwrap_or([0.0, -1.0, 0.0]));
+    let (lo, hi) = bounds(&points);
     if let [a, b, ..] = clouds.as_slice() {
         // two of them: seen from the side their line shows most of
         let mid = |c: &[V]| { let (l, h) = bounds(c); mul(add(l, h), 0.5) };
         let line = sub(mid(b), mid(a));
-        let flat = unit([-line[1], line[0], 0.0], front);
-        front = if dot(flat, front) < 0.0 { mul(flat, -1.0) } else { flat };
+        if line[0].hypot(line[1]) > 0.05 * len(sub(hi, lo)) {
+            let flat = unit([-line[1], line[0], 0.0], front);
+            front = if dot(flat, front) < 0.0 { mul(flat, -1.0) } else { flat };
+        } else if let Some(f) = faces.first() {
+            // one on top of the other, a house and its roof: as the first one looks
+            front = *f;
+        }
     }
-    let (lo, hi) = bounds(&points);
     let one = clouds.len() == 1;
     let [_, tall] = shot.size.figure();
     let fill = if stands && one {

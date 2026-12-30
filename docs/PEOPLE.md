@@ -6,6 +6,16 @@ One line puts a grown person into a scene: body, skin, eyes, hair, clothes, shoe
 add part=person name=Mia body=woman age=31 hair=bob,brown top=tee,navy pants=jeans at=0,0,0
 ```
 
+Such lines are edits: an agent sends them with the tool `edit`, in a shell it is `kiln edit film.kiln '<lines>'`. A whole first film, about a
+minute on a Mac mini M6:
+
+```sh
+kiln edit walk.kiln 'add part=person name=Mia body=woman cloth=true; move Mia walk by=4
+mesh Ground plane size=80; obj Ground mesh=Ground
+cam Cam shot=full of=Mia side=front_left when=36; world sun=35,215'
+kiln render walk.kiln --frames 0..71 -o walk.mp4
+```
+
 - **Every word is optional.** What is missing is chosen by the name: Mia is always the same Mia, Lea is someone else.
   The reply says who came: `Mia: woman of 31, 1.67 m, 53 kg, skin=brown hair=bob,brown eyes=brown top=tee,navy ..`.
 - **The same line with other words changes only those.** `add part=person name=Mia hair=long` keeps her face, clothes, place

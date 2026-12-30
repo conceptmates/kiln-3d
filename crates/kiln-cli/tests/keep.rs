@@ -113,7 +113,7 @@ fn a_kept_scene_answers_as_a_new_program_does() {
     // mistakes: in the call, in the file, in what is asked for
     assert_eq!(both("render a.kiln --bogus").0, 2);
     both("render none.kiln");
-    assert_eq!(both("render none.kiln --cam Nobody --res x").0, 1);
+    assert_eq!(both("render none.kiln --cam Nobody --res x").0, 2);
     assert_eq!(both("render a.kiln --cam Nobody").0, 1);
     for h in [&a, &b] {
         write(&h.dir.join("a.kiln"), "mesh=box", "mesh=bux");

@@ -192,7 +192,16 @@ kiln check demo.kiln
 kiln render demo.kiln -o demo.png
 ```
 
-The very first render takes some minutes and stays silent. [Full quick start](docs/START.md): cleaner pictures, films, the live viewer, other agents.
+Someone who walks through the sun in moving clothes, about a minute on a Mac mini M6:
+
+```sh
+kiln edit walk.kiln 'add part=person name=Mia body=woman cloth=true; move Mia walk by=4
+mesh Ground plane size=80; obj Ground mesh=Ground
+cam Cam shot=full of=Mia side=front_left when=36; world sun=35,215'
+kiln render walk.kiln --frames 0..71 -o walk.mp4
+```
+
+On a new computer the very first render can take some minutes longer, and Kiln says so. [Full quick start](docs/START.md): cleaner pictures, films, the live viewer, other agents.
 
 ## Credits
 

@@ -678,10 +678,24 @@ fn cmd_sel(a: &Args) -> Result<ExitCode, String> {
     }
 }
 
+/// On a new computer the graphics driver first builds the drawing programs, for minutes on some cards: said once.
+#[cfg(feature = "render")]
+fn say_what_it_waits_for() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Some((_, why)) = kiln_render::preparing().filter(|p| p.0.as_secs() >= 3) {
+            eprintln!("{why}");
+            return;
+        }
+    });
+}
+
 fn main() -> ExitCode {
     #[cfg(feature = "plugins")]
     kiln_plugin::particles::register();
     kiln_mcp::first::search_path();
+    #[cfg(feature = "render")]
+    say_what_it_waits_for();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = raw.split_first() else {
         eprintln!("{USAGE}");

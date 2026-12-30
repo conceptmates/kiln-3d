@@ -90,7 +90,7 @@ fn what_code_makes_has_names() {
 #[test]
 fn lamps_beside_other_questions() {
     let (mut s, dir) = start("light");
-    edit(&mut s, "add part=cube name=Hero at=0,0,0\nadd part=cube name=Other at=2,0,0");
+    edit(&mut s, "add part=cube name=Hero at=0,0,0\nadd part=cube name=Other at=0,3,0");
     let one = ask(&mut s, "inspect", json!({"what": "frame,contacts", "sel": "Hero"}));
     let t = ask(&mut s, "inspect", json!({"what": "frame,contacts,light", "sel": "Hero"}));
     assert_eq!(line(&t, "Hero"), line(&one, "Hero"));

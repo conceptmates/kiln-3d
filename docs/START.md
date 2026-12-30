@@ -49,7 +49,7 @@ kiln check demo.kiln
 
 ## 3. Render it
 
-The very first render takes some minutes and prints nothing until it is done: the graphics driver compiles the renderer once
+The very first render takes some minutes, and Kiln says so: the graphics driver compiles the renderer once
 and keeps the result.
 
 Best quality (the scene says `mode=pt`), quick look, short film, live window that reloads when you save:

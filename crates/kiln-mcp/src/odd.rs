@@ -4,7 +4,8 @@
 use crate::text::quote;
 use kiln_ir::particles::OnHit;
 use kiln_ir::phys::BodyKind;
-use kiln_ir::{LightKind, ObjKind, Object, Prop, Scene};
+use kiln_ir::{Id, Light, LightKind, ObjKind, Object, Prop, Scene};
+use kiln_oracle::{Aabb, CamView, Geo};
 
 /// A sentence for each: a file only named, `hit=` with nothing to hit, keys on a body that stands still, frames with two shots or none.
 ///
@@ -182,12 +183,27 @@ pub fn blur(was: &Scene, s: &mut Scene) -> Option<String> {
 /// The lamp a new scene starts with: turned to the place where the first thing will stand, as bright as white needs there.
 pub const START: &str = "light Key area power=125 size=1.4 pos=-1.5,-2,3 rot=45,0,-36.87";
 
-/// The start lamp as it was made?
-pub(crate) fn is_start(o: &Object) -> bool {
+/// The lamp of [`START`].
+fn lamp() -> Option<&'static Object> {
     static LAMP: std::sync::OnceLock<Option<Scene>> = std::sync::OnceLock::new();
-    let start = LAMP.get_or_init(|| kiln_lang::parse(&format!("kiln 1\nscene s\n{START}\n")).ok());
-    let own = start.as_ref().and_then(|s| s.objects.first());
-    own.is_some_and(|k| k.name == o.name && Object { id: k.id, ..o.clone() } == *k)
+    LAMP.get_or_init(|| kiln_lang::parse(&format!("kiln 1\nscene s\n{START}\n")).ok()).as_ref()?.objects.first()
+}
+
+/// A lamp of this size that lights as `was` does from as many times as far.
+fn power(was: &Light, size: f32) -> f32 {
+    (was.power * (size / was.size[0]).powi(2)).round()
+}
+
+/// The start lamp as it was made, or as [`stand`] put it?
+pub(crate) fn is_start(o: &Object) -> bool {
+    let Some(k) = lamp() else { return false };
+    let mut o = Object { id: k.id, ..o.clone() };
+    if let (ObjKind::Light(l), ObjKind::Light(was)) = (&mut o.kind, &k.kind) {
+        if l.size != was.size && l.size[0] == l.size[1] && l.power == power(was, l.size[0]) && o.xf.rot[..2] == k.xf.rot[..2] {
+            (l.size, l.power, o.xf.pos, o.xf.rot) = (was.size, was.power, k.xf.pos, k.xf.rot);
+        }
+    }
+    o == *k
 }
 
 /// Take the start lamp out of `s` when this edit brings a sun, a sky or the first other lamp and nobody ever set the start lamp;
@@ -235,4 +251,114 @@ pub fn start_lamp(was: &Scene, s: &mut Scene, lamps: bool) -> Option<String> {
     }
     s.objects.retain(|o| o.id != id);
     Some(format!("{by} lights the scene, so the start lamp Key is gone; to have it: {START}"))
+}
+
+/// The camera a new scene starts with: right for what stands on a table.
+pub const START_CAM: &str = "cam Cam lens=50 pos=0,-4,1.2 rot=80,0,0";
+
+/// The start camera as it was made?
+fn is_start_cam(o: &Object) -> bool {
+    static CAM: std::sync::OnceLock<Option<Scene>> = std::sync::OnceLock::new();
+    let start = CAM.get_or_init(|| kiln_lang::parse(&format!("kiln 1\nscene s\n{START_CAM}\n")).ok());
+    let own = start.as_ref().and_then(|s| s.objects.first());
+    own.is_some_and(|k| k.name == o.name && Object { id: k.id, ..o.clone() } == *k)
+}
+
+/// The start camera and the one or two things of the scene, when nobody ever set that camera and this edit brings one of them.
+/// With more things it stays: a room is looked at from inside.
+pub(crate) fn waits_for_cam(was: &Scene, s: &Scene) -> Option<(Id, Vec<Id>)> {
+    was.objects.iter().find(|o| is_start_cam(o))?;
+    let mut cams = s.objects.iter().filter(|o| matches!(o.kind, ObjKind::Camera(_)));
+    let cam = cams.next().filter(|o| is_start_cam(o))?.id;
+    let led = s.refs().iter().any(|r| r.1 == cam) || s.clips.iter().flat_map(|c| &c.tracks).any(|t| t.target == cam);
+    if led || cams.next().is_some() || !s.code.is_empty() {
+        return None;
+    }
+    let mut things: Vec<Id> = vec![];
+    for o in s.objects.iter().filter(|o| matches!(o.kind, ObjKind::Mesh(_))) {
+        let r = crate::filein::root(s, o).id;
+        if !things.contains(&r) {
+            things.push(r);
+        }
+    }
+    Some((cam, things))
+}
+
+/// This scene with a camera that shows the things whole that the start camera cuts off ([`waits_for_cam`]), and their names. Grounds and
+/// walls do not count. Who moves is whole in the last frame, when they are nearest: people walk to where they look.
+pub(crate) fn whole(was: &Scene, s: &Scene, (cam, things): &(Id, Vec<Id>), geo: &Geo, view: &CamView) -> Option<(Scene, String, [f64; 3])> {
+    let mut seen: Vec<(Id, Aabb, bool)> = vec![];
+    for (i, x) in geo.insts.iter().enumerate().filter(|(_, x)| !x.unseen) {
+        let r = crate::filein::root(s, s.object(x.id)?).id;
+        if !things.contains(&r) {
+            return None;
+        }
+        let cut = crate::project::newly_cut(&kiln_oracle::framing(geo, view, i), None);
+        match seen.iter_mut().find(|t| t.0 == r) {
+            Some(t) => {
+                t.1.union(&x.bb);
+                t.2 |= cut;
+            }
+            None => seen.push((r, x.bb, cut)),
+        }
+    }
+    // a ground, a wall, a picture: one side is nothing beside the other two
+    seen.retain(|(_, b, _)| {
+        let mut d = [0, 1, 2].map(|k| b.max[k] - b.min[k]);
+        d.sort_by(f32::total_cmp);
+        d[0] >= 0.05 * d[1]
+    });
+    let new = |id: Id| s.object(id).is_some_and(|o| was.objects.iter().all(|w| w.name != o.name));
+    if seen.is_empty() || seen.len() > 2 || !seen.iter().any(|t| t.2 && new(t.0)) {
+        return None;
+    }
+    let of: Vec<&Object> = seen.iter().filter_map(|t| s.object(t.0)).collect();
+    let names: Vec<String> = of.iter().map(|o| quote(&o.name)).collect();
+    let when = if of.iter().any(|o| !o.moves.is_empty()) { format!(" when={}", s.timeline.end) } else { String::new() };
+    let there: String = names.iter().map(|n| format!("obj {n}\n")).collect();
+    let line = format!("cam Cam shot=full side=front of={}{when}", names.join(","));
+    let made = kiln_lang::parse(&format!("kiln 1\nscene s\n{there}{line}\n")).ok()?;
+    let mut new = made.objects.into_iter().find(|o| matches!(o.kind, ObjKind::Camera(_)))?;
+    let ObjKind::Camera(c) = &mut new.kind else { return None };
+    c.shot.as_mut()?.of = seen.iter().map(|t| t.0).collect();
+    new.id = *cam;
+    let mut t = s.clone();
+    *t.objects.iter_mut().find(|o| o.id == *cam)? = new;
+    let mut all = seen[0].1;
+    seen.iter().for_each(|x| all.union(&x.1));
+    Some((t, names.join(","), [0, 1, 2].map(|k| f64::from(all.min[k] + all.max[k]) / 2.0)))
+}
+
+/// The start camera stands where `view` is from now on; what the reply says. Plain numbers, as it had them: a line that names the thing would hold
+/// it, and turn with it. The start lamp keeps its place beside the camera: as much further from `mid`, larger and stronger, so that a house is
+/// as bright as a cup.
+pub(crate) fn stand(s: &mut Scene, cam: Id, view: &CamView, names: &str, mid: [f64; 3]) -> Option<String> {
+    let (pos, turn, _) = kiln_ir::math::mat4_decompose(&view.m);
+    let round = |x: f64, by: f64| (x * by).round() / by + 0.0; // no "-0" in what it says
+    let o = s.objects.iter_mut().find(|o| o.id == cam)?;
+    o.xf.pos = pos.map(|x| round(x, 100.0) as f32);
+    let rot = kiln_ir::math::quat_to_euler(turn).map(|r| round(r.to_degrees(), 10.0) as f32);
+    o.xf.rot = rot.map(f32::to_radians);
+    let ObjKind::Camera(c) = &mut o.kind else { return None };
+    c.lens = view.lens.round();
+    let ([p, r], lens) = ([o.xf.pos, rot].map(|v| v.map(|x| x.to_string()).join(",")), c.lens);
+    let mut with = "";
+    if let (Some(o), Some(k)) = (s.objects.iter_mut().find(|o| is_start(o)), lamp()) {
+        // the start camera looks past (0, 0, 0.5) with 50 mm, 4.06 m away; the lamp is turned to that place
+        let far = (0..3).map(|k| (pos[k] - mid[k]).powi(2)).sum::<f64>().sqrt() / f64::from(view.lens) * 50.0 / 4.06;
+        let (sin, cos) = f64::from(rot[2]).to_radians().sin_cos();
+        let [x, y, z] = [0, 1, 2].map(|i| (f64::from(k.xf.pos[i]) - [0.0, 0.0, 0.5][i]) * far);
+        let at = [x * cos - y * sin, x * sin + y * cos, z];
+        if let (ObjKind::Light(l), ObjKind::Light(was)) = (&mut o.kind, &k.kind) {
+            l.size = [round(f64::from(was.size[0]) * far, 100.0) as f32; 2];
+            l.power = power(was, l.size[0]);
+            o.xf.pos = [0, 1, 2].map(|i| round(mid[i] + at[i], 100.0) as f32);
+            o.xf.rot[2] = (round(f64::from(k.xf.rot[2]).to_degrees() + f64::from(rot[2]), 100.0) as f32).to_radians();
+            with = ", the start lamp beside it";
+        }
+    }
+    Some(format!(
+        "the start camera cut {} off and shows all of it now{with}: `cam Cam lens={lens} pos={p} rot={r}`; nearer, from the side: `cam Cam shot=medium of={names} side=left`",
+        names.replace(',', " and "),
+    ))
 }

@@ -63,6 +63,9 @@ around it. The line keeps the words, so any of them can be changed later; `lens=
 One word is enough: `cam Hero shot=portrait of=Rabbit`. It sets lens, distance, height, place in the picture, focus (the nearest
 eye, the face or the head by its name, else the front of the upper part) and f-stop. Every key you give wins.
 
+A new scene starts with a camera for things on a table. If the first thing you put in is larger, a person or a house, and you have not set the camera,
+it steps back until all of it is in the picture, and the start lamp with it. The reply says so.
+
 | Word | Lens | Blur | What |
 |---|---|---|---|
 | `extreme_wide`, `wide` | 24, 28 mm | none | the place with the subject in it |

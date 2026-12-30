@@ -103,6 +103,9 @@ fn errors_point_at_the_problem() {
         e("objct A"),
         vec!["1:1: unknown statement 'objct' (did you mean 'obj'? statements: kiln scene timeline render bloom world extra ramp shader mat mesh obj light cam skin clip track shot lineart tune tex geo comp bone pose ik con physics body cloth joint strands smoke liquid paint particles force rule water wave float move code)"]
     );
+    // a line for `kiln edit` in a scene file: the way it goes, not the list of all statements
+    let t = e("add part=person name=Mia");
+    assert!(t[0].contains("`add` is an edit, no line of a scene file: kiln edit <file> 'add ..'") && !t[0].contains("statements:"), "{t:?}");
     assert_eq!(
         e("light S sun power=3"),
         vec!["1:13: sun uses strength= (Blender W/m²) or lux= (e.g. strength=4)"]

@@ -164,7 +164,8 @@ fn joint<'a>(s: &'a Scene, o: &Object) -> Option<&'a Object> {
     s.object(*skin.joints.first()?)
 }
 
-fn root<'a>(s: &'a Scene, mut o: &'a Object) -> &'a Object {
+/// What it hangs on, all the way up.
+pub(crate) fn root<'a>(s: &'a Scene, mut o: &'a Object) -> &'a Object {
     while let Some(p) = o.parent.and_then(|p| s.object(p)) {
         o = p;
     }

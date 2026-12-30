@@ -7,6 +7,9 @@ use crate::Error;
 use kiln_ir::*;
 use std::collections::{HashMap, HashSet};
 
+/// Words that only an edit knows.
+const EDITS: [&str; 5] = ["add", "import", "key", "rm", "undo"];
+
 const KEYWORDS: &[&str] = &[
     "kiln",
     "scene",
@@ -760,7 +763,9 @@ fn parse_with(base: Option<Scene>, src: &str) -> Result<Scene, Vec<Error>> {
                     // every statement, not the first 14 (agents probed with fake lines)
                     let s = suggest(&kw, KEYWORDS.iter().copied());
                     let all = format!("statements: {}", KEYWORDS.join(" "));
-                    if let Some(g) = crate::guess::guess("", &kw) {
+                    if EDITS.contains(&kw.as_str()) {
+                        format!("`{kw}` is an edit, no line of a scene file: kiln edit <file> '{kw} ..' (MCP tool edit) runs it and writes the lines it makes into the file")
+                    } else if let Some(g) = crate::guess::guess("", &kw) {
                         g.to_string()
                     } else if st_is_shape(&kw) && !kwt.text.contains('(') {
                         let n = if kw == "box" { "cube" } else { &kw };

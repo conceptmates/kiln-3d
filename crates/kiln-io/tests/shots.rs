@@ -48,6 +48,19 @@ fn a_wall_makes_it_move() {
 }
 
 #[test]
+fn a_house_and_its_roof_are_seen_as_the_house_looks() {
+    // the middle of the roof is a hair beside the one of the house: that says nothing about the side to look from
+    for (off, turn) in [("0,0", 0.0f64), ("0.0001,-0.0002", 0.0), ("0,0", 30.0)] {
+        let r = one(&scene(&format!(
+            "mesh body cube size=1\nobj House mesh=body pos=0,0,1.5 scale=5,4,3 rot=0,0,{turn}\nobj Top mesh=body pos={off},4 scale=4,4,2 rot=0,0,45\n\
+             cam C shot=full of=House,Top side=front"
+        )));
+        let is = r.pos[0].atan2(-r.pos[1]).to_degrees();
+        assert!((is - turn).abs() < 3.0, "{off} {turn}: {is} {r:?}");
+    }
+}
+
+#[test]
 fn two_and_over_the_shoulder() {
     let two = "obj Fox mesh=body pos=1.6,0,0.9 scale=0.5,0.3,1.8\n";
     let r = one(&scene(&format!("{MAN}{two}cam C shot=two_shot of=Man/Fox side=front")));
