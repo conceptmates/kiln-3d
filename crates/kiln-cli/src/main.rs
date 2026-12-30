@@ -28,7 +28,7 @@ use std::time::Instant;
 static ALLOC: kiln_io::alloc::Direct = kiln_io::alloc::Direct;
 
 const USAGE: &str = "usage:
-  kiln import <file.glb|gltf|obj|stl|ply|fbx|bvh|spz|sequence.json> [--scale N] [--up y|z] [--extras extras.json] [-o scene.kiln]
+  kiln import <file.glb|gltf|obj|stl|ply|fbx|bvh|spz|dna|sequence.json> [--scale N] [--up y|z] [--face smile,0.6] [--extras extras.json] [-o scene.kiln]
   kiln check <scene.kiln> [--deep]      errors as file:line:col: msg (hint); exit 1 on error
   kiln print <scene.kiln> [--all] [-o out.kiln]
   kiln info <scene.kiln>
@@ -224,6 +224,8 @@ fn args(raw: &[String]) -> Result<Args, String> {
                     _ => return Err("--up y or --up z".into()),
                 })
             }
+            "--face" => a.how.face = it.next().ok_or("--face needs an expression, e.g. smile,0.6 or \"0:rest 12:smile\"")?.clone(),
+            "--bones" => a.how.bones = true,
             f if f.starts_with("--") => a.flags.push(f.to_string()),
             _ => a.pos.push(x.clone()),
         }
@@ -357,7 +359,7 @@ fn cmd_import(a: &Args) -> Result<ExitCode, String> {
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned());
         }
-        kiln_io::convert::import_file(Path::new(input), &o, a.how).map_err(|e| format!("{input}: {e}"))?
+        kiln_io::convert::import_file(Path::new(input), &o, a.how.clone()).map_err(|e| format!("{input}: {e}"))?
     };
     let gloss = kiln_io::gloss::after_import(&mut r);
     let ms = t0.elapsed().as_secs_f64() * 1e3;

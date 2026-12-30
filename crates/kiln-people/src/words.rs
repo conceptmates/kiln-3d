@@ -52,7 +52,7 @@ pub const CLOTH: [(&str, V); 26] = [
 ];
 
 /// The keys and what they take, for the catalog.
-pub const KEYS: [(&str, &str); 21] = [
+pub const KEYS: [(&str, &str); 22] = [
     ("body", "woman|man"),
     ("height", "metres, 1.4..2.15"),
     ("weight", "kilograms"),
@@ -66,6 +66,7 @@ pub const KEYS: [(&str, &str); 21] = [
     ("top", "tee|sweater, with a colour: top=tee,navy"),
     ("pants", "jeans|chinos|shorts, with a colour"),
     ("shoes", "sneakers|shoes|none, with a colour"),
+    ("cloth", "true: top and pants are simulated, they swing and fold as the person moves"),
     ("face", "rest|smile|laugh|sad|angry|surprised, how much: face=smile,0.6"),
     ("chest", "girth in metres"),
     ("waist", "girth in metres"),
@@ -342,6 +343,7 @@ pub fn ask(name: &str, kv: &[(String, String)]) -> Result<Ask, String> {
         Some("far" | "low") => Detail::FAR,
         Some(d) => return Err(format!("detail={d}: near mid far")),
     };
+    let on = |k: &str| matches!(get(k), Some("true" | "on" | "yes" | "1"));
     Ok(Ask {
         wish: Wish { man, height, weight, chest: girth("chest")?, waist: girth("waist")?, hips: girth("hips")?, seed, own: get("own").map_or(Ok(1.0), |v| number("own", v, "", 0.0..=1.5))? },
         look: Look { tone, seed, age, man, freckles: get("freckles").map_or(Ok(0.0), |v| number("freckles", v, "", 0.0..=1.0))?, stubble, beard, hair: shade, hairy: if style == "bald" { 0.25 } else { 1.0 }, lipstick: if lips.is_some() { 0.8 } else { 0.0 }, lips: lips.unwrap_or([0.45, 0.06, 0.07]) },
@@ -352,7 +354,8 @@ pub fn ask(name: &str, kv: &[(String, String)]) -> Result<Ask, String> {
         shoes: on_feet,
         face,
         detail,
-        fingers: matches!(get("fingers"), Some("true" | "on" | "yes" | "1")),
+        fingers: on("fingers"),
+        moving: on("cloth"),
     })
 }
 

@@ -429,7 +429,8 @@ fn plan(x: &Ask<'_>, b: &Body, place: &[(V, f64)], told: &mut Vec<String>) -> (W
     let (h, n) = (b.h, place.len());
     let natural = (G * h).sqrt();
     let end = (n - 1) as f64 / x.fps;
-    let sec = |f: i32| (f64::from(f - x.first) / x.fps).max(0.0);
+    // a line may have begun before the film does
+    let sec = |f: i32| f64::from(f - x.first) / x.fps;
     let start = x.lines[0].frames.map_or(0, |f| (f[0] - x.first).clamp(0, n as i32 - 1) as usize);
     let (p0, yaw) = place[start];
     let mut pts = vec![add(p0, [0.0, 0.0, b.floor])];
@@ -586,8 +587,8 @@ fn along(x: &Ask<'_>, h: f64, way: &Way, parts: &[Part], mut r: Run) -> Run {
             s[i] = s[i - 1] + (r.v[i] + r.v[i - 1]) * 0.5 * r.dt;
         }
     }
-    // the way starts with the film, or before it when it comes walking
-    let zero = s[r.at(0)];
+    // the way starts with its first line or with the film, or before it when it comes walking
+    let zero = s[r.at((parts.first().map_or(0.0, |p| p.a).min(0.0) * x.fps).round() as isize)];
     s.iter_mut().for_each(|s| *s -= zero);
     r.p = s.iter().map(|s| way.at(*s)).collect();
     r.yaw = s.iter().map(|s| way.yaw(*s, 0.17 * h)).collect();
@@ -843,13 +844,15 @@ pub(crate) fn walk(x: &Ask<'_>, place: &mut [(V, f64)]) -> Result<Walk, String> 
     let natural = (G * h).sqrt();
     let mut told = vec![];
     let per = (384.0 / fps).ceil().max(1.0) as usize;
-    let pad = (3.0 * fps).ceil() as usize;
-    let all = (n - 1 + 2 * pad) * per + 1;
-    let blank = Run { dt: 1.0 / fps / per as f64, sub: per, pad, p: vec![[0.0; 3]; all], yaw: vec![], v: vec![0.0; all], run: vec![0.0; all], amount: vec![1.0; all] };
     // without points it goes where its keys, its path or its parent take it
     let gone: f64 = place.windows(2).map(|w| (w[1].0[0] - w[0].0[0]).hypot(w[1].0[1] - w[0].0[1])).sum();
     let given = x.lines.iter().any(|m| !m.via.is_empty() || m.by.is_some());
     let own = !given && gone > 0.05 * h;
+    // from three seconds before the film on, or before its first line when that has begun by then
+    let early = x.lines[0].frames.filter(|_| !own).map_or(0, |f| (x.first - f[0]).max(0)) as usize;
+    let pad = (3.0 * fps).ceil() as usize + early;
+    let all = (n - 1 + 2 * pad) * per + 1;
+    let blank = Run { dt: 1.0 / fps / per as f64, sub: per, pad, p: vec![[0.0; 3]; all], yaw: vec![], v: vec![0.0; all], run: vec![0.0; all], amount: vec![1.0; all] };
     let mut parts = vec![];
     let mut r = if own {
         follows(x, &b, place, blank)

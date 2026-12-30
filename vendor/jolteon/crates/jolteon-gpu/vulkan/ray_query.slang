@@ -120,3 +120,27 @@ bool hw_occluded(RaytracingAccelerationStructure accel, bool has_alpha_mask,
     }
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
+
+// `hw_mist` of shaders.metal
+float hw_mist(RaytracingAccelerationStructure accel, StructuredBuffer<GpuVertex> verts, StructuredBuffer<uint> tri_indices,
+              StructuredBuffer<uint> tri_mats, StructuredBuffer<GpuInstance> instances, StructuredBuffer<GpuMaterial> mats,
+              StructuredBuffer<GpuTexDesc> descs, StructuredBuffer<uint8_t> pixels,
+              float3 origin, float3 direction, float t_min, float t_max, float blend_xi) {
+    RayDesc ray = {origin, t_min, direction, t_max};
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+    query.TraceRayInline(accel, RAY_FLAG_FORCE_NON_OPAQUE, MASK_ALPHA_SHADOW, ray);
+    float tr = 1.0f;
+    while (query.Proceed()) {
+        uint i = query.CandidateInstanceIndex(), k = query.CandidatePrimitiveIndex();
+        float2 bary = query.CandidateTriangleBarycentrics();
+        if ((instances[i].meta.y & 1056u) == 1056u) {
+            tr *= 1.0f - 0.2f * kiln_mist_cover(i, k, bary, query.CandidateTriangleRayT(), verts, tri_indices, instances);
+            if (tr < 1e-3f) return 0.0f;
+        } else if (!tri_unlit(i, k, tri_mats, instances, mats) &&
+                   tri_passes_alpha_mask(i, k, bary, verts, tri_indices, tri_mats, instances, mats, descs, pixels, blend_xi, 0.0f, KM_DIR(direction),
+                                         query.CandidateTriangleRayT())) {
+            return 0.0f;
+        }
+    }
+    return tr;
+}

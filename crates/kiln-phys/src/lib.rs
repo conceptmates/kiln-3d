@@ -13,6 +13,8 @@
 //! * Particles ([`particles`], [`cloud`]) are too many for tracks: they are baked to a file of their own, frame by
 //!   frame, and come back as [`Baked::clouds`] beside the scene.
 //! * Rigid bodies push cloth, cloth does not push rigid bodies. Soft bodies ([`soft`]) and rigid ones push each other.
+//! * Cloth on a skeleton is worn ([`worn`]): it lies on the body that the bones move, and comes back as
+//!   [`kiln_ir::Object::worn`].
 //!
 //! Units: metres, kilograms, seconds, Z-up; `f64` inside, `f32` in the IR.
 pub mod arrays;
@@ -28,6 +30,7 @@ pub mod rays;
 pub mod rigid;
 pub mod setup;
 pub mod soft;
+pub mod worn;
 
 use kiln_ir::{Mesh, MeshData, Scene, Track};
 use serde::{Deserialize, Serialize};
@@ -74,6 +77,9 @@ pub struct Host<'a> {
     pub puff: Option<String>,
     /// Simulate even when the bake exists, and replace it.
     pub fresh: bool,
+    /// The bodies that wear cloth ([`setup::worn`]), and what they wear.
+    pub figures: Vec<std::sync::Arc<worn::Figure>>,
+    pub dress: Vec<worn::Dress>,
 }
 
 /// What happened to one rigid body.
@@ -102,6 +108,9 @@ pub struct ClothReport {
     pub pinned: usize,
     /// Edge strain at the last frame: mean and largest.
     pub stretch: [f64; 2],
+    /// The edge that is stretched the most: its middle in the scene, and how long it is at rest, m.
+    #[serde(default)]
+    pub tight: ([f64; 3], f64),
     /// Deepest vertex below a collider's surface at any frame's end, m.
     pub depth: f64,
     /// Vertices closer to a collider than twice the thickness at the last frame.
@@ -176,6 +185,7 @@ pub struct Motion {
     /// Per active body: world position and rotation (x, y, z, w) per frame.
     pub bodies: Vec<Vec<[f64; 7]>>,
     /// Per cloth, then per soft body, per frame: positions of the render vertices (all primitives in order), object space.
+    /// Then per worn cloth: those of its simulated points.
     pub cloths: Vec<Vec<Vec<[f32; 3]>>>,
 }
 
@@ -201,8 +211,8 @@ pub fn soon(s: &Scene, host: &mut Host) -> Result<bool, PhysError> {
     /// Bodies times frames.
     const FEW: usize = 25_000;
     let set = setup::prepare(s, host)?;
-    if set.cloths.is_empty() && set.softs.is_empty() && set.actives().count() * set.frames() <= FEW
-    {
+    let hangs = set.cloths.len() + set.softs.len() + set.worn.len();
+    if hangs == 0 && set.actives().count() * set.frames() <= FEW {
         return Ok(true);
     }
     let file = format!("{}.bin", cache::key(&set));
@@ -213,7 +223,8 @@ pub fn soon(s: &Scene, host: &mut Host) -> Result<bool, PhysError> {
 pub fn lower(s: &Scene, host: &mut Host) -> Result<Baked, PhysError> {
     let set = setup::prepare(s, host)?;
     let key = cache::key(&set);
-    let empty = set.actives().next().is_none() && set.cloths.is_empty() && set.softs.is_empty();
+    let hangs = set.cloths.len() + set.softs.len() + set.worn.len();
+    let empty = set.actives().next().is_none() && hangs == 0;
     let path = host
         .cache
         .as_ref()
@@ -239,8 +250,12 @@ pub fn lower(s: &Scene, host: &mut Host) -> Result<Baked, PhysError> {
             ms[0] = t.elapsed().as_secs_f64() * 1e3;
             let t = std::time::Instant::now();
             let jelly = soft::finish(&set, s, host, &r, &softs)?;
-            let (mut motion, report) = cloth::simulate(&set, s, host, r)?;
+            let (mut motion, mut report) = cloth::simulate(&set, s, host, r)?;
             motion.cloths.extend(jelly);
+            for (film, said) in worn::simulate(&set) {
+                motion.cloths.push(film);
+                report.cloths.push(said);
+            }
             ms[1] = t.elapsed().as_secs_f64() * 1e3;
             // the report as the cache returns it (JSON may move the last bit of a float)
             let report: Report = serde_json::to_vec(&report)

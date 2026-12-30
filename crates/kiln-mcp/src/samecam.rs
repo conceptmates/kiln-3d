@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 const HOW: &str = "cam Cam1 like=real.mp4 shot=2; at=<second> or a..b: the part of the film that the scene shows; hold=lens keeps the lens it has";
 
 /// How long one camera may take, from the first picture on.
-const LONG: Duration = Duration::from_secs(40);
+const LONG: Duration = Duration::from_secs(if cfg!(debug_assertions) { 240 } else { 40 }); // a test build is several times slower
 /// Most of the way in a picture that a camera may be off between two keys.
 const LOOSE: f64 = 0.0008;
 
@@ -184,9 +184,9 @@ fn seen(v: &CamView, part: f64) -> Cam {
 /// Place and axes of a camera in the world that `up` leads to.
 fn own(c: &Cam, up: &Mat4) -> (V3, [V3; 3]) {
     let mut m = IDENTITY;
-    for i in 0..3 {
-        m[i][..3].copy_from_slice(&c.turn[i]);
-        m[i][3] = c.pos[i];
+    for ((row, turn), pos) in m.iter_mut().zip(&c.turn).zip(c.pos) {
+        row[..3].copy_from_slice(turn);
+        row[3] = pos;
     }
     let (t, q, _) = mat4_decompose(&mat4_mul(up, &m));
     (t, quat_to_mat3(q))

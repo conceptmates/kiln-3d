@@ -1,6 +1,6 @@
 //! # kiln-files
 //!
-//! Files from other programs. [`read`] turns an OBJ, STL, PLY, FBX, BVH or SPZ file into a [`Model`], and [`Model::glb`]
+//! Files from other programs. [`read`] turns an OBJ, STL, PLY, FBX, BVH, SPZ or DNA file into a [`Model`], and [`Model::glb`]
 //! writes that as one `.glb` with everything in it. Kiln then imports the `.glb`, so materials, bones, shape keys and
 //! clips of an FBX take the same way as those of a glTF. [`write()`] is the other direction: OBJ, STL and PLY.
 //!
@@ -14,6 +14,8 @@
 //! ```
 pub mod bvh;
 pub mod cube;
+pub mod dna;
+pub mod face;
 pub mod vdb;
 mod fbx;
 pub mod layers;
@@ -65,6 +67,12 @@ pub struct Opts {
     pub dir: PathBuf,
     /// Name for a mesh without one.
     pub name: String,
+    /// DNA: the expression of the face, or several after their frames ([`face`]). Empty: at rest.
+    pub face: String,
+    /// DNA: the bones and all shape keys too, not the meshes alone.
+    pub bones: bool,
+    /// Frames per second of the scene the file goes into, for the frames in `face` (30).
+    pub fps: Option<f32>,
 }
 
 /// Larger files are refused.
@@ -73,7 +81,7 @@ pub const MAX_BYTES: u64 = 2 << 30;
 pub const MAX_TRIS: usize = 40_000_000;
 
 /// Extensions [`read`] takes (lower case).
-pub const READS: [&str; 6] = ["obj", "stl", "ply", "fbx", "bvh", "spz"];
+pub const READS: [&str; 7] = ["obj", "stl", "ply", "fbx", "bvh", "spz", "dna"];
 
 /// The lower-case extension when [`read`] takes the file.
 ///
@@ -108,7 +116,7 @@ pub fn read(p: &Path, o: &Opts) -> Result<Model, Error> {
     parse(k, &b, &o)
 }
 
-/// Read the bytes of a file of `kind` (`obj`, `stl`, `ply`, `fbx`, `bvh`, `spz`).
+/// Read the bytes of a file of `kind` (`obj`, `stl`, `ply`, `fbx`, `bvh`, `spz`, `dna`).
 pub fn parse(kind: &str, b: &[u8], o: &Opts) -> Result<Model, Error> {
     if o.scale.is_some_and(|s| !(s.is_finite() && s > 0.0)) {
         return err("scale must be a number above 0");
@@ -120,6 +128,7 @@ pub fn parse(kind: &str, b: &[u8], o: &Opts) -> Result<Model, Error> {
         "fbx" => fbx::read(b, o),
         "bvh" => bvh::read(b, o),
         "spz" => splat::from_spz(b, o),
+        "dna" => dna::read(b, o),
         k => err(format!("{k}: not one of {}", READS.join(", "))),
     }?;
     if m.triangles() > MAX_TRIS {

@@ -1,6 +1,7 @@
 //! Rigs (`bone` / `pose` / `ik` / `con` lines, kiln-rig) for the native renderer, the camera solver and the oracles:
 //! at a frame, every armature is posed (rest-time `pose` lines, bone keys, IK, constraints), meshes
-//! with `armature=` are skinned into inline meshes, bone-parented objects move under the armature,
+//! with `armature=` are skinned into inline meshes (clothes that were simulated on them lie as they lay then),
+//! bone-parented objects move under the armature,
 //! and object constraints set their owners' transforms. The result is plain IR.
 use kiln_ir::math::{self, Mat4};
 use kiln_ir::{Id, Mesh, MeshData, MeshInst, MeshSrc, ObjKind, Object, Scene, Transform};
@@ -20,10 +21,11 @@ pub fn has_rig(s: &Scene) -> bool {
 }
 
 /// The lowered scene changes with the frame: bone keys, IK / constraint targets that may move,
-/// object constraints, or an animated armature or target.
+/// object constraints, an animated armature or target, or clothes that were simulated.
 pub fn animated(s: &Scene) -> bool {
     s.objects.iter().any(|o| {
         !o.cons.is_empty()
+            || o.worn.is_some()
             || o.rig.iter().any(|l| {
                 l.starts_with("ik ")
                     || l.starts_with("con ")
@@ -394,6 +396,23 @@ fn skin(data: &mut MeshData, p: &Posed, t2a: &M4, map: &[Option<u32>]) {
     }
 }
 
+/// The points of `data`, one primitive after the other, where a simulation has them (object space), and their normals.
+fn wear(data: &mut MeshData, at: &[([f32; 3], [f32; 3])]) {
+    let mut at = at.iter();
+    for pr in &mut data.prims {
+        let n = pr.normals.len();
+        for (i, (v, (p, m))) in pr.positions.iter_mut().zip(&mut at).enumerate() {
+            *v = *p;
+            if i < n {
+                pr.normals[i] = *m;
+            }
+        }
+        pr.tangents.clear();
+        pr.joints.clear();
+        pr.weights.clear();
+    }
+}
+
 /// Shape keys before skinning (Blender order): `w` per target.
 pub(crate) fn morph(data: &mut MeshData, w: &[f32]) {
     for pr in &mut data.prims {
@@ -533,7 +552,11 @@ pub fn lowered<'a>(
         morph(&mut data, &mw);
         let ow = to_rig(worlds.get(&o.id).unwrap_or(&math::IDENTITY));
         let t2a = bm::mul4(&bm::inv4(&p.world), &ow);
-        skin(&mut data, p, &t2a, &map);
+        let points: usize = data.prims.iter().map(|p| p.positions.len()).sum();
+        match o.worn.as_ref().filter(|w| w.held.len() == points) {
+            Some(w) => wear(&mut data, &w.at(frame)),
+            None => skin(&mut data, p, &t2a, &map),
+        }
         let id = out.alloc_id();
         out.meshes.push(Mesh {
             id,
@@ -596,6 +619,7 @@ pub fn lowered<'a>(
         o.rig.clear();
         o.cons.clear();
         o.armature = None;
+        o.worn = None;
         o.parent_bone = None;
     }
     (Cow::Owned(out), warn)

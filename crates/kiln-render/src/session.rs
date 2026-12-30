@@ -2422,7 +2422,8 @@ impl Session {
             return Err(e);
         }
         sh.off_pose |= plan.is_some();
-        let particles = !sh.source.clouds().is_empty();
+        // (the spray of a sea is hundreds of thin cards, too)
+        let particles = !sh.source.clouds().is_empty() || sh.source.seas().iter().any(|w| w.spray.is_some());
         let open = plan.as_ref().map(|p| p.len);
         // real glass while a layer is measured
         let films = req.mode == Mode::Fast && !lay.glass;

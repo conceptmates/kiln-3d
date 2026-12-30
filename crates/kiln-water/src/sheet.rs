@@ -198,6 +198,14 @@ impl Now<'_> {
         all
     }
 
+    /// Where the waves put that water, no more.
+    fn lift(&self, x: f32, y: f32) -> V3 {
+        self.waves.iter().fold([0.0; 3], |all, w| {
+            let off = w.lift(x, y).off;
+            std::array::from_fn(|i| all[i] + off[i])
+        })
+    }
+
     /// Ripples at a place: displacement, and by `keep` of each band the hidden slopes and the stretch of the surface.
     fn ripples(&self, x: f32, y: f32, foot: f32, keep: [f32; 4]) -> ([f32; 3], f32, f32) {
         let (mut d, mut lost, mut j) = ([0.0f32; 3], self.ripple, [0.0f32; 3]);
@@ -230,7 +238,7 @@ impl Now<'_> {
         } else {
             // the small waves ride on the bent surface: up is its normal
             let e = 0.08;
-            let (bx, by) = (self.bend(x + e, y).off, self.bend(x, y + e).off);
+            let (bx, by) = (self.lift(x + e, y), self.lift(x, y + e));
             let tx = unit([e + bx[0] - b.off[0], bx[1] - b.off[1], bx[2] - b.off[2]]);
             let ty = unit([by[0] - b.off[0], e + by[1] - b.off[1], by[2] - b.off[2]]);
             let n = unit(cross(tx, ty));
@@ -288,8 +296,8 @@ impl Now<'_> {
     /// The place on the flat sea whose water is nearest to `eye`.
     fn under(&self, eye: V3) -> [f32; 2] {
         let far = |x: f32, y: f32| {
-            let b = self.bend(x, y);
-            let d = sub([x + b.off[0], y + b.off[1], self.level + b.off[2]], eye);
+            let b = self.lift(x, y);
+            let d = sub([x + b[0], y + b[1], self.level + b[2]], eye);
             d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
         };
         let mut best = [eye[0], eye[1]];

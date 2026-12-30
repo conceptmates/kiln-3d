@@ -108,6 +108,13 @@ pub struct Setup {
     pub cloths: Vec<ClothSet>,
     pub softs: Vec<SoftSet>,
     pub notes: Vec<String>,
+    pub worn: Vec<crate::worn::WornSet>,
+    pub figures: Vec<std::sync::Arc<crate::worn::Figure>>,
+}
+
+/// Cloth on a skeleton: it lies on the body that the bones move ([`crate::worn`]).
+pub fn worn(o: &kiln_ir::Object) -> bool {
+    o.armature.is_some() && o.phys.as_ref().is_some_and(|p| p.cloth.is_some())
 }
 
 pub fn vec(p: [f64; 3]) -> V3 {
@@ -332,6 +339,20 @@ impl Setup {
                 .motion
                 .iter()
                 .for_each(|m| h.f64s(m.iter().flatten()));
+        }
+        // a scene without clothes keeps the key it had
+        if self.worn.is_empty() {
+            return;
+        }
+        h.text("worn");
+        self.figures.iter().for_each(|f| f.digest(h));
+        for w in &self.worn {
+            h.text(&w.base.name);
+            js(h, serde_json::to_string(&w.base.cloth).unwrap_or_default());
+            h.u64(w.figure as u64);
+            w.piece.digest(h);
+            let motion = &w.base.mesh.motion;
+            motion.iter().for_each(|m| h.f64s(m.iter().flatten()));
         }
     }
 }
@@ -653,9 +674,10 @@ pub const SETTLE: f32 = 1.5;
 pub fn span(s: &Scene) -> [i32; 2] {
     let film = [s.timeline.start, s.timeline.end];
     let still = film[0] == film[1];
+    // clothes come into the film as they hang ([`crate::worn`])
     let settles = |o: &kiln_ir::Object| {
         let c = o.phys.as_ref().and_then(|p| p.cloth.as_ref());
-        c.is_some_and(|c| still || !c.pin.is_empty())
+        !worn(o) && c.is_some_and(|c| still || !c.pin.is_empty())
     };
     match s.physics.as_ref().and_then(|p| p.frames) {
         Some(f) => f,
@@ -676,6 +698,7 @@ fn cloth_notes(s: &Scene, [start, end]: [i32; 2]) -> Vec<String> {
     let cloths = s
         .objects
         .iter()
+        .filter(|o| !worn(o))
         .filter_map(|o| Some((o, o.phys.as_ref()?.cloth.as_ref()?)));
     let (early, falls): (Vec<_>, Vec<_>) = cloths.partition(|(_, c)| still || !c.pin.is_empty());
     let names = |v: &[(&kiln_ir::Object, &kiln_ir::phys::Cloth)]| {
@@ -735,7 +758,7 @@ fn ground(
     let kind = |o: &kiln_ir::Object| Some(o.phys.as_ref()?.body.as_ref()?.kind);
     let falls = |o: &&kiln_ir::Object| {
         let loose = |p: &kiln_ir::phys::Phys| p.cloth.as_ref().is_some_and(|c| c.pin.is_empty());
-        kind(o).is_some_and(|k| k.falls()) || o.phys.as_deref().is_some_and(loose)
+        kind(o).is_some_and(|k| k.falls()) || !worn(o) && o.phys.as_deref().is_some_and(loose)
     };
     if down >= 0.0 {
         return None;
@@ -799,7 +822,7 @@ fn loose(
     let blown = world.wind.iter().any(|w| *w != 0.0);
     let free = |o: &&kiln_ir::Object| {
         let c = o.phys.as_ref().and_then(|p| p.cloth.as_ref());
-        c.is_some_and(|c| c.pin.is_empty())
+        !worn(o) && c.is_some_and(|c| c.pin.is_empty())
     };
     let mut out = vec![];
     if world.gravity[2] >= 0.0 {
@@ -891,6 +914,8 @@ pub fn prepare(s: &Scene, host: &mut Host) -> Result<Setup, PhysError> {
         cloths: vec![],
         softs: vec![],
         notes: vec![],
+        worn: vec![],
+        figures: host.figures.clone(),
     };
     let nf = set.frames();
     let ns = set.world.substeps.max(1) as usize;
@@ -921,6 +946,9 @@ pub fn prepare(s: &Scene, host: &mut Host) -> Result<Setup, PhysError> {
         let Some(p) = o.phys.as_deref().or(floor) else {
             continue;
         };
+        if worn(o) && p.body.is_none() {
+            continue;
+        }
         if o.armature.is_some()
             || o.parent_bone.is_some()
             || !o.cons.is_empty()
@@ -931,7 +959,7 @@ pub fn prepare(s: &Scene, host: &mut Host) -> Result<Setup, PhysError> {
                     "'{}' has physics and a rig (armature, bone or constraint)",
                     o.name
                 ),
-                "put physics on objects a rig does not move",
+                "put physics on objects a rig does not move (cloth on an obj with armature= is worn: it goes with the body)",
             ));
             break;
         }
@@ -1016,7 +1044,8 @@ pub fn prepare(s: &Scene, host: &mut Host) -> Result<Setup, PhysError> {
                 });
             }
         }
-        out = crate::mesh::prepare(s, host, &h, &mut set);
+        out = crate::mesh::prepare(s, host, &h, &mut set)
+            .and_then(|()| crate::worn::prepare(s, host, &h, &mut set));
     }
     host.tracks = tracks;
     out.map(|()| set)

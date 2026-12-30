@@ -21,10 +21,11 @@ use kiln_rig::bmath as bm;
 use std::path::Path;
 
 /// `inspect what=help sel=import`.
-pub const HELP: &str = "import: `import \"model.obj\" at=x,y,z scale=N up=y|z` adds the content of a glb, gltf, obj, stl, ply, fbx, bvh or spz file (a ply or spz with Gaussian splats, a photo scan, is drawn by fast and pt) (path relative to the .kiln file; scene open=<file> starts a scene from one). scale= metres per unit and up= only when the reply's size is wrong: OBJ is read as metres with Y up, STL as mm when it is longer than 10 units, PLY as metres with Z up, FBX says both itself, BVH as cm when it is taller than 5. Converted files are kept in assets/import/.
-import motion: `import \"walk.bvh\" onto=Hero` moves a character that is in the scene already (Hero = its top object, its mesh or its rig empty) with the first motion of the file; bones are matched by name (Hips, LeftArm, upper_arm.L, Bip01 L Thigh, mixamorig:..), sizes and rest poses may differ. `kiln export scene.kiln -o out.obj|stl|ply|glb` writes files.";
+pub const HELP: &str = "import: `import \"model.obj\" at=x,y,z scale=N up=y|z` adds the content of a glb, gltf, obj, stl, ply, fbx, bvh, spz or dna (MetaHuman) file (a ply or spz with Gaussian splats, a photo scan, is drawn by fast and pt) (path relative to the .kiln file; scene open=<file> starts a scene from one). scale= metres per unit and up= only when the reply's size is wrong: OBJ is read as metres with Y up, STL as mm when it is longer than 10 units, PLY as metres with Z up, FBX says both itself, BVH as cm when it is taller than 5. Converted files are kept in assets/import/.
+import motion: `import \"walk.bvh\" onto=Hero` moves a character that is in the scene already (Hero = its top object, its mesh or its rig empty) with the first motion of the file; bones are matched by name (Hips, LeftArm, upper_arm.L, Bip01 L Thigh, mixamorig:..), sizes and rest poses may differ. `kiln export scene.kiln -o out.obj|stl|ply|glb` writes files.
+import face: `import \"Ada.dna\" face=smile,0.6` brings the meshes of a MetaHuman with that expression; face=\"0:rest 12:smile,0.6+jawOpen,0.2 40:rest\" moves it (frame:pose). Words: rest smile laugh sad angry surprised blink; or the controls of its rig (browRaiseIn, eyeBlinkL, jawOpen ..), 0 to 1 each, with + between them. bones=true brings skeleton and shape keys instead: hundreds of lines.";
 
-const USAGE: &str = "import \"file.glb|gltf|obj|stl|ply|fbx|bvh|spz\" [at=x,y,z] [scale=<metres per unit>] [up=y|z] [onto=<character>]";
+const USAGE: &str = "import \"file.glb|gltf|obj|stl|ply|fbx|bvh|spz|dna\" [at=x,y,z] [scale=<metres per unit>] [up=y|z] [onto=<character>] [face=<expression>] [bones=true]";
 
 /// One `import` statement.
 #[derive(Clone, Debug, Default)]
@@ -63,6 +64,8 @@ pub fn parse(toks: &[Tok]) -> Result<Ask, ToolError> {
             Some(("up", "y" | "Y")) => a.how.up = Some(Up::Y),
             Some(("up", "z" | "Z")) => a.how.up = Some(Up::Z),
             Some(("onto", v)) => a.onto = Some(text::unquote(v)),
+            Some(("face", v)) => a.how.face = text::unquote(v),
+            Some(("bones", v @ ("true" | "false"))) => a.how.bones = v == "true",
             _ => return Err(bad(format!("unknown import option '{}'", t.text))),
         }
     }
@@ -80,7 +83,7 @@ pub fn read(dir: &Path, a: &Ask) -> Result<kiln_io::import::Imported, ToolError>
         base: Some(dir.to_path_buf()),
         ..Default::default()
     };
-    let mut r = convert::import_file(&dir.join(&a.file), &opts, a.how).map_err(asset)?;
+    let mut r = convert::import_file(&dir.join(&a.file), &opts, a.how.clone()).map_err(asset)?;
     for o in r.scene.objects.iter_mut().filter(|o| o.parent.is_none()) {
         for (p, d) in o.xf.pos.iter_mut().zip(a.at) {
             *p += d;
@@ -118,7 +121,7 @@ pub fn motion(s: &mut Scene, dir: &Path, a: &Ask) -> Result<String, ToolError> {
 
 /// A skeleton of objects: a `clip` line that plays a file.
 fn joints(s: &mut Scene, top: Id, dir: &Path, a: &Ask) -> Result<(String, usize, f32), ToolError> {
-    let (rel, clip, n, secs) = convert::motion_onto(&dir.join(&a.file), s, top, dir, a.how).map_err(asset)?;
+    let (rel, clip, n, secs) = convert::motion_onto(&dir.join(&a.file), s, top, dir, a.how.clone()).map_err(asset)?;
     // a file's own clip on the same joints would fight with it
     let mut assets = kiln_io::glb::Assets::new(dir);
     let ours = |id: Id| s.object(id).is_some_and(|o| root(s, joint(s, o).unwrap_or(o)).id == top);
@@ -216,7 +219,7 @@ fn bones(s: &mut Scene, arm: Id, dir: &Path, a: &Ask) -> Result<(String, usize, 
         n.r = xyzw(bm::m3_to_quat(&bm::normalize3(&bm::m3_of(&l))));
         t.nodes.push(n);
     }
-    let (clip, n, secs) = convert::motion(&dir.join(&a.file), &t, a.how, fps).map_err(asset)?;
+    let (clip, n, secs) = convert::motion(&dir.join(&a.file), &t, a.how.clone(), fps).map_err(asset)?;
 
     // a pose is what comes on top of the rest
     let mut keys: Vec<Track> = vec![];

@@ -85,11 +85,11 @@ fn jobs(blended: bool) -> Vec<Job> {
     let graphs = |list: &'static [(&'static str, bool)]| list.iter().map(|&(n, alpha)| Job::Kernel(n, Some(alpha)));
     let pair = |b| [Job::Path(b, false), Job::Path(b, true)];
     let kernels = KERNELS.iter().map(|n| Job::Kernel(n, None));
-    let rich = cfg!(not(target_os = "macos")).then_some(Job::Kernel("kernel_realtime_rich", None)); // k84
-    let small = pair(0).into_iter().chain(kernels).chain(rich).chain(graphs(&GRAPHS));
+    let rich = |n| cfg!(not(target_os = "macos")).then_some(Job::Kernel(n, None)); // k84, and k227: the spray of a sea
+    let small = pair(0).into_iter().chain(kernels).chain(rich("kernel_realtime_rich")).chain(graphs(&GRAPHS));
     let sea = crate::upload::BUILDS.len() - 1;
     let slow = (1..sea).rev().chain([sea]).flat_map(pair);
-    small.chain(slow).chain(graphs(&BLENDED_GRAPHS).filter(|_| blended)).collect()
+    small.chain(slow).chain(rich("kernel_kiln_transparent_rich")).chain(graphs(&BLENDED_GRAPHS).filter(|_| blended)).collect()
 }
 
 impl GpuContext {
@@ -113,7 +113,8 @@ impl GpuContext {
                 let name = if let Job::Kernel(n, _) = job { n } else { "kernel_pathtrace" };
                 progress(i + 1, all.len(), name, t.elapsed().as_secs_f32());
             }
-            self.pso_rich().map(|_| ())
+            self.pso_rich()?;
+            self.rich_pipeline("kernel_kiln_transparent").map(|_| ())
         }
     }
 }

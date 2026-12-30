@@ -542,8 +542,17 @@ impl Breaker {
 }
 
 impl Moving<'_> {
-    /// The offset of the water that lies at `x, y` on the flat sea.
+    /// What the wave does to the water that lies at `x, y` on the flat sea.
     pub fn bend(&self, x: f32, y: f32) -> Bend {
+        self.bent::<true>(x, y)
+    }
+
+    /// The same without its skin: `ribs` and `foam` stay 0. For all that only asks where the water is, at a third of the time.
+    pub(crate) fn lift(&self, x: f32, y: f32) -> Bend {
+        self.bent::<false>(x, y)
+    }
+
+    fn bent<const SKIN: bool>(&self, x: f32, y: f32) -> Bend {
         let w = &self.w;
         let (dx, dy) = (x - w.at[0], y - w.at[1]);
         let s = dx * self.side[0] + dy * self.side[1];
@@ -596,6 +605,19 @@ impl Moving<'_> {
         }
         let (ox, oz) = (ox * h * end, oz * h * end * high);
         let body = smooth((u - ends[0]) / 4.0) * smooth((ends[1] - u) / 4.0) * end;
+        let bend = Bend {
+            off: [ox * self.along[0], ox * self.along[1], oz],
+            body,
+            phase,
+            u,
+            pair,
+            twin: self.along.map(|v| -2.0 * lip * h * v),
+            gone,
+            ..Bend::default()
+        };
+        if !SKIN {
+            return bend;
+        }
         // water drawn up a steep face runs in ribs: long up the face, narrow along the crest
         let steep = smooth((phase + 5.0) / 4.5)
             * smooth((7.0 - phase) / 4.0)
@@ -642,15 +664,9 @@ impl Moving<'_> {
             white = white.max(0.0);
         }
         Bend {
-            off: [ox * self.along[0], ox * self.along[1], oz],
-            body,
-            phase,
-            u,
             ribs: ribs * h,
             foam: self.foam(a, s, kk, u, phase, steep, body).max(white) * w.foam.min(1.0),
-            pair,
-            twin: self.along.map(|v| -2.0 * lip * h * v),
-            gone,
+            ..bend
         }
     }
 
@@ -690,7 +706,7 @@ impl Moving<'_> {
 
     /// The same for the water that lies at `at` on the flat sea.
     pub(crate) fn moved(&self, at: V2) -> ([f32; 3], Bend) {
-        let b = self.bend(at[0], at[1]);
+        let b = self.lift(at[0], at[1]);
         ([at[0] + b.off[0], at[1] + b.off[1], b.off[2]], b)
     }
 

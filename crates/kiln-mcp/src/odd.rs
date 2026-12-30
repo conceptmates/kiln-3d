@@ -6,7 +6,7 @@ use kiln_ir::particles::OnHit;
 use kiln_ir::phys::BodyKind;
 use kiln_ir::{LightKind, ObjKind, Object, Prop, Scene};
 
-/// A sentence for each: `hit=` with nothing to hit, keys on a body that stands still, frames with two shots or none.
+/// A sentence for each: a file only named, `hit=` with nothing to hit, keys on a body that stands still, frames with two shots or none.
 ///
 /// ```
 /// let s = kiln_lang::parse("kiln 1\nscene s\ntimeline fps=24 frames=1..90\nmesh b cube\nobj B mesh=b\nbody B passive\nclip go\ntrack go B.pos linear 1:0,0,0 20:1,0,0\n\
@@ -28,6 +28,12 @@ use kiln_ir::{LightKind, ObjKind, Object, Prop, Scene};
 /// for want in ["body B animated", "f30..40 are in the shots one and two", "f61..90 are in no shot: A films them"] {
 ///     assert!(t.contains(want), "{t}");
 /// }
+/// // a file only named on an empty thing; what an import left (`#node:`) and what carries others is fine
+/// let of = |l: &str| kiln_mcp::odd::lines(&kiln_lang::parse(&format!("kiln 1\nscene s\nmesh b cube\n{l}\n")).unwrap()).join("\n");
+/// assert!(of("obj Wall src=\"wall.glb\"").contains("Wall shows nothing: `src=` only says where a thing is from, `import \"wall.glb\"` brings it in"));
+/// for fine in ["obj Wall mesh=b src=\"wall.glb\"", "obj Wall src=\"wall.glb#node:Hook\"", "obj Wall src=\"wall.glb\"\nobj A mesh=b parent=Wall", "obj Wall src=\"note.txt\""] {
+///     assert_eq!(of(fine), "");
+/// }
 /// ```
 pub fn lines(s: &Scene) -> Vec<String> {
     let mut out = vec![];
@@ -35,6 +41,12 @@ pub fn lines(s: &Scene) -> Vec<String> {
     let solid = s.objects.iter().any(|o| body(o).is_some());
     for o in &s.objects {
         let n = quote(&o.name);
+        let file = o.src.as_ref().filter(|f| f.frag.is_empty() && crate::filein::opens(std::path::Path::new(&f.file)));
+        if let (ObjKind::Empty, Some(f)) = (&o.kind, file) {
+            if !s.objects.iter().any(|c| c.parent == Some(o.id)) {
+                out.push(format!("! {n} shows nothing: `src=` only says where a thing is from, `import {:?}` brings it in", f.file));
+            }
+        }
         let sys = o.phys.as_ref().and_then(|p| p.particles.as_ref());
         if !solid && s.code.is_empty() && sys.is_some_and(|p| p.hit != OnHit::None) {
             out.push(format!("! {n}: hit= meets nothing, no thing in the scene is a body: `body <floor> passive`"));

@@ -524,7 +524,10 @@ impl RenderBackend for GpuRender {
         if crate::riglower::has_rig(&low) {
             // the cameras first: a shot is solved once, not again for each frame's pose
             let pre = kiln_io::stage::cameras(low, &mut kiln_io::glb::Assets::new(dir))
-                .map_err(|e| BackendError::new("E_SCENE", e.to_string(), ""))?
+                .map_err(|e| BackendError::new("E_SCENE", e.to_string(), ""))?;
+            // clothes too: once, for the whole film
+            let pre = kiln_io::phys::dressed(&pre, &mut kiln_io::glb::Assets::new(dir))
+                .map_err(|e| BackendError::new("E_PHYS", e.to_string(), "inspect what=help sel=cloth"))?
                 .into_owned();
             let anim = kiln_oracle::Anim::load(&pre, &mut kiln_io::glb::Assets::new(dir));
             let at = self.on.rig.as_ref().map(|r| r.at).unwrap_or(0.0);

@@ -19,7 +19,7 @@ MAT_KERNELS = [*FAST, *PATH, "kernel_kiln_mat_surf", "kernel_kiln_transparent", 
 MAT_FILES = ["kiln_mat.metal", "kiln_mat_shade.metal", "kiln_mat_eval.metal", "kiln_mat_hits.metal", "kiln_mat_path.metal"]
 # kiln patch k84: kernels built a second time with rarely used features (KILN_RICH: subsurface scattering), so that
 # plain scenes keep small, quickly compiled ones. The graph kernels always have them.
-RICH_KERNELS = ["kernel_realtime"]
+RICH_KERNELS = ["kernel_realtime", "kernel_kiln_transparent"] # the second one for seas (k227)
 # kiln patch k160: the path tracers have every part, and a switch for each that kiln_fold.rs sets before the driver compiles.
 PARTS = "#define KILN_PARTS kiln_parts\n[[vk::constant_id(20)]] const uint kiln_parts = 0xffffffffu;\n"
 ARG = re.compile(r"(.*?)\s+(\w+)\s+\[\[buffer\((\d+)\)\]\]")

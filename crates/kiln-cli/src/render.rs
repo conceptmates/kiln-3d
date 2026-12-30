@@ -245,6 +245,10 @@ pub fn once(raw: &[String], kept: Option<Kept>) -> Result<(Option<Kept>, u8), Ex
 
 /// The render `a` in this program, with a server that has nothing open: the exit code.
 pub fn here(a: Args, srv: &mut kiln_mcp::Server) -> u8 {
+    if let Some(no) = kiln_mcp::cli::missing(&a.scene) {
+        eprintln!("{no}");
+        return 2;
+    }
     if let Err(e) = srv.open(&a.scene) {
         eprintln!("{}", kiln_mcp::out::errors(&e));
         return 2;

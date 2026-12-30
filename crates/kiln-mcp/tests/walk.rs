@@ -121,6 +121,25 @@ fn it_walks_round_a_bend_and_ends_standing() {
     assert!(!d.told.contains('!'), "{}", d.told);
 }
 
+/// A film that begins in the middle of a walk shows the same walk: neither faster nor from its start.
+#[test]
+fn a_later_start_of_the_film_changes_nothing() {
+    let whole = hero("", "move Hero walk frames=0..96 by=3\nmove Hero run frames=96..140 by=5", 150).unwrap();
+    let mut late = whole.clone();
+    late.timeline.start = 48;
+    let (a, b) = (drawn(&whole), drawn(&late));
+    for f in [48.0, 60.0, 90.0, 110.0, 150.0] {
+        let (p, q) = (a.place(f), b.place(f));
+        assert!(far(p, q) < 2e-3, "f{f}: {p:?} {q:?}");
+        let (x, y) = (a.bones(f), b.bones(f));
+        for foot in ["foot_L", "foot_R", "forearm_L"] {
+            assert!(far(x[foot].0, y[foot].0) < 0.01, "f{f} {foot}: {:?} {:?}", x[foot].0, y[foot].0);
+        }
+    }
+    let slow = |d: &Drawn| d.told.lines().next().unwrap().split(" m/s").next().unwrap().rsplit(' ').next().unwrap().to_string();
+    assert_eq!(slow(&a), slow(&b), "{}\n{}", a.told, b.told);
+}
+
 /// The checks that find a sliding foot by hand-made keys see none here, no limb goes through the body, and nothing jumps.
 #[test]
 fn the_rig_checks_are_content() {

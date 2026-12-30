@@ -1938,7 +1938,10 @@ impl Project {
         lines: &mut Vec<(String, Option<usize>)>,
         index: &mut HashMap<Key, usize>,
     ) -> Result<Option<String>, ToolError> {
-        let mut r = crate::filein::read(&self.dir, a)?;
+        let mut a = a.clone();
+        let time = index.get(&Key::Single("timeline".into())).map(|i| text::tokens(&lines[*i].0));
+        a.how.fps = time.iter().flatten().find_map(|t| text::kv(&t.text).filter(|k| k.0 == "fps")?.1.parse().ok());
+        let mut r = crate::filein::read(&self.dir, &a)?;
         let gloss = kiln_io::gloss::after_import(&mut r);
         let note = dropped_note(&r.reasons());
         let note: Vec<String> = (!note.is_empty())

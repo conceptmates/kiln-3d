@@ -233,7 +233,7 @@ fn pin(spec: &str, x: &[V3], cell: f64, near: &mut Near) -> Result<(Follow, Vec<
 pub fn prepare(s: &Scene, host: &mut Host, h: &Hier, set: &mut Setup) -> Result<(), PhysError> {
     let none = |_: Id| None;
     let t0 = set.start as f64;
-    for o in &s.objects {
+    for o in s.objects.iter().filter(|o| !crate::setup::worn(o)) {
         let Some(p) = &o.phys else { continue };
         let soft = p.body.as_ref().filter(|b| b.kind == BodyKind::Soft);
         let c = match (&p.cloth, soft) {

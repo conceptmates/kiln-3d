@@ -56,6 +56,26 @@ fn a_person_comes_and_only_what_is_named_changes() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The first foot swings: no hem gets caught in the shoe, where it would tear open.
+#[test]
+fn clothes_that_move_stay_whole() {
+    if !kiln_people::get::folder().is_ok_and(|d| d.join("gnm4.people").exists()) {
+        kiln_skip::skip("the body model is not here (`kiln/people` in the cache, or the folder in KILN_GNM)");
+        return;
+    }
+    let (mut s, dir) = start("hang");
+    let lines = "timeline fps=24 frames=1..14\nadd part=person name=Karl body=man height=1.84 top=sweater pants=jeans cloth=true detail=far\nmove Karl walk by=0.7";
+    let (_, text) = edit(&mut s, &dir, lines).unwrap();
+    let scene = kiln_lang::parse(&text).unwrap();
+    let b = kiln_io::phys::bake(&scene, &mut kiln_io::glb::Assets::new(&dir), kiln_io::phys::Cache::Off).unwrap();
+    assert_eq!(b.report.cloths.len(), 2);
+    for c in &b.report.cloths {
+        let ([x, y, z], long) = c.tight;
+        assert!(c.stretch[1] < 2.0, "{}: {:.0} mm of it are {:.1} times as long at {x:.2},{y:.2},{z:.2}", c.name, long * 1e3, c.stretch[1] + 1.0);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Nothing is fetched and nothing is made for a line that is wrong.
 #[test]
 fn wrong_words_say_what_is_right() {

@@ -33,6 +33,9 @@ frames, no wind). Every key after the type is optional. A scene without these li
   side), `corners`, `@Obj` (vertices inside that object, and they follow it) or `group:<name>`. `detail` = the
   largest edge in metres (the mesh is subdivided to it). `density` kg/m², `stretch` `shear` `bend` stiffness, `thickness`
   metres, `friction`, `damping`, `substeps` (chosen from edge length and gravity when absent), `self=false` turns self-collision off.
+- `cloth` on an object with `armature=` is clothing: it moves on the skin of everything else on that armature, starts as it was
+  modelled and never settles before the film. What lies on shoulders or hips carries it. It takes `density` `bend` `thickness` and
+  `friction`, the other keys are for loose cloth. Which piece lies over which is seen from how they are modelled.
 - `joint <obj> fixed|hinge|ball|slider|spring to=<obj>`. `at` and `axis` in world space, where the bodies stand at the first
   simulated frame (`at` absent: the object's origin); `limits` in degrees (hinge) or metres (slider); `spring` has `at2 length stiffness damping`; `collide=true` keeps contacts between the two.
 
@@ -64,7 +67,9 @@ stretch and time. `--json` has everything, `--fresh` ignores an existing bake.
   A ball that lies off centre on a firm cushion can slowly roll off: nothing brakes the rolling itself.
 - Cloth self-collision tests vertices against triangles, not edges against edges: a few edges may cross in a tight fold
   (`kiln sim` counts them).
-- A skinned or armature-driven object cannot be a body or cloth (error).
+- An object with bones cannot be a body (error). As cloth it is clothing, see above.
+- Clothing on a body does not touch other bodies: someone who sits down needs a chair that the legs do not go into.
+- The folds of clothing are in Kiln's own pictures and films. A glTF file has the clothes on their bones, without folds.
 - One morph target per frame: a long, dense cloth makes a large glTF. `physics frames=a..b` limits the range.
 - `render shutter=0.5` blurs baked bodies and cloth in every renderer; between two baked frames cloth moves in a straight line.
 - Several stacked bodies that topple are chaotic: Kiln, Blender and another solver version end in different, equally valid poses.

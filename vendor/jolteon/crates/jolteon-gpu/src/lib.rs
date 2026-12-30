@@ -448,17 +448,25 @@ mod imp {
             if let Some(p) = self.pso_rich.get() {
                 return Ok(p);
             }
+            let built = self.rich_pipeline("kernel_realtime")?;
+            Ok(self.pso_rich.get_or_init(|| built))
+        }
+
+        /// `kernel_realtime` or, since k227, `kernel_kiln_transparent` with `KILN_RICH`.
+        fn rich_pipeline(&self, name: &str) -> Result<ComputePipeline, String> {
             #[cfg(target_os = "macos")]
-            let built = {
+            {
                 if self.lib_rich.get().is_none() {
                     let source = "#define KILN_RICH 1\n".to_string() + &crate::shader_preamble::generate() + MSL_SOURCE;
                     let _ = self.lib_rich.set(self.device.new_library_with_source(&source)?);
                 }
-                self.device.new_compute_pipeline(self.lib_rich.get().ok_or("no library")?, "kernel_realtime")?
-            };
+                self.device.new_compute_pipeline(self.lib_rich.get().ok_or("no library")?, name)
+            }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            let built = self.device.new_compute_pipeline(&self.lib, "kernel_realtime_rich")?;
-            Ok(self.pso_rich.get_or_init(|| built))
+            {
+                let rich = if name == "kernel_realtime" { "kernel_realtime_rich" } else { "kernel_kiln_transparent_rich" };
+                self.device.new_compute_pipeline(&self.lib, rich)
+            }
         }
 
         fn pso_realtime_for(&self, scene: &Scene) -> Result<&ComputePipeline, String> {
@@ -3083,12 +3091,20 @@ mod imp {
         let kiln_blend =
             !use_metal_sr && scene.materials.iter().any(|m| (m.pbr.flags & jolteon_ir::LOBE_ALPHA_BLEND) != 0);
         let mat_graphs = kiln_mat::has_graphs(scene) as u8 + kiln_mat::has_alpha(scene) as u8; // 2 = graphs drive alpha
-        if kiln_blend && session.kiln_transparent.as_ref().is_none_or(|t| t.0 != mat_graphs) {
+        // kiln patch k227: 3 = spray over a sea, which light reaches through the water and through more spray; k233: or clouds,
+        // whose shadow falls on layers too
+        let sea = scene.materials.iter().any(|m| m.textures.kiln_sss[3] < 0.0);
+        let layers = if (sea || scene.kiln_fog.clouds.is_some()) && mat_graphs == 0 { 3 } else { mat_graphs };
+        if kiln_blend && session.kiln_transparent.as_ref().is_none_or(|t| t.0 != layers) {
             let n = "kernel_kiln_transparent";
-            let p = if mat_graphs > 0 { ctx.mat_pipeline(n, mat_graphs == 2)? } else { ctx.device.new_compute_pipeline(&ctx.lib, n)? };
-            session.kiln_transparent = Some((mat_graphs, p));
+            let p = match layers {
+                0 => ctx.device.new_compute_pipeline(&ctx.lib, n)?,
+                3 => ctx.rich_pipeline(n)?,
+                _ => ctx.mat_pipeline(n, layers == 2)?,
+            };
+            session.kiln_transparent = Some((layers, p));
         }
-        if let Some((1.., p)) = &session.kiln_transparent {
+        if let Some((1..=2, p)) = &session.kiln_transparent {
             p.load.set(kiln_mat::load(scene, 4, 8));
         }
         // kiln patch k08: Blender bloom on the HDR beauty before exposure + view transform (non-SR path).
@@ -3140,6 +3156,9 @@ mod imp {
         );
         if kiln_blend {
             fp.opts[0] |= frame::BLEND;
+        }
+        if sea {
+            fp.opts[0] |= frame::WATER; // kiln patch k227
         }
         if crate::upload::kiln_clear_glass(scene) {
             fp.opts[0] |= frame::CLEAR_GLASS;

@@ -83,6 +83,11 @@ pub struct Garment {
     pub pressed: Vec<(usize, V)>,
     /// Of a top: what it hides.
     trunk: Option<Trunk>,
+    /// The one layer of cloth that all of it is made from, in larger triangles, to be simulated when the body moves. Its colour says
+    /// what holds it, as [`holds`] has it: red goes with the skin, green rests on it, blue is more room in centimetres.
+    pub sim: Mesh,
+    /// The way from each point of that to where it lay before it hung.
+    pub cut: Vec<V>,
 }
 
 /// The trunk of a top, for the trousers under it.
@@ -143,6 +148,15 @@ fn measure(m: &Model, b: &Body, v: &[V]) -> Vec<P> {
             P { a: v[i], n: n[i], m: own(p), arm, s }
         })
         .collect()
+}
+
+/// What holds a point of the cloth: whether it goes with the skin like a waistband, whether it rests on the shoulders or the hips
+/// and carries the rest, and how much more room it needs. Two coarse meshes on each other need some, and so does a shoe with its edges.
+fn holds(kind: Kind, under: &Under, p: &P) -> (bool, bool, f32) {
+    match kind {
+        Kind::Top => (false, p.m[1] > 1.405 && p.arm < 0.6, if under.trousers.is_some() { 0.0022 * smooth(1.045, 1.015, p.m[1]) } else { 0.0 }),
+        Kind::Trousers => (p.m[1] > 0.988, p.m[1] > 0.985, if under.shoes.is_some() { 0.0035 * smooth(0.19, 0.15, p.m[1]) } else { 0.0 }),
+    }
 }
 
 /// How far inside the edges of the piece a point lies, in metres: neck, hem, sleeve.
@@ -499,13 +513,8 @@ fn hang(c: &Cut, body: &Moving, p: &[P], q: &[V], f: &[[u32; 3]]) -> Vec<V> {
     const SUB: usize = 10;
     let dt = 1.0 / 60.0 / SUB as f32;
     let g = [0.0, 0.0, -5.0 * dt * dt];
-    // two coarse meshes on each other need room, and so does a shoe with its edges
-    let more = |p: &P| match c.kind {
-        Kind::Top if body.under.trousers.is_some() => 0.0022 * smooth(1.045, 1.015, p.m[1]),
-        Kind::Trousers if body.under.shoes.is_some() => 0.0035 * smooth(0.19, 0.15, p.m[1]),
-        _ => 0.0,
-    };
-    let gap: Vec<f32> = p.iter().map(|p| 0.0022 + c.thick * 0.6 + more(p)).collect();
+    let hold: Vec<(bool, bool, f32)> = p.iter().map(|p| holds(c.kind, body.under, p)).collect();
+    let gap: Vec<f32> = hold.iter().map(|h| 0.0022 + c.thick * 0.6 + h.2).collect();
     let e = edges(f);
     let pull: Vec<(u32, u32, f32)> = e.iter().map(|e| (e.0, e.1, len(sub(q[e.0 as usize], q[e.1 as usize])))).collect();
     // two triangles laid flat: how far apart are the corners across their edge
@@ -529,14 +538,13 @@ fn hang(c: &Cut, body: &Moving, p: &[P], q: &[V], f: &[[u32; 3]]) -> Vec<V> {
             hems.extend((0..l.len()).map(|i| { let (a, b) = (l[i], l[(i + off) % l.len()]); (a, b, len(sub(q[a as usize], q[b as usize]))) }));
         }
     }
-    // what rests on the shoulders or the hips carries the rest: no point is farther from it than the cloth is long
-    let held: Vec<bool> = p.iter().map(|p| match c.kind { Kind::Top => p.m[1] > 1.405 && p.arm < 0.6, Kind::Trousers => p.m[1] > 0.985 }).collect();
-    let rope = ropes(&pull, &held);
+    // no point is farther from what carries it than the cloth is long
+    let rope = ropes(&pull, &hold.iter().map(|h| h.1).collect::<Vec<_>>());
     let mut x = q.to_vec();
     let mut old = x.clone();
     let mut now = body.at(CUT_AT);
     let own: Vec<[usize; 2]> = p.iter().map(|p| off(c.kind, p)).collect();
-    let pins: Vec<(usize, Near)> = if c.kind == Kind::Trousers { (0..x.len()).filter(|i| p[*i].m[1] > 0.988).filter_map(|i| Some((i, now[0].near(p[i].a, 0.03)?))).collect() } else { vec![] };
+    let pins: Vec<(usize, Near)> = (0..x.len()).filter(|i| hold[*i].0).filter_map(|i| Some((i, now[0].near(p[i].a, 0.03)?))).collect();
     let at = |s: &Surface, h: &Near| { let f = s.f[h.tri as usize]; (0..3).fold([0.0; 3], |a, k| on(a, s.v[f[k] as usize], h.bary[k])) };
     let turned = |s: &Surface, h: &Near| { let f = s.f[h.tri as usize]; unit((0..3).fold([0.0; 3], |a, k| on(a, s.n[f[k] as usize], h.bary[k]))) };
     for frame in 0..frames {
@@ -842,8 +850,9 @@ pub(crate) fn most(w: &[f32]) -> [(u32, f32); 4] {
     best.map(|b| (b.0, b.1 / all.max(1e-9)))
 }
 
-/// The cloth of one piece: its points and triangles, cut out along the edges of the piece.
-fn cut_out(m: &Model, b: &Body, c: &Cut, all: &[P]) -> (Vec<P>, Vec<[u32; 3]>) {
+/// The cloth of one piece: its points and triangles, cut out along the edges of the piece. And those triangles as large as
+/// they were cut, for the first of the points.
+fn cut_out(m: &Model, b: &Body, c: &Cut, all: &[P]) -> (Vec<P>, Vec<[u32; 3]>, Vec<[u32; 3]>) {
     let skin = m.bits(&["skin"]);
     let mut p = all.to_vec();
     let near = |i: &u32| inside(c, &all[*i as usize]).iter().all(|d| *d > -0.05);
@@ -852,8 +861,8 @@ fn cut_out(m: &Model, b: &Body, c: &Cut, all: &[P]) -> (Vec<P>, Vec<[u32; 3]>) {
         f = clip(&mut p, f, |p| inside(c, p)[k]);
     }
     tidy(&mut p, &mut f);
-    let f = finer(&mut p, &f);
-    (p, f)
+    let fine = finer(&mut p, &f);
+    (p, fine, f)
 }
 
 /// Cuts, sews and hangs one piece of clothing.
@@ -861,7 +870,7 @@ pub fn make(m: &Model, b: &Body, c: &Cut, under: &Under) -> Garment {
     let (v, j) = posed(m, b, CUT_AT);
     let all = measure(m, b, &v);
     let hidden = all.iter().map(|p| { let d = inside(c, p); d[0] > 0.035 && d[1] > 0.05 && d[2] > 0.045 }).collect();
-    let (p, mut f) = cut_out(m, b, c, &all);
+    let (p, mut f, rough) = cut_out(m, b, c, &all);
     let q = sew(c, &j, m, &p, &f);
     let body = Moving::new(m, b, c.kind, &all, under);
     let mut x = hang(c, &body, &p, &q, &f);
@@ -880,6 +889,11 @@ pub fn make(m: &Model, b: &Body, c: &Cut, under: &Under) -> Garment {
             (up > 0.0 && dot(b.n[i], h.n) > 0.3).then(|| (i, self::on(b.v[i], h.n, -up * k)))
         })
         .collect();
+    // four points in five are left out of what moves: the folds between them go along with the rest
+    let n = rough.iter().flatten().max().map_or(0, |i| *i as usize + 1);
+    let says = p[..n].iter().map(|p| { let (pin, rest, room) = holds(c.kind, under, p); [f32::from(pin), f32::from(rest), room * 100.0] }).collect();
+    let sim = Mesh { v: x[..n].to_vec(), f: rough, bind: held[..n].to_vec(), colour: says, ..Mesh::default() };
+    let cut = q[..n].iter().zip(&x).map(|(q, x)| sub([q[0], q[1], q[2] - b.drop], *x)).collect();
     // the weave: around the trunk, the arms or the legs, and down
     let mut uv = Vec::with_capacity(q.len());
     for (p, q) in p.iter().zip(&q) {
@@ -964,7 +978,7 @@ pub fn make(m: &Model, b: &Body, c: &Cut, under: &Under) -> Garment {
     }
     shell(&mut g, c.thick, 0.05);
     g.join(patches);
-    Garment { cloth: g, band, thread, hidden, pressed, trunk }
+    Garment { cloth: g, band, thread, hidden, pressed, trunk, sim, cut }
 }
 
 type Edge = std::sync::Arc<dyn Fn(&P) -> f32 + Send + Sync>;
@@ -1214,6 +1228,16 @@ impl Cut {
     fn weave(&self) -> &'static str {
         self.cloth.3
     }
+    /// The words of the `cloth` line with which Kiln moves it as it was hung here ([`hang`]).
+    pub fn moves(&self) -> String {
+        let weight = match self.weave() {
+            "denim" => 0.4,
+            "knit" => 0.3,
+            "twill" => 0.25,
+            _ => 0.15,
+        };
+        format!("cotton density={weight} bend={:.1e} thickness={:.4}", 1.5e-6 * 100f32.powf(self.stiff), 0.00125 + 1.5 * self.thick)
+    }
 }
 
 /// The ribbed band sewn to the neck: rows along the rim, each nearer to the neck, that stand up a little.
@@ -1408,7 +1432,7 @@ mod tests {
     fn knots(m: &Model, b: &Body, c: &Cut, under: &Under) -> (usize, Vec<V>, Vec<V>) {
         let (v, j) = posed(m, b, CUT_AT);
         let all = measure(m, b, &v);
-        let (p, f) = cut_out(m, b, c, &all);
+        let (p, f, _) = cut_out(m, b, c, &all);
         let q = sew(c, &j, m, &p, &f);
         let x = hang(c, &Moving::new(m, b, c.kind, &all, under), &p, &q, &f);
         let e = edges(&f);

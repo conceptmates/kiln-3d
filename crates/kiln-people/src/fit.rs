@@ -327,14 +327,11 @@ fn solve(mut a: Vec<Vec<f64>>) -> Vec<f64> {
         if d.abs() < 1e-30 {
             continue;
         }
-        for r in 0..n {
-            if r != c {
-                let f = a[r][c] / d;
-                if f != 0.0 {
-                    for k in c..=n {
-                        a[r][k] -= f * a[c][k];
-                    }
-                }
+        let from = a[c].clone();
+        for (r, row) in a.iter_mut().enumerate() {
+            let f = row[c] / d;
+            if r != c && f != 0.0 {
+                row.iter_mut().zip(&from).skip(c).for_each(|(x, y)| *x -= f * y);
             }
         }
     }

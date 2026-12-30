@@ -192,6 +192,43 @@ const KINDS: [Kind; 9] = [
     },
 ];
 
+/// Of the puffs of mist that are `wide` times as wide as at birth, `1 / (1 + THIN (wide - 1))` stay, and each of these stops the
+/// light of those that went. With all of them a thousand lay behind one another where the veil is old, and every ray asked each.
+const THIN: f32 = 0.625;
+/// From this share of its time on a puff that will not stay fades.
+const FADES: f32 = 0.7;
+
+impl Kind {
+    /// How many times as wide as at birth its puffs are after the share `x` of their life.
+    fn wide(&self, x: f32) -> f32 {
+        1.0 + (self.grow - 1.0) * x.sqrt()
+    }
+
+    /// The share of them that is left then.
+    fn left(&self, x: f32) -> f32 {
+        1.0 / (1.0 + THIN * (self.wide(x) - 1.0))
+    }
+
+    /// How much there still is then of the puff that drew `by`, 0 to 1. A drop stays whole.
+    fn stays(&self, x: f32, by: f32) -> f32 {
+        if self.grow > 1.0 {
+            1.0 - step(FADES, 1.0, by / self.left(x))
+        } else {
+            1.0
+        }
+    }
+
+    /// What a puff stops then that would stop `one` if none had gone: as much light goes through all of them as before.
+    fn stops(&self, x: f32, one: f32) -> f32 {
+        1.0 - (1.0 - one).powf(2.0 / ((1.0 + FADES) * self.left(x)))
+    }
+
+    /// The mean of [`Kind::left`] over a life.
+    fn mean_left(&self) -> f32 {
+        (0..64).map(|i| self.left((i as f32 + 0.5) / 64.0)).sum::<f32>() / 64.0
+    }
+}
+
 /// Births are drawn in slots of this many seconds.
 const SLOT: f64 = 1.0 / 48.0;
 
@@ -216,7 +253,7 @@ impl Sea {
                         .windows(n + 1)
                         .map(|s| (s[n] - s[0]) / n as f32)
                         .fold(0.0, f32::max);
-                    let born = k.rate * w.spray * m * (k.life + 2.0 * SLOT as f32)
+                    let born = k.rate * w.spray * m * (k.life * k.mean_left() + 2.0 * SLOT as f32)
                         + 8.0 * k.life / SLOT as f32;
                     // each is there or not by chance: five times the spread more
                     born * most + 5.0 * born.sqrt()
@@ -318,6 +355,11 @@ fn one(
     if !(0.0..k.life).contains(&age) {
         return None;
     }
+    let x = age / k.life;
+    let stays = k.stays(x, r(11));
+    if stays <= 0.0 {
+        return None;
+    }
     // it comes in bursts along the crest
     let s = a + (b - a) * r(2);
     if r(3) > burst(s) {
@@ -363,12 +405,12 @@ fn one(
     if pos[2] < -0.3 {
         return None; // back in the water
     }
-    let x = age / k.life;
-    let size = k.size[0] * (k.size[1] / k.size[0]).powf(r(10)) * (1.0 + (k.grow - 1.0) * x.sqrt());
+    let size = k.size[0] * (k.size[1] / k.size[0]).powf(r(10)) * k.wide(x);
     // mist thins out, drops only at the end
     let dense = if k.grow > 1.0 {
         // the few puffs that fly out of the cloud hold little water: no lone balls in the sky
-        k.dense * step(0.0, 0.06, x) * (1.0 - x) * (1.0 - step(0.35, 0.95, up))
+        let one = k.dense * step(0.0, 0.06, x) * (1.0 - x) * (1.0 - step(0.35, 0.95, up));
+        k.stops(x, one) * stays
     } else {
         k.dense * step(1.0, 0.85, x)
     };
@@ -384,6 +426,29 @@ fn one(
 mod tests {
     use super::*;
     use crate::wave::{Breaker, Shape};
+
+    /// Old mist has far fewer puffs, and stops as much light as with all of them.
+    #[test]
+    fn few_puffs_stop_the_light_of_many() {
+        for k in KINDS.iter() {
+            for x in [0.05, 0.3, 0.6, 0.95] {
+                for one in [0.02, 0.1] {
+                    let all = -(1.0f32 - one).ln();
+                    let few = (0..4000)
+                        .map(|i| -(1.0 - k.stops(x, one) * k.stays(x, (i as f32 + 0.5) / 4000.0)).ln())
+                        .sum::<f32>()
+                        / 4000.0;
+                    let there = (0..4000).filter(|i| k.stays(x, *i as f32 / 4000.0) > 0.0).count();
+                    if k.grow > 1.0 {
+                        assert!((few / all - 1.0).abs() < 0.12, "{few} of {all}, x {x}, grow {}", k.grow);
+                        assert!((there as f32 / 4000.0 - k.left(x)).abs() < 1e-3);
+                    } else {
+                        assert_eq!((there, k.left(x)), (4000, 1.0));
+                    }
+                }
+            }
+        }
+    }
 
     /// The speed a drop reports is the speed it has: motion blur needs it.
     #[test]

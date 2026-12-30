@@ -70,6 +70,13 @@ pub const TOPICS: &[Topic] = &[
         "",
     ),
     t(
+        &["metahuman", "dna", "expression"],
+        "`import \"Ada.dna\" face=smile,0.6` brings a MetaHuman's meshes with that expression, face=\"0:rest 12:smile 40:rest\" \
+         moves it (frame:pose). rest smile laugh sad angry surprised blink, or controls of its rig: smile+jawOpen,0.3. \
+         People made by Kiln have face= too: `add part=person name=Mia face=smile`.",
+        "",
+    ),
+    t(
         &["try", "use", "versions", "variants"],
         "versions side by side, the scene stays: each `try <name>:` starts one, its lines follow. `use 2` takes one, \
          `use 1` later swaps it. `try cams of=<obj>`: its usual shots. Last line `use all out=box_*.glb game`: as files.",

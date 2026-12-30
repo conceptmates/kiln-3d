@@ -216,7 +216,7 @@ kernel void kernel_kiln_mat_rays(
             // kiln patch k82: light from the far side of a translucent surface, shadowed at the far wall of a closed shape
             bool behind = sp.transl_w > 0.0f && dot(sp.n, wi) < 0.0f;
             if (!(abs(dot(sp.n, wi)) > 1e-4f) || (dot(sp.n, wi) < 0.0f && !behind)) continue;
-            float3 sh_p = behind ? (sp.pos - sp.geom_n * 2e-4f) : sh_o;
+            float3 sh_p = behind ? (sp.pos - sp.geom_n * 2e-4f) : sh_o + sp.geom_n * kiln_lift(sp, wi);
             // one trace site for both kinds: kiln_light_blocked passes blockers seen edge-on from the light's centre
             HitInfo b;
             float t = 1e-4f;

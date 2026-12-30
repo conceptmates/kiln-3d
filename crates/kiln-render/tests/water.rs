@@ -177,9 +177,9 @@ fn fast_draws_the_inside_of_the_water() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// A breaking wave with its foam in both modes: every ninth of the picture has the same light, as far as `fast` can.
-/// The wall of the wave (the ninth in the middle) is 38 % darker in `fast`: it takes water to be lit from above, and here light comes through
-/// from behind. docs/WATER.md says so.
+/// A breaking wave with its foam and spray in both modes: every ninth of the picture has the same light, as far as `fast` can.
+/// The wall of the wave (the ninth in the middle) is 20 % darker in `fast` (38 % before k227): the sun's glow in water that is
+/// lit from behind is too weak there. docs/WATER.md says so.
 #[test]
 fn fast_draws_a_breaking_wave() {
     let Some(mut s) = session() else { return };
@@ -196,7 +196,11 @@ fn fast_draws_a_breaking_wave() {
         eprintln!("ninth {i}: fast {f:.3?}, pt {p:.3?}, green off by {:.0} %", 100.0 * off);
         worst = worst.max(off);
     }
-    assert!(worst < 0.42, "{worst}");
+    assert!(worst < 0.24, "{worst}");
+    // the veil of spray over the wave is white, as the sun makes it, not as grey as the sky
+    let [f, p] = [&fast, &pt].map(|x| mean(x, 160, 90, [0.25, 0.11, 0.42, 0.22]));
+    eprintln!("veil: fast {f:.3?}, pt {p:.3?}");
+    assert!((f[1] / p[1] - 1.0).abs() < 0.23, "{f:?} {p:?}"); // 19.6 % on NVIDIA
     // thin foam is an even mix of foam and water, no pattern of pixels: how much a pixel differs from the four around it,
     // on the face of the wave
     let [fast, pt] = [&fast, &pt].map(|f| {
@@ -209,8 +213,43 @@ fn fast_draws_a_breaking_wave() {
         off / all
     });
     eprintln!("a pixel differs from those around it by {:.1} % in fast, {:.1} % in pt", 100.0 * fast, 100.0 * pt);
-    // 13.7 % with the grain it had before k225, 11.8 % without, on Metal and NVIDIA; `pt` has 13.7 % or 17 %, by the denoiser that is there
-    assert!(fast < 0.128, "{fast} {pt}");
+    // 13.9 %, of which 12.5 % are the wave itself (512 samples have these); with the grain it had before k225 it would be 15.3 %.
+    // Before k227 the wave had 10.5 %, for nothing was mirrored in it. `pt` has 14 % to 17 %, by the denoiser that is there
+    assert!(fast < 0.145, "{fast} {pt}");
+}
+
+/// The mist in a tube under a sky with clouds. In `fast` it was a white ball, 2.5 times as bright as in `pt`: the sky lit it as if no wave stood
+/// around it, and the sun as if no cloud stood before that (k233).
+#[test]
+fn mist_in_a_tube_lies_in_its_shade() {
+    let Some(mut s) = session() else { return };
+    let t = "kiln 1\nscene tube\ntimeline fps=24 frames=1..97\nrender res=240x135 exposure=1.4 view=Standard\nworld sky=true clouds=few\n\
+             light Sun sun rot=0,-50,-25 sky=true\nwater Sea wind=9 dir=195 detail=2\nwave Sea height=6.5 dir=0 peel=-6.5 at=0,0\n\
+             cam Eye pos=22.5,-24,2.24 rot=89,0,9 lens=24 clip=0.05..60000\n";
+    s.load(&kiln_lang::parse(t).unwrap(), &mut Assets::new(".")).unwrap();
+    s.set_frame(40 as _).unwrap();
+    let [fast, pt] = [RenderRequest::fast_final(240, 135, 32), RenderRequest::pt(240, 135, 128)].map(|r| s.render(&r).unwrap());
+    let [f, p] = [&fast, &pt].map(|x| mean(x, 240, 135, [0.42, 0.34, 0.52, 0.52]));
+    eprintln!("mist: fast {f:.3?}, pt {p:.3?}");
+    assert!((0.6..1.3).contains(&(f[1] / p[1])), "{f:?} {p:?}");
+}
+
+/// Water shows what stands in front of it: a red hull lies in the sea before it, in `fast` as in `pt`.
+#[test]
+fn calm_water_mirrors_a_red_hull() {
+    let Some(mut s) = session() else { return };
+    let t = "kiln 1\nscene hull\nrender res=160x90 view=Standard\nworld color=0.35,0.55,0.85 strength=0.6\n\
+             light Sun sun strength=5 angle=1 rot=0,-50,-25\nmat Red base=0.8,0.06,0.04 rough=0.5\nmesh Cube cube\n\
+             water Sea wind=2.5 dir=195 detail=0.5\nobj Hull mesh=Cube pos=0,14,0.5 scale=3,1.1,0.8 mat=Red\n\
+             cam Eye pos=0,0,2 rot=87,0,0 lens=32 clip=0.05..60000\n";
+    s.load(&kiln_lang::parse(t).unwrap(), &mut Assets::new(".")).unwrap();
+    let [fast, pt] = [RenderRequest::fast_final(160, 90, 32), RenderRequest::pt(160, 90, 128)].map(|r| s.render(&r).unwrap());
+    // how much more red than blue comes from the water: under the hull, and beside it
+    let red = |f: &Frame, b| { let c = mean(f, 160, 90, b); c[0] - c[2] };
+    let [f, p] = [&fast, &pt].map(|x| (red(x, [0.33, 0.67, 0.67, 0.78]), red(x, [0.02, 0.67, 0.25, 0.78])));
+    eprintln!("red minus blue under the hull and beside it: fast {f:.4?}, pt {p:.4?}");
+    assert!(p.0 - p.1 > 0.05 && (f.1 - p.1).abs() < 0.02, "{f:?} {p:?}");
+    assert!((f.0 - p.0).abs() < 0.2 * (p.0 - p.1), "{f:?} {p:?}");
 }
 
 /// Ripples gather the sun into bright lines on the floor, and give the floor no more light than calm water does.

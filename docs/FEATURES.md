@@ -29,11 +29,12 @@
 **Building a scene**
 - [People](PEOPLE.md) in one line: `add part=person name=Mia body=woman age=31 hair=bob top=tee pants=jeans`. Grown-ups of any size, age
   and skin colour, with real strands of hair, sewn clothes and bones. `move Mia walk by=4` lets her walk.
+  With `cloth=true` top and trousers are real cloth: they swing, fold at the knee and the elbow and lie on each other.
 - 44 ready [parts](PARTS.md) (table, sofa, bottle, tree, fern, stone, ...) with sizes you set, [land](GEO.md#land-terrain), and
   [fur, hair and grass](LOOKS.md).
 - Free CC0 models, textures and skies from Poly Haven, found and placed by name.
 - [Scatter, array and grid](GEO.md), import of glTF, FBX, OBJ, STL, PLY and BVH, glTF export,
-  `.blend` import through Blender.
+  `.blend` import through Blender. [Heads of MetaHumans](CLI.md#files-from-other-programs) (`.dna`) come in with an expression or a face that moves.
 - [One light file for a game engine](CLI.md#a-file-for-a-game-engine) (`kiln export --game`): node materials as pictures, nothing
   that nobody would see, and bones, shapes and clips that move as before. Godot 4.8 opens it with skeleton, clips and shapes to
   bump into; not tried inside Unreal or Unity yet. `for=three` makes [a smaller one for a web page](THREEJS.md#a-game-file-in-a-page), `bake=shade` paints contact shade ahead of time, `bake=light` all the light.

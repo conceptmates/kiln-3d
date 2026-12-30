@@ -943,12 +943,15 @@ pub fn simulate(
     }
     for (k, c) in set.cloths.iter().enumerate() {
         let r = base[k]..base[k + 1];
-        let mut strain = (0.0, 0f64, 0usize);
+        let (mut strain, mut tight) = ((0.0, 0f64, 0usize), ([0.0; 3], 0.0));
         for d in s.dist[..s.stretch]
             .iter()
             .filter(|d| r.contains(&(d.a as usize)))
         {
             let e = (s.x[d.a as usize] - s.x[d.b as usize]).length() / d.len - 1.0;
+            if e > strain.1 {
+                tight = (((s.x[d.a as usize] + s.x[d.b as usize]) / 2.0).to_array(), d.len);
+            }
             strain = (strain.0 + e.max(0.0), strain.1.max(e), strain.2 + 1);
         }
         let touching = r
@@ -968,6 +971,7 @@ pub fn simulate(
             substeps: (per * ns) as u32,
             pinned: c.pins.len(),
             stretch: [strain.0 / strain.2.max(1) as f64, strain.1],
+            tight,
             depth: depth[k],
             touching,
             crossings: crossings(&s, r.start as u32..r.end as u32, hgrid),

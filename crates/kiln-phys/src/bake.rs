@@ -282,6 +282,17 @@ pub fn apply(s: &Scene, host: &Host, set: &Setup, m: &Motion, rep: &mut Report) 
             });
         }
     }
+    let first = set.cloths.len() + set.softs.len();
+    for (w, fr) in set.worn.iter().zip(m.cloths.iter().skip(first)) {
+        if let Some(o) = out.object_mut(w.base.id) {
+            o.worn = Some(std::sync::Arc::new(kiln_ir::worn::Worn {
+                start: set.start,
+                frames: fr.clone(),
+                tris: w.piece.skin.f.clone(),
+                held: w.piece.held.clone(),
+            }));
+        }
+    }
     // the baked motion replaces the objects' own keys, in file clips too
     let gone = |t: &Track| drop.contains(&(t.target, t.prop.group()));
     if host.tracks.iter().any(gone) {

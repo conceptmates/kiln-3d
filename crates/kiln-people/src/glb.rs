@@ -102,7 +102,7 @@ impl Glb {
 
     /// A mesh of several pieces, each with its material, on the joints of [`Glb::bones`] when it goes with them.
     pub fn mesh(&mut self, name: &str, pieces: &[(Piece, usize)]) {
-        let list: Vec<Value> = pieces.iter().map(|(p, material)| self.piece(p, *material)).collect();
+        let list: Vec<Value> = pieces.iter().map(|(p, material)| self.piece(p, Some(*material))).collect();
         self.meshes.push(json!({"name": name, "primitives": list}));
         let mut node = json!({"name": name, "mesh": self.meshes.len() - 1});
         if pieces.iter().any(|p| !p.0.bind.is_empty()) {
@@ -112,16 +112,36 @@ impl Glb {
         self.nodes.push(node);
     }
 
-    fn piece(&mut self, p: &Piece, material: usize) -> Value {
-        const POINTS: Option<u32> = Some(34962);
-        let v: Vec<V> = p.v.iter().map(|p| up(*p)).collect();
-        let n: Vec<V> = if p.n.len() == p.v.len() { p.n.clone() } else { crate::geo::normals(&p.v, &p.f) };
-        let n: Vec<V> = n.iter().map(|p| up(*p)).collect();
-        let place = self.floats(v.as_flattened(), v.len(), "VEC3", POINTS);
+    /// A mesh in the file that no node draws: what clothes are simulated with ([`crate::wear::Garment::sim`]). `cut`: the way from
+    /// each of its points to where it lay before it hung.
+    pub fn aside(&mut self, name: &str, p: &Piece, cut: &[V]) {
+        let mut piece = self.piece(p, None);
+        if !cut.is_empty() {
+            piece["targets"] = json!([{"POSITION": self.places(cut)}]);
+        }
+        self.meshes.push(json!({"name": name, "primitives": [piece]}));
+    }
+
+    /// Points, with the box they lie in.
+    fn places(&mut self, v: &[V]) -> usize {
+        let v: Vec<V> = v.iter().map(|p| up(*p)).collect();
+        let place = self.floats(v.as_flattened(), v.len(), "VEC3", Some(34962));
         let end = |f: fn(f32, f32) -> f32, s: f32| v.iter().fold([s; 3], |a, p| std::array::from_fn(|k| f(a[k], p[k])));
         self.accessors[place]["min"] = json!(end(f32::min, f32::MAX));
         self.accessors[place]["max"] = json!(end(f32::max, f32::MIN));
-        let mut at = json!({"POSITION": place, "NORMAL": self.floats(n.as_flattened(), n.len(), "VEC3", POINTS)});
+        place
+    }
+
+    /// Without a material it has no normals.
+    fn piece(&mut self, p: &Piece, material: Option<usize>) -> Value {
+        const POINTS: Option<u32> = Some(34962);
+        let v = &p.v;
+        let mut at = json!({"POSITION": self.places(v)});
+        if material.is_some() {
+            let n: Vec<V> = if p.n.len() == v.len() { p.n.clone() } else { crate::geo::normals(v, &p.f) };
+            let n: Vec<V> = n.iter().map(|p| up(*p)).collect();
+            at["NORMAL"] = json!(self.floats(n.as_flattened(), n.len(), "VEC3", POINTS));
+        }
         if !p.uv.is_empty() {
             at["TEXCOORD_0"] = json!(self.floats(p.uv.as_flattened(), v.len(), "VEC2", POINTS));
         }
@@ -139,7 +159,11 @@ impl Glb {
         }
         let idx: Vec<u8> = p.f.iter().flatten().flat_map(|i| i.to_le_bytes()).collect();
         let faces = self.list(&idx, p.f.len() * 3, "SCALAR", 5125, Some(34963));
-        json!({"attributes": at, "indices": faces, "material": material})
+        let mut out = json!({"attributes": at, "indices": faces});
+        if let Some(m) = material {
+            out["material"] = json!(m);
+        }
+        out
     }
 
     pub fn finish(mut self) -> Vec<u8> {

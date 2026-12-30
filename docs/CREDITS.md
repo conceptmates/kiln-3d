@@ -22,6 +22,8 @@
   head and body (Apache-2.0). It is not included. The colour of skin from pigment and blood, the regions of a face and the way its lines run are
   ported from [nobody](https://github.com/EddizEge/nobody) (Ediz Ege Mercan, MIT); absorption of blood: Scott Prahl, of melanin: Steven Jacques
   ([omlc.org](https://omlc.org)).
+- [MetaHuman files](CLI.md#files-from-other-programs): the layout of a `.dna` file, and how a face is worked out from it, follow Epic's
+  [OpenRigLogic](https://github.com/EpicGames/OpenRigLogic) (MIT), written anew in Rust; its two open test files are in our tests.
 
 **Films.** The mole film is our remake of [a short film by Kaveh R (@rezaistudio)](https://x.com/rezaistudio/status/2123758967109362147) that was made with
 Seedance 2.5: 52 shots, 114 s at 24 frames a second, around 6.5 s a picture and 5 hours of drawing on two machines together, a Mac mini (M6) and

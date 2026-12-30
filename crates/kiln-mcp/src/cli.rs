@@ -112,11 +112,10 @@ pub fn inspect(args: Vec<String>) -> ExitCode {
     let help = a.get("what").is_some_and(|w| w == "help");
     let mut srv = shell();
     match file {
-        // `open` would start a scene of that name
-        Some(f) if !Path::new(&f).exists() => {
-            return refused(&format!("E_OPEN {f}: there is no such file"))
-        }
         Some(f) => {
+            if let Some(no) = missing(&f) {
+                return refused(&no);
+            }
             if let Err(e) = srv.open(&f) {
                 return refused(&crate::out::errors(&e));
             }
@@ -160,6 +159,28 @@ fn answer((text, wrong): (String, bool)) -> ExitCode {
     }
     println!("{text}");
     ExitCode::SUCCESS
+}
+
+/// What `kiln render` and `kiln inspect` say to a scene file that is not there, with the scenes beside it. `open` would start
+/// an empty scene of that name, and a mistyped name would come back as a finished picture of nothing.
+pub fn missing(file: &str) -> Option<String> {
+    let path = Path::new(file);
+    // an editor that saves takes the file away for a moment
+    if path.exists() || !matches!(crate::filetext::settled(path, ""), Ok(None)) {
+        return None;
+    }
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let names = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+    let mut there: Vec<String> = names.filter(|n| n.ends_with(".kiln")).collect();
+    there.sort();
+    let more = there.len().saturating_sub(8);
+    there.truncate(8);
+    let hint = match (there.is_empty(), more) {
+        (true, _) => "hint: kiln edit <new name> '<lines>' starts a scene".to_string(),
+        (_, 0) => format!("here: {}", there.join(", ")),
+        (_, n) => format!("here: {} and {n} more", there.join(", ")),
+    };
+    Some(format!("E_OPEN {file}: there is no such file; {hint}"))
 }
 
 fn refused(text: &str) -> ExitCode {

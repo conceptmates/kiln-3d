@@ -30,6 +30,7 @@ add part=person name=Mia body=woman age=31 hair=bob,brown top=tee,navy pants=jea
 | `shoes` | `sneakers` `shoes` `none`, with a colour |
 | `face` | `rest` `smile` `laugh` `sad` `angry` `surprised`, and how much: `smile,0.6` |
 | `detail` | `mid` (default), `near` for a face that fills the picture, `far` for a crowd |
+| `cloth` | `true`: top and pants are simulated |
 | `fingers` | `true`: a bone for each part of a finger (54 bones, not 24) |
 | `seed` `own` | another person under the same name; 0..1.5, how far from the average |
 
@@ -49,7 +50,21 @@ obj Cup parent=Mia bone=hand_R pos=0,0.05,0 # in the hand
 Bones: `pelvis spine spine_2 chest neck head`, and with `_L` and `_R`: `eye shoulder upper_arm forearm hand thigh shin foot toes`;
 with `fingers=true` also `thumb_1..3 index_1..3 middle_1..3 ring_1..3 pinky_1..3`. More: [RIG.md](RIG.md), walking: [CAMERAS.md](CAMERAS.md).
 
-Hair and clothes go with the bones. They are no simulated cloth: a sleeve bends with the arm and does not swing.
+Hair and clothes go with the bones: a sleeve bends with the arm and does not swing. With `cloth=true` top and pants are real cloth
+on the moving body. They swing, fold at the knee and the elbow and lie on each other:
+
+```
+add part=person name=Mia cloth=true
+```
+
+![The same step twice: clothes that go with the bones, and clothes as real cloth](img/clothes.jpg)
+
+The same frame of a walk. Left the clothes go with the bones: tight at the ankle, and the shoe comes through. Right with
+`cloth=true`: the hem falls over the shoe, the knee folds. Three seconds of walking take 21 s to simulate on a Mac mini M6.
+
+The word writes two lines, `cloth Mia_Top cotton ..` and `cloth Mia_Pants cotton ..`, which take the keys of
+[PHYSICS.md](PHYSICS.md). `kiln sim` says how far the cloth had to stretch. Where a low, sharp sun grazes a fold, the edge of the shade
+is a little ragged in `pt`; a softer one (`angle=10` and more) hides it.
 
 ## The pieces
 

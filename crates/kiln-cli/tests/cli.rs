@@ -60,6 +60,19 @@ fn check_reports_file_line_col_and_hint() {
 }
 
 #[test]
+fn a_mistyped_file_name_draws_nothing() {
+    let d = dir("mistyped");
+    std::fs::write(d.join("film.kiln"), "kiln 1\nscene a\n").unwrap();
+    let wrong = d.join("flim.kiln");
+    for what in ["render", "inspect"] {
+        let (code, _, err) = kiln(&[what, p(&wrong)]);
+        assert!(code > 0 && err.contains("there is no such file; here: film.kiln"), "{what}: {code} {err}");
+    }
+    let left: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["film.kiln"], "nothing new beside it");
+}
+
+#[test]
 fn print_info_sel_and_usage() {
     let d = dir("cli_print");
     let f = d.join("demo.kiln");

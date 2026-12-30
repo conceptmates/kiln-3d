@@ -4,7 +4,7 @@ Without MCP: kiln edit a.kiln '<lines>'; kiln inspect a.kiln what=<..>; kiln ren
 
 STEPS
 1 Length, format, text, music as asked. Best quality: render mode=pt.
-2 Look at 3 photos. Reference film: kiln ref real.mp4 (depth, camera). scene open=a.kiln. Grey shapes, real size, camera. 3 One main light. 4 Edge light, fill, surfaces. 5 Motion.
+2 Look at 3 photos. Reference film: kiln ref real.mp4. scene open=a.kiln. Grey shapes, real size, camera. 3 One main light. 4 Edge light, fill, surfaces. 5 Motion.
 6 Each step: edit check=image, look; moving: 3 frames.
 
 TEN SETTINGS THAT HELP
@@ -20,17 +20,17 @@ TEN SETTINGS THAT HELP
 10 geo Trees scatter on=Floor inst=Pine density=2 scale=0.7..1.3 rot_z=rand | no clones
 
 YOU WANT -> USE
-shape: mesh ball sphere r=0.2 seg=64; obj Hero mesh=ball
-ready-made: add part=mug on=Table; add asset=polyhaven:food_apple_01 at=1,0
+shape: mesh ball sphere r=0.2; obj Hero mesh=ball
+ready-made: add part=mug on=Table; add asset=polyhaven:food_apple_01
 own file: import "car.glb"
 any shape, row: code Row { for i in 0..9 { box(pos=[i*2,3,0]) } }
 cut, join, bevel (fuse, shell): code Wall { cut(box(size=[4,0.2,3]), box(size=1)) }
 metal: mat Gold base=1,0.77,0.34 metal=1 rough=0.2
-real surface: mat Oak tex=polyhaven:oak_veneer_01, or a web photo: tex=<link> (photo)
+real surface: mat Oak tex=polyhaven:oak_veneer_01, or a web photo: tex=<link>
 label: tex Tag rect fill=#ffeecc
 cartoon: mat Toy toon=3; obj Hero outline=0.004; ramp, lineart
 sky: world hdri=polyhaven:residential_garden, or pano=<360° photo>
-far mountain, coast, city: add photo=<photo> far=4000 (backdrop)
+backdrop, mountain, city: add photo=<photo> far=4000
 three lamps: add lights=main,soft,edge of=Hero
 day room: add lights=interior window=Win
 beams: world fog=0.1 fog_min=-3,-3,0 fog_max=3,3,3, a spot behind
@@ -39,7 +39,7 @@ film look: render look=cinematic; comp Edge vignette amount=0.2
 camera move: move Cam push of=Hero by=0.25
 cuts: shot a frames=1..48 cam=Wide
 move a thing: key Box frame=24 pos=2,0,0; clip, track
-person: add part=person name=Mia body=woman hair=bob ..; move Mia walk by=4
+person: add part=person name=Mia body=woman; move Mia walk by=4
 figure: add part=biped_rig; fit, bind, pose, ik, bone, skin
 look at: con Head track_to target=Hero track=-y
 fall: body Ball active bounce=0.5; body Floor passive; physics

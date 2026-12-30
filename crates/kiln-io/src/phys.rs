@@ -1,6 +1,8 @@
 //! Physics baking for every consumer: [`lowered`] turns `body` / `cloth` / `joint` lines into ordinary tracks and
 //! morph targets with `kiln-phys`. [`crate::export::export`] calls it itself, so fast, pt, the viewer and glTF
-//! export cannot show an unsimulated scene; kiln-bridge calls it before it builds a Blender scene.
+//! export cannot show an unsimulated scene; kiln-bridge calls it before it builds a Blender scene. Clothes on a skeleton stay
+//! on their bones and get [`kiln_ir::Object::worn`] beside that: [`crate::rig::lowered`] shows it, an export bends them with
+//! the bones.
 use crate::glb::Assets;
 use crate::{load, Error};
 use kiln_ir::{Id, MeshData, MeshSrc, ObjKind, Scene};
@@ -55,6 +57,31 @@ pub fn check(s: &Scene, assets: &mut Assets) -> Result<(), Error> {
     hosted(&s, assets, Cache::Off, &mut |h| kiln_phys::setup::prepare(&s, h).map(|_| ()))
 }
 
+/// `s` with the clothes on its skeletons simulated ([`kiln_ir::Object::worn`]) and all other physics still to do. For who bends
+/// the meshes for each frame before [`lowered_all`]: a mesh that is bent has no skeleton any more, and would fall as a flag does.
+///
+/// ```
+/// let s = kiln_ir::Scene::new("x");
+/// let r = kiln_io::phys::dressed(&s, &mut kiln_io::glb::Assets::new(".")).unwrap();
+/// assert!(matches!(r, std::borrow::Cow::Borrowed(_)));
+/// ```
+pub fn dressed<'a>(s: &'a Scene, assets: &mut Assets) -> Result<Cow<'a, Scene>, Error> {
+    let worn = kiln_phys::setup::worn;
+    if !s.objects.iter().any(worn) {
+        return Ok(Cow::Borrowed(s));
+    }
+    // clothes meet nothing but the body they are on
+    let mut only = s.clone();
+    only.objects.iter_mut().filter(|o| !worn(o)).for_each(|o| o.phys = None);
+    let baked = bake(&only, assets, Cache::Use)?.scene;
+    let mut out = s.clone();
+    for o in out.objects.iter_mut().filter(|o| worn(o)) {
+        o.worn = baked.object(o.id).and_then(|b| b.worn.clone());
+        o.phys = o.phys.take().map(|p| Box::new(kiln_ir::phys::Phys { cloth: None, ..*p })).filter(|p| **p != Default::default());
+    }
+    Ok(Cow::Owned(out))
+}
+
 fn hosted<T>(s: &Scene, assets: &mut Assets, cache: Cache, run: &mut dyn FnMut(&mut Host) -> Result<T, kiln_phys::PhysError>) -> Result<T, Error> {
     let mut tracks = vec![];
     for c in &s.clips {
@@ -70,6 +97,7 @@ fn hosted<T>(s: &Scene, assets: &mut Assets, cache: Cache, run: &mut dyn FnMut(&
         Some(d) if s.objects.iter().any(cards) => puffs(d),
         _ => None,
     };
+    let (figures, dress) = crate::worn::dressed(s, &tracks, assets)?;
     let mut mesh = |m: &kiln_ir::Mesh| -> Result<MeshData, String> {
         match &m.src {
             MeshSrc::Ref(r) => load::mesh_data(assets, r).map_err(|e| e.to_string()),
@@ -85,6 +113,8 @@ fn hosted<T>(s: &Scene, assets: &mut Assets, cache: Cache, run: &mut dyn FnMut(&
         dir: assets_base,
         puff,
         fresh: cache == Cache::Fresh,
+        figures,
+        dress,
     };
     run(&mut host).map_err(|e| Error::Phys(e.to_string()))
 }

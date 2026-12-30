@@ -13,11 +13,17 @@ use std::path::Path;
 pub const DIR: &str = "assets/import";
 
 /// Scale and up axis of a file that does not say them itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct How {
     /// Metres per unit.
     pub scale: Option<f64>,
     pub up: Option<Up>,
+    /// MetaHuman faces: see [`kiln_files::face`].
+    pub face: String,
+    /// MetaHumans: the bones too.
+    pub bones: bool,
+    /// Frames per second of the scene.
+    pub fps: Option<f32>,
 }
 
 fn bad(p: &Path) -> impl Fn(kiln_files::Error) -> Error + '_ {
@@ -26,7 +32,11 @@ fn bad(p: &Path) -> impl Fn(kiln_files::Error) -> Error + '_ {
 
 /// Read a file `kiln-files` knows.
 pub fn read(path: &Path, how: How) -> Result<kiln_files::Model, Error> {
-    let o = kiln_files::Opts { scale: how.scale, up: how.up, ..Default::default() };
+    let dna = kind(path) == Some("dna");
+    if !dna && (how.bones || !how.face.is_empty()) {
+        return Err(bad(path)(kiln_files::Error("face= and bones= are for MetaHuman .dna files".into())));
+    }
+    let o = kiln_files::Opts { scale: how.scale, up: how.up, face: how.face, bones: how.bones, fps: how.fps, ..Default::default() };
     kiln_files::read(path, &o).map_err(bad(path))
 }
 
@@ -250,16 +260,16 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("a.obj"), "o Tri\nv 0 0 0\nv 1 0 0\nv 0 2 0\nf 1 2 3\n").unwrap();
         let o = ImportOpts { base: Some(d.clone()), ..Default::default() };
-        let r = import_file(&d.join("a.obj"), &o, How { scale: Some(0.5), up: None }).unwrap();
+        let r = import_file(&d.join("a.obj"), &o, How { scale: Some(0.5), ..Default::default() }).unwrap();
         let mut a = glb::Assets::new(&d);
         let kiln_ir::MeshSrc::Ref(f) = &r.scene.meshes[0].src else { panic!() };
         let m = crate::load::mesh_data(&mut a, f).unwrap();
         assert!(m.prims[0].positions.contains(&[0.0, 0.0, 1.0]), "{:?}", m.prims[0].positions);
         // the scene text is stable: a second import gives the same file
-        assert_eq!(import_file(&d.join("a.obj"), &o, How { scale: Some(0.5), up: None }).unwrap().scene, r.scene);
+        assert_eq!(import_file(&d.join("a.obj"), &o, How { scale: Some(0.5), ..Default::default() }).unwrap().scene, r.scene);
         for k in ["obj", "stl", "ply"] {
             let f = export_mesh(&r.scene, &mut a, &d.join(format!("out.{k}"))).unwrap();
-            assert_eq!(read(Path::new(&f[0]), How { scale: Some(1.0), up: None }).unwrap().triangles(), 1);
+            assert_eq!(read(Path::new(&f[0]), How { scale: Some(1.0), ..Default::default() }).unwrap().triangles(), 1);
         }
         assert!(import_file(&d.join("out.mtl"), &o, How::default()).unwrap_err().to_string().contains("not a file Kiln imports"));
         std::fs::remove_dir_all(&d).unwrap();

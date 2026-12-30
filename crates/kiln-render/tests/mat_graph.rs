@@ -417,7 +417,10 @@ fn textures_end_in_every_kernel_in_time() {
     let (mut now, mut since) = (String::new(), std::time::Instant::now());
     loop {
         match heard.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(next) => (now, since) = (next, std::time::Instant::now()),
+            Ok(next) => {
+                println!("{next}");
+                (now, since) = (next, std::time::Instant::now());
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             // what the driver needs to compile a kernel does not count
             Err(_) if kiln_render::preparing().is_some() => since = std::time::Instant::now(),

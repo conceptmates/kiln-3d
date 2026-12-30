@@ -32,6 +32,7 @@ pub(super) fn lookup(name: &str) -> Option<(&'static [u8], usize, bool)> {
         "kernel_rr_spec_filter" => Some((include_bytes!("kernel_rr_spec_filter.spv"), 5, false)),
         "kernel_rr_remod" => Some((include_bytes!("kernel_rr_remod.spv"), 7, false)),
         "kernel_realtime_rich" => Some((include_bytes!("kernel_realtime_rich.spv"), 20, true)),
+        "kernel_kiln_transparent_rich" => Some((include_bytes!("kernel_kiln_transparent_rich.spv"), 18, true)),
         "kernel_kiln_mat_path" => Some((include_bytes!("kernel_kiln_mat_path.spv"), 25, true)),
         "kernel_kiln_transparent_mat" => Some((include_bytes!("kernel_kiln_transparent_mat.spv"), 18, true)),
         "kernel_kiln_mat_eval" => Some((include_bytes!("kernel_kiln_mat_eval.spv"), 6, false)),

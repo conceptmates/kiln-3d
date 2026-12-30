@@ -1179,3 +1179,28 @@ fn layers_survive_the_glb_round_trip_and_other_programs_read_them() {
     }
     assert!(of(&c, "plain").layers.is_none());
 }
+
+/// Files from other programs hold a shape key as a short list of the points that move; it loads as the whole one.
+#[test]
+fn short_lists_of_shape_keys_load_whole() {
+    let pos: Vec<[f32; 3]> = (0..9).map(|i| [(i % 3) as f32, 0.0, (i / 3) as f32]).collect();
+    let still = vec![[0.0; 3]; 9];
+    let mut one = still.clone();
+    one[4] = [0.0, 0.5, 0.25];
+    let all: Vec<[f32; 3]> = pos.iter().map(|p| [0.0, p[0] + 1.0, 0.0]).collect();
+    let keys = [one, still, all];
+    let p = kiln_files::Prim { pos, idx: vec![0, 3, 1, 1, 3, 4, 4, 7, 5], targets: keys.to_vec(), ..Default::default() };
+    let mesh = kiln_files::Mesh { name: "Sheet".into(), prims: vec![p], targets: ["one", "still", "all"].map(|n| (n.to_string(), 0.0)).to_vec() };
+    let node = kiln_files::Node { mesh: Some(0), ..kiln_files::Node::new("Sheet") };
+    let glb = kiln_files::Model { nodes: vec![node], meshes: vec![mesh], ..Default::default() }.glb();
+    let d = tmp("short_lists");
+    std::fs::write(d.join("sheet.glb"), &glb).unwrap();
+    let s = kiln_io::import::import_gltf(&d.join("sheet.glb"), &Default::default()).unwrap().scene;
+    assert_eq!(s.meshes[0].targets, ["one", "still", "all"]);
+    let MeshSrc::Ref(r) = &s.meshes[0].src else { panic!("a file's mesh is a ref") };
+    let m = kiln_io::load::mesh_data(&mut Assets::new(&d), r).unwrap();
+    for (k, t) in keys.iter().zip(&m.prims[0].targets) {
+        let want: Vec<_> = k.iter().map(|v| kiln_io::conv::pos_g2b(*v)).collect();
+        assert_eq!(t.positions, want);
+    }
+}

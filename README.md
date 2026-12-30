@@ -64,7 +64,13 @@ Then ask your agent for a picture or a film: [from an idea to an MP4, step by st
 
 ## New in this version
 
-**Version 0.1.0**, 30 December 2026.
+**Version 0.1.1**, 30 December 2026.
+
+- **Clothes that move:** with [`cloth=true`](docs/PEOPLE.md#moving) top and trousers are real cloth on the walking body. They swing, fold at the knee and the elbow and lie on each other.
+- **Faces from MetaHuman files:** [`import "Nora.dna" face=smile`](docs/CLI.md#files-from-other-programs) brings a head in with an expression, or with a face that moves.
+- **Waves:** a picture with [spray and mist](docs/WATER.md) is drawn 7 times as fast on a Mac mini M6 (11 → 1.5 s) and 2.7 times as fast on an RTX 3050 (3.2 → 1.2 s), and the quick mode comes [much closer to the exact one](docs/WATER.md#not-there-yet).
+
+30 December 2026, version 0.1.0:
 
 - **People:** [one line](docs/PEOPLE.md) makes a grown person with skin, hair, clothes and bones, one more line lets them walk. The bodies come from Google's open model [GNM](docs/CREDITS.md).
 - **The sea:** [one line](docs/WATER.md) makes an ocean to the horizon, one more line a big breaking wave with foam and spray. Boats and boards float on it and leave a wake.

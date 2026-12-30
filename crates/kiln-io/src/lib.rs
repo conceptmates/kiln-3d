@@ -69,6 +69,7 @@ pub mod tex2d;
 pub mod mask;
 pub mod hair;
 pub mod water;
+mod worn;
 pub mod webp;
 pub mod photo;
 

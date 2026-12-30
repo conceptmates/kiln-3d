@@ -7,6 +7,9 @@ use kiln_mcp::backend::{BlenderBridge, BlenderReq};
 use kiln_mcp::bridge::KilnBridge;
 use std::path::Path;
 
+/// One Blender at a time: together they fill a card of 4 GB, and the last ones find no memory.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const SRC: &str = r#"kiln 1
 scene t
 timeline fps=24 frames=1..2
@@ -26,6 +29,7 @@ fn warm_session() {
         kiln_skip::skip("no Blender");
         return;
     }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("kiln-mcp-bridge-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut b = KilnBridge::new(SessionCfg {
@@ -163,6 +167,7 @@ fn glass_is_not_black_in_cycles() {
         kiln_skip::skip(format!("no Blender or {} missing (set KILN_SCENES)", src.display()));
         return;
     }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("kiln-mcp-glass-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for f in ["scene.glb", "extras.json"] {
@@ -212,6 +217,7 @@ fn run_changes_reset_at_next_render() {
         kiln_skip::skip("no Blender");
         return;
     }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("kiln-mcp-runreset-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut b = KilnBridge::new(SessionCfg {
@@ -269,6 +275,7 @@ fn polished_metal_reads_in_a_dark_world() {
         kiln_skip::skip("no Blender");
         return;
     }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("kiln-mcp-chrome-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut b = KilnBridge::new(SessionCfg {
@@ -316,6 +323,7 @@ fn keys_and_part_moves_reach_blender() {
         kiln_skip::skip("no Blender");
         return;
     }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("kiln-mcp-keys-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut b = KilnBridge::new(SessionCfg {
@@ -386,6 +394,7 @@ fn cycles_is_blender_unless_named() {
         kiln_skip::skip("no Blender or no standalone Cycles");
         return;
     }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("kiln-mcp-engines-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut b = KilnBridge::new(SessionCfg {

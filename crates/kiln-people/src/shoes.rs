@@ -246,7 +246,7 @@ fn through(p: &[V], n: usize) -> Vec<V> {
 
 /// The shoe on one foot. `colour`: of the upper, if not the usual one.
 /// `bow`: whether anybody sees it; long trousers cover it.
-pub fn make(s: &Shoe, foot: &Foot, colour: Option<V>, bow: bool) -> Vec<Part> {
+pub fn make(s: &Shoe, foot: &Foot, colour: Option<V>, bow: bool) -> (Vec<Part>, Mesh) {
     let k = foot.k;
     let mirrored = dot(cross(foot.along, foot.out), [0.0, 0.0, 1.0]) < 0.0;
     let [outer, inner] = foot.outline(0.0045 * k, s.toe);
@@ -343,6 +343,7 @@ pub fn make(s: &Shoe, foot: &Foot, colour: Option<V>, bow: bool) -> Vec<Part> {
     const LONGWAYS: usize = 46;
     const ACROSS: usize = 36;
     const STANDS: usize = 30;
+    const WALL: usize = 3;
     for t in 0..=LONGWAYS {
         // the rows gather at the round end
         let y = (0.5 * PI * t.saturating_sub(STANDS) as f32 / (LONGWAYS - STANDS) as f32).sin();
@@ -408,6 +409,35 @@ pub fn make(s: &Shoe, foot: &Foot, colour: Option<V>, bow: bool) -> Vec<Part> {
             }
         }
     }
+    // What a trouser leg lies on is a shoe without gaps: closed over the opening, the tongue as deep as the way to the leg. A hem
+    // slips behind a thin tongue, and in front of it the cloth tears open.
+    let block = {
+        // from the top of the padded edge
+        let mut shut = skin[..=UP + 3].to_vec();
+        let last = &skin[UP + 3];
+        for t in [0.5, 1.0] {
+            shut.push((0..RING).map(|i| mix(last[i], mul(add(last[i], last[(RING - i) % RING]), 0.5), t)).collect());
+        }
+        let deep = |(t, row): (usize, &Vec<V>)| -> Vec<V> {
+            let y = (0.5 * PI * t.saturating_sub(STANDS) as f32 / (LONGWAYS - STANDS) as f32).sin();
+            let to = unit([smooth(0.0, 0.5, y), 0.0, 1.0 - smooth(0.0, 0.5, y)]);
+            let back = |q: usize| {
+                let side = if q < ACROSS * 3 / 4 { ACROSS / 2 } else { 0 };
+                let far = (q.abs_diff(if side == 0 { ACROSS } else { side }) as f32 / WALL as f32).min(1.0);
+                on(row[side], to, -0.03 * k * far)
+            };
+            (0..ACROSS).map(|q| if q <= ACROSS / 2 { row[q] } else { back(q) }).collect()
+        };
+        let stands = rows(foot, &tongue.iter().enumerate().map(deep).collect::<Vec<_>>(), !mirrored);
+        let mut b = rows(foot, &shut, !mirrored);
+        let n = b.v.len() as u32;
+        let wall = |i: &usize| { let q = i / 2 % ACROSS; !(ACROSS / 2 + WALL..ACROSS - WALL).contains(&q) };
+        b.f.extend(stands.f.iter().enumerate().filter(|(i, _)| wall(i)).map(|(_, t)| t.map(|i| i + n)));
+        b.v.extend(stands.v);
+        let flat = |t: &[u32; 3]| { let [a, b, c] = t.map(|i| b.v[i as usize]); len(cross(sub(b, a), sub(c, a))) < 1e-10 };
+        let f = b.f.iter().filter(|t| !flat(t)).copied().collect();
+        Mesh { v: b.v, f, ..Mesh::default() }
+    };
     let tongue = rows(foot, &tongue, !mirrored);
 
     // laces
@@ -519,10 +549,11 @@ pub fn make(s: &Shoe, foot: &Foot, colour: Option<V>, bow: bool) -> Vec<Part> {
         Part { name: "Laces", mesh: lace, colour: c[2], rough: 0.85, weave: "twill" },
         Part { name: "Sole", mesh: sole, colour: c[1], rough: 0.55, weave: "rubber" },
     ];
-    for p in &mut out {
-        p.mesh.bind = p.mesh.v.iter().map(|v| { let t = smooth(0.60, 0.76, dot(sub(*v, foot.o), foot.along) / l); [(foot.joints[0], 1.0 - t), (foot.joints[1], t), (0, 0.0), (0, 0.0)] }).collect();
+    let mut block = block;
+    for m in out.iter_mut().map(|p| &mut p.mesh).chain([&mut block]) {
+        m.bind = m.v.iter().map(|v| { let t = smooth(0.60, 0.76, dot(sub(*v, foot.o), foot.along) / l); [(foot.joints[0], 1.0 - t), (foot.joints[1], t), (0, 0.0), (0, 0.0)] }).collect();
     }
-    out
+    (out, block)
 }
 
 fn turn_over(g: &mut Mesh) {
@@ -557,6 +588,28 @@ mod tests {
                 assert!(len(sub(a, b)) < 0.0035, "a jump of {} at {w}", len(sub(a, b)));
             }
             assert!((open(side, 0.0)[1]).abs() < 1e-6 && (open(side, 1.0)[1]).abs() < 1e-6);
+        }
+    }
+
+    /// Between the tongue and the leg there is a gap. What trousers lie on has none: a place in there is inside of it, or it pushes
+    /// up or to the side.
+    #[test]
+    fn a_hem_cannot_slip_behind_the_tongue() {
+        let Some((m, a, b)) = crate::person::someone("Karl", "body=man height=1.84") else { return };
+        let s = a.shoes.expect("shoes").0;
+        for side in ["left", "right"] {
+            let foot = Foot::new(&m, &b.v0, &b.f, side);
+            let (parts, block) = make(s, &foot, None, false);
+            assert_eq!(block.bind.len(), block.v.len());
+            let tongue = &parts.iter().find(|p| p.name == "Tongue").unwrap().mesh.v;
+            let floor = Surface::new(block.v, block.f, 0.01);
+            let top = tongue.iter().map(|v| v[2]).fold(0.0, f32::max);
+            let stands = tongue.iter().filter(|v| v[2] > top - 0.016);
+            for (v, deep) in stands.flat_map(|v| [(v, 0.004f32), (v, 0.010), (v, 0.016)]) {
+                let h = floor.near(on(*v, foot.along, -deep), 0.05).expect("a way out");
+                let back = -dot(h.n, foot.along);
+                assert!(h.d < 0.001 || back < h.n[2].max(0.5), "{side}: {:.1} mm behind the tongue it goes {back:.2} back", deep * 1e3);
+            }
         }
     }
 }

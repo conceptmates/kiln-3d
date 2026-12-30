@@ -83,6 +83,12 @@ impl<'a> Making<'a> {
         self.lines += &format!("mesh %_{name} from \"{}.glb#mesh:{name}\" mat={}\nobj %_{name} mesh=%_{name} armature=% parent=%\n", self.stem, mats.join(","));
     }
 
+    /// A mesh that lies in the file beside those that are drawn ([`Glb::aside`]); no line names it.
+    pub fn aside(&mut self, name: &str, mut p: Piece, cut: &[V]) {
+        p.bind.iter_mut().for_each(|b| *b = self.rig.bind(b));
+        self.glb.aside(name, &p, cut);
+    }
+
     /// Writes the meshes and gives the lines.
     pub fn finish(self) -> Result<String, String> {
         write(&self.dir.join(format!("{}.glb", self.stem)), &self.glb.finish())?;

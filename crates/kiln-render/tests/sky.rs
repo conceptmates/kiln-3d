@@ -98,6 +98,29 @@ fn clouds_throw_shadows_on_the_land() {
     assert!(off(&shades[0], &shades[1]) < 0.05, "fast against pt: {}", off(&shades[0], &shades[1]));
 }
 
+/// See-through things lie in the shadow of a cloud too. In `fast` they had the whole sun (k233).
+#[test]
+fn a_cloud_shades_see_through_things_too() {
+    let Some(mut s) = session() else { return };
+    let t = "kiln 1\nscene t\nrender res=160x90 view=Standard\nworld strength=0 sky=true MORE\nlight Sun sun strength=0.15 sky=true\n\
+             mat g base=0,0,0 rough=1 specular=0\nmat v base=0.8,0.8,0.8,0.6 alpha=blend rough=1 specular=0\nmesh g plane size=9000\n\
+             obj Land mesh=g mat=g\nobj Veil mesh=g mat=v pos=0,0,20\ncam C pos=0,0,1900 rot=0,0,0 lens=15 clip=1,10000\n";
+    let shades = modes().map(|(mode, req)| {
+        let mut of = |more: &str| {
+            s.load(&kiln_lang::parse(&t.replace("MORE", more)).unwrap(), &mut Assets::new(".")).unwrap();
+            blocks(&s.render(&req).unwrap(), 5, 0)
+        };
+        let clear = of("");
+        let sun = clear.iter().sum::<f64>() / clear.len() as f64;
+        let share: Vec<f64> = of("clouds=0.6").iter().map(|x| x / sun).collect();
+        let dark = share.iter().filter(|x| **x < 0.3).count();
+        eprintln!("{mode}: {dark} dark of {}, sun {sun:.3}", share.len());
+        assert!(sun > 0.02 && dark * 8 > share.len(), "{mode}: {dark} {sun}");
+        share
+    });
+    assert!(off(&shades[0], &shades[1]) < 0.05, "fast against pt: {}", off(&shades[0], &shades[1]));
+}
+
 /// `world photo=` in `fast`: a part of its sky is a wide lamp, for soft shadows (k210). Metal has that part in the sky it mirrors,
 /// sharp or soft, and glass in what is behind it, and not a second time as the shine of the lamp (k215, k216).
 #[test]

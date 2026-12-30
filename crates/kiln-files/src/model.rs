@@ -30,7 +30,7 @@ impl Node {
     }
 }
 
-/// Triangles of one material. Every array but `idx` and `targets` is empty or as long as `pos`.
+/// Triangles of one material. Every array but `idx` and those of the shape keys is empty or as long as `pos`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Prim {
     pub pos: Vec<V3>,
@@ -41,8 +41,9 @@ pub struct Prim {
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub idx: Vec<u32>,
-    /// Offsets of each shape key of the mesh.
+    /// Offsets of each shape key of the mesh, and what each adds to the normals (or none of them does).
     pub targets: Vec<Vec<V3>>,
+    pub target_nor: Vec<Vec<V3>>,
     pub mat: Option<usize>,
 }
 
@@ -165,14 +166,38 @@ impl Bin {
         let w = self.view(&b, target);
         let ty = ["SCALAR", "VEC2", "VEC3", "VEC4"].get(N - 1).unwrap_or(&"MAT4");
         let a = self.acc(w, 5126, v.len(), ty);
-        if bounds && !v.is_empty() {
-            let fold = |f: fn(f32, f32) -> f32, s| {
-                v.iter().fold([s; N], |a, x| std::array::from_fn(|i| f(a[i], x[i]))).to_vec()
-            };
-            self.accs[a]["min"] = json!(fold(f32::min, f32::INFINITY));
-            self.accs[a]["max"] = json!(fold(f32::max, f32::NEG_INFINITY));
+        if bounds {
+            self.bounds(a, v);
         }
         a
+    }
+
+    fn bounds<const N: usize>(&mut self, a: usize, v: &[[f32; N]]) {
+        if v.is_empty() {
+            return;
+        }
+        let fold = |f: fn(f32, f32) -> f32, s| v.iter().fold([s; N], |a, x| std::array::from_fn(|i| f(a[i], x[i]))).to_vec();
+        self.accs[a]["min"] = json!(fold(f32::min, f32::INFINITY));
+        self.accs[a]["max"] = json!(fold(f32::max, f32::NEG_INFINITY));
+    }
+
+    /// The offsets of a shape key: only the points that move, where that takes less.
+    fn moves(&mut self, v: &[V3]) -> usize {
+        let mut on: Vec<u32> = (0..v.len() as u32).filter(|i| v[*i as usize] != [0.0; 3]).collect();
+        if v.is_empty() || on.len() * 4 >= v.len() * 3 {
+            return self.floats(v, VERTS, true);
+        }
+        if on.is_empty() {
+            // an empty list is not allowed
+            on.push(0);
+        }
+        let at: Vec<u8> = on.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let by: Vec<u8> = on.iter().flat_map(|i| v[*i as usize]).flat_map(f32::to_le_bytes).collect();
+        let (at, by) = (self.view(&at, None), self.view(&by, None));
+        self.accs.push(json!({"componentType": 5126, "count": v.len(), "type": "VEC3", "sparse": {"count": on.len(),
+            "indices": {"bufferView": at, "componentType": 5125}, "values": {"bufferView": by}}}));
+        self.bounds(self.accs.len() - 1, v);
+        self.accs.len() - 1
     }
 }
 
@@ -306,7 +331,10 @@ fn mesh(b: &mut Bin, m: &Mesh) -> Value {
                 o["material"] = x.into();
             }
             if !p.targets.is_empty() {
-                o["targets"] = p.targets.iter().map(|t| json!({"POSITION": b.floats(t, VERTS, true)})).collect();
+                o["targets"] = p.targets.iter().enumerate().map(|(i, t)| match p.target_nor.get(i) {
+                    Some(n) => json!({"POSITION": b.moves(t), "NORMAL": b.moves(n)}),
+                    None => json!({"POSITION": b.moves(t)}),
+                }).collect();
             }
             o
         })

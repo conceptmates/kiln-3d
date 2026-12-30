@@ -124,3 +124,59 @@ fn a_light_for_one_object_leaves_the_others_dark() {
     }
     assert!(bad.is_empty(), "{bad:?}");
 }
+
+/// Linear green of a ball of `seg` by `rings` flat faces, shaded smooth, under a sun from the side.
+fn ball(s: &mut Session, req: &RenderRequest, seg: u32, rings: u32, more: &str) -> Vec<f32> {
+    let t = format!(
+        "kiln 1\nscene t\nrender res={W}x{W} view=Standard\nworld color=0,0,0 strength=0 reflect=0\n\
+         mat m base=0.6,0.6,0.6 rough=1 specular=0\nmesh ball sphere r=0.5 seg={seg} rings={rings}\nobj Ball mesh=ball mat=m\n\
+         {more}\nlight L sun strength=3 rot=20,65,0\ncam C pos=0,-4,0 rot=90,0,0 lens=62\n"
+    );
+    s.load(&kiln_lang::parse(&t).unwrap(), &mut Assets::new(".")).unwrap();
+    let line = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    s.render(req).unwrap().rgba.as_chunks::<4>().0.iter().map(|p| line(p[1])).collect()
+}
+
+const W: u32 = 192;
+
+/// The edge of light on a ball of few faces is as smooth as on one of many: a shadow ray starts on the smooth surface,
+/// not on the flat face below it, which would put whole faces into their own shadow.
+#[test]
+fn few_faces_make_no_ragged_edge_of_light() {
+    let mut s = match Session::new() {
+        Ok(s) => s,
+        Err(e) if std::env::var("KILN_REQUIRE_GPU").is_ok_and(|v| v == "1") => panic!("{e}"),
+        Err(e) => return kiln_skip::skip(format!("{e}")),
+    };
+    let pt = RenderRequest { denoise: Denoise::Off, ..RenderRequest::pt(W, W, 256) };
+    for (mode, req) in [("pt", pt), ("fast", RenderRequest::fast_final(W, W, 32))] {
+        let fine = ball(&mut s, &req, 256, 128, "");
+        let coarse = ball(&mut s, &req, 24, 12, "");
+        let full = fine.iter().copied().fold(0.0, f32::max);
+        // the outline of few faces is a polygon: only what lies well inside counts
+        let lit: Vec<bool> = fine.iter().map(|v| *v > 0.02 * full).collect();
+        let half = W as f32 / 2.0;
+        // half a ball's width in pixels: 0.5 m seen from 4 m with 62 mm on 36 mm
+        let r = 0.92 * W as f32 * (62.0 / 36.0) * 0.5 / 4.0;
+        let inside: Vec<usize> = (0..fine.len())
+            .filter(|i| {
+                let (x, y) = ((*i as u32 % W) as f32 + 0.5 - half, (*i as u32 / W) as f32 + 0.5 - half);
+                (x * x + y * y).sqrt() < r
+            })
+            .collect();
+        let off = inside.iter().filter(|i| (fine[**i] - coarse[**i]).abs() > 0.1 * full).count();
+        let share = off as f32 / inside.len() as f32;
+        let bright = inside.iter().filter(|i| lit[**i]).count() as f32 / inside.len() as f32;
+        // a lid before the sun still shades all of it
+        let lid = "mat black base=0,0,0 rough=1 specular=0\nmesh lid plane size=6\n\
+                   obj Lid mesh=lid mat=black pos=3,0,1.4 rot=20,65,0 camera=false";
+        let dark = ball(&mut s, &req, 24, 12, lid).iter().copied().fold(0.0, f32::max);
+        eprintln!("{mode}: {:.2} % of {} pixels are off, {bright:.2} lit, under a lid {dark:.4} of {full:.3}", 100.0 * share, inside.len());
+        assert!(full > 0.2 && (0.4..0.97).contains(&bright), "{mode}: {full:.3} {bright:.2}");
+        assert!(share < 0.004, "{mode}: {:.2} % of the ball is lit wrongly", 100.0 * share);
+        assert!(dark < 0.02 * full, "{mode}: light comes through a lid, {dark:.4} of {full:.3}");
+    }
+}

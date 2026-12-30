@@ -125,7 +125,8 @@ below, with the bright window of sky above and the dark mirror around it (`pt`).
 - **Foam.** Each point of the mesh carries the share of its surface under foam. It is drawn on the water's resting place,
   so it rides and stretches with the water. In `pt` foam is a white layer of bubbles that lets a part of the light through.
 - **Spray.** Every drop is a formula of time: a moment and a place of birth, then a path with drag, wind and weight.
-  Mist is many soft round cards. They take little of the sun's light on its way to what lies behind.
+  Mist is many soft round cards. They take little of the sun's light on its way to what lies behind. The wider they get,
+  the fewer stay, and each of these stops the light of those that went: the same cloud for a third of the time.
 - **Mesh.** Rings around the camera, close together near it, up to 30 km away, written again for each frame.
 - **Look (`pt`).** The inside of the water is real: light bends at the surface, loses red first and is scattered back.
   The colour of the crest is not painted on. Light also goes on through the lip to foam and mist behind it, and there it
@@ -138,10 +139,15 @@ For light nets on sand and stones `detail=0.45` gives wide ones, `detail=1` fine
 - A floating object does not push the water away: a boat's hull has water inside where it is under the surface.
 - The ground of a picture (`world photo=`, or `pano=` with `ground=`) is flat at z = 0 and comes through where the waves go
   lower. Take `pano=` without `ground=`, or lift the sea above it with `level=`.
-- `fast` draws the colour of the water, the ground under it and the foam nearly as `pt` does, but no view from under water;
-  `kiln check` says so. The thin wall of a breaking wave with the light behind it is darker than in `pt` (green 38 % in our
-  test), and its spray stays as grey as the sky there instead of white: take `pt` for a look through a wave.
-- In `pt`, where a material made of nodes cuts holes, a lamp's light straight through a lip stays blocked.
+- `fast` draws the colour of the water, what it mirrors, the ground under it, foam and spray nearly as `pt` does, but no view
+  from under water; `kiln check` says so. The wall of a breaking wave with the sun behind it is still darker than in `pt`
+  (green 20 % in our test). In a tube the green glow of the wall is missing, and the mist is a fifth brighter. Take `pt` for a look
+  into a tube or through a wave. The same wave in `fast` as version 0.1.0 drew it, in `fast` now, and in `pt`:
+
+  ![A breaking wave three times: flat and blue in the old quick mode, green with white spray in the new one, glowing green in the exact mode](img/wave_modes.jpg)
+
+- In `pt`, where a material made of nodes cuts holes, a lamp's light straight through a lip stays blocked. In `fast`,
+  beside a see-through material made of nodes, drops and mist behind a lip get none either.
 - Light patterns: where ripples fold the light over itself, one fold counts, so a floor under wind is too dark (8 % in our
   test, 2.5 m down). No shafts of light in the water.
 - In the open shutter water moves straight on, and its foam keeps its share: very long shutters are not exact.

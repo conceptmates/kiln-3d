@@ -7,7 +7,7 @@ members = ["crates/*"]
 exclude = ["vendor/jolteon", "vendor/sculta"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.99"

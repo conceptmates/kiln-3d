@@ -213,6 +213,11 @@ pub struct Object {
     /// Physics (`body` / `cloth` / `joint` lines), simulated by kiln-phys. `None` = not simulated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phys: Option<Box<crate::phys::Phys>>,
+    /// What a simulation made of this mesh on a body that moves, set by the step that bakes physics; never written to a file.
+    /// Whoever poses the scene for a frame puts it in place of the mesh, and what does not know it bends the mesh with the
+    /// bones ([`Object::armature`]).
+    #[serde(skip)]
+    pub worn: Option<std::sync::Arc<crate::worn::Worn>>,
     /// Fur, hair or grass grown on this mesh (`strands` lines, one entry per line).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strands: Vec<crate::strands::Strands>,
@@ -271,6 +276,7 @@ impl Object {
             armature: None,
             parent_bone: None,
             phys: None,
+            worn: None,
             strands: vec![],
             paint: vec![],
         }

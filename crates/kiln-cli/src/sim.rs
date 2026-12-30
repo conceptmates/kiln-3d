@@ -161,9 +161,12 @@ fn lines(r: &Report, cap: usize) {
         println!("  +{} more bodies (--all)", n - cap);
     }
     for c in &r.cloths {
+        // a thread of a millimetre may be ten times as long and nobody sees it, one of a centimetre may not
+        let ([x, y, z], l) = c.tight;
+        let far = if c.stretch[1] > 0.5 { format!(" (an edge of {:.1} mm at {x:.2},{y:.2},{z:.2})", l * 1e3) } else { String::new() };
         println!(
-            "  cloth {}: {} points, {} substeps, {} pinned, stretch mean {:.2}% max {:.2}%, {} touching, {} self crossings, {:.3} m/s",
-            c.name, c.verts, c.substeps, c.pinned, c.stretch[0] * 100.0, c.stretch[1] * 100.0, c.touching, c.crossings, c.speed
+            "  cloth {}: {} points, {} substeps, {} pinned, stretch mean {:.2}% max {:.2}%{}, {} touching, {} self crossings, {:.3} m/s",
+            c.name, c.verts, c.substeps, c.pinned, c.stretch[0] * 100.0, c.stretch[1] * 100.0, far, c.touching, c.crossings, c.speed
         );
     }
     for s in r.softs.iter().take(cap) {

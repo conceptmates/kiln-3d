@@ -40,6 +40,7 @@ pub mod liquid;
 pub mod strands;
 pub mod sun;
 mod tx;
+pub mod worn;
 
 pub use matgraph::*;
 pub use scene::*;

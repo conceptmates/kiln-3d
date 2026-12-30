@@ -30,6 +30,8 @@ pub struct Ask {
     pub detail: Detail,
     /// Bones for the fingers.
     pub fingers: bool,
+    /// The clothes are simulated: they swing and fold as the person moves.
+    pub moving: bool,
 }
 
 /// How near the person is seen.
@@ -102,12 +104,10 @@ fn ball(p: &[V]) -> (V, f32) {
     }
     for c in 0..4 {
         let d = a[c][c];
+        let from = a[c];
         for r in (0..4).filter(|r| *r != c) {
             let f = a[r][c] / d;
-            for k in c..5 {
-                let v = a[c][k];
-                a[r][k] -= f * v;
-            }
+            a[r].iter_mut().zip(&from).skip(c).for_each(|(x, y)| *x -= f * y);
         }
     }
     let x: [f64; 4] = std::array::from_fn(|k| a[k][4] / a[k][k]);
@@ -244,7 +244,7 @@ impl Pictures {
 const IRIS: f32 = 0.00585;
 
 /// Goes up when the same words make another person than before.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// The name of the files of a person: all that changes them is in it. Colours of clothes and eyes stand in the lines alone.
 fn stem(a: &Ask) -> String {
@@ -276,6 +276,11 @@ pub fn lines(ask: &Ask, dir: &Path, at: &str, model: impl FnOnce() -> Result<Mod
     let leather = ask.shoes.map_or([0.0; 3], |s| s.1.unwrap_or(s.0.colours[0]));
     for (k, v) in [("{top}", cloth(ask.top)), ("{top thread}", thread(ask.top)), ("{pants}", ask.pants.0.bare(cloth(ask.pants))), ("{pants thread}", thread(ask.pants)), ("{shoes}", leather)] {
         out = out.replace(k, &rgb(v)).replace(&k.replace('}', " fuzz}"), &rgb(crate::making::fuzz(v)));
+    }
+    if ask.moving {
+        for (name, cut) in [("Top", ask.top.0), ("Pants", ask.pants.0)] {
+            out += &format!("cloth %_{name} {}\n", cut.moves());
+        }
     }
     Ok(out.replace("{eyes}", &ask.eyes))
 }
@@ -332,6 +337,8 @@ struct Clothes {
     hidden: Vec<bool>,
     /// The body as it lies under the clothes.
     skin: Vec<V>,
+    /// What moving clothes lie on: all of the skin, and in shoes their leather.
+    floor: Piece,
 }
 
 impl Clothes {
@@ -348,12 +355,16 @@ impl Clothes {
     fn hang(m: &Model, body: &Body, ask: &Ask) -> Clothes {
         let mut under = wear::Under::default();
         let mut hidden = vec![false; body.v.len()];
-        let (mut on_feet, mut socks) = ([vec![], vec![]], wear::Mesh::default());
+        let (mut on_feet, mut blocks, mut socks) = ([vec![], vec![]], vec![], wear::Mesh::default());
         if let Some((s, colour)) = ask.shoes {
             let feet = ["left", "right"].map(|side| Foot::new(m, &body.v0, &body.f, side));
             hidden = body.v0.iter().map(|p| feet.iter().any(|f| f.hides(s, *p))).collect();
             under.hidden.clone_from(&hidden);
-            on_feet = feet.each_ref().map(|foot| shoes::make(s, foot, colour, ask.pants.0.hem > 0.2));
+            on_feet = feet.each_ref().map(|foot| {
+                let (parts, block) = shoes::make(s, foot, colour, ask.pants.0.hem > 0.2);
+                blocks.push(block);
+                parts
+            });
             // trousers lie on the leather and on the tongue
             under.shoes = Some(on_feet.each_ref().map(|parts| {
                 let (mut v, mut f) = (vec![], vec![]);
@@ -364,7 +375,7 @@ impl Clothes {
                 }
                 Surface::new(v, f, 0.01)
             }));
-            on_feet.iter_mut().flatten().for_each(|p| p.mesh.v.iter_mut().for_each(|v| v[2] -= body.drop));
+            on_feet.iter_mut().flatten().map(|p| &mut p.mesh).chain(&mut blocks).for_each(|m| m.v.iter_mut().for_each(|v| v[2] -= body.drop));
             socks = wear::socks(m, body, s.socks.1);
         }
         let mut pants = wear::make(m, body, ask.pants.0, &under);
@@ -378,7 +389,14 @@ impl Clothes {
         pants.tuck(&top);
         let mut skin = body.v.clone();
         pants.pressed.iter().chain(&top.pressed).for_each(|(i, p)| skin[*i] = *p);
-        Clothes { top, pants, socks, shoes: on_feet, hidden, skin }
+        let (outer, inner) = (m.bits(&["skin"]), m.bits(&["mouth_sock", "eye_sockets"]));
+        let all = |q: &[u32; 4], b: u64| q.iter().all(|i| m.groups[*i as usize] & b != 0);
+        let in_shoe = |i: &u32| under.hidden.get(*i as usize).is_some_and(|h| *h);
+        let mut floor = Piece { n: vec![], uv: vec![], ..body.piece(m, |q| all(q, outer) && !all(q, inner) && !q.iter().all(in_shoe)) };
+        for b in blocks {
+            floor.join(Piece { v: b.v, f: b.f, bind: b.bind, ..Piece::default() });
+        }
+        Clothes { top, pants, socks, shoes: on_feet, hidden, skin, floor }
     }
 
     fn write(self, ask: &Ask, mk: &mut Making) -> Result<(), String> {
@@ -395,7 +413,9 @@ impl Clothes {
                 }
             }
             mk.object(name, list);
+            mk.aside(&format!("{name}_sim"), piece(w.sim), &w.cut);
         }
+        mk.aside("Body_sim", self.floor, &[]);
         let Some((s, _)) = ask.shoes else { return Ok(()) };
         mk.cloth("%_Socks", s.socks.0, &rgb(s.socks.0), 0.95, 0.1, "0.2", "rib")?;
         mk.object("Socks", vec![(piece(self.socks), "%_Socks")]);
