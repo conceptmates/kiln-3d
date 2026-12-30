@@ -7,10 +7,10 @@ pub mod flags;
 mod metal_ffi;
 #[cfg(any(target_os = "macos", test))]
 mod shader_preamble;
-#[cfg(all(feature = "oidn", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "oidn", any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod oidn;
-/// kiln patch k41 (k63): without the `oidn` feature, and on Windows, path tracing keeps the built-in denoiser.
-#[cfg(not(all(feature = "oidn", any(target_os = "linux", target_os = "macos"))))]
+/// kiln patch k41 (k63): without the `oidn` feature path tracing keeps the built-in denoiser.
+#[cfg(not(all(feature = "oidn", any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
 #[allow(dead_code)]
 mod oidn {
     use jolteon_ir::Vec3;
@@ -133,7 +133,7 @@ mod imp {
 
     // kiln patch k02: resident scenes with incremental GPU updates (Vulkan and Metal).
     mod kiln; // src/imp/kiln.rs
-    mod kiln_tiles; // src/imp/kiln_tiles.rs (kiln patch k143)
+    pub(crate) mod kiln_tiles; // src/imp/kiln_tiles.rs (kiln patch k143)
     pub use kiln_tiles::RawHook;
     mod kiln_parts; // src/imp/kiln_parts.rs (kiln patch k184)
     pub mod kiln_mat; // src/imp/kiln_mat.rs (kiln patch m02)
@@ -2201,13 +2201,14 @@ mod imp {
                     .map(|v| v.clamp(0.1, 1.0))
                     .unwrap_or(1.0);
                 let total_spp = cfg.spp.max(1);
-                let max_chunk_spp: u32 = if gpu_load < 0.99 { 64 } else { 128 };
+                let most = kiln_tiles::most_samples(scene); // kiln patch w03
+                let max_chunk_spp: u32 = if gpu_load < 0.99 { 64 } else { 128 }.min(most);
                 // kiln patch k85: the built-in denoiser needs its own inputs (lobes, albedos, emission) over all samples.
                 // They are gathered slice by slice into running means as for motion blur (k80). Before, a frame of more
                 // than 128 samples kept only its colour and went to jolteon's CPU filter, which splits a pixel by what
                 // its first sample hit: dark dots along outlines.
                 let own_denoiser = cfg.denoise != DenoiseMode::Off && !(cfg.oidn && ctx.oidn().is_some());
-                let sliced = total_spp > max_chunk_spp && !traced && own_denoiser;
+                let sliced = total_spp > max_chunk_spp && !traced && (own_denoiser || most < total_spp);
                 let multi_pass = total_spp > max_chunk_spp && !traced && !sliced;
                 // kiln patch k40: a pass is one full-frame dispatch, as a single <= 128 spp render always was.
                 // Row tiles of 1.2 M sample-pixels made 256 spp ~5x the 128 spp cost (~230 synchronous 9-row
@@ -2427,7 +2428,8 @@ mod imp {
                         Arg::Buffer(&out_buf),
                     ];
 
-                    if tiled || dump_aov_dir.is_some() {
+                    // kiln patch w03: on Windows the path tracer goes out in short parts, not in one submission with these
+                    if tiled || kiln_tiles::SHORT || dump_aov_dir.is_some() {
                         if !tiled {
                             ctx.trace(pso_pt, scene, &pt_args, w, h)?;
                         }

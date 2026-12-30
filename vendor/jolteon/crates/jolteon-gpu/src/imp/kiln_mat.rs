@@ -1,6 +1,7 @@
 //! kiln patch m02: Kiln material graphs on the GPU. The programs, one table of per-instance data and the rest positions
 //! of deforming meshes ride after the per-triangle material ids (`tri_mats`), a buffer every kernel already binds; a
 //! material points at its program with `shader_range = [word, 1 << 31]`. Only the `*_mat` kernels read any of it.
+use super::kiln_tiles::{in_parts, samples, SHORT};
 use super::{Arg, Buffer, ComputePipeline, GpuContext};
 use crate::upload::{GpuMaterial, InstancedScenePlan};
 use jolteon_ir::Scene;
@@ -457,6 +458,9 @@ const STATE: usize = 26;
 const CHAN: usize = 6;
 const RAYS: usize = 25;
 const ROUNDS: usize = 8;
+/// kiln patch w03: a run of the path tracer that takes longer than this many seconds gets submissions of its own (`SHORT`).
+const SHORT_RUN: f64 = 0.25;
+
 /// Far more than samples x bounces of one call: a fault, not a picture.
 const MOST_ROUNDS: usize = 200_000;
 
@@ -562,6 +566,7 @@ impl GpuContext {
     pub(crate) fn trace(&self, pso: Option<&ComputePipeline>, scene: &Scene, args: &[Arg<'_>], w: usize, h: usize) -> Result<(), String> {
         match pso {
             Some(p) if self.tiles_on() => self.trace_tiles(p, args, w, h, self.tile_cover(w, h).unwrap_or_default()),
+            Some(p) if SHORT => self.trace_tiles(p, args, w, h, vec![[0, 0, w, h]]), // kiln patch w03
             Some(p) => self.queue.dispatch_2d_args_sync(p, args, w, h),
             None => self.trace_graphs(scene, args, w, h),
         }
@@ -648,6 +653,18 @@ impl GpuContext {
             Ok((runs.end > 0 && left.as_slice::<u32>(ROUNDS + 1)[runs.end - 1] != 0, s))
         };
         let set_tiles = |t: Vec<Tile>| graph_passes.iter().for_each(|p| drop(p.0.tiles.replace(t.clone())));
+        // kiln patch w03: run `r` of the path tracer alone over `part`, in short submissions; whether paths wait, and seconds
+        let alone = |go: &mut dyn FnMut(bool, std::ops::Range<usize>, f64) -> Result<(bool, f64), String>, r: usize, known: Option<f64>, part: &[Tile]| {
+            let (mut waits, mut seconds) = (false, 0.0);
+            let done = in_parts(part, samples(args), known, &mut |blocks| {
+                pause_run.tiles.replace(blocks);
+                let (more, s) = go(false, r..r + 1, 0.0)?;
+                (waits, seconds) = (waits | more, seconds + s);
+                Ok(s)
+            });
+            pause_run.tiles.replace(part.to_vec());
+            done.map(|()| (waits, seconds))
+        };
         let mut rounds = 1;
         let wanted = self.tile_cover(w, h); // kiln patch k143
         for (x, y) in (0..h).step_by(SIDE).flat_map(|y| (0..w).step_by(SIDE).map(move |x| (x, y))) {
@@ -658,10 +675,16 @@ impl GpuContext {
             if part.is_empty() {
                 continue;
             }
-            pause_run.tiles.replace(part);
+            pause_run.tiles.replace(part.clone());
             let (mut waits, mut first, mut done) = (true, 0, 0);
+            let mut run = 0.0; // kiln patch w03: seconds of the last run of the path tracer here, the next has less to do
+            if SHORT {
+                (waits, run) = alone(&mut go, 0, None, &part)?;
+                first = 1;
+            }
             while waits {
                 let most = pace.units.get();
+                let apart = all > most || run > SHORT_RUN;
                 // the graph in one dispatch per `DISPATCH_MOST`, in as many submissions as it takes
                 let (mut tiles, mut units, mut at) = (vec![], 0.0, (0, 0));
                 while at.1 < th {
@@ -669,7 +692,7 @@ impl GpuContext {
                     units += load * (t[2] * t[3]) as f64;
                     tiles.push([x + t[0], y + t[1], t[2], t[3]]);
                     at = if at.0 + t[2] >= tw { (0, at.1 + t[3]) } else { (at.0 + t[2], at.1) };
-                    if all > most && (units >= 0.9 * most || at.1 >= th) {
+                    if apart && (units >= 0.9 * most || at.1 >= th) {
                         if first == 0 {
                             waits = go(false, 0..1, 0.0)?.0;
                             first = 1;
@@ -685,13 +708,14 @@ impl GpuContext {
                 if !waits {
                     break;
                 }
-                if all > most {
-                    waits = go(false, 1..2, 0.0)?.0;
+                if apart {
+                    (waits, run) = if SHORT { alone(&mut go, 1, Some(run), &part)? } else { (go(false, 1..2, 0.0)?.0, 0.0) };
                     done += 1;
                 } else {
                     set_tiles(tiles);
-                    let n = rounds.min((most / all) as usize).max(1);
+                    let n = rounds.min((most / all) as usize).min((SHORT_RUN / run) as usize).max(1);
                     let (more, s) = go(true, first..n + 1, all * n as f64)?;
+                    run = if SHORT { s / n as f64 } else { 0.0 };
                     (waits, first, done) = (more, 1, done + n);
                     rounds = ((SUBMIT_SECONDS * n as f64 / s.max(1e-6)) as usize).clamp(1, (2 * n).min(ROUNDS));
                 }

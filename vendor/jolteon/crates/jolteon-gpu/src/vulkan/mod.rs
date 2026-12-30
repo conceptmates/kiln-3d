@@ -55,7 +55,7 @@ fn kernel_cache(props: &vk::PhysicalDeviceProperties) -> Option<(std::path::Path
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     let dir = set("JOLTEON_SHADER_CACHE_DIR")
         .or_else(|| set("XDG_CACHE_HOME").map(|d| d.join("jolteon")))
-        .or_else(|| set("HOME").map(|d| d.join(".cache/jolteon")))?;
+        .or_else(|| std::env::home_dir().map(|d| d.join(".cache/jolteon")))?; // kiln patch w01: Windows has no HOME
     let ids = [props.vendor_id, props.device_id, props.driver_version].map(u32::to_le_bytes).concat();
     Some((dir, jolteon_ir::fnv1a_64(&[&ids[..], &props.pipeline_cache_uuid].concat())))
 }

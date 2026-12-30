@@ -75,11 +75,18 @@ impl GpuContext {
         let n = if self.tiles_on() { 1 } else { self.parts() };
         // whole workgroups
         let rows = h.div_ceil(n).next_multiple_of(8);
-        for y in (0..h).step_by(rows) {
-            fp.flags_seed[3] = y as u32;
-            fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
-            self.trace(pso, scene, &pt_args(gpu, fp_buf, out), w, rows.min(h - y))?;
+        let [from, to, turn, flags] = fp.kiln_mb;
+        let most = super::kiln_tiles::most_samples(scene); // kiln patch w03
+        for s in (from..to.max(from + 1)).step_by(most as usize) {
+            let end = to.min(s.saturating_add(most));
+            fp.kiln_mb = [s, end, turn, if end == to { flags } else { flags & !2 }];
+            for y in (0..h).step_by(rows) {
+                fp.flags_seed[3] = y as u32;
+                fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
+                self.trace(pso, scene, &pt_args(gpu, fp_buf, out), w, rows.min(h - y))?;
+            }
         }
+        fp.kiln_mb = [from, to, turn, flags];
         fp.flags_seed[3] = 0;
         fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
         Ok(())

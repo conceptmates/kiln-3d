@@ -6,7 +6,7 @@
 //!
 //! Library search order: `JOLTEON_OIDN_LIB` (a file), `KILN_OIDN` (an OIDN install dir holding `lib/`, a `lib`
 //! dir, or the library file), the platform name on the dynamic loader's path, then next to the executable
-//! (`<exe dir>` and `<exe dir>/lib`). kiln patch r01: on macOS then Homebrew's `lib` and the copy inside Blender.app
+//! (`<exe dir>` and `<exe dir>/lib`). kiln patch w02: on Windows a release holds it in `bin/`, and its own folder is searched for the rest. kiln patch r01: on macOS then Homebrew's `lib` and the copy inside Blender.app
 //! ([`usual`]), which nobody has to point at. `JOLTEON_OIDN=0` or `KILN_OIDN=off` disables it.
 //!
 //! Device: `KILN_OIDN_DEVICE` = `auto` (default: OIDN's pick, a GPU when the library supports one, else the CPU),
@@ -27,24 +27,76 @@
 
 use jolteon_ir::Vec3;
 use std::cell::RefCell;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::{Path, PathBuf};
 
 type Handle = *mut c_void;
 
-const RTLD_NOW: c_int = 2;
-#[cfg(target_os = "linux")]
-const RTLD_LOCAL: c_int = 0;
-#[cfg(target_os = "macos")]
-const RTLD_LOCAL: c_int = 4;
 #[cfg(target_os = "linux")]
 const LIB_NAME: &str = "libOpenImageDenoise.so.2";
 #[cfg(target_os = "macos")]
 const LIB_NAME: &str = "libOpenImageDenoise.2.dylib";
+#[cfg(target_os = "windows")]
+const LIB_NAME: &str = "OpenImageDenoise.dll";
+/// kiln patch w02: the folder of a release that holds the library.
+const LIB_DIR: &str = if cfg!(target_os = "windows") { "bin" } else { "lib" };
 
-extern "C" {
-    fn dlopen(filename: *const c_char, flag: c_int) -> Handle;
-    fn dlsym(handle: Handle, symbol: *const c_char) -> *mut c_void;
+/// kiln patch w02: opens a library for as long as the program runs, and finds a function in it.
+#[cfg(not(target_os = "windows"))]
+mod dl {
+    use super::{c_char, c_int, c_void, CStr, Handle, Path};
+    use std::ffi::CString;
+
+    const RTLD_NOW: c_int = 2;
+    const RTLD_LOCAL: c_int = if cfg!(target_os = "macos") { 4 } else { 0 };
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> Handle;
+        fn dlsym(handle: Handle, symbol: *const c_char) -> *mut c_void;
+    }
+
+    pub fn open(p: &Path) -> Option<Handle> {
+        let c = CString::new(p.to_string_lossy().as_bytes()).ok()?;
+        // SAFETY: dlopen with a valid C string; the handle stays open for the process lifetime.
+        let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        (!h.is_null()).then_some(h)
+    }
+
+    pub fn find(lib: Handle, name: &CStr) -> *mut c_void {
+        // SAFETY: `lib` is a handle of `open`, the name a C string.
+        unsafe { dlsym(lib, name.as_ptr()) }
+    }
+}
+#[cfg(target_os = "windows")]
+mod dl {
+    use super::{c_char, c_void, CStr, Handle, Path};
+    use std::os::windows::ffi::OsStrExt;
+
+    /// The library's own folder is searched for what it needs (its core, a device, TBB), then the usual places. The current folder
+    /// is none of them.
+    const SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+    const SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+        fn GetProcAddress(lib: Handle, name: *const c_char) -> *mut c_void;
+    }
+
+    /// `p`: a whole path, or a bare name that is looked for in the folders of `PATH`.
+    pub fn open(p: &Path) -> Option<Handle> {
+        let on_path = || std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(p)).find(|p| p.is_absolute() && p.is_file());
+        let p = if p.components().count() == 1 { on_path()? } else { std::path::absolute(p).ok()? };
+        let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a path that ends with 0; the handle stays open for the process lifetime.
+        let h = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), SEARCH_DLL_LOAD_DIR | SEARCH_DEFAULT_DIRS) };
+        (!h.is_null()).then_some(h)
+    }
+
+    pub fn find(lib: Handle, name: &CStr) -> *mut c_void {
+        // SAFETY: `lib` is a handle of `open`, the name a C string.
+        unsafe { GetProcAddress(lib, name.as_ptr()) }
+    }
 }
 
 const DEVICE_TYPE_DEFAULT: c_int = 0;
@@ -95,7 +147,7 @@ fn candidates() -> Vec<PathBuf> {
     if let Some(p) = env("KILN_OIDN") {
         let p = PathBuf::from(p);
         if p.is_dir() {
-            paths.push(p.join("lib").join(LIB_NAME));
+            paths.push(p.join(LIB_DIR).join(LIB_NAME));
             paths.push(p.join(LIB_NAME));
         } else {
             paths.push(p);
@@ -142,43 +194,38 @@ impl Api {
         let tried = candidates();
         let (lib, path) = tried
             .iter()
-            .find_map(|p| {
-                let c = CString::new(p.to_string_lossy().as_bytes()).ok()?;
-                // SAFETY: dlopen with a valid C string; the handle stays open for the process lifetime.
-                let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-                (!h.is_null()).then(|| (h, p.to_string_lossy().into_owned()))
-            })
+            .find_map(|p| Some((dl::open(p)?, p.to_string_lossy().into_owned())))
             .ok_or_else(|| missing(env("KILN_OIDN").as_deref()))?;
         macro_rules! sym {
             ($name:literal) => {{
-                // SAFETY: the symbol is looked up by its documented OIDN 2 name and transmuted to its C signature.
-                let p = unsafe { dlsym(lib, concat!($name, "\0").as_ptr().cast()) };
+                let p = dl::find(lib, $name);
                 if p.is_null() {
-                    return Err(format!("{path}: no symbol {} (need OIDN 2.x)", $name));
+                    return Err(format!("{path}: no symbol {} (need OIDN 2.x)", $name.to_string_lossy()));
                 }
+                // SAFETY: the symbol was looked up by its documented OIDN 2 name and gets its C signature.
                 unsafe { std::mem::transmute::<*mut c_void, _>(p) }
             }};
         }
         Ok((
             Self {
-                new_device: sym!("oidnNewDevice"),
-                commit_device: sym!("oidnCommitDevice"),
-                get_device_int: sym!("oidnGetDeviceInt"),
-                get_device_error: sym!("oidnGetDeviceError"),
-                release_device: sym!("oidnReleaseDevice"),
-                sync_device: sym!("oidnSyncDevice"),
-                new_buffer: sym!("oidnNewBuffer"),
-                write_buffer: sym!("oidnWriteBuffer"),
-                read_buffer: sym!("oidnReadBuffer"),
-                release_buffer: sym!("oidnReleaseBuffer"),
-                new_filter: sym!("oidnNewFilter"),
-                set_filter_image: sym!("oidnSetFilterImage"),
-                set_filter_bool: sym!("oidnSetFilterBool"),
-                set_filter_int: sym!("oidnSetFilterInt"),
-                set_filter_float: sym!("oidnSetFilterFloat"),
-                commit_filter: sym!("oidnCommitFilter"),
-                execute_filter: sym!("oidnExecuteFilter"),
-                release_filter: sym!("oidnReleaseFilter"),
+                new_device: sym!(c"oidnNewDevice"),
+                commit_device: sym!(c"oidnCommitDevice"),
+                get_device_int: sym!(c"oidnGetDeviceInt"),
+                get_device_error: sym!(c"oidnGetDeviceError"),
+                release_device: sym!(c"oidnReleaseDevice"),
+                sync_device: sym!(c"oidnSyncDevice"),
+                new_buffer: sym!(c"oidnNewBuffer"),
+                write_buffer: sym!(c"oidnWriteBuffer"),
+                read_buffer: sym!(c"oidnReadBuffer"),
+                release_buffer: sym!(c"oidnReleaseBuffer"),
+                new_filter: sym!(c"oidnNewFilter"),
+                set_filter_image: sym!(c"oidnSetFilterImage"),
+                set_filter_bool: sym!(c"oidnSetFilterBool"),
+                set_filter_int: sym!(c"oidnSetFilterInt"),
+                set_filter_float: sym!(c"oidnSetFilterFloat"),
+                commit_filter: sym!(c"oidnCommitFilter"),
+                execute_filter: sym!(c"oidnExecuteFilter"),
+                release_filter: sym!(c"oidnReleaseFilter"),
             },
             path,
         ))

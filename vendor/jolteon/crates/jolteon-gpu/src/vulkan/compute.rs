@@ -1,4 +1,5 @@
 use super::{AccelerationStructure, Buffer, Context, Device};
+use crate::imp::kiln_tiles::{in_parts, SHORT};
 use ash::vk;
 use std::{cell::Cell, io::Cursor, rc::Rc};
 
@@ -123,6 +124,7 @@ impl Device {
             gpu_ms: Cell::new([0.0; 4]),
             running: Default::default(),
             pace: Default::default(),
+            chain: Default::default(),
         })
     }
 }
@@ -218,6 +220,11 @@ impl Kept {
     }
 }
 
+/// kiln patch w03: the kernels of a `fast` picture, which can go out in parts on Windows.
+fn based(name: &str) -> bool {
+    SHORT && name.starts_with("kernel_realtime")
+}
+
 fn compile(
     gpu: &super::Shared,
     layout: vk::PipelineLayout,
@@ -230,7 +237,7 @@ fn compile(
         let code = &*parts.map_or(std::borrow::Cow::Borrowed(code), |p| super::kiln_fold::for_parts(code, p).into());
         // kernels that run in tiles
         let base = name.starts_with("kernel_pathtrace");
-        let flags = extra | if base || name.contains("_mat") || name.ends_with("_pause") { vk::PipelineCreateFlags::DISPATCH_BASE } else { vk::PipelineCreateFlags::empty() };
+        let flags = extra | if base || based(name) || name.contains("_mat") || name.ends_with("_pause") { vk::PipelineCreateFlags::DISPATCH_BASE } else { vk::PipelineCreateFlags::empty() };
         let kept = Kept::of(gpu, code, flags);
         let data = kept.read();
         let words = ash::util::read_spv(&mut Cursor::new(code)).map_err(|e| e.to_string())?;
@@ -298,6 +305,8 @@ pub(crate) struct CommandQueue {
     running: std::cell::RefCell<Vec<&'static str>>,
     /// kiln patch m02: how much graph work fits a submission.
     pub(crate) pace: crate::imp::kiln_mat::Pace,
+    /// kiln patch w03
+    chain: crate::imp::kiln_tiles::Chain,
 }
 
 /// kiln patch k95: number of timestamps of a submission.
@@ -458,12 +467,27 @@ impl CommandQueue {
                 result
             });
         }
-        let pool = self.descriptor_pool(passes)?;
-        let result = self.submit(|cmd| self.encode_passes(cmd, pool, passes));
-        unsafe {
-            self.ctx.raw.destroy_descriptor_pool(pool, None);
-        }
-        result
+        // kiln patch w03: on Windows a long chain goes out in several submissions
+        let go = |part: &[(&ComputePipeline, &[Arg<'_>], usize, usize)]| {
+            let before = self.card_ms();
+            let pool = self.descriptor_pool(part)?;
+            let result = self.submit(|cmd| self.encode_passes(cmd, pool, part));
+            unsafe {
+                self.ctx.raw.destroy_descriptor_pool(pool, None);
+            }
+            result.map(|()| (self.card_ms() - before) * 1e-3)
+        };
+        let sizes: Vec<(f64, bool)> = passes.iter().map(|p| ((p.2 * p.3) as f64, based(p.0.name))).collect();
+        self.chain.run(&sizes, &mut |which| go(&passes[which]), &mut |i, known| {
+            let (pso, _, w, h) = passes[i];
+            let mut seconds = 0.0;
+            let done = in_parts(&[[0, 0, w, h]], 1.0, known, &mut |blocks| {
+                pso.tiles.replace(blocks);
+                go(&passes[i..=i]).inspect(|s| seconds += s)
+            });
+            pso.tiles.take();
+            done.map(|()| seconds)
+        })
     }
 
     /// kiln patch k02: one submission for a resident-scene update: `passes` (GPU skinning / morph targets
