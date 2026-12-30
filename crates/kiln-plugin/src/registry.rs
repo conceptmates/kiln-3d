@@ -211,8 +211,7 @@ pub fn kiln_home() -> PathBuf {
     if let Some(h) = std::env::var_os("KILN_HOME") {
         return PathBuf::from(h);
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    std::env::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".kiln")
 }

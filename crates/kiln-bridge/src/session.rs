@@ -1,4 +1,5 @@
-//! One warm headless Blender process driven over a Unix socket (line JSON, see `py/kiln_server.py`).
+//! One warm headless Blender process driven over a socket (line JSON, see `py/kiln_server.py`): a Unix socket, on Windows, whose
+//! Python has none, a port that only this computer reaches.
 //! `load` builds a scene from IR, `apply` patches it from a [`ChangeSet`] without a rebuild when it
 //! can, `render` writes PNG frames, `run_bpy` runs a snippet. Every call records its latency.
 use crate::compile::{self, Opts, Plan, Stats};
@@ -7,11 +8,15 @@ use kiln_ir::{ChangeSet, Scene};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+#[cfg(not(unix))]
+use port::{listen, Stream};
+#[cfg(unix)]
+use unix::{listen, Stream};
 
 const RT_PY: &str = include_str!("../py/kiln_rt.py");
 const SERVER_PY: &str = include_str!("../py/kiln_server.py");
@@ -55,9 +60,7 @@ pub fn default_work() -> PathBuf {
     if let Some(c) = std::env::var_os("XDG_CACHE_HOME") {
         return PathBuf::from(c).join("kiln/bridge");
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".cache/kiln/bridge")
 }
 
@@ -91,8 +94,8 @@ pub fn find_blender(explicit: Option<&Path>) -> Result<PathBuf, BridgeError> {
             })
         };
     }
-    if let Some(h) = std::env::var_os("HOME") {
-        let p = PathBuf::from(h).join(DEFAULT_BLENDER);
+    if let Some(h) = std::env::home_dir() {
+        let p = h.join(DEFAULT_BLENDER);
         if p.is_file() {
             return Ok(p);
         }
@@ -126,6 +129,87 @@ fn install_py(work: &Path) -> Result<PathBuf, BridgeError> {
 
 fn io(e: std::io::Error) -> BridgeError {
     BridgeError::Io { msg: e.to_string() }
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::ffi::OsString;
+    use std::os::unix::net::UnixListener;
+    pub use std::os::unix::net::UnixStream as Stream;
+    use std::path::Path;
+
+    /// Listens at `sock`: what waits for Blender, and the address Blender is given.
+    pub fn listen(
+        sock: &Path,
+    ) -> std::io::Result<(impl FnOnce() -> std::io::Result<Stream> + Send, OsString)> {
+        let _ = std::fs::remove_file(sock);
+        let l = UnixListener::bind(sock)?;
+        Ok((move || l.accept().map(|(s, _)| s), sock.into()))
+    }
+}
+
+/// Every program of this computer can reach a port, so Blender first says a word that only it was told.
+#[cfg_attr(unix, allow(dead_code))]
+mod port {
+    use std::ffi::OsString;
+    use std::hash::{BuildHasher, RandomState};
+    use std::io::Read;
+    use std::net::TcpListener;
+    pub use std::net::TcpStream as Stream;
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// Listens at a free port: what waits for Blender, and the address Blender is given, `tcp:<port>:<word>`.
+    pub fn listen(
+        _: &Path,
+    ) -> std::io::Result<(impl FnOnce() -> std::io::Result<Stream> + Send, OsString)> {
+        let l = TcpListener::bind(("127.0.0.1", 0))?;
+        // two hashers with random keys of the system
+        let word = format!(
+            "{:016x}{:016x}",
+            RandomState::new().hash_one(0),
+            RandomState::new().hash_one(1)
+        );
+        let address = format!("tcp:{}:{word}", l.local_addr()?.port()).into();
+        let accept = move || loop {
+            let (mut s, _) = l.accept()?;
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut said = vec![0; word.len()];
+            if s.read_exact(&mut said).is_ok() && said == word.as_bytes() {
+                s.set_read_timeout(None)?;
+                // one line there, one line back: nothing to collect
+                s.set_nodelay(true)?;
+                return Ok(s);
+            }
+        };
+        Ok((accept, address))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+
+        #[test]
+        fn only_who_knows_the_word_gets_in() {
+            let (accept, address) = listen(Path::new("")).unwrap();
+            let address = address.into_string().unwrap();
+            let [_, port, word] = address.split(':').collect::<Vec<_>>()[..] else {
+                panic!("{address}")
+            };
+            let to = ("127.0.0.1", port.parse::<u16>().unwrap());
+            let wait = std::thread::spawn(accept);
+            let mut other = Stream::connect(to).unwrap();
+            other.write_all(&[b'0'; 32]).unwrap();
+            let mut blender = Stream::connect(to).unwrap();
+            blender
+                .write_all(format!("{word}hello").as_bytes())
+                .unwrap();
+            let mut got = [0; 5];
+            wait.join().unwrap().unwrap().read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"hello");
+        }
+    }
 }
 
 /// One latency record.
@@ -165,8 +249,8 @@ pub struct Rendered {
 /// A warm Blender.
 pub struct BlenderSession {
     child: Child,
-    rd: BufReader<UnixStream>,
-    wr: UnixStream,
+    rd: BufReader<Stream>,
+    wr: Stream,
     id: u64,
     cfg: SessionCfg,
     /// `{"blender": version, "pid"}` from the hello.
@@ -198,15 +282,14 @@ impl BlenderSession {
             t.elapsed().as_nanos() % 1_000_000
         );
         let sock = cfg.work.join(format!("s-{tag}.sock"));
-        let _ = std::fs::remove_file(&sock);
-        let lis = UnixListener::bind(&sock).map_err(io)?;
+        let (accept, address) = listen(&sock).map_err(io)?;
         let log_path = cfg.work.join(format!("blender-{tag}.log"));
         let log = std::fs::File::create(&log_path).map_err(io)?;
         let mut child = Command::new(&bl)
             .args(["-b", "--factory-startup", "--python"])
             .arg(&server)
             .arg("--")
-            .arg(&sock)
+            .arg(&address)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(io)?)
             .stderr(log)
@@ -217,7 +300,7 @@ impl BlenderSession {
             })?;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(lis.accept().map(|(s, _)| s));
+            let _ = tx.send(accept());
         });
         let stream = loop {
             match rx.recv_timeout(Duration::from_millis(250)) {

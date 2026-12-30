@@ -207,7 +207,7 @@ pub struct RenderResult {
 /// Standalone Cycles config: `KILN_CYCLES` (binary; unset = no standalone Cycles, jobs use Blender)
 /// and `KILN_OCIO` (config.ocio), else Blender's own config under `$HOME`.
 pub fn cycles_cfg(work: &Path) -> kiln_cycles::standalone::CyclesCfg {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = std::env::home_dir().unwrap_or_default();
     let binary = std::env::var_os("KILN_CYCLES")
         .map(PathBuf::from)
         .unwrap_or_default();

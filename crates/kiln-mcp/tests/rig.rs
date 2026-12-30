@@ -226,9 +226,12 @@ fn rig_checks_on_character() {
     let src = PathBuf::from(src);
     let d = dir("rig_character");
     std::fs::copy(src.join("scene.kiln"), d.join("scene.kiln")).unwrap();
-    for f in ["scene.glb", "tex"] {
-        std::os::unix::fs::symlink(src.join(f), d.join(f)).unwrap();
-    }
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as link, symlink as link_dir};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link};
+    link(src.join("scene.glb"), d.join("scene.glb")).unwrap();
+    link_dir(src.join("tex"), d.join("tex")).unwrap();
     let mut s = Srv::start(&d);
     s.ok("scene", json!({"open": "scene.kiln"}));
     // the walk slides: the toe rolls back along the ground, more than travel speed can take out

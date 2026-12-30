@@ -8,7 +8,7 @@ use std::path::PathBuf;
 fn file() -> Option<PathBuf> {
     let home = std::env::var_os("KILN_HOME")
         .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".kiln")))?;
+        .or_else(|| Some(std::env::home_dir()?.join(".kiln")))?;
     Some(home.join("renderer"))
 }
 
@@ -144,6 +144,9 @@ pub fn search_path() {
 }
 
 fn with_brew(old: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    if cfg!(windows) {
+        return None;
+    }
     let mut dirs: Vec<PathBuf> = std::env::split_paths(old).collect();
     let n = dirs.len();
     for d in ["/opt/homebrew/bin", "/usr/local/bin"] {
@@ -177,6 +180,7 @@ mod tests {
         assert_eq!(look("", "pt", "0.1-11"), (false, None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn homebrew_is_looked_in_last() {
         let p = with_brew("/usr/bin:/bin".as_ref()).unwrap();

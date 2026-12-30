@@ -416,7 +416,8 @@ pub fn find_font(name: Option<&str>, dir: &Path) -> Result<PathBuf> {
             return Ok(p);
         }
     }
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = std::env::home_dir().unwrap_or_default();
+    let home = home.display();
     let roots = [
         "/usr/share/fonts".to_string(),
         "/usr/local/share/fonts".to_string(),
@@ -425,6 +426,8 @@ pub fn find_font(name: Option<&str>, dir: &Path) -> Result<PathBuf> {
         "/System/Library/Fonts".to_string(),
         "/Library/Fonts".to_string(),
         format!("{home}/Library/Fonts"),
+        "C:/Windows/Fonts".to_string(),
+        format!("{home}/AppData/Local/Microsoft/Windows/Fonts"),
     ];
     let mut files = vec![];
     for r in &roots {
@@ -445,6 +448,7 @@ pub fn find_font(name: Option<&str>, dir: &Path) -> Result<PathBuf> {
             "DejaVuSans-Bold",
             "LiberationSans-Bold",
             "Arial Bold",
+            "arialbd",
             "Helvetica",
             "DejaVuSans",
             "FreeSansBold",

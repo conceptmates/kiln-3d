@@ -108,14 +108,28 @@ pub fn files(dir: &Path, got: &str) -> String {
     }
 }
 
+/// Where the system's words for "this file is not there" begin in an error. Windows says them in the language of the
+/// computer, so its number counts and not the words; 3 is a folder on the way that is missing.
+///
+/// ```
+/// use kiln_mcp::near::not_there;
+/// assert_eq!(not_there("E_FILE: a.png: No such file or directory (os error 2)"), Some(13));
+/// assert_eq!(not_there("E_FILE: a.png: The system cannot find the file specified. (os error 2)"), Some(13));
+/// assert_eq!(not_there("E_FILE: a.png: Permission denied (os error 13)"), None);
+/// ```
+pub fn not_there(msg: &str) -> Option<usize> {
+    let gone: &[&str] = if cfg!(windows) { &["(os error 2)", "(os error 3)"] } else { &["(os error 2)"] };
+    msg.find(": No such file").or_else(|| msg[..gone.iter().filter_map(|g| msg.find(g)).min()?].rfind(": "))
+}
+
 /// Put the nearest files into an error about one that is not there.
 pub fn file(e: &mut ToolError, dir: &Path) {
-    let Some(i) = e.msg.find(": No such file") else {
+    let Some(i) = not_there(&e.msg) else {
         return;
     };
     let path = e.msg[..i].rsplit(": ").next().unwrap_or("").to_string();
     let own = dir.to_string_lossy().into_owned();
-    let short = path.strip_prefix(&own).map_or(path.as_str(), |p| p.trim_start_matches('/')).to_string();
+    let short = path.strip_prefix(&own).map_or(path.as_str(), |p| p.trim_start_matches(std::path::is_separator)).to_string();
     e.msg = format!("{}no file {short}", &e.msg[..i - path.len()]);
     e.hint = format!("{}; {}", files(dir, &short), e.hint);
 }

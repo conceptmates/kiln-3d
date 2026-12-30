@@ -55,18 +55,18 @@ pub fn find_font(name: Option<&str>, dir: &File) -> Result<PathBuf, String> {
     if let Some(p) = name.map(|n| dir.join(n)).filter(|p| p.is_file()) {
         return Ok(p);
     }
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = std::env::home_dir().unwrap_or_default();
     let mut files = vec![];
-    for r in ["/usr/share/fonts", "/usr/local/share/fonts", "/System/Library/Fonts", "/Library/Fonts"] {
+    for r in ["/usr/share/fonts", "/usr/local/share/fonts", "/System/Library/Fonts", "/Library/Fonts", "C:/Windows/Fonts"] {
         walk(File::new(r), &mut files, 0);
     }
-    for r in [".local/share/fonts", ".fonts", "Library/Fonts"] {
-        walk(&File::new(&home).join(r), &mut files, 0);
+    for r in [".local/share/fonts", ".fonts", "Library/Fonts", "AppData/Local/Microsoft/Windows/Fonts"] {
+        walk(&home.join(r), &mut files, 0);
     }
     let plain = |s: &str| s.to_lowercase().replace([' ', '-', '_'], "").trim_end_matches(".ttf").trim_end_matches(".otf").to_string();
     let wanted = match name {
         Some(n) => vec![plain(n), plain(n) + "regular"],
-        None => ["DejaVuSans-Bold", "LiberationSans-Bold", "Arial Bold", "Helvetica", "DejaVuSans", "FreeSansBold"].map(plain).to_vec(),
+        None => ["DejaVuSans-Bold", "LiberationSans-Bold", "Arial Bold", "arialbd", "Helvetica", "DejaVuSans", "FreeSansBold"].map(plain).to_vec(),
     };
     files.sort();
     wanted

@@ -231,11 +231,14 @@ pub(crate) fn comp_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     }
 }
 
+/// Vulkan or Metal, like the renderer: on Windows wgpu would also offer DirectX 12.
+pub const BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN.union(wgpu::Backends::METAL);
+
 impl Comp {
-    /// Open the default high-performance GPU (Vulkan / Metal / DX12). CPU rasterizers are refused.
+    /// Open the default high-performance GPU (Vulkan or Metal). CPU rasterizers are refused.
     pub fn new() -> Result<Comp> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
+            backends: BACKENDS,
             // As in a release build. A debug build also names every object on the card, and in that call the Vulkan loader (1.4.341)
             // crashes while another thread opens or closes a device.
             flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,

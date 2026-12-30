@@ -668,7 +668,8 @@ pub(crate) fn frag_for(prefix: &str, i: usize, names: &[Option<&str>]) -> String
     }
 }
 
-/// Lexically normalise a path (`a/b/../c` -> `a/c`), keeping leading `..` of relative paths.
+/// Lexically normalise a path (`a/b/../c` -> `a/c`), keeping leading `..` of relative paths. On Windows too its parts are
+/// joined by `/`, so a scene written there opens elsewhere.
 ///
 /// ```
 /// assert_eq!(kiln_io::glb::normalize("/x/a/b/../../c/./d"), "/x/c/d");
@@ -691,11 +692,34 @@ pub fn normalize(p: &str) -> String {
         }
     }
     let pb: PathBuf = out.iter().collect();
-    let s = pb.to_string_lossy().into_owned();
+    let mut s = pb.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        // `fs::canonicalize` gives `\\?\C:\a` and `\\?\UNC\server\a`, which take no `/`
+        s = match s.strip_prefix(r"\\?\UNC\") {
+            Some(t) => format!(r"\\{t}"),
+            None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+        };
+        s = s.replace('\\', "/");
+    }
     if s.is_empty() {
         ".".into()
     } else {
         s
+    }
+}
+
+/// A path as scene files and replies write it: `/` between its parts, on Windows too.
+///
+/// ```
+/// let p = std::path::Path::new("renders").join("a.png");
+/// assert_eq!(kiln_io::glb::slashes(&p), "renders/a.png");
+/// ```
+pub fn slashes(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s.into_owned()
     }
 }
 
@@ -719,6 +743,10 @@ pub fn relative(target: &str, base: &str) -> String {
     let tc: Vec<&str> = t.split('/').filter(|s| !s.is_empty()).collect();
     let bc: Vec<&str> = b.split('/').filter(|s| !s.is_empty()).collect();
     let common = tc.iter().zip(&bc).take_while(|(a, b)| a == b).count();
+    if cfg!(windows) && common == 0 {
+        // another drive: there is no way from here to there
+        return t;
+    }
     let mut parts: Vec<&str> = vec![".."; bc.len() - common];
     parts.extend(&tc[common..]);
     if parts.is_empty() {

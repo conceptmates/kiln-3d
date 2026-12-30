@@ -37,7 +37,7 @@ mod card;
 
 #[cfg(feature = "gpu")]
 pub use gpu::{
-    blur_weights, card_error, filter_kernel, filter_kernel_value, is_cpu_adapter, memory_hints, Comp, Image, NodeTime,
+    blur_weights, card_error, filter_kernel, filter_kernel_value, is_cpu_adapter, memory_hints, Comp, Image, NodeTime, BACKENDS,
 };
 #[cfg(feature = "jolteon")]
 pub use card::CardComp;

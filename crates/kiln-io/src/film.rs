@@ -273,7 +273,8 @@ impl Parts {
         }
         let from = self.next();
         // on the disk before it gets its name: a named part is a whole one, also after a power failure
-        File::open(&from)?.sync_all()?;
+        // (Windows flushes only a file that is open for writing)
+        OpenOptions::new().write(true).open(&from)?.sync_all()?;
         let to = self.dir.join(part_name(self.done(), frames, mark));
         std::fs::rename(&from, &to)?;
         self.parts.push((to, frames));
@@ -427,6 +428,8 @@ pub fn join(
         at = end;
     }
     std::fs::write(&list, t)?;
+    // ffmpeg looks for the parts beside the list, but not beside `\\?\C:\a`, as `fs::canonicalize` writes it on Windows
+    let list = if cfg!(windows) { crate::glb::normalize(&list.to_string_lossy()).into() } else { list };
     let mut c = Command::new(ffmpeg);
     c.args([
         "-hide_banner",

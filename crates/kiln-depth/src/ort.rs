@@ -54,6 +54,7 @@ fn ahead(model: &Path) -> u64 {
 }
 
 /// Threads a network gets: half of what there is, and never all of a large computer.
+#[cfg(unix)]
 fn threads() -> i32 {
     std::thread::available_parallelism().map_or(2, |n| n.get() as i32 / 2).clamp(1, 8)
 }

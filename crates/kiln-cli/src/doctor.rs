@@ -434,11 +434,11 @@ fn ffmpeg() -> Check {
     }
 }
 
-/// The interpreter Python plugins run with (`KILN_PYTHON`, else `python3`) and where it came from.
+/// The interpreter Python plugins run with (`KILN_PYTHON`, else `python3`, on Windows `python`) and where it came from.
 pub fn python_cmd() -> (String, &'static str) {
     match std::env::var("KILN_PYTHON") {
         Ok(p) if !p.is_empty() => (p, " (KILN_PYTHON)"),
-        _ => ("python3".into(), ""),
+        _ => (if cfg!(windows) { "python" } else { "python3" }.into(), ""),
     }
 }
 
@@ -469,8 +469,7 @@ pub fn kiln_home() -> PathBuf {
     if let Some(h) = std::env::var_os("KILN_HOME") {
         return PathBuf::from(h);
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    std::env::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".kiln")
 }
@@ -532,6 +531,9 @@ fn display() -> Check {
     }
     if cfg!(target_os = "macos") {
         return Check::ok("display", "macOS window server");
+    }
+    if cfg!(windows) {
+        return Check::ok("display", "Windows desktop");
     }
     for v in ["WAYLAND_DISPLAY", "DISPLAY"] {
         if let Some(d) = std::env::var_os(v).filter(|d| !d.is_empty()) {
@@ -621,9 +623,14 @@ mod tests {
 
     #[test]
     fn run_cmd_captures_and_times_out() {
-        let o = run_cmd(OsStr::new("sh"), &["-c", "echo hi; echo err >&2"], 10).unwrap();
+        let (says, waits) = if cfg!(windows) {
+            (["cmd", "/C", "echo hi& echo err 1>&2"], ["ping", "-t", "127.0.0.1"])
+        } else {
+            (["sh", "-c", "echo hi; echo err >&2"], ["sh", "-c", "sleep 5"])
+        };
+        let o = run_cmd(OsStr::new(says[0]), &says[1..], 10).unwrap();
         assert!(o.ok && o.out.trim() == "hi" && o.err.trim() == "err");
-        assert!(run_cmd(OsStr::new("sh"), &["-c", "sleep 5"], 1).is_err());
+        assert!(run_cmd(OsStr::new(waits[0]), &waits[1..], 1).is_err());
         assert!(run_cmd(OsStr::new("/nonexistent/x"), &[], 1).is_err());
     }
 

@@ -208,7 +208,7 @@ impl Set {
                 }
                 let up = "../".repeat(self.place(at).map_or(0, |r| r.components().count() - 1));
                 let to = self.place(&p).unwrap_or_default();
-                new = new.replace(n, &format!("{up}{}", to.display()));
+                new = new.replace(n, &format!("{up}{}", kiln_io::glb::slashes(&to)));
             } else if at.starts_with(&self.root) && !p.starts_with(&self.root) {
                 self.above = true;
             }
@@ -315,7 +315,7 @@ impl Set {
             let (r, t) = place(p)?;
             std::fs::write(&t, text).map_err(|e| format!("{}: {e}", t.display()))?;
             if *p == self.main {
-                main = r.to_string_lossy().into_owned();
+                main = kiln_io::glb::slashes(&r);
             }
         }
         Ok(main)

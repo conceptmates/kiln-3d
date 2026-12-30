@@ -12,7 +12,7 @@ const CAMERAS: &str = "kiln 1\nscene docs\nmesh ball sphere r=0.3\nobj Rabbit me
 fn lacks(l: &str) -> bool {
     let miss = [
         "unknown obj '", "unknown mat '", "unknown mesh '", "unknown clip '", "unknown cam '", "nothing named '", "no object", "no obj ",
-        "no material '", "no part or object", "no file ", "No such file", "not found", "E_ASSET", "does not exist", "has no legs", "no bone", "no armature", "downloads are off",
+        "no material '", "no part or object", "no file ", "No such file", "(os error 2)", "not found", "E_ASSET", "does not exist", "has no legs", "no bone", "no armature", "downloads are off",
     ];
     miss.iter().any(|m| l.contains(m))
 }

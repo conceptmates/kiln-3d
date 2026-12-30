@@ -96,16 +96,19 @@ pub struct HostConfig {
     pub limits: Limits,
     /// Compiled-WASM cache directory (None = compile on every load).
     pub cache_dir: Option<PathBuf>,
-    /// Python interpreter (`$KILN_PYTHON`, default `python3`).
+    /// Python interpreter (`$KILN_PYTHON`, default [`PYTHON`]).
     pub python: String,
 }
+
+/// What Python 3 is called here: its installer for Windows makes no `python3`.
+pub const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 
 impl Default for HostConfig {
     fn default() -> Self {
         HostConfig {
             limits: Limits::default(),
             cache_dir: None,
-            python: std::env::var("KILN_PYTHON").unwrap_or_else(|_| "python3".into()),
+            python: std::env::var("KILN_PYTHON").unwrap_or_else(|_| PYTHON.into()),
         }
     }
 }

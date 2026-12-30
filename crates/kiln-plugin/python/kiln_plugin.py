@@ -228,12 +228,25 @@ _BLOCK = frozenset("""subprocess.Popen os.system os.exec os.posix_spawn os.spawn
 os.kill os.killpg pty.spawn ctypes.dlopen ctypes.dlsym ctypes.cdata ctypes.call_function os.putenv
 os.unsetenv os.remove os.rename os.rmdir os.mkdir os.chmod os.chown os.truncate os.link os.symlink
 os.utime os.setxattr os.removexattr shutil.rmtree shutil.copyfile shutil.move webbrowser.open
-sys.addaudithook""".split())
+sys.addaudithook os.startfile os.startfile/2 os.add_dll_directory""".split())
+# Windows: programs, files, pipes and the registry by the ways below `subprocess` and `open`
+_BLOCK_ALL = ("_winapi.", "winreg.")
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 
 
-def _readable(path):
+def _real(path):
+    """The one name of a file. Windows has several: with and without `\\\\?\\`, in capitals and in small letters."""
     p = os.path.realpath(os.path.abspath(path))
+    if os.name == "nt":
+        if p.startswith("\\\\?\\UNC\\"):
+            p = "\\\\" + p[8:]
+        elif p.startswith("\\\\?\\"):
+            p = p[4:]
+    return os.path.normcase(p)
+
+
+def _readable(path):
+    p = _real(path)
     if p in _G["assets"]:
         return True
     for r in _G["roots"]:
@@ -263,7 +276,7 @@ def _hook(ev, args):
             raise PermissionError("kiln: listing %s is not allowed" % path)
     elif ev.startswith("socket.") and not _G["net"]:
         raise PermissionError("kiln: network access needs the net capability")
-    elif ev in _BLOCK:
+    elif ev in _BLOCK or ev.startswith(_BLOCK_ALL):
         raise PermissionError("kiln: %s is not allowed in plugins" % ev)
 
 
@@ -273,7 +286,7 @@ def _where(tb):
     entry = _G["entry"]
     frames = traceback.extract_tb(tb)
     for f in reversed(frames):
-        if entry and os.path.realpath(f.filename) == entry:
+        if entry and _real(f.filename) == entry:
             return "%s:%d in %s" % (os.path.basename(f.filename), f.lineno, f.name)
     if frames:
         f = frames[-1]
@@ -282,7 +295,7 @@ def _where(tb):
 
 
 def _init(p):
-    entry = os.path.realpath(p["entry"])
+    entry = _real(p["entry"])
     _G["entry"] = entry
     _G["net"] = bool(p.get("net"))
     mb = int(p.get("memory_mb") or 0)
@@ -303,7 +316,7 @@ def _init(p):
     roots = set()
     for r in [sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix] + list(sys.path):
         if r and os.path.isdir(r):
-            roots.add(os.path.realpath(r))
+            roots.add(_real(r))
     roots.add(os.path.dirname(entry))
     _G["roots"] = sorted(roots)
     sys.dont_write_bytecode = True
@@ -345,7 +358,7 @@ def _call(p):
     if not callable(fn):
         raise PluginError("E_NOT_FOUND", "no function '%s' in %s" % (op, os.path.basename(_G["entry"])),
                           "def %s(scene, args): ..." % op)
-    _G["assets"] = set(os.path.realpath(a) for a in p.get("assets", []))
+    _G["assets"] = set(_real(a) for a in p.get("assets", []))
     root = p.get("root")
     if root and os.path.isdir(root):
         os.chdir(root)

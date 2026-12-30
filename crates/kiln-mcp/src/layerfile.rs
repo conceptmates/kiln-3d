@@ -86,7 +86,7 @@ impl Ask {
 /// assert_eq!(kiln_mcp::layerfile::txt(&d, &[]), "");
 /// ```
 pub fn txt(dir: &Path, files: &[PathBuf]) -> String {
-    let rel = |p: &PathBuf| p.strip_prefix(dir).unwrap_or(p).to_string_lossy().to_string();
+    let rel = |p: &PathBuf| kiln_io::glb::slashes(p.strip_prefix(dir).unwrap_or(p));
     match files {
         [] => String::new(),
         [a] => format!("; layers {}", rel(a)),

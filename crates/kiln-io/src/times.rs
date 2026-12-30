@@ -91,7 +91,11 @@ pub fn computer() -> u64 {
             0
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows::computer()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let kb = s.lines().find_map(|l| {
@@ -107,7 +111,59 @@ pub fn computer() -> u64 {
 }
 
 /// Memory of this program, MB.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn memory() -> u64 {
+    windows::memory()
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::ffi::c_void;
+
+    /// `MEMORYSTATUSEX`
+    #[repr(C)]
+    struct Status {
+        size: u32,
+        load: u32,
+        /// The first is all memory of the computer, bytes.
+        bytes: [u64; 7],
+    }
+
+    /// `PROCESS_MEMORY_COUNTERS`
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        faults: u32,
+        /// The second is what of this program lies in memory now, bytes.
+        bytes: [usize; 8],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(out: *mut Status) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, out: *mut Counters, size: u32) -> i32;
+    }
+
+    pub fn computer() -> u64 {
+        let mut s = Status { size: size_of::<Status>() as u32, load: 0, bytes: [0; 7] };
+        // SAFETY: the struct has the layout of the system and says its size
+        let ok = unsafe { GlobalMemoryStatusEx(&mut s) } != 0;
+        if ok { s.bytes[0] >> 20 } else { 0 }
+    }
+
+    pub fn memory() -> u64 {
+        let size = size_of::<Counters>() as u32;
+        let mut c = Counters { size, ..Default::default() };
+        // SAFETY: as above; the handle of the own process needs no closing
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size) } != 0;
+        if ok { c.bytes[1] as u64 >> 20 } else { 0 }
+    }
+}
+
+/// Memory of this program, MB.
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn memory() -> u64 {
     // quick, where there is one: starting `ps` takes longer than many a step on a busy machine
     if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {

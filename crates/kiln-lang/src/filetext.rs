@@ -1159,6 +1159,7 @@ fn look(to: &Path) -> std::io::Result<String> {
 }
 
 /// What came of [`swap`].
+#[cfg_attr(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows)), allow(dead_code))]
 #[derive(PartialEq)]
 enum Swap {
     Done,
@@ -1183,7 +1184,36 @@ fn swap(a: &Path, b: &Path) -> Swap {
     #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
     Swap::Not
 }
-#[cfg(not(unix))]
+/// Windows has no such step: the old `b` goes aside, `a` gets its name if nobody took it meanwhile, and the old one is
+/// called `a`. For a moment nothing is called `b`; [`look`] waits for it. Who writes into `b` just now is waited for.
+#[cfg(windows)]
+fn swap(a: &Path, b: &Path) -> Swap {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_SHARE_READ and FILE_SHARE_DELETE: as long as it is open, nobody else writes into it
+    const NO_WRITER: u32 = 1 | 4;
+    let out = a.with_extension("out");
+    let aside = || {
+        let held = std::fs::OpenOptions::new().read(true).share_mode(NO_WRITER).open(b)?;
+        std::fs::rename(b, &out).map(|_| held)
+    };
+    for _ in 0..40 {
+        match aside() {
+            Ok(_held) => {
+                if !matches!(bring(a, b), Ok(true)) {
+                    // a newer one stays; without one the old goes back
+                    let _ = bring(&out, b);
+                    let _ = std::fs::remove_file(&out);
+                    return Swap::Gone;
+                }
+                return if std::fs::rename(&out, a).is_ok() { Swap::Done } else { Swap::Not };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Swap::Gone,
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    Swap::Not
+}
+#[cfg(not(any(unix, windows)))]
 fn swap(_: &Path, _: &Path) -> Swap {
     Swap::Not
 }
@@ -1214,7 +1244,8 @@ fn bring(from: &Path, to: &Path) -> std::io::Result<bool> {
 pub fn replace(path: &Path, seen: &str, new: &str) -> Result<(), Denied> {
     let to = real(path);
     let io = |e: std::io::Error| match e.kind() {
-        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+        // Windows refuses to open a folder as if it were protected
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem if !to.is_dir() => {
             Denied::ReadOnly(to.clone())
         }
         _ => Denied::Io(to.clone(), e),
@@ -1251,6 +1282,7 @@ pub fn replace(path: &Path, seen: &str, new: &str) -> Result<(), Denied> {
             Swap::Done => {}
             // an editor that moves the old file away and writes a new one is at it: that one is not written over
             Swap::Gone => return bring(&tmp, &to),
+            Swap::Not if std::fs::read_to_string(&to).ok().as_deref() != Some(seen) => return Ok(false),
             Swap::Not => return std::fs::rename(&tmp, &to).map(|_| true),
         }
         // what came out is what was replaced: if it is not what was read, it goes back
@@ -1327,9 +1359,12 @@ track c A.pos linear 0:0,0,0|track c \"A b\".pos linear 0:1|track c A.pos|track 
             let editor = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_micros(i * 3));
                 let old = g.with_extension("old");
-                std::fs::rename(&g, &old).unwrap();
-                std::fs::write(&g, h).unwrap();
-                std::fs::remove_file(&old).unwrap();
+                // on Windows the name is free for a moment: an editor says so, and its user saves once more. The one it
+                // has just moved away may be taken from there: what is saved stays all the same
+                let done = |r: std::io::Result<()>| if cfg!(windows) { r.is_ok() } else { r.map(|_| true).unwrap() };
+                while !done(std::fs::rename(&g, &old)) {}
+                while !done(std::fs::write(&g, &h)) {}
+                done(std::fs::remove_file(&old));
             });
             let _ = replace(&f, "old", "new");
             editor.join().unwrap();

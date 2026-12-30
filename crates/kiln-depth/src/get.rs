@@ -121,7 +121,7 @@ pub fn folder() -> Result<PathBuf, String> {
     if let Some(d) = env("KILN_NETS_DIR") {
         return Ok(d.into());
     }
-    let base = env("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| env("HOME").map(|h| Path::new(&h).join(".cache")));
+    let base = env("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::home_dir().map(|h| h.join(".cache")));
     base.map(|b| b.join("kiln/nets")).ok_or_else(|| "no home folder to keep the networks in: set KILN_NETS_DIR".into())
 }
 

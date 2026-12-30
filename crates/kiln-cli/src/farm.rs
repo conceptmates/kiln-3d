@@ -573,7 +573,7 @@ fn work(h: usize, host: &Host, job: &Job) -> Result<usize, String> {
 
 fn kiln_home() -> PathBuf {
     std::env::var_os("KILN_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".kiln")
+        std::env::home_dir().unwrap_or_default().join(".kiln")
     })
 }
 
@@ -1130,6 +1130,8 @@ mod tests {
         assert_eq!(host("local").unwrap().ssh, None);
     }
 
+    /// The other computer has a Unix shell; here one is needed to read the line as it does.
+    #[cfg(unix)]
     #[test]
     fn remote_lines_are_quoted() {
         let mut h = host("box").unwrap();

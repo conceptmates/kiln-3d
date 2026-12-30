@@ -63,7 +63,7 @@ pub fn folders() -> Vec<PathBuf> {
         return std::env::split_paths(&v).collect();
     }
     let home = std::env::var_os("KILN_HOME").map(PathBuf::from);
-    let home = home.or_else(|| Some(PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?).join(".kiln")));
+    let home = home.or_else(|| Some(std::env::home_dir()?.join(".kiln")));
     home.map(|h| h.join("library")).into_iter().collect()
 }
 

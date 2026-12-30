@@ -342,7 +342,7 @@ impl Gpu {
             ));
         }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
+            backends: kiln_comp::BACKENDS,
             // no names for the objects on the card in a debug build: see `kiln_comp::Comp::new`
             flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
             ..wgpu::InstanceDescriptor::new_without_display_handle()

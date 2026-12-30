@@ -854,7 +854,7 @@ impl GpuLocks {
     /// use std::time::Duration;
     /// let p = std::env::temp_dir().join(format!("kiln-acq-{}", std::process::id()));
     /// let l = kiln_mcp::jobs::GpuLocks(vec![p.clone()]);
-    /// let other = std::fs::OpenOptions::new().append(true).create(true).open(&p).unwrap();
+    /// let other = std::fs::OpenOptions::new().read(true).append(true).create(true).open(&p).unwrap();
     /// other.lock().unwrap(); // another holder
     /// assert!(l.acquire(Some(Duration::from_millis(50))).is_none());
     /// other.unlock().unwrap();
@@ -869,6 +869,7 @@ impl GpuLocks {
                 std::fs::File::open(p)
                     .or_else(|_| {
                         std::fs::OpenOptions::new()
+                            .read(true) // Windows locks no file that is open for appending only
                             .append(true)
                             .create(true)
                             .open(p)
@@ -1161,10 +1162,7 @@ pub fn done_txt(dir: &std::path::Path, files: &[PathBuf], stills: &[(i32, PathBu
     let names: Vec<String> = stills
         .iter()
         .map(|x| {
-            x.1.strip_prefix(dir)
-                .unwrap_or(&x.1)
-                .to_string_lossy()
-                .to_string()
+            kiln_io::glb::slashes(x.1.strip_prefix(dir).unwrap_or(&x.1))
         })
         .collect();
     match names.len() {
@@ -1179,12 +1177,7 @@ pub fn done_txt(dir: &std::path::Path, files: &[PathBuf], stills: &[(i32, PathBu
 
 /// `-> a.png` / `-> a_0000.png .. a_0059.png (60 files)`, relative to `dir`.
 pub fn files_txt(dir: &std::path::Path, files: &[PathBuf]) -> String {
-    let rel = |p: &PathBuf| {
-        p.strip_prefix(dir)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .to_string()
-    };
+    let rel = |p: &PathBuf| kiln_io::glb::slashes(p.strip_prefix(dir).unwrap_or(p));
     match files {
         [] => "-> (memory)".into(),
         [a] => format!("-> {}", rel(a)),
@@ -1276,7 +1269,7 @@ fn film_parts(
         w.frames.first().unwrap_or(&0),
         w.frames.last().unwrap_or(&0),
     );
-    let to = out.strip_prefix(&w.dir).unwrap_or(out).display();
+    let to = kiln_io::glb::slashes(out.strip_prefix(&w.dir).unwrap_or(out));
     let r = &w.req;
     // named here they would keep Kiln from choosing them
     let kiln = w.tune.as_ref().is_some_and(|t| tune::chooses(&w.scene, t.spp, &w.frames, r, w.layers.is_some()));

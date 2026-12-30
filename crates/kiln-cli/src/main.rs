@@ -79,6 +79,11 @@ fn delegate(cmd: &str, rest: &[String]) -> Option<ExitCode> {
         "tune" => render::tune(&rest),
         #[cfg(unix)]
         "keep" => keep::run(&rest),
+        #[cfg(not(unix))]
+        "keep" => {
+            eprintln!("kiln keep does not work on this system yet; kiln mcp keeps a scene loaded");
+            ExitCode::from(2)
+        }
         "doctor" => doctor::run(&rest),
         "warm" => warm::run(&rest),
         "sim" => sim::run(&rest),

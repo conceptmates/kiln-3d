@@ -66,8 +66,8 @@ pub(crate) fn read(dir: &Path, key: u64) -> Option<MeshData> {
             ..Default::default()
         });
     }
-    // used now: it stays longer than others
-    let _ = std::fs::File::open(&p).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    // used now: it stays longer than others (Windows dates only a file that is open for writing)
+    let _ = std::fs::File::options().append(true).open(&p).and_then(|f| f.set_modified(std::time::SystemTime::now()));
     tidy(dir, "geo", MOST);
     Some(d)
 }
@@ -170,14 +170,14 @@ mod tests {
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
         for k in 0..5 {
             write(&d, k, &mesh(100));
-            std::fs::File::open(name(&d, k)).unwrap().set_modified(old + std::time::Duration::from_secs(k)).unwrap();
+            std::fs::File::options().append(true).open(name(&d, k)).unwrap().set_modified(old + std::time::Duration::from_secs(k)).unwrap();
         }
         std::fs::write(d.join("notes.geo"), vec![0; 9000]).unwrap();
         // one was killed while it wrote, another one writes now
         let part = |k: u64, hours: u64| {
             let p = d.join(format!("{k:016x}.77.tmp"));
             std::fs::write(&p, "half").unwrap();
-            std::fs::File::open(&p).unwrap().set_modified(old - std::time::Duration::from_secs(hours * 3600)).unwrap();
+            std::fs::File::options().append(true).open(&p).unwrap().set_modified(old - std::time::Duration::from_secs(hours * 3600)).unwrap();
             p
         };
         let (left, now) = (part(8, 1), part(9, 0));

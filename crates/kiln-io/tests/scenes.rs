@@ -206,7 +206,10 @@ fn real_scenes_roundtrip() {
         std::fs::create_dir_all(od.join("rt")).unwrap();
         let glb = od.join("scene.glb");
         let _ = std::fs::remove_file(&glb);
+        #[cfg(unix)]
         std::os::unix::fs::symlink(d.join("scene.glb"), &glb).unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(d.join("scene.glb"), &glb).unwrap();
         let ex: Value =
             serde_json::from_str(&std::fs::read_to_string(d.join("extras.json")).unwrap()).unwrap();
         let opts = ImportOpts {

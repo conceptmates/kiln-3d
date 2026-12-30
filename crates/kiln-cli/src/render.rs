@@ -111,7 +111,7 @@ pub fn parse(raw: &[String], cwd: &std::path::Path) -> Result<Args, String> {
             continue;
         }
         let v = if key == "out" {
-            cwd.join(v).to_string_lossy().into_owned()
+            kiln_io::glb::slashes(&cwd.join(v))
         } else {
             v.clone()
         };
@@ -185,6 +185,16 @@ pub fn run(raw: &[String]) -> ExitCode {
     }
 }
 
+/// `--keep` needs sockets that carry the outputs of a program: there are none here, so the render is one without it.
+#[cfg(not(unix))]
+fn without_keep(raw: &[String]) -> Vec<String> {
+    let (keep, rest): (Vec<_>, Vec<_>) = raw.iter().cloned().partition(|a| a == "--keep" || a.starts_with("--keep="));
+    if !keep.is_empty() {
+        eprintln!("--keep does not work on this system yet: rendering without it (kiln mcp keeps a scene loaded)");
+    }
+    rest
+}
+
 /// `kiln render ...` with the renderer of the one before it, if any: the renderer and the exit code. `Err`: nothing was
 /// drawn in this program (a wrong argument, `--help`, or a program that keeps its scene drew it).
 pub fn once(raw: &[String], kept: Option<Kept>) -> Result<(Option<Kept>, u8), ExitCode> {
@@ -202,7 +212,8 @@ pub fn once(raw: &[String], kept: Option<Kept>) -> Result<(Option<Kept>, u8), Ex
             return Err(ExitCode::from(2));
         }
     };
-    #[cfg(unix)]
+    #[cfg(not(unix))]
+    let rest = without_keep(raw);
     let raw = &rest[..];
     let a = match parse(raw, &cwd) {
         Ok(a) => a,

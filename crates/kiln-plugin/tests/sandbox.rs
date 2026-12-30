@@ -360,6 +360,23 @@ fn python_crash_is_structured_not_hung() {
     assert_eq!(codes(&run1(&d, json!({}), None).unwrap_err()), ["E_CAP"]);
 }
 
+/// What lies below `subprocess` and `open` on Windows is no way around.
+#[cfg(windows)]
+#[test]
+fn python_has_no_way_around_on_windows() {
+    let calls = [
+        "import _winapi\ndef go(scene, args):\n    _winapi.CreateProcess(None, 'cmd /c exit', None, None, False, 0, None, None, None)\n",
+        "import _winapi\ndef go(scene, args):\n    _winapi.CreateFile('secret.txt', 0x80000000, 3, 0, 3, 0, 0)\n",
+        "import winreg\ndef go(scene, args):\n    winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Environment')\n",
+        "import os\ndef go(scene, args):\n    os.startfile('secret.txt')\n",
+    ];
+    for (i, code) in calls.iter().enumerate() {
+        let d = py(&format!("p-win{i}"), code, &[], "");
+        std::fs::write(d.join("secret.txt"), "x").unwrap();
+        assert_eq!(codes(&run1(&d, json!({}), None).unwrap_err()), ["E_CAP"], "{code}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn python_memory_blowup_is_capped() {

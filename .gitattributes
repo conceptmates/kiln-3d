@@ -1,0 +1,2 @@
+# The same bytes on every system: shaders, scripts and expected test results are compiled in or compared as they lie on the disk.
+* text=auto eol=lf

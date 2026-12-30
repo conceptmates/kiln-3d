@@ -109,7 +109,7 @@ fn read(dir: &Path, key: Key) -> Option<(u32, u32, Pixels)> {
     }
     b.drain(..HEAD);
     // used now: it stays longer than others
-    let _ = std::fs::File::open(&p).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    let _ = std::fs::File::options().append(true).open(&p).and_then(|f| f.set_modified(std::time::SystemTime::now()));
     Some((wide, high, b))
 }
 

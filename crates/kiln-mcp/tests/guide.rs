@@ -34,6 +34,7 @@ obj Head mesh=ball pos=0,0,1.6";
 fn only_missing(t: &str) -> bool {
     let miss = [
         "No such file",
+        "(os error 2)",
         "not found",
         "unknown obj '",
         "unknown mat '",

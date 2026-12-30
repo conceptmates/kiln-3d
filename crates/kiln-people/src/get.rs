@@ -23,7 +23,7 @@ fn env(name: &str) -> Option<PathBuf> {
 }
 
 pub fn folder() -> Result<PathBuf, String> {
-    let cache = || env("XDG_CACHE_HOME").or_else(|| Some(env("HOME")?.join(".cache")));
+    let cache = || env("XDG_CACHE_HOME").or_else(|| Some(std::env::home_dir()?.join(".cache")));
     env("KILN_GNM").or_else(|| Some(cache()?.join("kiln/people"))).ok_or_else(|| "no home folder to keep the model in: set KILN_GNM".into())
 }
 

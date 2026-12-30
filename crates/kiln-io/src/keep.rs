@@ -8,7 +8,7 @@ static BESIDE: AtomicBool = AtomicBool::new(false);
 /// `$KILN_HOME`, else `~/.kiln`.
 pub fn home() -> Option<PathBuf> {
     let own = std::env::var_os("KILN_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-    own.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".kiln")))
+    own.or_else(|| Some(std::env::home_dir()?.join(".kiln")))
 }
 
 /// Its socket, in the user's own folder.

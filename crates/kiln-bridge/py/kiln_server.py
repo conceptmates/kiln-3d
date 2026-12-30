@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """kiln_server: warm Blender session for kiln-bridge.
 
-    blender -b --factory-startup --python kiln_server.py -- <unix socket path> [<one-shot request json>]
+    blender -b --factory-startup --python kiln_server.py -- <socket> [<one-shot request json>]
 
 Protocol: one JSON object per line each way. Requests {"id", "op", ...}; replies {"id", "ok", "ms", ...}.
   exec   {"code", "capture"?, "ns"?}      run compiled bpy calls in the kiln_rt namespace -> {"log", "warn", "result"?}
@@ -13,6 +13,7 @@ Protocol: one JSON object per line each way. Requests {"id", "op", ...}; replies
   render {"engine","spp","frames","out"}  render frames to PNG -> {"frame_ms", "files", "devices"|"gpu"}
   ping   {}                               -> {"blender", "pid"}
   quit   {}
+<socket> is the path of a Unix socket, or `tcp:<port>:<word>` on this computer; the word is said first.
 Without a socket path the request file is run once (cold mode) and the reply is printed as `KILN_REPLY {...}`.
 """
 import contextlib, io, json, os, socket, sys, time, traceback
@@ -98,8 +99,14 @@ def handle(req):
 
 
 def serve(path):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(path)
+    if path.startswith('tcp:'):
+        _, port, word = path.split(':')
+        s = socket.create_connection(('127.0.0.1', int(port)))
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.sendall(word.encode())
+    else:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(path)
     f = s.makefile('rwb', buffering=0)
     hello = {'id': 0, 'ok': True, 'op': 'hello', 'blender': bpy.app.version_string, 'pid': os.getpid()}
     f.write((json.dumps(hello) + '\n').encode())

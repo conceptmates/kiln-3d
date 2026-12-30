@@ -3754,10 +3754,7 @@ fn check_arg(m: &Map<String, Value>) -> Result<(bool, bool), Vec<ToolError>> {
 }
 
 fn rel(dir: &Path, p: &Path) -> String {
-    p.strip_prefix(dir)
-        .unwrap_or(p)
-        .to_string_lossy()
-        .to_string()
+    kiln_io::glb::slashes(p.strip_prefix(dir).unwrap_or(p))
 }
 
 /// Run native work inline (`job` None, waits) or queue it as a job (`job` Some, returns None).

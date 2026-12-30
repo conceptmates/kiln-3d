@@ -149,7 +149,7 @@ pub fn parse_ref(v: &str) -> Result<(String, Option<String>), ToolError> {
 impl Lib {
     /// From the environment (see the module doc).
     pub fn from_env() -> Lib {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = std::env::home_dir();
         let cache = match std::env::var_os("KILN_ASSETS_DIR") {
             Some(d) if !d.is_empty() => PathBuf::from(d),
             _ => std::env::var_os("XDG_CACHE_HOME")
