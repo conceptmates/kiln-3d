@@ -17,7 +17,7 @@ This needs Claude Code 2.1.275 or newer.
 
 ## What you need
 
-The `kiln` program, a Mac with Apple silicon or Linux with an NVIDIA RTX card, Rust 1.99 or newer, and ffmpeg.
+The `kiln` program, a Mac with Apple silicon, or Windows or Linux with an NVIDIA RTX card, Rust 1.99 or newer, and ffmpeg.
 
 ```sh
 cargo install --locked --git https://github.com/conceptmates/kiln-3d kiln-cli

@@ -68,7 +68,7 @@ cargo test -p kiln-mcp --features bridge --test bridge -- --ignored
 
 
 `oidn` is a kiln-render feature (on in `kiln`'s defaults). The library is never linked at build time: jolteon-gpu
-opens it with `dlopen` from `KILN_OIDN` (or the loader path, on a Mac also Homebrew and Blender.app) and declares the few C functions it calls, so a
+opens it with `dlopen` (`LoadLibraryExW` on Windows) from `KILN_OIDN` (or the loader path, on a Mac also Homebrew and Blender.app) and declares the few C functions it calls, so a
 build without the library still runs and `pt` falls back to Kiln's own denoiser. Measurement knobs (not for
 users): `KILN_OIDN_DEVICE=cpu` forces OIDN's CPU device, `KILN_OIDN_AUX=prefilter|raw|clean` picks how the albedo /
 normal reach OIDN (default `prefilter`, OIDN's own recipe), `KILN_OIDN_MAX_MB` caps each filter's

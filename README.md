@@ -52,7 +52,7 @@ claude plugin install kiln --marketplace https://kilnfilm.pages.dev/marketplace.
 npx skills add conceptmates/kiln-3d                                                    # Codex, Cursor and others
 ```
 
-Then ask your agent for a picture or a film: [from an idea to an MP4, step by step](https://kilnfilm.pages.dev/make-a-video-with-ai/). Only the MCP server: `claude mcp add -s user kiln -- kiln mcp`, [other agents](docs/START.md#4-let-an-agent-do-it). Needs Rust 1.99+, ffmpeg, and Linux with an NVIDIA RTX card or a Mac with Apple silicon. **Kiln is alpha.**
+Then ask your agent for a picture or a film: [from an idea to an MP4, step by step](https://kilnfilm.pages.dev/make-a-video-with-ai/). Only the MCP server: `claude mcp add -s user kiln -- kiln mcp`, [other agents](docs/START.md#4-let-an-agent-do-it). Needs Rust 1.99+, ffmpeg, and [Windows](docs/START.md#windows) or Linux with an NVIDIA RTX card or a Mac with Apple silicon. **Kiln is alpha.**
 
 ## Blender Cycles | Kiln
 
@@ -163,7 +163,7 @@ Best quality (`pt` with [Open Image Denoise](docs/START.md#1-install)) unless it
 - **Two modes.** `pt` for best quality, `fast` for previews in milliseconds.
 - **All written as text:** [materials](docs/LOOKS.md), [cameras](docs/CAMERAS.md), [physics](docs/PHYSICS.md), [liquids](docs/LIQUID.md), [particles](docs/PARTICLES.md), [rigs](docs/RIG.md), [your own code](docs/CODE.md), [44 ready parts](docs/PARTS.md), [film editing](docs/CLI.md#kiln-seq).
 
-**Not there yet:** no full editor, no sculpting, glass can be too dark, a whole room costs more tokens than with Blender Python, Windows is untested. [The full list](docs/FEATURES.md#what-doesnt-work-yet)
+**Not there yet:** no full editor, no sculpting, glass can be too dark, a whole room costs more tokens than with Blender Python, Windows is new and [lacks a few things](docs/START.md#windows). [The full list](docs/FEATURES.md#what-doesnt-work-yet)
 
 ## Try it
 

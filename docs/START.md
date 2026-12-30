@@ -23,6 +23,23 @@ export KILN_OIDN=/path/to/oidn-2.5.1.x86_64.linux
 kiln doctor
 ```
 
+### Windows
+
+Kiln opens the NVIDIA card itself through Vulkan, which comes with the normal driver; there is no WSL in between. Install Rust with the installer
+from [rustup.rs](https://rustup.rs) (it offers Visual Studio's C++ build tools when they are missing: Kiln needs them). Then in PowerShell:
+
+```powershell
+winget install Gyan.FFmpeg
+cargo install --locked --git https://github.com/conceptmates/kiln-3d kiln-cli
+setx KILN_OIDN "C:\path\to\oidn-2.5.1.x64.windows"
+kiln doctor                                    # in a new window, which knows the paths
+```
+
+The commands on this page are for a Unix shell; Git Bash runs them on Windows. Missing there: `kiln keep` with
+`kiln render --keep` ([the scene stays loaded](CLI.md#keep-the-scene-loaded)), depth and cameras in [`kiln ref`](REF.md#the-networks), and
+other computers in `--hosts` ([it needs `rsync`](CLI.md#one-film-on-several-machines)). Blender mode is written for Windows, but nobody has run
+it there yet.
+
 ## 2. Make a scene
 
 ```sh

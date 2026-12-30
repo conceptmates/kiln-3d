@@ -17,7 +17,7 @@ If the user named another tool, use that one.
 kiln doctor
 ```
 
-No `kiln`? Tell the user what it needs (Rust 1.99 or newer, ffmpeg, and macOS on Apple silicon or Linux with an NVIDIA RTX card) and
+No `kiln`? Tell the user what it needs (Rust 1.99 or newer, ffmpeg, and macOS on Apple silicon, or Windows or Linux with an NVIDIA RTX card) and
 ask before you install it. The build takes about ten minutes.
 
 ```sh

@@ -14,7 +14,7 @@ real photos.
 
 1. `kiln doctor` says what works on this machine and how to fix the rest. No `kiln`? Ask the user, then run
    `cargo install --locked --git https://github.com/conceptmates/kiln-3d kiln-cli`. It takes about ten minutes and needs
-   Rust 1.99 or newer, ffmpeg, and a Mac with Apple silicon or Linux with an NVIDIA RTX card.
+   Rust 1.99 or newer, ffmpeg, and a Mac with Apple silicon, or Windows or Linux with an NVIDIA RTX card.
 2. Ask the user once: **best quality or fast?** Best = `render mode=pt` (seconds to a minute a frame). Fast =
    `render mode=fast` (well under a second). No answer: stills in `pt`, long films in `fast`, and say so.
 3. If `kiln --help` lists `guide`, run `kiln guide`: one page, "you want this, use that". Otherwise read the files in

@@ -134,7 +134,7 @@ Kiln's own, `off` = none. The result line names the one that ran (`jolteon-vulka
 ### Keep the scene loaded
 
 Every `kiln render` is a program of its own and loads the scene again. With `--keep` (or `--keep=10m`, or `KILN_KEEP=5m` in the
-environment for all of them) a program stays behind that holds the scene, on macOS and Linux. The next `kiln render --keep` of
+environment for all of them) a program stays behind that holds the scene, on macOS and Linux (on Windows `--keep` says so and the picture is rendered without it). The next `kiln render --keep` of
 the same file hands its job to it, and only what changed in the file since is loaded, whoever changed it. Picture, reply and
 exit code are those of a render without it. Ctrl-C stops the render, not the program behind it.
 
@@ -394,7 +394,7 @@ sound v1 file=vo.flac frames=20..80 vol=20:0,30:1 pan=-0.3
 - **Loudness:** `seq loudness=-14 peak=-1` brings the whole mix to -14 LUFS (EBU R128) with a limiter that keeps the true
   peak under -1 dBTP; `peak=` alone only limits. -14 suits the web, -23 TV. The limit holds for
   the finished file: what AAC or Opus put on top is measured and taken off. The render prints the loudness it reached.
-- **GPU only:** frames are composited with wgpu and encoded with NVENC (Linux) or VideoToolbox (macOS); `--codec libx264`
+- **GPU only:** frames are composited with wgpu and encoded with NVENC (Linux, Windows) or VideoToolbox (macOS); `--codec libx264`
   answers `E_CODEC`.
 - **Quality of scene strips:** a strip shows the picture its scene shows when you render it alone: `render mode=pt` or `fast`, its
   `spp=` and `denoise=`, motion blur, rigs, physics, `code` and `comp` lines. Shots of one edit can differ. `--mode`,
@@ -436,15 +436,15 @@ warn display  no DISPLAY or WAYLAND_DISPLAY: kiln view runs headless only; fix: 
 | Check | ok when | otherwise |
 |---|---|---|
 | `kiln` | all default features are built in | warn, with the install command |
-| `gpu` | kiln-render opens a session (Vulkan ray queries on Linux, Metal on macOS); prints backend and device | fail (needs the `render` feature for the check itself) |
+| `gpu` | kiln-render opens a session (Vulkan ray queries on Linux and Windows, Metal on macOS); prints backend and device | fail (needs the `render` feature for the check itself) |
 | `oidn` | Open Image Denoise loads (`KILN_OIDN`, or a usual place on a Mac) and opens a device; prints device, version and library | warn: `pt` uses Kiln's own denoiser |
 | `blender` | Blender found (`KILN_BLENDER`, `~/sdk/blender-5.3.1-linux-x64/blender`, `PATH`) and `--version` says 5.3 | warn if missing or another version; fail if it does not run |
 | `cycles` | the standalone Cycles binary (`KILN_CYCLES`) and an OCIO config (`KILN_OCIO`) exist | warn: no `--engine kiln-cycles` (`--engine cycles` is Blender Cycles either way) |
-| `ffmpeg` | ffmpeg runs (from `PATH`, else `/opt/homebrew/bin` or `/usr/local/bin`: programs started from the Dock have a short `PATH`), lists the OS's hardware encoder (`h264_nvenc` on Linux, `h264_videotoolbox` on macOS) and a 0.2 s test encode with it works | fail: no MP4 output |
-| `python` | `KILN_PYTHON` (default `python3`) runs | warn: Python plugins off, WASM plugins work |
+| `ffmpeg` | ffmpeg runs (from `PATH`, else `/opt/homebrew/bin` or `/usr/local/bin`: programs started from the Dock have a short `PATH`), lists the OS's hardware encoder (`h264_nvenc` on Linux and Windows, `h264_videotoolbox` on macOS) and a 0.2 s test encode with it works | fail: no MP4 output |
+| `python` | `KILN_PYTHON` (default `python3`, on Windows `python`) runs | warn: Python plugins off, WASM plugins work |
 | `ref` | the networks of [`kiln ref`](REF.md) are there, or can be fetched on first use | warn, with the reason: no depth and no cameras from a real film |
 | `home` | `KILN_HOME` (default `~/.kiln`) is writable, or can be created | fail |
-| `display` | macOS, or `DISPLAY` / `WAYLAND_DISPLAY` is set | warn: `kiln view` headless only |
+| `display` | macOS, Windows, or `DISPLAY` / `WAYLAND_DISPLAY` is set | warn: `kiln view` headless only |
 
 `--json` prints `{"ok": bool, "checks": [{"name", "status", "detail", "hint"}]}`. Exit 1 when any check fails.
 The doctor writes nothing except a probe file in an existing `KILN_HOME`, which it removes at once.
@@ -478,7 +478,7 @@ Blender's Cycles, whether `KILN_CYCLES` is set or not.
 | `KILN_BLENDER` | `~/sdk/blender-5.3.1-linux-x64/blender`, then `blender` on `PATH` | Blender for `--mode blender` |
 | `KILN_CYCLES` | none | standalone Cycles binary, used only by `engine=kiln-cycles` |
 | `KILN_OCIO` | Blender's `config.ocio` under `~/sdk/blender-5.3.1-linux-x64` | colour config for standalone Cycles |
-| `KILN_OIDN` | the loader's path, next to `kiln`, on a Mac also Homebrew and Blender.app (none there: `pt` uses Kiln's own denoiser) | Open Image Denoise 2.x folder (the unpacked release; or its `lib` dir or library file); `off` disables it |
+| `KILN_OIDN` | the loader's path, next to `kiln`, on a Mac also Homebrew and Blender.app (none there: `pt` uses Kiln's own denoiser) | Open Image Denoise 2.x folder (the unpacked release; or its `lib` dir, on Windows `bin`, or library file); `off` disables it |
 | `KILN_OIDN_DEVICE` | `auto` (a GPU when the library has one, else CPU) | `cuda`, `metal`, `hip`, `sycl` or `cpu` |
 | `KILN_OIDN_MAX_MB` | `1024` | most graphics memory Open Image Denoise may take per step; use `256` on a 4 GB card |
 | `KILN_PARTS` | `1` | `2` or more: a `pt` picture in so many parts along each side, as `--parts` does |
@@ -486,8 +486,8 @@ Blender's Cycles, whether `KILN_CYCLES` is set or not.
 | `KILN_NETS_DIR` | `~/.cache/kiln/nets` | where the networks of [`kiln ref`](REF.md#the-networks) are kept, 550 MB; copy the folder to a machine without internet |
 | `KILN_ORT` | the one that the first `kiln ref` fetches | your own ONNX Runtime 1.x library, for a machine that none is built for |
 | `KILN_HOME` | `~/.kiln` | user plugins (`plugins/`), WASM cache |
-| `KILN_PYTHON` | `python3` | interpreter for Python plugins and scripts |
-| `KILN_MCP_LOCKS` | none | `a.lock:b.lock` held around each GPU job (shared GPU boxes) |
+| `KILN_PYTHON` | `python3`, on Windows `python` | interpreter for Python plugins and scripts |
+| `KILN_MCP_LOCKS` | none | `a.lock:b.lock` (`;` between them on Windows) held around each GPU job (shared GPU boxes) |
 | `KILN_MCP_LOCK_WAIT` | `120` | seconds an inline check waits for those locks before `E_BUSY` |
 
 Test-only variables are in [DEV.md](DEV.md).

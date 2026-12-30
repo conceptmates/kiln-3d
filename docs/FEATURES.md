@@ -4,7 +4,7 @@
 
 **Pictures**
 - Two renderers of our own. `pt` traces light like Blender Cycles; `fast` looks like EEVEE and takes 7 to 15 ms for a
-  preview frame once the scene is loaded (laptop RTX 3050). Linux (Vulkan) and Apple silicon (Metal).
+  preview frame once the scene is loaded (laptop RTX 3050). Linux and Windows (Vulkan) and Apple silicon (Metal).
 - [Materials](LOOKS.md): metal, clear coat, brushed metal, skin, wax and marble, thin leaves and cloth that let light
   through, rounded edges, normal maps, toon looks with outlines, or [your own, written as text](MATERIALS.md).
   Velvet, coloured lacquer, soap film and clay too, or a whole material in the names of [OpenPBR](MATERIALS.md).
@@ -71,4 +71,4 @@
   needs its own ONNX Runtime.
 - A render writes over the output file you name.
 - Toon looks and flat 2D-card films are still behind EEVEE ([numbers](SHORTS.md)).
-- Windows is not tested, and speed on Macs has not been measured carefully.
+- Windows is new: one laptop with an RTX 3050 has run it so far. [What it lacks](START.md#windows). Speed on Macs has not been measured carefully.
