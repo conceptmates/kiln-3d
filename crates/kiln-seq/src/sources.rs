@@ -40,7 +40,7 @@ enum Source {
         cur: Option<usize>,
     },
     Movie {
-        dec: Movie,
+        dec: Box<Movie>,
         tex: Tex,
         cur: Option<i64>,
     },
@@ -753,7 +753,7 @@ impl Sources {
                     let dec = Movie::open(&tools.ffmpeg, &tools.ffprobe, &p, fps)?;
                     let tex = gpu.texture(TexKind::Nv12, dec.w, dec.h);
                     Source::Movie {
-                        dec,
+                        dec: Box::new(dec),
                         tex,
                         cur: None,
                     }

@@ -1919,7 +1919,7 @@ left out, send again what is still wanted:";
         }
         let sc = &self.proj.as_ref()?.scene;
         (!sc.clips.is_empty() && sc.timeline.end > sc.timeline.start)
-            .then(|| (sc.timeline.start + sc.timeline.end) / 2)
+            .then_some((sc.timeline.start + sc.timeline.end) / 2)
     }
 
     /// Fast frame (exposure) + framing/support lines of `ids` (all visible meshes when empty,

@@ -317,7 +317,7 @@ pub fn fringes(s: &Shown) -> Option<[f32; 3]> {
                 let [a, b, c] = [i - 1, i, i + 1].map(|i| like[i][k]);
                 let bend = 2.0 * b - a - c;
                 // the two colours must have the same edges
-                (b > 0.9 && b > a && b > c).then(|| [(i as f32 - WAY as f32 + (c - a) / (2.0 * bend)) / 4.0, bend / (1.002 - b)])
+                (b > 0.9 && b > a && b > c).then_some([(i as f32 - WAY as f32 + (c - a) / (2.0 * bend)) / 4.0, bend / (1.002 - b)])
             });
             let [red, blue] = [best[0]?, best[1]?];
             let (x, y) = ((x0 as f32 + 11.5 - cx) / cx, (y0 as f32 + 11.5 - cy) / cy);

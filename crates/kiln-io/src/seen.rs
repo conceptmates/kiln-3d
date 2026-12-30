@@ -592,7 +592,7 @@ fn spots(s: &Shown) -> Option<Spots> {
     sizes.sort_by(f32::total_cmp);
     let mid = rank(&sizes, 0.5);
     let like = sizes.iter().filter(|x| (**x / mid - 1.0).abs() < 0.3).count();
-    (like >= 3 && like * 2 >= sizes.len()).then(|| Spots { count: like, wide: mid / s.w as f32 })
+    (like >= 3 && like * 2 >= sizes.len()).then_some(Spots { count: like, wide: mid / s.w as f32 })
 }
 
 /// A smear along a line leaves its length in the picture: edges along it come back, upside down, one smear further on (Yitzhaky
@@ -777,7 +777,7 @@ pub fn against(real: &Look, mine: &Look, stops: Option<f32>, fstop: Option<f32>)
 /// ```
 pub fn fstop(wide: f32, lens: f32, sensor: f32, focus: f32) -> Option<f32> {
     let gap = focus * 1000.0 - lens;
-    (gap > 0.0 && wide > 0.0).then(|| lens * lens / (gap * wide * sensor)).filter(|n| (0.5..64.0).contains(n))
+    (gap > 0.0 && wide > 0.0).then_some(lens * lens / (gap * wide * sensor)).filter(|n| (0.5..64.0).contains(n))
 }
 
 #[cfg(test)]

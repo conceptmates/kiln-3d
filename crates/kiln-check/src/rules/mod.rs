@@ -121,7 +121,7 @@ pub fn slow(v: &View) -> Option<(String, String)> {
     let per = |i: usize| {
         let (o, tris) = (&v.obs[v.geo_ob[i]], v.tris[i]);
         // the half that faces the camera
-        (tris > 1_000_000 && o.seen >= 0.2).then(|| tris as f32 / 2.0 / (o.seen * w * h))
+        (tris > 1_000_000 && o.seen >= 0.2).then_some(tris as f32 / 2.0 / (o.seen * w * h))
     };
     let all = (0..v.tris.len()).filter_map(|i| Some((per(i)?, i)));
     let (per, i) = all.filter(|x| x.0 >= 2.0).max_by(|a, b| a.0.total_cmp(&b.0))?;

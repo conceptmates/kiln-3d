@@ -892,7 +892,7 @@ fn against((a, vs): (&Ask, &str), dir: &Path, film: &Path, scan: &Scan, state: &
         head.push(format!("all: {}", sum.text()));
     }
     // the worst first, and under the first ones what was seen from near; the lines of the rest are in vs.csv
-    let second = |f: usize| scan.film.then(|| f as f64 / scan.fps);
+    let second = |f: usize| scan.film.then_some(f as f64 / scan.fps);
     let told: Vec<(usize, Vec<String>)> = order
         .iter()
         .filter_map(|k| {
