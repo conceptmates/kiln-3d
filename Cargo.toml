@@ -12,7 +12,10 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.99"
 
-# the simulator is unusably slow unoptimised (tests run it)
+# tests run these, and they are unusably slow unoptimised; what comes from others is built once and stays
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.dev.package]
 kiln-parts = { opt-level = 3 }
 kiln-phys = { opt-level = 3 }
@@ -20,13 +23,12 @@ kiln-fluid = { opt-level = 3 }
 kiln-water = { opt-level = 3 }
 kiln-people = { opt-level = 3 }
 kiln-ir = { opt-level = 3 }
-rapier3d-f64 = { opt-level = 3 }
-parry3d-f64 = { opt-level = 3 }
-glam = { opt-level = 3 }
+kiln-geo = { opt-level = 3 }
+kiln-io = { opt-level = 3 }
+kiln-ref = { opt-level = 3 }
 # follows thousands of points
 kiln-track = { opt-level = 3 }
 kiln-tune = { opt-level = 3 }
-nalgebra = { opt-level = 3 }
 
 [profile.release]
 lto = "thin"

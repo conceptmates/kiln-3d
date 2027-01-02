@@ -11,7 +11,7 @@ use kiln_ir::math::{mat4_affine_inverse, mat4_decompose, mat4_mul, quat_to_mat3,
 use kiln_ir::{Camera, Id, Kind, ObjKind, Object, Proj, Prop, Scene, SensorFit};
 use kiln_lang::keys::{rm_line, Key};
 use kiln_oracle::{CamView, RayOpts};
-use kiln_ref::fit::{follow, Cam, Fits, Found, Hit, Stage};
+use kiln_ref::fit::{follow, Cam, Fits, Found, Hit, Stage, OVER};
 use kiln_ref::way::{keys, mul, spin, Path, V3};
 use kiln_ref::Real;
 use std::collections::HashSet;
@@ -473,7 +473,8 @@ pub fn find(l: &Like, pr: &mut Project, s: &Scene, draw: Draw, say: &(dyn Fn(&st
     set.draw(key, &start).map_err(|e| bad(format!("no picture of the scene: {e}"), HOW))?;
     let look = format!("inspect what=ref sel=\"{} vs=<your render>\" image=true shows both", l.file);
     let found = follow(&mut set, span.ours.clone(), key, l.held, Instant::now() + LONG, say).map_err(|e| {
-        bad(format!("{} at {} s: {e}", l.file, n(span.real(key) as f64 / reel.fps.max(1.0), 2)), &format!("is it that part of the film (shot=, at=)? Else put its large things and the camera about where they are first; {look}"))
+        let how = if e == OVER { "this computer is busy or slow: the same line again when it is free".into() } else { format!("is it that part of the film (shot=, at=)? Else put its large things and the camera about where they are first; {look}") };
+        bad(format!("{} at {} s: {e}", l.file, n(span.real(key) as f64 / reel.fps.max(1.0), 2)), &how)
     })?;
     // how far things are, in the middle of all of them
     let grid: Vec<V3> = (0..81).map(|i| found.cams[i64::from(key - span.ours.start()) as usize].1.way([(i % 9) as f64 / 9.0 - 0.44, ((i / 9) as f64 / 9.0 - 0.44) * h as f64 / w as f64])).collect();

@@ -249,6 +249,8 @@ struct Stood {
     sure: [f64; 3],
     real: Outline,
     ours: Outline,
+    /// The clock stopped it, not a good fit.
+    late: bool,
 }
 
 /// Brings the camera of `frame` there, from `start`. As good as `enough` needs nothing. None: the two pictures have too little in common.
@@ -283,7 +285,7 @@ fn stand(stage: &mut dyn Stage, frame: i32, start: &Cam, free: Free, far: bool, 
         let Some((next, sure)) = solve(&v, &cam, free, scale) else { break };
         let long = plain.take();
         if best.as_ref().is_none_or(|b| fits.meet > b.fits.meet + 0.004 || fits.meet > b.fits.meet - 0.004 && fits.miss < 0.9 * b.fits.miss) {
-            best = Some(Stood { cam, first, fits, sure, ours, real });
+            best = Some(Stood { cam, first, fits, sure, ours, real, late: false });
             worse = 0;
         } else if let Some(p) = long.filter(|_| Instant::now() + begin.elapsed() < until) {
             (cam, reach) = p;
@@ -301,7 +303,11 @@ fn stand(stage: &mut dyn Stage, frame: i32, start: &Cam, free: Free, far: bool, 
         let (goes, plainly) = (goes(longer.as_ref().unwrap_or(&next)), goes(&next));
         let fine = fits == first && fits.miss <= enough.miss && fits.meet >= enough.meet;
         // the last look is at the picture in its own size
-        if goes < 0.0003 && reach.is_some_and(|r| r < 0.02) || worse == if far { 2 } else { 1 } || fine || Instant::now() + begin.elapsed() > until {
+        let done = goes < 0.0003 && reach.is_some_and(|r| r < 0.02) || worse == if far { 2 } else { 1 } || fine;
+        if done || Instant::now() + begin.elapsed() > until {
+            if let Some(b) = best.as_mut() {
+                b.late = !done;
+            }
             break;
         }
         // a finer look only sees what is near
@@ -391,6 +397,9 @@ pub struct Found {
     pub late: bool,
 }
 
+/// Why there is no camera when the clock stopped the search, not the pictures.
+pub const OVER: &str = "the time was over before the two pictures lay on each other";
+
 /// Most moments of a shot that are looked at.
 const MOMENTS: usize = 100;
 
@@ -409,6 +418,7 @@ pub fn follow(stage: &mut dyn Stage, frames: std::ops::RangeInclusive<i32>, key:
     let right = |s: &Stood| s.fits.miss < 0.015 && s.sure[0] < 30.0 && s.real.sense(&s.ours) > 0.1;
     let one = look(stage, &start)?;
     let was = one.as_ref().map(|s| s.first);
+    let mut slow = one.as_ref().is_some_and(|s| s.late);
     let much = |a: &Fits, b: &Fits| a.meet > b.meet + 0.03 || a.meet > b.meet - 0.004 && a.miss < 0.6 * b.miss;
     let mut one = one.filter(right);
     if one.as_ref().is_none_or(|s| s.fits.meet < 0.8 && s.first.miss > 0.05) {
@@ -420,10 +430,12 @@ pub fn follow(stage: &mut dyn Stage, frames: std::ops::RangeInclusive<i32>, key:
         } else {
             Cam { half: 2.0 * start.half, ..start }
         };
-        let two = look(stage, &wider)?.filter(right).filter(|t| one.as_ref().is_none_or(|s| much(&t.fits, &s.fits)));
+        let two = look(stage, &wider)?;
+        slow |= two.as_ref().is_some_and(|s| s.late);
+        let two = two.filter(right).filter(|t| one.as_ref().is_none_or(|s| much(&t.fits, &s.fits)));
         one = two.map(|s| Stood { first: was.unwrap_or(s.first), ..s }).or(one);
     }
-    let mut one = one.ok_or("the two pictures have too little in common")?;
+    let mut one = one.ok_or(if slow { OVER } else { "the two pictures have too little in common" })?;
     let mut held = false;
     // what is far away says little of where it stood: another place, or another way there, only if it is surely another
     let gone = |a: &Cam, b: &Cam| plus(a.pos, b.pos, -1.0).iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -630,7 +642,8 @@ mod tests {
     }
 
     fn soon() -> Instant {
-        Instant::now() + Duration::from_secs(120)
+        // the tests ask how well it finds, not how fast: a slow or busy machine gets there too
+        Instant::now() + Duration::from_secs(1800)
     }
 
     #[test]
@@ -661,6 +674,14 @@ mod tests {
         // a lens that is known stays
         let f = follow(&mut yard, 0..=0, 0, true, soon(), &|_| {}).unwrap();
         assert!((f.cams[0].1.half / ours(0).half - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_search_that_the_clock_stops_does_not_blame_the_pictures() {
+        let real = |_| cam([0.3, -1.0, 1.6], [2.0, -5.0, 0.5], 32.0);
+        let ours = |_| cam([0.0, -1.35, 1.5], [0.0, -3.0, 0.0], 35.0);
+        let said = follow(&mut Yard::new(real, ours), 0..=0, 0, false, Instant::now(), &|_| {}).map(|_| ());
+        assert_eq!(said, Err(OVER.to_string()));
     }
 
     #[test]

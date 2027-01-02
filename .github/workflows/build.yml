@@ -1,0 +1,81 @@
+# Does a fresh copy build, without warnings, and do the tests pass? After every change and for every pull request.
+# GitHub's machines have no graphics card: tests that need one skip and say so (CONTRIBUTING.md).
+name: Build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  warnings:
+    name: Linux, Rust 1.99, no warnings
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # the oldest Rust that the install guide promises
+      - run: rustup toolchain install 1.99 --profile minimal --component clippy --no-self-update && rustup default 1.99
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: warnings-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  tests:
+    name: Linux, tests, ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: the tools for agents
+            crates: -p kiln-mcp
+          - part: all the rest
+            crates: --workspace --exclude kiln-mcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: tests-${{ strategy.job-index }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build the tests
+        run: cargo test --locked ${{ matrix.crates }} --no-run
+      - name: Run the tests
+        run: cargo test --locked ${{ matrix.crates }} --no-fail-fast
+
+  mac:
+    name: Mac, the kiln command
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: mac-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --locked -p kiln-cli
+      - run: target/debug/kiln --version && target/debug/kiln --help | head -20
